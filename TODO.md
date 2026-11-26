@@ -193,6 +193,9 @@ Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever to
 
 ### 4.1 Decisions the user owes (each blocks its fix)
 
+Every decision still open across this file (this section's, §1's, §2's, §5's and 4.2's), each with its
+choices and a recommendation, is collected in `QUESTIONS.md`.
+
 - [x] **HAZE-BLUR-DOMAIN** — decided 2026-11-06: (a), done in 0.434.29 (`tools/check_haze_domain.py`).
   (Measured on 0.434.24.) In an unbounded sunlit haze, modes
   D and J's sun subpaths walk the haze from the entry disc's plane while their NEE legs, and mode

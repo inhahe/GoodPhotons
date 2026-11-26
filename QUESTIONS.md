@@ -1,0 +1,111 @@
+# Questions for you, from TODO.md
+
+Every open item in `TODO.md` that waits on your decision, as of 0.451.28 (2026-11-25). Each says what it
+is, the choices, and what I'd recommend. Write your answer under each (or just tell me), and I'll act on
+it and move the item along in `TODO.md`. The detail behind each is in `known-issues.md` under the ID given.
+
+---
+
+## 1. THINLENS-VIGNETTING: one camera equation for a thin lens, or not?
+
+Through a **thin** lens (`aperture`, or `lens <mm>` with `fstop`), mode A records the lens image's
+*irradiance*: its corners fall off as a real lens's natural vignetting does, and its absolute scale is the
+camera equation's `(pi/4)/N^2`. Every other mode's thin lens records *radiance*: flat to the corners, on a
+different scale. (A physical `lens { }` already agrees between modes A and R.) Measured on a 35 mm f/4
+lens: mode A / mode R about 0.038 overall, varying 0.86-1.14 of that between corners and middle.
+Auto-exposure hides the scale, so what you see is mode A's darker corners.
+
+- **(a)** Every mode's thin lens takes the camera equation with natural vignetting (cos^4 falloff), as
+  the physical lens already does. Physically right; darkens the corners of every existing thin-lens
+  render outside mode A.
+- **(b)** Mode A's thin lens drops its falloff and records radiance like the rest. Every existing mode-A
+  thin-lens render brightens toward the corners.
+
+My recommendation: **(a)**: it is what a camera does, and it makes the thin lens match the physical one.
+
+Your answer:
+
+---
+
+## 2. The tone map's hard clip: add the highlight shoulder?
+
+`filmToRgb8` maps linear light to 8-bit by `clamp(sRGB(x * exposure))`, a hard clip with no rolloff, so
+highlights blow out to pure white and the auto-exposure is forced to act as a clipping control (the root
+of the exposure flicker the anchor studies chased). The measured fix is a knee that is exactly the identity
+below `k = 0.90` and rolls off smoothly above it. On 167 ordinary renders, exposure untouched, 99.4 % of
+pixels stay bit-identical (the worst render 99.0 %), blown-white pixels drop 10x (0.32 % -> 0.03 %), and
+worst-case flyby flicker improves another 9 %. It is a small but real look change, applied at all four tone
+sites (the PNG writer, the ANSI preview, and both rasterizers).
+
+- **(a)** Make the k = 0.90 shoulder the default.
+- **(b)** Add it as an option (say `-shoulder 0.9`), default off.
+- **(c)** Leave it.
+
+My recommendation: **(a)**.
+
+Your answer:
+
+---
+
+## 3. GLOW-LIGHT-MODES: gallery_rain's grid and stands, lit or glow-only?
+
+Since 0.442.0 every emissive surface is a light in every mode, unless it says `glow_only on` (then it
+glows but lights nothing). `gallery_rain`'s `gridground` and `wirecage` emissive pieces need a choice:
+**lit** (they light the scene around them) or **`glow_only`** (they just glow). You wanted to choose from a
+frame rendered each way. I can render that pair whenever you like; say the word.
+
+Your answer (lit / glow_only, for each, or "render the comparison first"):
+
+---
+
+## 4. GAP-MERGE-RADIUS: build an adaptive merge radius for modes J and U?
+
+Beside a millimetre gap whose inside is lit (a plate 1 mm over a floor, emitting down into the gap), a
+mode J/U merge's disc at the default radius reaches into the gap's trapped light, about a thousand times
+denser, and reads the plate 2-3.6x too bright. It is a consistent estimator's radius bias: it falls as the
+radius shrinks over a render (slowly), and `-pmradius 0.02` brings it to 1.005-1.016. The only full fix
+is a per-query adaptive radius, which VCM's MIS weights don't support cleanly: either the weights stop
+summing to one (a bias of its own), or they must be evaluated over every path vertex (far slower). Every
+merge would also pay a nearest-neighbour search, and small radii are noisier.
+
+- **(a)** Build it anyway.
+- **(b)** Close it as won't-fix (documented; `-pmradius` is the workaround).
+
+My recommendation: **(b)**: only a lamp shining into a slit shows it.
+
+Your answer:
+
+---
+
+## 5. The gallery_rain 960x540 flyby: launch it, and with hair LOD or not?
+
+1147 frames, mode M at the final recipe. Four scattered frames render clean. Two decisions:
+
+- **When to launch.** It owns the GPU for about two days, and another GPU job beside a long mode-M gather
+  is what killed an earlier run, so nothing else can use the GPU meanwhile.
+- **Whether to LOD Alice's hair.** About 44 h of the GPU time is the hair (5.75 s/spp at 20 M photons).
+  An LOD (camera-side stochastic fade, plus fewer segments and strands) would cut that, but only once the
+  strands match the molded base at flyby scale; otherwise the fade is a visible colour step.
+
+Your answer (launch now / later / when I say; LOD yes / no):
+
+---
+
+## 6. Alice's hair: the look
+
+The groom tools are built and her v3 hair renders, but the look is yours to call: **lock size,
+fringe/part, colour** (calibrated under the hall's light rather than the test suns), and the
+**`beta_m` / `beta_n`** roughness values. I need your feedback on a render to adjust these; I can make a
+close-up under the hall's light first.
+
+Your answer (or "render a close-up first"):
+
+---
+
+## 7. May I add the paired-timing rule to CLAUDE.md?
+
+"Time paired within a repetition, with the warm-up discarded" is a standing measurement rule that today
+lives only in `TODO.md`'s last section. It belongs in the project's `CLAUDE.md`, which is your file, so I
+haven't touched it.
+
+Your answer (yes / no):
