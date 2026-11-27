@@ -423,6 +423,35 @@ media along the ray to the sky (`Renderer::mediaTransmittance` to infinity, at a
 sample's own: a pinhole's exact XYZ holds only where no medium is on the ray), mode M's the same, and a
 regression check of modes R, M, A and B, clear and through fog, on both devices.
 
+## OPEN (2026-11-27): GPU-RT-CORES — the GPU's ray traversal runs on the CUDA cores; an RTX card's RT cores sit idle
+
+The device walks its own BVH in CUDA everywhere it traces: `closestHit`, the any-hit walks
+(`occludedGeometry`, the shadow and transmittance walks), the footprint's `dForEachCrossing`, the
+enclosure probes, and the movers' segment trees (`dTimedClosest`, `dTimedAny`). The SDK headers are in
+the build already (external/optix-dev), but OptiX is used only for the denoiser (`-denoise-shot optix`),
+not for tracing. Hardware traversal and triangle tests are typically several times faster than a software
+BVH on the shader cores, so moving them onto OptiX could speed up every GPU mode a lot wherever
+traversal dominates. (No part of the renderer uses tensor cores either; only the optional OptiX and OIDN
+denoisers do, and path tracing has no matrix math for them.)
+
+**What makes it a large change, and what the port must keep:**
+* Every traversal variant becomes an OptiX ray type with its own any-hit or closest-hit program: the
+  nearest hit, the any-hit walks that let light-passing surfaces through (`skipPassThrough`, `metPT`),
+  the curve-only tmin, camera-hidden materials, and the footprint's every-face enumeration (an any-hit
+  program that never accepts, as `dForEachCrossing`'s leaf).
+* Triangles and instances map onto RT-core geometry (GAS/IAS, the per-instance capMask and material
+  override read in the hit program); motion blur onto OptiX's motion transforms (the keys, and the
+  segment trees' role). Spheres, curves (the round cones), isosurfaces (sphere tracing) and the other
+  analytic primitives need custom intersection programs, which run on the shader cores and gain nothing
+  from the RT cores.
+* The host and device halves agree tile for tile today because their intersection arithmetic matches
+  (`build.bat`'s device probe, the twins' comments); hardware intersection is watertight but not the same
+  arithmetic, so those checks need tolerances, and anything that relies on a face's distance coming out
+  the same twice from one origin (the footprint walk's places) must hold under OptiX's too.
+
+**Next step:** a prototype on one kernel -- mode R's camera pass, triangles and instances only -- timed
+paired against the CUDA traversal on gallery.ftsl and gallery_rain, before committing to the port.
+
 ## OPEN (2026-11-20, needs a decision): THINLENS-VIGNETTING — through a thin lens, mode A's image has natural vignetting and an irradiance scale that the other modes' do not
 
 Found writing check_passthrough's thin-lens case (REVIEW-0452). Through a physical `lens { }`, mode A

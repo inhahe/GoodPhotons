@@ -852,6 +852,11 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   `_fog_cornell`, 3.5x mode D's instructions). The surface gather is queued since 0.437.0 (1.7x
   on `_fog_cornell`'s surface merges). Left: a smaller SoA vertex record, then `__launch_bounds__`
   again.
+- [ ] **GPU-RT-CORES** — the bigger untapped hardware win: the GPU walks its own BVH in CUDA
+  (`closestHit`, the any-hit walks, `dForEachCrossing`, the movers' trees), so an RTX card's RT cores sit
+  idle. Moving ray traversal onto OptiX could speed up every GPU mode a lot. A large change, though,
+  because the device code has its own traversal everywhere; known-issues has what the port must keep.
+  First a prototype on one kernel (mode R's camera pass) to measure the gain before committing to it.
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per
   segment and per eye vertex, chromatic scene or not: VRAM (~0.5 GB, ~3.2 GB on the deep kernel),
   not speed. The slow camera pass measured against it was the MIS weights' per-connection
