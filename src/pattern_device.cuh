@@ -41,10 +41,10 @@ struct DPatEnvT {
     const PatGrid*    grids;    int nGrids;
     const PatScatter* scatters; int nScatters;
     const float*      dataPool; int dataPoolN;
-    // N-D slice (host PatTables::slice). Uploaded by value rather than by pointer: it is
-    // 40 doubles at the 12-dimension cap and is read by every field sample, so it rides in
-    // the env the sampler already has instead of costing a global load per evaluation.
-    PatSlice          slice;
+    // N-D slice (host PatTables::slice): in device memory, or null where it is inactive (3
+    // dimensions or fewer). By pointer, as on the host: by value it was 392 of the env's
+    // 456 bytes, and every site that built an env kept a copy of its own in local memory.
+    const PatSlice*   slice;
 };
 
 template <class TexT>
@@ -53,7 +53,7 @@ __host__ __device__ inline DPatEnvT<TexT> dPatEnvNoneT() {
     e.tex = nullptr; e.nTex = 0;
     e.grids = nullptr; e.nGrids = 0;
     e.scatters = nullptr; e.nScatters = 0;
-    e.slice.dims = 0;
+    e.slice = nullptr;
     e.dataPool = nullptr; e.dataPoolN = 0;
     return e;
 }

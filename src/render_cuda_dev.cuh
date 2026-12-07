@@ -1549,7 +1549,10 @@ struct DScene {
     // since it is a pure function of colour and shared by every backend.
     const float* vertColors;  int nVertColors;
     const float* jhLut;
-    PatSlice     ndSlice;     // -nd: the 3-D slice of N-space fields are evaluated on
+    // The pattern VM's tables (dPatEnvOf): `textures`, `grids`, `scatters` and `dataPool` below, and -nd's
+    // slice of N-space fields are evaluated on. Built once at upload, so a site reads the scene's own rather
+    // than building a copy in local memory.
+    DPatEnvT<DTexture> patEnv;
     const DTri*      tris;  int nTris;
     const DSphere*   sph;   int nSph;
     const int*       sphEmitter;   // by sphere, the light it is (Scene::sphereEmitter), or null: none is
@@ -1854,16 +1857,12 @@ __device__ static inline double dMediaExitDistance(const DScene& sc, const DVec3
 // already refuses `tex:`/`grid:` at (implicit field formulas, medium density/ior), so
 // such a node can never actually appear there; the null tables just make the VM
 // total instead of undefined if one ever did.
+//
+// dPatEnvOf(sc) is the scene's own (DScene::patEnv), by reference: hold it as `const DPatEnv&`, never
+// copy it, or the copy takes local memory at the site (OptiX keeps each inlined site's apart).
 using DPatEnv = DPatEnvT<DTexture>;
 __host__ __device__ static inline DPatEnv dPatEnvNone() { return dPatEnvNoneT<DTexture>(); }
-__host__ __device__ static inline DPatEnv dPatEnvOf(const DScene& sc) {
-    DPatEnv e; e.tex = sc.textures; e.nTex = sc.nTex;
-    e.grids = sc.grids; e.nGrids = sc.nGrids;
-    e.scatters = sc.scatters; e.nScatters = sc.nScatters;
-    e.dataPool = sc.dataPool; e.dataPoolN = sc.dataPoolN;
-    e.slice = sc.ndSlice;
-    return e;
-}
+__host__ __device__ static inline const DPatEnv& dPatEnvOf(const DScene& sc) { return sc.patEnv; }
 
 // Lens-projection radius maps (device twins of camera.h projRadius/Inv/Deriv). The
 // projection tag matches CameraProjection (camera.h): 0 rectilinear, 1 equidistant,
@@ -3636,7 +3635,7 @@ __device__ static bool dMediaSampleCollision(const DScene& sc, const DVec3& o,
                                              DRng& rng, Real& tHit, int& whichMed,
                                              int filt = DMedAll) {
     const DMedium* media = sc.media; const int n = sc.mediaN;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     Real best = dMax; int which = -1;
     for (int i = 0; i < n; ++i) {
         if (!dMedPasses(media[i], filt)) continue;
@@ -3660,7 +3659,7 @@ __device__ __noinline__ static bool dMediaSampleCollisionOutOfLine(const DScene&
 __device__ static Real dMediaTransmittance(const DScene& sc, const DVec3& o,
                                            const DVec3& dir, Real dist, Real lambda, DRng& rng,
                                            int filt = DMedAll) {
-    const DPatEnv env = dPatEnvOf(sc);       // see dMediaSampleCollision
+    const DPatEnv& env = dPatEnvOf(sc);       // see dMediaSampleCollision
     Real Tr = (Real)1;
     for (int i = 0; i < sc.mediaN; ++i) {
         if (!dMedPasses(sc.media[i], filt)) continue;
@@ -3759,7 +3758,7 @@ __device__ static void dMedTransmittanceMulti(const DMedium& m, const DVec3& o, 
 template <class Q>
 __device__ static void dMediaTransmittanceMulti(const DScene& sc, const DVec3& o, const DVec3& dir,
                                                 Real lambda, DRng& rng, Q& q) {
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     for (int i = 0; i < sc.mediaN; ++i) dMedTransmittanceMulti(sc.media[i], o, dir, lambda, rng, env, q);
 }
 
@@ -3863,7 +3862,7 @@ __device__ static void dMedTransmittanceSpec(const DMedium& m, const DVec3& o, c
 __device__ static void dMediaTransmittanceSpec(const DScene& sc, const DVec3& o, const DVec3& dir,
                                                Real dist, const Real* lams, int K, double* Tr,
                                                DRng& rng, int filt = DMedAll) {
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     for (int i = 0; i < sc.mediaN; ++i) {
         if (!dMedPasses(sc.media[i], filt)) continue;
         dMedTransmittanceSpec(sc.media[i], o, dir, dist, lams, K, Tr, rng, env);
@@ -4165,8 +4164,8 @@ __device__ static double dFieldLeafSDF(const DFieldNode& nd, double px, double p
             double qx = px, qy = py, qz = pz;
             double dex[kPatMaxExtraDims];
             const double* dexp = nullptr;
-            if (env.slice.dims > 3) {
-                const PatSlice& s = env.slice;
+            if (env.slice) {
+                const PatSlice& s = *env.slice;
                 const int n = (s.dims < 3 + kPatMaxExtraDims) ? s.dims : 3 + kPatMaxExtraDims;
                 for (int k = 0; k < n; ++k) {
                     const double v = s.a[k*3+0]*px + s.a[k*3+1]*py + s.a[k*3+2]*pz + s.o[k];
@@ -4258,8 +4257,8 @@ __device__ static float dFieldLeafSDFF(const DFieldNodeF& nd, float px, float py
             float qx = px, qy = py, qz = pz;
             float dex[kPatMaxExtraDims];
             const float* dexp = nullptr;
-            if (env.slice.dims > 3) {
-                const PatSlice& s = env.slice;
+            if (env.slice) {
+                const PatSlice& s = *env.slice;
                 const int n = (s.dims < 3 + kPatMaxExtraDims) ? s.dims : 3 + kPatMaxExtraDims;
                 for (int k = 0; k < kPatMaxExtraDims; ++k) dex[k] = 0.0f;
                 for (int k = 0; k < n; ++k) {
@@ -4411,7 +4410,7 @@ __device__ static bool intersectImplicit(const DScene& sc, const DImplicit& im,
     const int N = im.nodeN;
     // The scene's texture/grid/scatter tables, so a `function` leaf that samples a
     // measured volume marches the real field (dPatEnvNone() would read 0 everywhere).
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
 
     // ---- Container clip: entry/exit params [tEnter, tExit] and the container's OUTWARD
     // normals at those crossings (needed to shade caps). Box (lo/hi) or world sphere.
@@ -6118,7 +6117,7 @@ __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
     double dx = rd.x, dy = rd.y, dz = rd.z;
     // Hoisted out of the (up to 10^5-iteration) march: three pointer copies, so an `ior`
     // field can read a MEASURED index volume (`ior "1 + grid:n(x, y, z)"`).
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     int nNextM = med ? med->carryM : -1;      // the medium whose index at the next step's start the
     double nNext = med ? med->carryN : 0.0;   // last step took (a camera march's factor), so each point's
                                               // is evaluated once
@@ -6390,7 +6389,7 @@ __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const 
 // one is looked through at the marcher's own step.
 __device__ static bool dCrossesGrin(const DScene& sc, const DVec3& o, const DVec3& dir, Real maxDist) {
     if (!sc.bendsAny) return false;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     for (int mi = 0; mi < sc.mediaN; ++mi) {
         const DMedium& md = sc.media[mi];
         if (!md.enabled || !md.bends) continue;
@@ -9507,7 +9506,7 @@ __device__ static double dSunLegFactor(const DScene& sc, const DVec3& from, cons
                                        const DVec3& y, Real lambda, DRng& rng) {
     const double dl = dMediaExitDistance(sc, y) - (double)dot(y - from, dir);
     if (dl == 0.0) return 1.0;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     double F = 1.0;
     for (int i = 0; i < sc.mediaN; ++i) {
         const DMedium& m = sc.media[i];
@@ -10640,7 +10639,7 @@ __device__ static void dVolCacheMarch(const DScene& sc, const DBeamMap& bm,
                                       const DVec3& oc, const DVec3& dc, Real tMax, DRng& rng,
                                       double& oX, double& oY, double& oZ) {
     if (!bm.vc || bm.nVc <= 0) return;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     const DVec3 wOut{-dc.x, -dc.y, -dc.z};
     const int steps = 64;
     for (int mi = 0; mi < bm.nVc && mi < sc.mediaN; ++mi) {
@@ -10735,7 +10734,7 @@ __device__ static void dGatherPhotonBeams(const DScene& sc, const DBeamMap& bm,
     const DVec3 invD{(Real)1 / dc.x, (Real)1 / dc.y, (Real)1 / dc.z};
     Real tRoot;
     if (!boxHit(bm.nodes[0], oc, invD, (Real)0, tMax, tRoot)) return;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     DFoldCache fc{-2, false, 0.0, 0.0, 0.0};   // JSPEC's fold colour, per segment
     int stack[64]; int sp = 0; stack[sp++] = 0;
     // THIS is where a gather actually spends its time, so this is where cancellation has to
@@ -10995,7 +10994,7 @@ __global__ void kWfBeamHits(const __grid_constant__ DScene sc, DBeamMap bm, DWfQ
 __global__ void kWfBeamEval(const __grid_constant__ DScene sc, DBeamMap bm, DWfQueue q, double* camFilm, int resX, const __grid_constant__ DCamera cam) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     const int nH = min(*q.nHits, q.hitCap);
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     for (int hi = blockIdx.x * blockDim.x + threadIdx.x; hi < nH; hi += gridDim.x * blockDim.x) {
         const DWfHit h = q.hits[hi];
         const DWfSeg& sg = q.segs[h.seg];
@@ -20841,7 +20840,7 @@ __device__ static double dJSlotAt(const DScene& sc, const DMaterial& m, const DJ
 #define DJ_TRQUAD 32   // host kJTrQuad
 __device__ static void dJTrFold(const DScene& sc, DJSpecRun& jr, const DVec3& o, const DVec3& d,
                                 double dist, Real lambda) {
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     double e[kSpecCellsMax];   // the exponent at each cell, summed medium by medium
     for (int k = 0; k < jr.n; ++k) e[k] = 0.0;
     for (int i = 0; i < sc.mediaN; ++i) {
@@ -21822,7 +21821,8 @@ __device__ static double dMisWeight(const DScene& sc, const DCamera& cam,
     if (s + t == 2) return 1.0;
     const int si = s - 1, ti = t - 1, sMi = s - 2, tMi = t - 2;
     const bool merges = mergeKappa > 0.0 || kappaSurf > 0.0;
-    const DPatEnv env = merges ? dPatEnvOf(sc) : dPatEnvNone();
+    const DPatEnv envNone = dPatEnvNone();
+    const DPatEnv& env = merges ? dPatEnvOf(sc) : envNone;
     double sumMg = 0.0;
 
     // Non-mutating rewrite of the PBRT ScopedAssignment dance: the old code copied the

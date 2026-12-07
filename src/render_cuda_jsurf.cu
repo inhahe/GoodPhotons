@@ -13,7 +13,7 @@ kJSurfLightT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera 
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     enum { MAXV = BDPT_MAXV_OF(MAXD) };
     if (maxDepth > MAXD) maxDepth = MAXD;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     const long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     const long long G = (long long)gridDim.x * blockDim.x;
     unsigned long long work = 0;   // the vertices traced, mode J's camera-side count (g_dWork)

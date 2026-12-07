@@ -307,7 +307,7 @@ __device__ static void dSunNeeMarch(const DScene& sc, const DVec3& oc, const DVe
                                     double aGlassCam, Real lambda, double invPdfL, DRng& rng,
                                     double& oX, double& oY, double& oZ) {
     if (sc.sunCount <= 0 || sc.mediaN <= 0 || !(tMax > (Real)0)) return;
-    const DPatEnv env = dPatEnvOf(sc);
+    const DPatEnv& env = dPatEnvOf(sc);
     const double cX = (double)cieX(lambda), cY = (double)cieY(lambda), cZ = (double)cieZ(lambda);
     const double farLimit = 8.0 * fmax(sc.sceneRadius, 1e-3);   // dEmitBeams' own far limit
     for (int mi = 0; mi < sc.mediaN; ++mi) {

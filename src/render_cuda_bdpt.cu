@@ -184,7 +184,7 @@ kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, d
         DMergeGeo geoE[MERGE ? MAXV : 1], geoL[MERGE ? MAXV : 1];
         const bool geoNow = MERGE && mergeKappa > 0.0 && allowJ;   // else the weights get null
         if (geoNow) {
-            const DPatEnv envG = dPatEnvOf(sc);
+            const DPatEnv& envG = dPatEnvOf(sc);
             for (int k = 1; k + 1 < nE; ++k)
                 geoE[k] = dMergeGeo(sc, eye[k + 1].p, eye[k], eye[k - 1].p, lambda, envG);
             for (int i = 1; i + 1 < nL; ++i)
@@ -344,7 +344,7 @@ kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, d
             // camera-wavelength segSumM below goes unread and is not summed.
             const bool chromaOn = MERGE && c_jTrSpec && c_jChroma && sc.chromaSig &&
                                   (mergeKappa > 0.0 || kappaSurf > 0.0);
-            const DPatEnv envC = dPatEnvOf(sc);
+            const DPatEnv& envC = dPatEnvOf(sc);
             typename std::conditional<MERGE, DChromaRun, DChromaRunNone>::type crun;
             if (chromaOn) crun.reset();
             double cbuf[MERGE ? 2 * DCHROMA_K : 1];   // this segment's segSumM and etaKCoef bins
@@ -440,7 +440,7 @@ kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, d
                             const double cc = ddot(sg.d, dp);
                             const double s2 = 1.0 - cc * cc;
                             const DMedium& md = sc.media[vk.mediumId];
-                            const DPatEnv env = dPatEnvOf(sc);
+                            const DPatEnv& env = dPatEnvOf(sc);
                             const double sT = (double)medSigmaT(md, lambda) *
                                               dMedDensityAt(md, vk.p, env);
                             const double tr = dTrDet(sc, vk.p, dp, dn, lambda, env);

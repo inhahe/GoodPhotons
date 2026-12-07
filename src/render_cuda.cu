@@ -1723,7 +1723,6 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
     } else {
         sc.vertColors = nullptr; sc.nVertColors = 0; sc.jhLut = d_jhLut;
     }
-    sc.ndSlice = scene.ndSlice;   // by value: 40 doubles, read by every field sample
     sc.tris = d_tris; sc.nTris = (int)tris.size();
     sc.sph = d_sph;   sc.nSph = (int)sph.size();
     sc.sphAxes = sphAxes.empty() ? nullptr : (const DVec3*)keep(uploadVec(sphAxes));
@@ -1821,6 +1820,14 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
     sc.nScatters = (int)scene.scatters.size();
     sc.dataPool  = scene.dataPool.empty() ? nullptr : (const float*)keep(uploadVec(scene.dataPool));
     sc.dataPoolN = (int)scene.dataPool.size();
+    // The pattern VM's tables, gathered once (DScene::patEnv) from the fields above; the -nd slice in device
+    // memory where it is active, as the host's PatTables points at it.
+    sc.patEnv.tex      = sc.textures; sc.patEnv.nTex      = sc.nTex;
+    sc.patEnv.grids    = sc.grids;    sc.patEnv.nGrids    = sc.nGrids;
+    sc.patEnv.scatters = sc.scatters; sc.patEnv.nScatters = sc.nScatters;
+    sc.patEnv.dataPool = sc.dataPool; sc.patEnv.dataPoolN = sc.dataPoolN;
+    sc.patEnv.slice = scene.ndSlice.dims > 3
+                          ? (const PatSlice*)keep(uploadVec(std::vector<PatSlice>{scene.ndSlice})) : nullptr;
     sc.fluoCdfAll = d_fluoCdf;
     sc.emitSamplerCdf = d_emitSamp;
     sc.emitSamplerN = (int)(emitSampCdf.empty() ? 0 : emitSampCdf.size() - 1);

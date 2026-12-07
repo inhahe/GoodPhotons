@@ -8509,7 +8509,12 @@ as the one at fault.
   through `Implicit::eval`/`gradient`, `intersectImplicit`, `estimateFieldLipschitz`,
   `Medium::densityAt`/`nAt`/`gradNAt`/`insideBound`, the GRIN marcher, `isomesh::marchImplicit`
   and `airtight::check`. It is deliberately *never* a member: a `Scene` is copied and moved
-  (`buildCornell` returns by value), so a stored view would dangle. The two multi-medium
+  (`buildCornell` returns by value), so a stored view would dangle. The device's is one
+  (`DScene::patEnv`, built at upload, `dPatEnvOf` returning a reference to it) because it
+  points only at device buffers -- the -nd slice too, uploaded on its own -- never into the
+  `DScene` a kernel parameter or the OptiX launch copies: a site holding its own copy
+  (456 bytes while the slice rode inside it) took local memory, and OptiX kept every
+  inlined site's apart, 13 of them in one radiance loop. The two multi-medium
   wrappers (`sampleMediaCollision` / `mediaTransmittance`, and their device twins) were
   retyped to take the whole `Scene`/`DScene` rather than `media`, so no caller can *forget*
   the tables. Load-time consumers use the real tables too — the Lipschitz bound, the

@@ -1655,7 +1655,7 @@ bool available() {
 // Opaque uploaded scene: persistent device triangle + light arrays, plus cached per-pixel
 // scratch (grown as needed) so a camera_path re-renders without re-uploading geometry.
 struct Scene {
-    PatSlice ndSlice;             // -nd: the slice of N-space implicit fields are read on
+    PatSlice* dslice = nullptr;   // -nd: the slice of N-space implicit fields are read on, or null: inactive
     DPTri*   dtris   = nullptr;
     int      nTris   = 0;
     DGeo*    dgeos   = nullptr;   // 2*nTris slots: screen geometry (classify/raster read this)
@@ -1732,7 +1732,7 @@ static DPatEnv patEnvOf(const Scene& sc) {
     e.grids    = sc.dgrids;    e.nGrids    = sc.nGrids;
     e.scatters = sc.dscatters; e.nScatters = sc.nScatters;
     e.dataPool = sc.ddataPool; e.dataPoolN = sc.nDataPool;
-    e.slice    = sc.ndSlice;
+    e.slice    = sc.dslice;
     return e;
 }
 
@@ -1775,6 +1775,7 @@ void destroy(Scene* sc) {
     if (sc->dgrids)    cudaFree(sc->dgrids);
     if (sc->dscatters) cudaFree(sc->dscatters);
     if (sc->ddataPool) cudaFree(sc->ddataPool);
+    if (sc->dslice)    cudaFree(sc->dslice);
     if (sc->dmixes)    cudaFree(sc->dmixes);
     if (sc->vis)      cudaFree(sc->vis);
     if (sc->accum)    cudaFree(sc->accum);
@@ -1994,6 +1995,8 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
         ok = tryMalloc((void**)&sc->dscatters, sizeof(PatScatter) * scene->scatters.size());
     if (ok && scene && !scene->dataPool.empty())
         ok = tryMalloc((void**)&sc->ddataPool, sizeof(float) * scene->dataPool.size());
+    if (ok && scene && scene->ndSlice.dims > 3)
+        ok = tryMalloc((void**)&sc->dslice, sizeof(PatSlice));
     if (ok && !hmix.empty())
         ok = tryMalloc((void**)&sc->dmixes, sizeof(DMix) * hmix.size());
     if (!ok) { destroy(sc); return nullptr; }
@@ -2031,9 +2034,11 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
     if (!hpat.empty() &&
         cudaMemcpy(sc->dpatterns, hpat.data(), sizeof(DPattern) * hpat.size(),
                    cudaMemcpyHostToDevice) != cudaSuccess) { destroy(sc); return nullptr; }
-    // The N-D slice rides in the host-side Scene struct (it is read through patEnvOf,
-    // which is built on the host and passed to the kernels by value), so no upload.
-    if (scene) sc->ndSlice = scene->ndSlice;
+    if (sc->dslice &&
+        cudaMemcpy(sc->dslice, &scene->ndSlice, sizeof(PatSlice), cudaMemcpyHostToDevice) != cudaSuccess) {
+        destroy(sc);
+        return nullptr;
+    }
     if (scene && !scene->grids.empty()) {
         sc->nGrids = (int)scene->grids.size();
         if (cudaMemcpy(sc->dgrids, scene->grids.data(), sizeof(PatGrid) * scene->grids.size(),
