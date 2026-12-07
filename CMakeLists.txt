@@ -179,7 +179,7 @@ if(CMAKE_CUDA_COMPILER)
     # pre-build step bumps the mtime of any .cu older than the headers, which is the one
     # signal CudaCompile does honour. Full rationale in cmake/touch_stale_cu.cmake.
     add_custom_command(TARGET ftrace PRE_BUILD
-        COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src" -DSKIP=optix_trace_dev.cu
+        COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src" "-DSKIP=optix_trace_dev.cu;optix_render_dev.cu"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/touch_stale_cu.cmake"
         COMMENT "Checking .cu header dependencies (MSBuild CudaCompile does not)")
 
@@ -219,7 +219,61 @@ if(CMAKE_CUDA_COMPILER)
             COMMENT "Embedding the OptiX tracer's programs"
             VERBATIM)
         target_sources(ftrace PRIVATE "${FTRACE_OPTIX_IR_CPP}")
-        message(STATUS "OptiX headers: ${FTRACE_OPTIX_INCLUDE} (-denoise-shot optix, -rtbench)")
+        # The OptiX render build (optix_render_dev.cu, optix_render.h): the renderer's device code compiled a
+        # second time, as OptiX programs. Relocatable, so a device global it reads but does not define stays an
+        # unresolved extern, which optixModuleCreate refuses; the same defines as the CUDA units. It depends on
+        # every header itself (the PRE_BUILD touch runs too late to drive a custom command).
+        file(GLOB FTRACE_DEVICE_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/src/gpda/*.h")
+        if(FTRACE_GPU_FP32)
+            set(FTRACE_OPTIX_FP32 -DFTRACE_GPU_FP32=1)
+        else()
+            set(FTRACE_OPTIX_FP32 -DFTRACE_GPU_FP32=0)
+        endif()
+        # Its pipeline's stack is sized by the deepest chain of direct calls (optix_render.cpp), whose graph
+        # tools/optix_dc_graph.py reads from the same unit's PTX into optix_render_dc_graph.h: so it needs Python.
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            set(FTRACE_OPTIX_RENDER_FLAGS -rdc=true -arch=compute_75 -std=c++20 -lineinfo
+                -ccbin "${CMAKE_CXX_COMPILER}" -Xcompiler=/Zc:preprocessor
+                -DHAVE_CUDA=1 -DHAVE_OPTIX=1 ${FTRACE_OPTIX_FP32} -DNDEBUG -D_WINDOWS -DWIN32
+                -I "${FTRACE_OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                -I "${CMAKE_CURRENT_SOURCE_DIR}/src/gpda")
+            set(FTRACE_OPTIX_RENDER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dev.cu")
+            set(FTRACE_OPTIX_RENDER_IR "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev.optixir")
+            set(FTRACE_OPTIX_RENDER_IR_CPP "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev_ir.cpp")
+            set(FTRACE_OPTIX_RENDER_PTX "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev.ptx")
+            set(FTRACE_OPTIX_RENDER_GRAPH "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dc_graph.h")
+            add_custom_command(OUTPUT "${FTRACE_OPTIX_RENDER_IR}"
+                COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir ${FTRACE_OPTIX_RENDER_FLAGS}
+                        -o "${FTRACE_OPTIX_RENDER_IR}" "${FTRACE_OPTIX_RENDER_SRC}"
+                DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
+                COMMENT "OptiX-IR of src/optix_render_dev.cu"
+                VERBATIM)
+            add_custom_command(OUTPUT "${FTRACE_OPTIX_RENDER_IR_CPP}"
+                COMMAND "${CMAKE_COMMAND}" "-DIN=${FTRACE_OPTIX_RENDER_IR}" "-DOUT=${FTRACE_OPTIX_RENDER_IR_CPP}"
+                        -DSYM=ftraceOptixRenderIr -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                DEPENDS "${FTRACE_OPTIX_RENDER_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                COMMENT "Embedding the OptiX render programs"
+                VERBATIM)
+            add_custom_command(OUTPUT "${FTRACE_OPTIX_RENDER_GRAPH}"
+                COMMAND "${CMAKE_CUDA_COMPILER}" -ptx ${FTRACE_OPTIX_RENDER_FLAGS}
+                        -o "${FTRACE_OPTIX_RENDER_PTX}" "${FTRACE_OPTIX_RENDER_SRC}"
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
+                        "${FTRACE_OPTIX_RENDER_PTX}" --header "${FTRACE_OPTIX_RENDER_GRAPH}"
+                        --labels "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dc.h"
+                DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
+                COMMENT "The OptiX render programs' direct-call graph (tools/optix_dc_graph.py)"
+                VERBATIM)
+            target_sources(ftrace PRIVATE src/optix_render.cpp "${FTRACE_OPTIX_RENDER_IR_CPP}"
+                                          "${FTRACE_OPTIX_RENDER_GRAPH}")
+            target_include_directories(ftrace PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(ftrace PRIVATE HAVE_OPTIX_RENDER=1)
+        else()
+            message(STATUS "Python 3 not found: the OptiX render build (-rtcores) is off")
+        endif()
+        message(STATUS "OptiX headers: ${FTRACE_OPTIX_INCLUDE} (-denoise-shot optix, -rtbench, -rtcores)")
     else()
         message(STATUS "OptiX headers not found (${FTRACE_OPTIX_INCLUDE}): -denoise-shot optix is off")
     endif()

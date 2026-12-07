@@ -388,6 +388,10 @@ void cudaSetJSwitches(int jSpec, int trSpec, int deltaMerge, int half, int chrom
 // relative to the scene centre as x,y,z triples, radii), SUM r^2 and the aimed share. n == 0 or
 // f == 0: the uniform disc.
 void cudaSetSunAim(const double* wxyz, const double* r, int n, double sumR2, double f);
+// -rtcores: whether mode R traces on the RT cores through the OptiX render build (optix_render.h; GPU-RT-CORES):
+// 0 off (the CUDA kernel always), 1 auto (OptiX where it renders the scene, the CUDA kernel elsewhere: the
+// default), 2 on (as auto, but a scene it cannot render is an error, not a fallback).
+void cudaSetRtCores(int mode);
 
 bool cudaBdptSupported(const Scene& scene);
 

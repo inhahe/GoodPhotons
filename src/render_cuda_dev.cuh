@@ -115,6 +115,11 @@
 #endif
 
 #include "render_cuda.h"
+#ifdef FT_OPTIX
+#include <cuda/std/tuple>
+#include <cuda/std/type_traits>
+#include "optix_render_dc.h"
+#endif
 #include "render_progress.h"
 #include "pattern_device.cuh"   // DPattern / DPatEnvT / dPatternEval — shared with raster_cuda.cu
 #include "stochtile.h"    // O7: the host/device-shared histogram-preserving tiling operator
@@ -233,6 +238,37 @@ inline Vec3 reflToRgb(const Spectrum& s) {
 
 namespace gpu {
 
+// The OptiX build's direct callables (optix_render_dc.h says why there are any). A boundary function's body is
+// defined as FT_OT_DC(name): itself in the CUDA build, name_otdc in the OptiX one, where a dispatcher of the
+// original name and signature (after the body) runs it as its own program. dOtCall packs the arguments into
+// a DOtArgs on the caller's stack and makes the direct call; the program (FT_OT_DC_LIST's entries,
+// optix_render_dev.cu) unpacks them with dOtInvoke and writes the result back.
+#ifdef FT_OPTIX
+#define FT_OT_DC(name) name##_otdc
+#define FT_OT_DC_ID(label, fn) kOtDc_##label,
+enum DOtDc { FT_OT_DC_LIST(FT_OT_DC_ID) kOtDcCount };
+#undef FT_OT_DC_ID
+template <class R, class... P> struct DOtArgs { cuda::std::tuple<P...> a; R r; };
+template <class... P> struct DOtArgs<void, P...> { cuda::std::tuple<P...> a; };
+// Function `fn`'s body run as direct callable `id` on `args`, which convert to fn's parameters as a call would.
+template <class R, class... P, class... A>
+__device__ __forceinline__ R dOtCall(int id, R (*fn)(P...), A&&... args) {
+    (void)fn;
+    DOtArgs<R, P...> x{cuda::std::tuple<P...>(static_cast<A&&>(args)...)};
+    optixDirectCall<void, void*>((unsigned)id, static_cast<void*>(&x));
+    if constexpr (!cuda::std::is_void<R>::value) return x.r;
+}
+// The program's side: `fn` run on the arguments at `p`, its result stored beside them.
+template <class R, class... P>
+__device__ __forceinline__ void dOtInvoke(R (*fn)(P...), void* p) {
+    auto& x = *static_cast<DOtArgs<R, P...>*>(p);
+    if constexpr (cuda::std::is_void<R>::value) cuda::std::apply(fn, x.a);
+    else x.r = cuda::std::apply(fn, x.a);
+}
+#else
+#define FT_OT_DC(name) name
+#endif
+
 // Device transport scalar. Consumer GeForce GPUs run FP64 at ~1/64 of FP32, so the
 // megakernel does its geometry/BRDF/spectral math in Real (float by default) while
 // the FILM and ENERGY accumulators stay double (mixed precision: compute in float,
@@ -290,7 +326,13 @@ static constexpr double COORD_REL_EPS = 0.0;
 // coordinate of the scene's swept bounding sphere (the host's setSceneScale, with every upload and before
 // a held scene renders). 1 for a scene of unit size or more, which keeps every floor as written; a scene smaller than
 // that scales them with it, so it renders as the same scene drawn larger does (GPU-MINIATURE-SCALE).
+#ifdef FT_OPTIX
+// The OptiX build reads its launch's scene's (optix_render_dev.cu), which every upload sets as it sets this.
+__device__ double dOtLenScale();
+#define c_lenScale (::gpu::dOtLenScale())
+#else
 FT_DEVGLOBAL(__constant__ double c_lenScale, = 1.0);   // double: the fp64 build is the host's exact twin
+#endif
 // `absEps == 0` means "do not shorten at all": the distant-sun connection's far end is the
 // scene EXIT, not a sampled surface point, so it must keep the whole segment (see the
 // shape==6 branch of the s=1 connection, which sets occlEps = 0 for exactly that reason).
@@ -1528,6 +1570,9 @@ struct DScene {
     // hidden flat (all but a handful) pays one uniform compare per camera ray instead of a
     // global load per BVH leaf primitive. See DMaterial::hideCamera.
     int              camHiddenAny;
+    // The scene's OptiX traversable (an OptixTraversableHandle), which the OptiX build's walks trace
+    // through on the RT cores (dOtClosest, dOtBlocked); 0 for the CUDA kernels, which do not read it.
+    unsigned long long otHandle;
     const DNode*     nodes; const int* primIdx; int nNodes;
     // Implicit surfaces (isosurface/CSG/metaballs). BVH prims with index
     // >= nTris+nSph map to implicits[prim - nTris - nSph]; fieldNodes is the flat
@@ -1746,6 +1791,17 @@ struct DScene {
 // launch's pass time (DMotion::passU, -1 but for a pass that takes one time); one that blurs per
 // path sets it per path.
 constexpr int kMotionSlots = 256;
+// The OptiX build (optix_render_dev.cu) has no shared memory, and renders only scenes that hold still
+// (optixtrace::supports), whose paths are all at the instant: there the time is that, and setting it is
+// nothing. Its first-event slots (dFirstEvSlot) are its launch index's record in an array the launch hands
+// (render_cuda.cu allocates it), which dOtThread (defined there) returns.
+struct DOtThread { signed char firstEv; signed char firstSec[hero::kHeroMax]; };
+#ifdef FT_OPTIX
+__device__ DOtThread& dOtThread();
+__device__ static inline float dMotionU() { return -1.0f; }
+__device__ static inline void dSetMotionU(float) {}
+#define D_MOTION_CLEAR() ((void)0)
+#else
 static __shared__ float s_dMotionU[kMotionSlots];
 __device__ static inline float dMotionU() { return s_dMotionU[threadIdx.x]; }
 __device__ static inline void dSetMotionU(float u) { s_dMotionU[threadIdx.x] = u; }
@@ -1754,6 +1810,7 @@ __device__ static inline void dSetMotionU(float u) { s_dMotionU[threadIdx.x] = u
         if (blockDim.x > (unsigned)kMotionSlots || blockDim.y != 1 || blockDim.z != 1) __trap(); \
         dSetMotionU(sc.mo.passU);                                                               \
     } while (0)
+#endif
 // Whether a query must look at time: the scene moves and the path has one (host twin
 // Scene::sweptQuery as well as timedQuery).
 __device__ static inline bool dTimed(const DScene& sc) { return sc.mo.sets && dMotionU() >= 0.0f; }
@@ -5783,6 +5840,53 @@ __device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
     dApplyNormalMap(sc, h);
 }
 
+#ifdef FT_OPTIX
+// The OptiX build's walks (optix_render_dev.cu; GPU-RT-CORES): through the scene's traversable on the RT
+// cores. That build renders only a scene OptiX traces whole -- triangles and instances holding still,
+// nothing camera-hidden or light-passing (optixtrace::supports) -- so closestHit, occludedGeometry and
+// shadowTransmittance there are these alone, and the CUDA walks are not compiled into it.
+// The geometry is the CUDA walk's own (the same float vertices; each instance's toWorld narrowed to float,
+// which OptiX inverts itself), and the hit record is made as closestHit makes it, from the triangle
+// OptiX found: dTriFill at its t and barycentrics, in the instance's space for an instance's triangle.
+
+// The traversal itself, which the OptiX translation unit defines (optix_render_dev.cu): the nearest
+// triangle the ray (o, d) meets with t in [tmin, tmax] -- `t` < 0 for none; `inst` 0 for the scene's own
+// triangle `prim`, k + 1 for instance k's asset's; (b1, b2) the barycentrics of its second and third
+// vertices -- and whether it meets any. OptiX compiles a function holding a trace into each caller, so
+// this one boundary is the only place the rest of the device code meets one.
+struct DOtHit { float t; unsigned prim, inst; float b1, b2; };
+__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax);
+__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax);
+
+// The nearest triangle the ray (ro, rd) meets with t in [tmin, tCap]: its hit record in `h` (closestHit's,
+// before dFinishHit), and in `*boundsOut`, where given, the solid it bounds (closestHit<true>'s).
+__device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, const DVec3& rd, Real tmin, Real tCap,
+                                         DHit& h, int* boundsOut) {
+    const DOtHit q = dOtTraceClosest(sc.otHandle, make_float3((float)ro.x, (float)ro.y, (float)ro.z),
+                                     make_float3((float)rd.x, (float)rd.y, (float)rd.z), (float)tmin, (float)tCap);
+    if (q.t < 0.0f) return;
+    const Real b1 = (Real)q.b1, b2 = (Real)q.b2, b0 = (Real)1 - b1 - b2;
+    const Real t = (Real)q.t;
+    const unsigned prim = q.prim, inst = q.inst;
+    if (inst == 0) {
+        const DTri& tri = sc.tris[prim];
+        dTriFill(rd, tri, t, b0, b1, b2, h);
+        if (boundsOut) *boundsOut = tri.bounds;
+        return;
+    }
+    const DInstance& in = sc.instances[inst - 1];
+    const DTri& tri = sc.blasTris[sc.blas[in.blasId].triOff + (int)prim];
+    dTriFill(affDir(in.Lm, rd), tri, t, b0, b1, b2, h);
+    instanceHitToWorld(sc, in, h);
+    if (boundsOut) *boundsOut = in.matOverride >= 0 ? -1 : tri.bounds;
+}
+// Whether the ray (o, dir) meets any triangle with t in [tmin, tMax].
+__device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const DVec3& dir, Real tmin, Real tMax) {
+    return dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
+                       make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax);
+}
+#endif
+
 // `camHide` marks this as a CAMERA (primary) ray, which is the one and only ray type that
 // `DMaterial::hideCamera` applies to — device twin of Scene::closestHit's `skipCamHidden`.
 // Callers pass it as `bounce == 0` on a camera path and never on a photon / light-subpath
@@ -5797,6 +5901,24 @@ __device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
 // (host twin: Hit::boundsSolid, instanceHitToWorld), a mover's too; -1 for any other primitive.
 // `skipSph`: a sphere it does not see (a specular connection's legs end on theirs, which in float a grazing
 // leg's end rounds inside as often as out), or -1.
+#ifdef FT_OPTIX
+// The OptiX build's (dOtClosest): its scene has nothing camera-hidden, no sphere and no curve, so the query's
+// camHide, curveTmin and skipSph ask nothing of it.
+template <bool kTri = false>
+__device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
+                                   Real tmin = RAY_TMIN, Real tCap = BIG,
+                                   bool camHide = false, Real curveTmin = (Real)0, int* boundsOut = nullptr,
+                                   int skipSph = -1) {
+    (void)camHide; (void)curveTmin; (void)skipSph;
+    if (tmin < (Real)0) tmin = dEpsAt(ro);
+    DHit h; h.t = tCap; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
+    int b = -1;
+    dOtClosest(sc, ro, rd, tmin, tCap, h, kTri ? &b : nullptr);
+    if constexpr (kTri) { if (h.valid) *boundsOut = b; }   // the CUDA walk's: written by a hit alone
+    dFinishHit(sc, h);
+    return h;
+}
+#else
 template <bool kTri = false>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
@@ -5902,6 +6024,7 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
     dFinishHit(sc, h);
     return h;
 }
+#endif
 
 // closestHit, stamped with the medium its ray meets the surface from (DHit::extMat, through dExtMat):
 // the top of the walk's stack. Every device walk that shades a hit traces through this (host twin
@@ -5963,6 +6086,12 @@ struct DGrinMedia {
 __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
                                   DGrinMedia* med = nullptr, int maxSteps = 200000,
                                   bool camHide = false) {
+#ifdef FT_OPTIX
+    // The OptiX build renders no a scene that bends rays (GRIN) (optixrender::supports): compiled out, since OptiX
+    // would copy it into every caller, each copy with stack of its own.
+    (void)ro; (void)rd; (void)med; (void)maxSteps; (void)camHide;
+    if (sc.hasGrin) __trap();
+#else
     const int GRIN_MAX_STEPS = maxSteps;
     const bool doMedia = (med != nullptr) && (med->rng != nullptr) && sc.mediaN > 0;
     // Accumulate position/direction in DOUBLE (not Real=float) so the running Eikonal
@@ -6135,6 +6264,7 @@ __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
     if (med) { med->carryM = nNextM; med->carryN = nNext; }
     ro = DVec3{px, py, pz};
     rd = DVec3{dx, dy, dz};
+#endif
 }
 
 // `camLeg` says this segment IS the camera leg of a connection — a photon-to-pinhole or
@@ -6160,6 +6290,18 @@ __device__ static double dHairOpacityAt(const DScene& sc, const DMaterial& m, co
 // sphere's own surface (dConnectSpecularSphere, dConnectSpecularSphereMirror) -- or -1.
 // `skipPassThrough`: a gel or half mirror, or an instance that may hold one, does not block; one the
 // segment meets sets `*metPT` (where given), and dCamLegThrough then walks it (host twin).
+#ifdef FT_OPTIX
+// The OptiX build's (dOtBlocked): its scene has nothing camera-hidden, no light-passing surface and no sphere,
+// so camLeg, skipPassThrough, metPT, curveTmin and skipSph ask nothing of it.
+__device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
+                                         Real maxDist, Real tmin = RAY_TMIN, bool camLeg = false,
+                                         Real curveTmin = (Real)0, int skipSph = -1,
+                                         bool skipPassThrough = false, bool* metPT = nullptr) {
+    (void)camLeg; (void)curveTmin; (void)skipSph; (void)skipPassThrough; (void)metPT;
+    if (tmin < (Real)0) tmin = dEpsAt(o);
+    return dOtBlocked(sc, o, dir, tmin, maxDist - tmin);
+}
+#else
 __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
                                          Real maxDist, Real tmin = RAY_TMIN, bool camLeg = false,
                                          Real curveTmin = (Real)0, int skipSph = -1,
@@ -6236,6 +6378,7 @@ __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const 
                                   return skipSph >= 0 && prim == sc.nTris + skipSph;
                               });
 }
+#endif
 // Does the segment o + t dir, t in [0, maxDist], pass through a region that bends rays (host twin
 // Scene::crossesGrin)? A straight connection across one is no path (GRIN-STRAIGHT-CONNECT), so the
 // transport visibility queries count it blocked. Box and sphere bounds exactly; an implicit or mesh
@@ -6271,6 +6414,16 @@ __device__ static bool occluded(const DScene& sc, const DVec3& o, const DVec3& d
 // geometry still early-outs, so a scene with no transparent fiber pays one extra branch per
 // fiber hit and nothing else. Deterministic (the coverages multiply) rather than a random
 // accept/reject, because hair shadows are exactly where stochastic noise shows most.
+#ifdef FT_OPTIX
+// The OptiX build's (dOtBlocked): its scene has no fibre to attenuate, so blocked or clear.
+__device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, const DVec3& dir,
+                                           Real maxDist, Real tmin = RAY_TMIN,
+                                           Real curveTmin = (Real)0) {
+    (void)curveTmin;
+    if (tmin < (Real)0) tmin = dEpsAt(o);
+    return (dOtBlocked(sc, o, dir, tmin, maxDist - tmin) || dCrossesGrin(sc, o, dir, maxDist)) ? (Real)0 : (Real)1;
+}
+#else
 __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, const DVec3& dir,
                                            Real maxDist, Real tmin = RAY_TMIN,
                                            Real curveTmin = (Real)0) {
@@ -6341,6 +6494,7 @@ __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, con
     }
     return (T > 0.0 && dCrossesGrin(sc, o, dir, maxDist)) ? (Real)0 : (Real)T;   // after the geometry
 }
+#endif
 
 // Largest coordinate magnitude of a point: the scale that sets one float ulp of its position.
 __device__ static inline double dMaxAbs(const DVec3& p) {
@@ -6436,6 +6590,16 @@ __device__ static double dCavityAt(const DScene& sc, const DHit& h) {
 // Lazy-fill accessor used at every pattern-eval site that has a surface hit. Cached on
 // the DHit because one shading point builds several pattern contexts (mix weight,
 // roughness, film thickness, a driven reflect record) and each probe costs N rays.
+#ifdef FT_OPTIX
+// The OptiX build renders no scene that reads `cavity` (optixrender::supports): its probe traces from inside
+// every pattern evaluation, and OptiX compiles a function holding a trace or a direct call into each of its
+// callers, so every shading helper that may read a pattern would be copied into every site that calls it.
+__device__ static inline double dCavityOf(const DScene& sc, const DHit& h) {
+    (void)h;
+    if (sc.needsCavity) __trap();   // the host's gate let one through
+    return 0.0;
+}
+#else
 __device__ static inline double dCavityOf(const DScene& sc, const DHit& h) {
     // Doubly gated, exactly as on the host (see patCtxFromHit): scene-wide first —
     // one integer compare for the overwhelming majority of scenes, which never say
@@ -6450,6 +6614,7 @@ __device__ static inline double dCavityOf(const DScene& sc, const DHit& h) {
     h.cavity = (Real)dCavityAt(sc, h); h.cavityDone = true;
     return (double)h.cavity;
 }
+#endif
 
 // ============================ material interactions ============================
 
@@ -6601,7 +6766,7 @@ struct DStepRecord {
 // camera-side walk, which carries radiance, and null on a light-side one, which carries flux --
 // every caller says which. `rec`, for mode M's spectral gather (dStepFactorAt), receives what
 // the step did (DStepRecord). False when an opaque coating or substrate absorbed the ray.
-__device__ static bool dDielectricStep(const DScene& sc, const DMaterial& m, const DHit& h,
+__device__ static bool FT_OT_DC(dDielectricStep)(const DScene& sc, const DMaterial& m, const DHit& h,
                                        const DVec3& d, Real lambda, DRng& rng,
                                        DMediumStack& stk, DVec3& outO, DVec3& outD,
                                        double* whittedWeight, double* radianceScale,
@@ -6666,6 +6831,14 @@ __device__ static bool dDielectricStep(const DScene& sc, const DMaterial& m, con
     outD = out; outO = dOffsetSpecular(h.p, h.ng, outD, h.pscale);
     return true;
 }
+#ifdef FT_OPTIX
+// dDielectricStep's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static bool dDielectricStep(const DScene& sc, const DMaterial& m, const DHit& h, const DVec3& d, Real lambda, DRng& rng, DMediumStack& stk, DVec3& outO, DVec3& outD, double* whittedWeight, double* radianceScale, DStepRecord* rec = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&dDielectricStep), decltype(&dDielectricStep_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_dDielectricStep, &dDielectricStep_otdc, sc, m, h, d, lambda, rng, stk, outO, outD, whittedWeight, radianceScale, rec);
+}
+#endif
 // Grating diffraction (port of render.h gratingDiffract). Returns false if absorbed.
 // `whittedU` (non-null only in mode W) replaces the rng draw with a coordinate off the
 // deterministic (sIdx, bounce) lattice, and switches the candidate walk to DESCENDING
@@ -17295,17 +17468,25 @@ __device__ static bool bkHairResponse(const DHairShade& hsv, const DVec3& wi,
 // other strands of `opacity` below 1, as on the host (emitterGeom) and in bkEnvGeom's fiber case.
 __device__ static Real bkHairTransmittance(const DScene& sc, const DHit& h, const DHairShade& hsv,
                                            const DVec3& wi, Real d) {
+#ifdef FT_OPTIX
+    // The OptiX build renders no hair (curves) (optixrender::supports): compiled out, since OptiX
+    // would copy it into every caller, each copy with stack of its own.
+    (void)sc; (void)h; (void)hsv; (void)wi; (void)d;
+    __trap();
+    return (Real)1;
+#else
     const Real off = dHairExitOffset(hsv, h.n, wi, h.p);
     const Real len = connMaxT((double)d - (double)off, 1e-6, dMaxAbs(h.p + wi * d));
     if (len <= (Real)0) return (Real)0;
     return shadowTransmittance(sc, h.p + wi * dEpsAt(h.p), wi, len, RAY_TMIN, off);
+#endif
 }
 // `hs` non-null = the shading vertex is a hair fiber: swap the cosine/terminator response
 // and the surface-offset shadow ray for the hair versions above (all remaining geometry —
 // point sampling, falloff, cosLight, 1/dist^2 — is shared). No rng draw moves either way.
 // `hairUnit` (with `hs`): leave the fiber's response OUT (cosSurf = stG = 1), for a caller that
 // applies it per wavelength itself (bkNeeLightHeroHair); the shadow ray is cast regardless.
-__device__ static bool bkEmitterGeom(const DScene& sc, const DHit& h, const DVec3& ngo,
+__device__ static bool FT_OT_DC(bkEmitterGeom)(const DScene& sc, const DHit& h, const DVec3& ngo,
                                      const DEmitter& em, Real su1, Real su2, BkNeeGeom& g,
                                      const DHairShade* hs = nullptr, bool hairUnit = false) {
     // Shadow transmittance, not a yes/no: hair with `opacity` below 1 attenuates. Folded into
@@ -17429,6 +17610,14 @@ __device__ static bool bkEmitterGeom(const DScene& sc, const DHit& h, const DVec
                            : (Real)0;
     return true;
 }
+#ifdef FT_OPTIX
+// bkEmitterGeom's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static bool bkEmitterGeom(const DScene& sc, const DHit& h, const DVec3& ngo, const DEmitter& em, Real su1, Real su2, BkNeeGeom& g, const DHairShade* hs = nullptr, bool hairUnit = false) {
+    static_assert(cuda::std::is_same<decltype(&bkEmitterGeom), decltype(&bkEmitterGeom_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkEmitterGeom, &bkEmitterGeom_otdc, sc, h, ngo, em, su1, su2, g, hs, hairUnit);
+}
+#endif
 
 // ---- many-lights selection on the device (device twin of BackwardRenderer::pickEmitters)
 //
@@ -17494,7 +17683,7 @@ __device__ static void dPickEmitters(const DScene& sc, const DVec3& p, const DVe
 // the exact CPU neeLight convention (backward.h).
 // `coatB`: the coat the vertex shades with (DCoatCtx: a body's way in, a coat lobe's reflection),
 // or null.
-__device__ static double bkNeeLight(const DScene& sc, const DHit& h, Real rho,
+__device__ static double FT_OT_DC(bkNeeLight)(const DScene& sc, const DHit& h, Real rho,
                                     double invPdfLambda, Real lambda, DRng& rng,
                                     int giDepth = 0, const DHairShade* hs = nullptr,
                                     const DNeeBsdf* nb = nullptr, const DCoatCtx* coatB = nullptr) {
@@ -17613,6 +17802,14 @@ __device__ static double bkNeeLight(const DScene& sc, const DHit& h, Real rho,
     }
     return total;
 }
+#ifdef FT_OPTIX
+// bkNeeLight's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static double bkNeeLight(const DScene& sc, const DHit& h, Real rho, double invPdfLambda, Real lambda, DRng& rng, int giDepth = 0, const DHairShade* hs = nullptr, const DNeeBsdf* nb = nullptr, const DCoatCtx* coatB = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&bkNeeLight), decltype(&bkNeeLight_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkNeeLight, &bkNeeLight_otdc, sc, h, rho, invPdfLambda, lambda, rng, giDepth, hs, nb, coatB);
+}
+#endif
 
 #define DSPECNEE_MAXK kSpecCellsMax   // the spectral NEE's per-thread scratch: one entry a carrier cell
 
@@ -17689,7 +17886,7 @@ __device__ static void bkNeeLightSpecGlossy(const DScene& sc, const DHit& h, con
 // into L[i]. The bundle is in media only where their extinction is flat in lambda
 // (renderBackwardCuda's gate), so the shadow ray's one transmittance estimate, taken at the
 // hero's wavelength, serves every member.
-__device__ __noinline__ static void bkNeeLightHero(const DScene& sc, const DHit& h, const Real* rho,
+__device__ __noinline__ static void FT_OT_DC(bkNeeLightHero)(const DScene& sc, const DHit& h, const Real* rho,
                                       double* L, const double* thr, const Real* lam,
                                       const double* invPdf, int nUp, DRng& rng,
                                       int giDepth = 0, const DNeeBsdf* nb = nullptr,
@@ -17783,6 +17980,14 @@ __device__ __noinline__ static void bkNeeLightHero(const DScene& sc, const DHit&
                      return true;
                  });
 }
+#ifdef FT_OPTIX
+// bkNeeLightHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static void bkNeeLightHero(const DScene& sc, const DHit& h, const Real* rho, double* L, const double* thr, const Real* lam, const double* invPdf, int nUp, DRng& rng, int giDepth = 0, const DNeeBsdf* nb = nullptr, const DCoatCtx* coatB = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&bkNeeLightHero), decltype(&bkNeeLightHero_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bkNeeLightHero, &bkNeeLightHero_otdc, sc, h, rho, L, thr, lam, invPdf, nUp, rng, giDepth, nb, coatB);
+}
+#endif
 
 // Volume next-event estimation at a medium scattering vertex, for a hero bundle (SPECTRAL-BUNDLE)
 // or, at nUp == 1, the scalar path's one wavelength (device twin of backward.h neeVolumeHero).
@@ -17795,7 +18000,7 @@ __device__ __noinline__ static void bkNeeLightHero(const DScene& sc, const DHit&
 // sampling: an independent realization of the CPU's cone/arc importance sampling, same
 // expectation, as in bkNeeLight.
 // `solid`: the solid the scatter lies in (-1 air), whose absorption every leg takes (host twin).
-__device__ __noinline__ static void bkNeeVolumeHero(const DScene& sc, const DMedium& med, const DVec3& p,
+__device__ __noinline__ static void FT_OT_DC(bkNeeVolumeHero)(const DScene& sc, const DMedium& med, const DVec3& p,
                                        const DVec3& wIn, double* L, const double* thr,
                                        const Real* lam, const double* invPdf, int nUp,
                                        DRng& rng, int solid) {
@@ -17883,6 +18088,14 @@ __device__ __noinline__ static void bkNeeVolumeHero(const DScene& sc, const DMed
                      return true;
                  });
 }
+#ifdef FT_OPTIX
+// bkNeeVolumeHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static void bkNeeVolumeHero(const DScene& sc, const DMedium& med, const DVec3& p, const DVec3& wIn, double* L, const double* thr, const Real* lam, const double* invPdf, int nUp, DRng& rng, int solid) {
+    static_assert(cuda::std::is_same<decltype(&bkNeeVolumeHero), decltype(&bkNeeVolumeHero_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bkNeeVolumeHero, &bkNeeVolumeHero_otdc, sc, med, p, wIn, L, thr, lam, invPdf, nUp, rng, solid);
+}
+#endif
 
 // Environment next-event estimation at a surface vertex (device twin of backward.h
 // neeEnv / envGeom, CONSTANT-env scope: an image env stays on the CPU). One uniform-
@@ -17966,7 +18179,7 @@ __device__ static bool bkEnvGeom(const DScene& sc, const DHit& h, DRng& rng, BkE
     return true;
 }
 
-__device__ static double bkNeeEnv(const DScene& sc, const DHit& h, Real rho,
+__device__ static double FT_OT_DC(bkNeeEnv)(const DScene& sc, const DHit& h, Real rho,
                                   double invPdfLambda, Real lambda, DRng& rng,
                                   const DHairShade* hs = nullptr,
                                   const DNeeBsdf* nb = nullptr,
@@ -17989,11 +18202,19 @@ __device__ static double bkNeeEnv(const DScene& sc, const DHit& h, Real rho,
         contrib *= (double)dMediaTransmittance(sc, h.p, g.wi, (Real)dMediaExitDistance(sc, h.p), lambda, rng);
     return contrib;
 }
+#ifdef FT_OPTIX
+// bkNeeEnv's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static double bkNeeEnv(const DScene& sc, const DHit& h, Real rho, double invPdfLambda, Real lambda, DRng& rng, const DHairShade* hs = nullptr, const DNeeBsdf* nb = nullptr, const DCoatCtx* coatB = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&bkNeeEnv), decltype(&bkNeeEnv_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkNeeEnv, &bkNeeEnv_otdc, sc, h, rho, invPdfLambda, lambda, rng, hs, nb, coatB);
+}
+#endif
 
 // Hero-wavelength environment NEE (device twin of backward.h neeEnvHero): one shared
 // env direction + shadow ray, evaluated for all `nUp` live wavelengths, with one
 // transmittance estimate at the hero's wavelength (see bkNeeLightHero).
-__device__ __noinline__ static void bkNeeEnvHero(const DScene& sc, const DHit& h, const Real* rho,
+__device__ __noinline__ static void FT_OT_DC(bkNeeEnvHero)(const DScene& sc, const DHit& h, const Real* rho,
                                     double* L, const double* thr, const Real* lam,
                                     const double* invPdf, int nUp, DRng& rng,
                                     const DNeeBsdf* nb = nullptr,
@@ -18019,6 +18240,14 @@ __device__ __noinline__ static void bkNeeEnvHero(const DScene& sc, const DHit& h
                           / g.pdfW * g.wMis * (double)g.stG) * tm;
     }
 }
+#ifdef FT_OPTIX
+// bkNeeEnvHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static void bkNeeEnvHero(const DScene& sc, const DHit& h, const Real* rho, double* L, const double* thr, const Real* lam, const double* invPdf, int nUp, DRng& rng, const DNeeBsdf* nb = nullptr, const DCoatCtx* coatB = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&bkNeeEnvHero), decltype(&bkNeeEnvHero_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bkNeeEnvHero, &bkNeeEnvHero_otdc, sc, h, rho, L, thr, lam, invPdf, nUp, rng, nb, coatB);
+}
+#endif
 
 // The environment twin of bkNeeVolumeHero (device twin of backward.h neeEnvVolumeHero), with the
 // balance heuristic against the phase-sampled continuation. That continuation draws from the
@@ -18026,7 +18255,7 @@ __device__ __noinline__ static void bkNeeEnvHero(const DScene& sc, const DHit& h
 // `sum_j r_j phase_j / sum_j r_j` (`specR`, `tech`: bkRadianceHeroLoop's spectral-MIS state),
 // which for an HG phase -- flat in lambda -- is the phase itself. At nUp == 1 it is the scalar
 // path's env NEE at a volume vertex.
-__device__ __noinline__ static void bkNeeEnvVolumeHero(const DScene& sc, const DMedium& med, const DVec3& p,
+__device__ __noinline__ static void FT_OT_DC(bkNeeEnvVolumeHero)(const DScene& sc, const DMedium& med, const DVec3& p,
                                           const DVec3& wIn, double* L, const double* thr,
                                           const Real* lam, const double* invPdf, int nUp,
                                           const double* specR, const bool* tech, DRng& rng) {
@@ -18062,6 +18291,14 @@ __device__ __noinline__ static void bkNeeEnvVolumeHero(const DScene& sc, const D
         L[i] += thr[i] * alb[i] * ph[i] * Lenv * invPdf[i] / pdfW * wMis * (double)envVis * T;
     }
 }
+#ifdef FT_OPTIX
+// bkNeeEnvVolumeHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static void bkNeeEnvVolumeHero(const DScene& sc, const DMedium& med, const DVec3& p, const DVec3& wIn, double* L, const double* thr, const Real* lam, const double* invPdf, int nUp, const double* specR, const bool* tech, DRng& rng) {
+    static_assert(cuda::std::is_same<decltype(&bkNeeEnvVolumeHero), decltype(&bkNeeEnvVolumeHero_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bkNeeEnvVolumeHero, &bkNeeEnvVolumeHero_otdc, sc, med, p, wIn, L, thr, lam, invPdf, nUp, specR, tech, rng);
+}
+#endif
 
 // The bundle's medium vertex (SPECTRAL-BUNDLE; host twin: radianceHeroLoop's medium block), at
 // `tMed` along (ro, rd) in medium `med`: Beer-Lambert over the leg if it runs in glass, the
@@ -18072,7 +18309,7 @@ __device__ __noinline__ static void bkNeeEnvVolumeHero(const DScene& sc, const D
 // and __noinline__ for the reason bkInteractHair gives: its arrays are live only at a medium
 // vertex, instead of in the hero loop's frame -- VRAM times every resident thread, scene with
 // media or not.
-__device__ __noinline__ static bool bkMediumHeroStep(const DScene& sc, const DMedium& med,
+__device__ __noinline__ static bool FT_OT_DC(bkMediumHeroStep)(const DScene& sc, const DMedium& med,
         Real tMed, const DMediumStack& stk, bool directOnly, DVec3& ro, DVec3& rd, double* L,
         double* thr, const Real* lam, const double* invPdf, int nUp, double* specR,
         const bool* specTech, double& specW, double& contBsdfPdf, DRng& rng) {
@@ -18132,6 +18369,14 @@ __device__ __noinline__ static bool bkMediumHeroStep(const DScene& sc, const DMe
     ro = p; rd = wOut;
     return true;
 }
+#ifdef FT_OPTIX
+// bkMediumHeroStep's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static bool bkMediumHeroStep(const DScene& sc, const DMedium& med, Real tMed, const DMediumStack& stk, bool directOnly, DVec3& ro, DVec3& rd, double* L, double* thr, const Real* lam, const double* invPdf, int nUp, double* specR, const bool* specTech, double& specW, double& contBsdfPdf, DRng& rng) {
+    static_assert(cuda::std::is_same<decltype(&bkMediumHeroStep), decltype(&bkMediumHeroStep_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkMediumHeroStep, &bkMediumHeroStep_otdc, sc, med, tMed, stk, directOnly, ro, rd, L, thr, lam, invPdf, nUp, specR, specTech, specW, contBsdfPdf, rng);
+}
+#endif
 
 // Hero-bundle NEE at a FIBER vertex (SPECTRAL-BUNDLE; host twin backward.h neeLightHeroHair).
 // One emitter draw and one shadow ray per sample, as bkNeeLight's; the fiber's response applied
@@ -18242,7 +18487,7 @@ __device__ static void bkNeeEnvHeroHair(const DScene& sc, const DHit& h, const D
 // gain weight) and the continuation. Split out and __noinline__ for the reason bkInteractHair
 // gives. Returns 0 = the path ended, 1 = it continues, 2 = it continues past a coverage
 // pass-through, which is no vertex: the caller restores the glossy record and refunds the bounce.
-__device__ __noinline__ static int bkHairHeroStep(const DScene& sc, const DMaterial& m,
+__device__ __noinline__ static int FT_OT_DC(bkHairHeroStep)(const DScene& sc, const DMaterial& m,
         const DHit& h, DVec3& ro, DVec3& rd, double* L, double* thr, const Real* lam,
         const double* invPdf, int nUp, double* specR, const bool* specTech, double& specW,
         double& contBsdfPdf, bool& specularArrival, Real& curveTmin, DRng& rng) {
@@ -18306,6 +18551,14 @@ __device__ __noinline__ static int bkHairHeroStep(const DScene& sc, const DMater
     specularArrival = false;
     return 1;
 }
+#ifdef FT_OPTIX
+// bkHairHeroStep's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static int bkHairHeroStep(const DScene& sc, const DMaterial& m, const DHit& h, DVec3& ro, DVec3& rd, double* L, double* thr, const Real* lam, const double* invPdf, int nUp, double* specR, const bool* specTech, double& specW, double& contBsdfPdf, bool& specularArrival, Real& curveTmin, DRng& rng) {
+    static_assert(cuda::std::is_same<decltype(&bkHairHeroStep), decltype(&bkHairHeroStep_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkHairHeroStep, &bkHairHeroStep_otdc, sc, m, h, ro, rd, L, thr, lam, invPdf, nUp, specR, specTech, specW, contBsdfPdf, specularArrival, curveTmin, rng);
+}
+#endif
 
 // Mode W path context (device twin of BackwardRenderer::GiCtx). `depth == 0` is the primary
 // camera path, `depth == 1` a gather ray (does not recurse, uses bkGiGrid, caps at
@@ -18336,24 +18589,31 @@ struct DGiCtx {
 // no event. A slot per thread, as the path's time is: kBackward sets it to kDFirstUnset per sample
 // when it splits and to kDFirstOff otherwise, which no path overwrites.
 constexpr int kDFirstSky = 0, kDFirstSpec = 1, kDFirstOther = 2, kDFirstUnset = -1, kDFirstOff = -2;
-static __shared__ signed char s_dFirstEv[kMotionSlots];
-// ...and each secondary's own, where a split (bkRadianceHeroLoop<true>) sends it off as a sub-path:
-// its own coverage coin may pass a fibre the hero stopped at, or the reverse (host twin
+// ...and each secondary's own (dFirstSecSlot(i)), where a split (bkRadianceHeroLoop<true>) sends it off as
+// a sub-path: its own coverage coin may pass a fibre the hero stopped at, or the reverse (host twin
 // GiCtx::firstSec, P-HEROSPLIT-FIRST). kDFirstHero: it rides with the hero's.
 constexpr int kDFirstHero = -3;
+#ifdef FT_OPTIX
+__device__ static inline signed char& dFirstEvSlot() { return dOtThread().firstEv; }
+__device__ static inline signed char& dFirstSecSlot(int i) { return dOtThread().firstSec[i]; }
+#else
+static __shared__ signed char s_dFirstEv[kMotionSlots];
 static __shared__ signed char s_dFirstSec[kMotionSlots][hero::kHeroMax];
+__device__ static inline signed char& dFirstEvSlot() { return s_dFirstEv[threadIdx.x]; }
+__device__ static inline signed char& dFirstSecSlot(int i) { return s_dFirstSec[threadIdx.x][i]; }
+#endif
 __device__ static inline void dNoteFirst(const DGiCtx& gi, int kind) {
-    if (gi.depth == 0 && s_dFirstEv[threadIdx.x] == kDFirstUnset) s_dFirstEv[threadIdx.x] = (signed char)kind;
+    if (gi.depth == 0 && dFirstEvSlot() == kDFirstUnset) dFirstEvSlot() = (signed char)kind;
 }
 // A surface's kind, and whether it was written: a tentative note, which a pass-through takes back.
 __device__ static inline bool dNoteFirstSurface(const DScene& sc, const DGiCtx& gi, const DHit& h) {
-    if (!(gi.depth == 0 && s_dFirstEv[threadIdx.x] == kDFirstUnset)) return false;
-    s_dFirstEv[threadIdx.x] = (signed char)((h.sensorId < 0 && dIsSpecularType(sc.mats[h.matId].type))
+    if (!(gi.depth == 0 && dFirstEvSlot() == kDFirstUnset)) return false;
+    dFirstEvSlot() = (signed char)((h.sensorId < 0 && dIsSpecularType(sc.mats[h.matId].type))
                                                 ? kDFirstSpec : kDFirstOther);
     return true;
 }
 __device__ static inline void dUnnoteFirst(bool noted) {
-    if (noted) s_dFirstEv[threadIdx.x] = (signed char)kDFirstUnset;
+    if (noted) dFirstEvSlot() = (signed char)kDFirstUnset;
 }
 // The film a sample of a split render goes to, by its first event `f` (renderRows' filmFor).
 __device__ static inline double* dFirstFilm(const DScene& sc, double* film, double* filmSpec, int f) {
@@ -18361,7 +18621,7 @@ __device__ static inline double* dFirstFilm(const DScene& sc, double* film, doub
     return (f == kDFirstSpec || (f == kDFirstSky && (sc.envIndex >= 0 || sc.sunCount > 0))) ? filmSpec : film;
 }
 __device__ static inline double* dFirstFilm(const DScene& sc, double* film, double* filmSpec) {
-    return dFirstFilm(sc, film, filmSpec, s_dFirstEv[threadIdx.x]);
+    return dFirstFilm(sc, film, filmSpec, dFirstEvSlot());
 }
 
 // ---- the deterministic one-bounce gather (N3c) ----------------------------------------
@@ -18407,12 +18667,21 @@ __device__ static void bkGiGatherHero(const DScene& sc, int diffraction, const D
 // geometry). (-dual-scatter hair scenes are gated to the CPU by backwardOnGpuOk, so
 // there is no dual-scatter path here.) Returns the bkInteract contract: true = path
 // continues (ro/rd set), false = terminated.
-__device__ __noinline__ static bool bkInteractHair(const DScene& sc, const DMaterial& m,
+__device__ __noinline__ static bool FT_OT_DC(bkInteractHair)(const DScene& sc, const DMaterial& m,
         const DHit& h, bool directOnly, bool whitted,
         DVec3& ro, DVec3& rd, Real lambda, double invPdfLambda,
         double& thr, double& L, bool& specularArrival,
         double& contBsdfPdf, DRng& rng, int giDepth, double n2Local, bool* nullEvent = nullptr,
         Real* curveTminOut = nullptr) {
+#ifdef FT_OPTIX
+    // The OptiX build renders no hair (curves) (optixrender::supports, renderBackwardCuda): compiled
+    // out, since its frames would join the deepest chain of direct calls every thread's stack holds.
+    (void)sc; (void)m; (void)h; (void)directOnly; (void)whitted; (void)ro; (void)rd; (void)lambda;
+    (void)invPdfLambda; (void)thr; (void)L; (void)specularArrival; (void)contBsdfPdf; (void)rng;
+    (void)giDepth; (void)n2Local; (void)nullEvent; (void)curveTminOut;
+    __trap();
+    return false;
+#else
     // `n2Local`: the square of the index of the medium the strand is in (dLocalN2), for mode W's
     // cutoff in air units.
     const DVec3 wPrev = rd * (Real)(-1);
@@ -18462,7 +18731,16 @@ __device__ __noinline__ static bool bkInteractHair(const DScene& sc, const DMate
     rd = wOut;
     if (!passThru) specularArrival = false;   // NEE covered direct light here
     return true;
+#endif
 }
+#ifdef FT_OPTIX
+// bkInteractHair's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static bool bkInteractHair(const DScene& sc, const DMaterial& m, const DHit& h, bool directOnly, bool whitted, DVec3& ro, DVec3& rd, Real lambda, double invPdfLambda, double& thr, double& L, bool& specularArrival, double& contBsdfPdf, DRng& rng, int giDepth, double n2Local, bool* nullEvent = nullptr, Real* curveTminOut = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&bkInteractHair), decltype(&bkInteractHair_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkInteractHair, &bkInteractHair_otdc, sc, m, h, directOnly, whitted, ro, rd, lambda, invPdfLambda, thr, L, specularArrival, contBsdfPdf, rng, giDepth, n2Local, nullEvent, curveTminOut);
+}
+#endif
 
 // Host twin BackwardRenderer::tailPassesStrand (where the why is): at a capped path's tail, a strand
 // passes the ray with probability 1 - opacity, weight 1 -- no vertex, so the tail goes on past it,
@@ -18471,6 +18749,13 @@ __device__ __noinline__ static bool bkInteractHair(const DScene& sc, const DMate
 __device__ __noinline__ static bool bkTailPassesStrand(const DScene& sc, const DMaterial& m, const DHit& h,
                                                        Real lambda, DVec3& ro, DVec3& rd, DRng& rng,
                                                        Real* curveTminOut) {
+#ifdef FT_OPTIX
+    // The OptiX build renders no hair (curves) (optixrender::supports): compiled out, since OptiX
+    // would copy it into every caller, each copy with stack of its own.
+    (void)sc; (void)m; (void)h; (void)lambda; (void)ro; (void)rd; (void)rng; (void)curveTminOut;
+    __trap();
+    return false;
+#else
     const double op = dHairOpacityAt(sc, m, h);
     if (!(op < 1.0) || rng.uniform() >= 1.0 - op) return false;
     const DHairShade hs = dHairShadeAt(sc, m, h, lambda, rd * (Real)(-1));   // its exit offset
@@ -18478,6 +18763,7 @@ __device__ __noinline__ static bool bkTailPassesStrand(const DScene& sc, const D
     if (curveTminOut) *curveTminOut = exitOff;
     ro = curveTminOut ? dOffsetPoint(h.p, rd, h.pscale) : (h.p + rd * exitOff);
     return true;
+#endif
 }
 
 // Handle ONE surface material interaction on a single wavelength — the whole material
@@ -18495,7 +18781,7 @@ __device__ __noinline__ static bool bkTailPassesStrand(const DScene& sc, const D
 // DiffuseTransmit (the only two materials that gather) inline with the whole bundle, and
 // routes only the dispersive materials here, so a gathering copy for it would be dead code.
 template<bool AllowGather>
-__device__ static bool bkInteract(const DScene& sc, const DMaterial* mp, const DHit& h,
+__device__ static bool FT_OT_DC(bkInteract)(const DScene& sc, const DMaterial* mp, const DHit& h,
                                   int matId, int diffraction, bool directOnly,
                                   DVec3& ro, DVec3& rd, Real& lambda, double& invPdfLambda,
                                   double& thr, double& L, bool& specularArrival,
@@ -18783,6 +19069,15 @@ __device__ static bool bkInteract(const DScene& sc, const DMaterial* mp, const D
         }
     }
 }
+#ifdef FT_OPTIX
+// bkInteract's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+template<bool AllowGather>
+__device__ static bool bkInteract(const DScene& sc, const DMaterial* mp, const DHit& h, int matId, int diffraction, bool directOnly, DVec3& ro, DVec3& rd, Real& lambda, double& invPdfLambda, double& thr, double& L, bool& specularArrival, double& contBsdfPdf, DMediumStack& stk, DRng& rng, DGiCtx gi, DGlossyMis* gm = nullptr, bool* nullEvent = nullptr, Real* curveTminOut = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&bkInteract<AllowGather>), decltype(&bkInteract_otdc<AllowGather>)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkInteract_0 + (AllowGather ? 1 : 0), &bkInteract_otdc<AllowGather>, sc, mp, h, matId, diffraction, directOnly, ro, rd, lambda, invPdfLambda, thr, L, specularArrival, contBsdfPdf, stk, rng, gi, gm, nullEvent, curveTminOut);
+}
+#endif
 
 // Estimate spectral-weighted radiance for one wavelength along a camera ray (port of
 // backward.h radiance, v1 scope: participating media + constant environment light).
@@ -18792,7 +19087,7 @@ __device__ static bool bkInteract(const DScene& sc, const DMaterial* mp, const D
 // whether this instantiation's diffuse vertices gather (see the declarations above), which is
 // what bounds the recursion to one level.
 template<int GiDepth>
-__device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro, DVec3 rd,
+__device__ static double FT_OT_DC(bkRadiance)(const DScene& sc, int diffraction, DVec3 ro, DVec3 rd,
                                     Real lambda, double invPdfLambda, DRng& rng,
                                     const DMediumStack& stk0, DGiCtx gi) {
     double L = 0.0, thr = 1.0;
@@ -19041,6 +19336,16 @@ __device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro,
     }
     return L;
 }
+#ifdef FT_OPTIX
+// bkRadiance's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+template<int GiDepth>
+__device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro, DVec3 rd, Real lambda, double invPdfLambda, DRng& rng, const DMediumStack& stk0, DGiCtx gi) {
+    static_assert(GiDepth == 0 || GiDepth == 1, "an instance optix_render_dc.h does not list");
+    static_assert(cuda::std::is_same<decltype(&bkRadiance<GiDepth>), decltype(&bkRadiance_otdc<GiDepth>)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkRadiance_0 + GiDepth, &bkRadiance_otdc<GiDepth>, sc, diffraction, ro, rd, lambda, invPdfLambda, rng, stk0, gi);
+}
+#endif
 
 // Hero-wavelength variant of bkRadiance — the device twin of backward.h radianceHeroLoop.
 // Carries C wavelengths (hero + C-1 stratified secondaries) down ONE camera path: index 0
@@ -19088,7 +19393,7 @@ __device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro,
 // returned radiance into its OWN L[i] slot, which is what keeps wavelength i's radiance
 // attributed to wavelength i in the caller's per-λ cieXYZ splat.
 template<bool AllowSplit, int GiDepth>
-__device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction,
+__device__ static void FT_OT_DC(bkRadianceHeroLoop)(const DScene& sc, int diffraction,
                                           DVec3 ro, DVec3 rd, DMediumStack stk,
                                           const Real* lamIn, const double* invPdfIn,
                                           const double* thrIn, int C, bool secAlive,
@@ -19535,12 +19840,12 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction,
                         // The sub-path notes its own first event in the thread's slot, the hero's
                         // put back after: as the slot stands (this vertex's, if it noted itself),
                         // none if its own coin passes this vertex, then its continuation's.
-                        const signed char heroFirst = s_dFirstEv[threadIdx.x];
+                        const signed char heroFirst = dFirstEvSlot();
                         const bool sFiles = heroFirst != (signed char)kDFirstOff;
                         const bool sGoes = bkInteract<false>(sc, mp, h, matId, diffraction, directOnly,
                                                              sRo, sRd, sLam, sInv, sThr, sL, sSpec, sPdf,
                                                              sStk, rng, gi, nullptr, &sNull, &sTmin);
-                        if (sFiles && sNull && firstHere) s_dFirstEv[threadIdx.x] = (signed char)kDFirstUnset;
+                        if (sFiles && sNull && firstHere) dFirstEvSlot() = (signed char)kDFirstUnset;
                         if (sGoes) {
                             if (!sNull && dCoatAny(*mp))   // a coated vertex's way out (as the hero's)
                                 sThr *= dCoatF(sc, *mp, h, -rdInH, sRd, sLam);
@@ -19562,8 +19867,8 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction,
                             sL += sub[0];
                         }
                         if (sFiles) {
-                            s_dFirstSec[threadIdx.x][i] = s_dFirstEv[threadIdx.x];
-                            s_dFirstEv[threadIdx.x] = heroFirst;
+                            dFirstSecSlot(i) = dFirstEvSlot();
+                            dFirstEvSlot() = heroFirst;
                         }
                         L[i] += sL;      // this wavelength's own estimate, own slot
                         thr[i] = 0.0;    // it is now that sub-path's business, not ours
@@ -19647,6 +19952,16 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction,
         }
     }
 }
+#ifdef FT_OPTIX
+// bkRadianceHeroLoop's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+template<bool AllowSplit, int GiDepth>
+__device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction, DVec3 ro, DVec3 rd, DMediumStack stk, const Real* lamIn, const double* invPdfIn, const double* thrIn, int C, bool secAlive, bool specularArrival, double contBsdfPdf, int bounce0, double* Lout, DRng& rng, DGiCtx gi, const DGlossyMis* gmis0 = nullptr, Real curveTmin0 = (Real)0, double contSoft0 = 1.0) {
+    static_assert(GiDepth == 0 || GiDepth == 1, "an instance optix_render_dc.h does not list");
+    static_assert(cuda::std::is_same<decltype(&bkRadianceHeroLoop<AllowSplit, GiDepth>), decltype(&bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bkRadianceHeroLoop_0_0 + (AllowSplit ? 2 : 0) + GiDepth, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
+}
+#endif
 
 // Entry point for a fresh camera/gather hero bundle at bounce 0: unit throughput, inside `stk0`'s
 // solids. A camera ray may see a light directly; a GATHER ray may not — the vertex it left
@@ -19674,16 +19989,16 @@ __device__ static void bkRadianceHero(const DScene& sc, int diffraction, DVec3 r
             Lout[i] = 0.0;
             if (invPdfIn[i] == 0.0) continue;
             double sThr = 1.0, sub[hero::kHeroMax];
-            const signed char heroFirst = s_dFirstEv[threadIdx.x];
+            const signed char heroFirst = dFirstEvSlot();
             const bool sFiles = i > 0 && heroFirst != (signed char)kDFirstOff;
-            if (sFiles) s_dFirstEv[threadIdx.x] = (signed char)kDFirstUnset;
+            if (sFiles) dFirstEvSlot() = (signed char)kDFirstUnset;
             bkRadianceHeroLoop<false, GiDepth>(sc, diffraction, ro, rd, stk, lamIn + i, invPdfIn + i, &sThr,
                                                /*C=*/1, /*secAlive=*/false, /*specularArrival=*/(gi.depth == 0),
                                                /*contBsdfPdf=*/0.0, /*bounce0=*/0, sub, rng, gi);
             Lout[i] = sub[0];
             if (sFiles) {
-                s_dFirstSec[threadIdx.x][i] = s_dFirstEv[threadIdx.x];
-                s_dFirstEv[threadIdx.x] = heroFirst;
+                dFirstSecSlot(i) = dFirstEvSlot();
+                dFirstEvSlot() = heroFirst;
             }
         }
         return;
@@ -19717,10 +20032,17 @@ __device__ static void bkRadianceHero(const DScene& sc, int diffraction, DVec3 r
 // radiance, so in an empty scene every direction escapes, each gather ray returns bkAmbient
 // (see the escaped-ray tail in the tracers) and the whole thing collapses back to
 // rho * ambient — switching -gi on therefore never steps the exposure.
-__device__ static void bkGiGatherHero(const DScene& sc, int diffraction, const DHit& h,
+__device__ static void FT_OT_DC(bkGiGatherHero)(const DScene& sc, int diffraction, const DHit& h,
                                       const Real* rho, double* L, const double* thr,
                                       const Real* lam, const double* invPdf, int nUp,
                                       DRng& rng, DGiCtx gi) {
+#ifdef FT_OPTIX
+    // The OptiX build renders no mode W (its gathers) (optixrender::supports, renderBackwardCuda): compiled
+    // out, since its frames would join the deepest chain of direct calls every thread's stack holds.
+    (void)sc; (void)diffraction; (void)h; (void)rho; (void)L; (void)thr; (void)lam; (void)invPdf; (void)nUp;
+    (void)rng; (void)gi;
+    __trap();
+#else
     const DVec3 ngo = dShadedNg(h);
     const int n = sc.bkGiDirs * 2;                 // full-sphere lattice; ~half faces outward
     double p1, p2; dGiPhases(gi.sIdx, p1, p2);
@@ -19754,12 +20076,28 @@ __device__ static void bkGiGatherHero(const DScene& sc, int diffraction, const D
     if (wSum <= 0.0) return;
     const double inv = 1.0 / wSum;
     for (int i = 0; i < nUp; ++i) L[i] += thr[i] * (double)rho[i] * (acc[i] * inv);
+#endif
 }
+#ifdef FT_OPTIX
+// bkGiGatherHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static void bkGiGatherHero(const DScene& sc, int diffraction, const DHit& h, const Real* rho, double* L, const double* thr, const Real* lam, const double* invPdf, int nUp, DRng& rng, DGiCtx gi) {
+    static_assert(cuda::std::is_same<decltype(&bkGiGatherHero), decltype(&bkGiGatherHero_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bkGiGatherHero, &bkGiGatherHero_otdc, sc, diffraction, h, rho, L, thr, lam, invPdf, nUp, rng, gi);
+}
+#endif
 
 // Scalar twin of bkGiGatherHero, for the paths that cannot use the hero bundle (media, GRIN, a
 // physical lens, -heroc 1). Device twin of BackwardRenderer::giGather.
-__device__ static double bkGiGather(const DScene& sc, int diffraction, const DHit& h, Real rho,
+__device__ static double FT_OT_DC(bkGiGather)(const DScene& sc, int diffraction, const DHit& h, Real rho,
                                     Real lambda, double invPdfLambda, DRng& rng, DGiCtx gi) {
+#ifdef FT_OPTIX
+    // The OptiX build renders no mode W (its gathers) (optixrender::supports, renderBackwardCuda): compiled
+    // out, since its frames would join the deepest chain of direct calls every thread's stack holds.
+    (void)sc; (void)diffraction; (void)h; (void)rho; (void)lambda; (void)invPdfLambda; (void)rng; (void)gi;
+    __trap();
+    return 0.0;
+#else
     const DVec3 ngo = dShadedNg(h);
     const int n = sc.bkGiDirs * 2;
     double p1, p2; dGiPhases(gi.sIdx, p1, p2);
@@ -19778,7 +20116,16 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
         acc += c * Lg * gi.coat.f(sc, h, d, lambda);   // see the hero twin
     }
     return (wSum > 0.0) ? (double)rho * (acc / wSum) : 0.0;
+#endif
 }
+#ifdef FT_OPTIX
+// bkGiGather's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+__device__ static double bkGiGather(const DScene& sc, int diffraction, const DHit& h, Real rho, Real lambda, double invPdfLambda, DRng& rng, DGiCtx gi) {
+    static_assert(cuda::std::is_same<decltype(&bkGiGather), decltype(&bkGiGather_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_bkGiGather, &bkGiGather_otdc, sc, diffraction, h, rho, lambda, invPdfLambda, rng, gi);
+}
+#endif
 
 // Backward reference megakernel (GPU mode R). Grid-strides over res*res*spp samples;
 // each samples a wavelength, generates a camera ray (physical lens or pinhole/fisheye),
@@ -19797,14 +20144,31 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
 // `filmSpec`, when non-null (mode P's blurred split), takes each sample whose first event is a
 // specular-side surface or the sky (an env scene's), `film` the rest (host twin renderRows'
 // filmFor); `hits` counts every sample.
-#ifndef FT_FAMILY_TU
-__global__ void kBackward(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
-                          long long totalSamples, long long chunkSpp, long long sppTotal,
-                          long long sampleBase, int resX,
-                          int diffraction, unsigned long long seedBase, int heroC, double* filmSpec) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
+//
+// DOtLaunch is the OptiX render build's launch (optix_render_dev.cu, __raygen__backward), which
+// renderBackwardCuda fills: the scene, with the traversable its walks trace (DScene::otHandle), and the
+// camera, both in device memory (a reference into OptiX's launch parameters is no address to hand on), a
+// first-event slot a launch index, and kBackward's arguments.
+struct DOtLaunch {
+    const DScene* sc;
+    const DCamera* cam;
+    DOtThread* threads;
+    double* film;
+    double* hits;
+    double* filmSpec;
+    long long totalSamples, chunkSpp, sppTotal, sampleBase;
+    unsigned long long seedBase;
+    int resX, diffraction, heroC;
+};
+//
+// bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the
+// CUDA kernel's, and the OptiX build's raygen's (optix_render_dev.cu, __raygen__backward), which traces
+// on the RT cores. The caller has set the thread's time (D_MOTION_CLEAR).
+__device__ __forceinline__ static void bkSamples(const DScene& sc, const DCamera& cam, double* film, double* hits,
+                                                 long long totalSamples, long long chunkSpp, long long sppTotal,
+                                                 long long sampleBase, int resX, int diffraction,
+                                                 unsigned long long seedBase, int heroC, double* filmSpec,
+                                                 long long g, long long G) {
     for (long long idx = g; idx < totalSamples; idx += G) {
         long long pix = idx / chunkSpp;
         long long gidx = pix * sppTotal + sampleBase + (idx - pix * chunkSpp);
@@ -19853,8 +20217,8 @@ __global__ void kBackward(const __grid_constant__ DScene sc, const __grid_consta
             else         { jx = rng.uniform(); jy = rng.uniform(); }
             dGenRay(camS, px, py, jx, jy, hro, hrd);
             double Lh[hero::kHeroMax];
-            s_dFirstEv[threadIdx.x] = (signed char)(filmSpec ? kDFirstUnset : kDFirstOff);
-            for (int i = 0; i < heroC; ++i) s_dFirstSec[threadIdx.x][i] = (signed char)kDFirstHero;
+            dFirstEvSlot() = (signed char)(filmSpec ? kDFirstUnset : kDFirstOff);
+            for (int i = 0; i < heroC; ++i) dFirstSecSlot(i) = (signed char)kDFirstHero;
             // DGiCtx carries the ABSOLUTE sample index down the path, which rotates every
             // deterministic lattice (glossy lobe, gather directions) by it — so, exactly like
             // the subpixel and wavelength lattices, they are progressive and chunk-independent.
@@ -19863,9 +20227,9 @@ __global__ void kBackward(const __grid_constant__ DScene sc, const __grid_consta
                               camS.enclosure, gi0);   // the walk starts inside the eye's solids
             for (int i = 0; i < heroC; ++i) {
                 // Each wavelength by its own first event: a split secondary's may not be the hero's.
-                const int fs = s_dFirstSec[threadIdx.x][i];
+                const int fs = dFirstSecSlot(i);
                 double* const to = dFirstFilm(sc, film, filmSpec,
-                                              (i > 0 && fs != kDFirstHero) ? fs : s_dFirstEv[threadIdx.x]);
+                                              (i > 0 && fs != kDFirstHero) ? fs : dFirstEvSlot());
                 double w = Lh[i] * filmW[i] / (double)heroC;
                 atomicAdd(&to[o + 0], (double)cieX(lam[i]) * w);
                 atomicAdd(&to[o + 1], (double)cieY(lam[i]) * w);
@@ -19901,7 +20265,7 @@ __global__ void kBackward(const __grid_constant__ DScene sc, const __grid_consta
             else         { jx = rng.uniform(); jy = rng.uniform(); }
             dGenRay(camS, px, py, jx, jy, ro, rd);
         }
-        s_dFirstEv[threadIdx.x] = (signed char)(filmSpec ? kDFirstUnset : kDFirstOff);
+        dFirstEvSlot() = (signed char)(filmSpec ? kDFirstUnset : kDFirstOff);
         DGiCtx gi0{0, sIdx, 0};
         double Lval = bkRadiance<0>(sc, diffraction, ro, rd, lambda, invPdfLambda, rng,
                                     camS.enclosure, gi0);   // the walk starts inside the eye's solids
@@ -19912,6 +20276,15 @@ __global__ void kBackward(const __grid_constant__ DScene sc, const __grid_consta
         atomicAdd(&to[o + 2], (double)cieZ(lambda) * w);
         if (hits) atomicAdd(&hits[(size_t)py * resX + px], 1.0);
     }
+}
+#ifndef FT_FAMILY_TU
+__global__ void kBackward(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
+                          long long totalSamples, long long chunkSpp, long long sppTotal,
+                          long long sampleBase, int resX,
+                          int diffraction, unsigned long long seedBase, int heroC, double* filmSpec) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    bkSamples(sc, cam, film, hits, totalSamples, chunkSpp, sppTotal, sampleBase, resX, diffraction, seedBase, heroC,
+              filmSpec, (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
 }
 #endif
 

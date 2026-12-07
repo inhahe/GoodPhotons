@@ -459,14 +459,44 @@ isosurfaces' sphere tracing 78 %: an isosurface keeps its own intersection progr
 such a scene gains little. The port pays where meshes dominate (assets, glTF figures, gallery_rain's
 hall); an isosurface-heavy scene would gain only by its isosurfaces becoming meshes.
 
-**Next step:** port mode R's tracing kernel (kBackward). OptiX traces only from its own programs, so the
-kernel's body becomes a raygen program compiled from the same device code as OptiX-IR, where `closestHit`
-and the any-hit walks call `optixTraverse` and fill the hit as today (`dTriFill` on the triangle found);
-the CUDA build stays as the fallback (no OptiX, an older driver). OptiX programs may not use shared memory
-or block synchronisation, so the per-thread slots kept there (`s_dMotionU`, `s_dFirstEv`, `s_dFirstSec`)
-move to per-launch-index arrays in that build. Spheres, isosurfaces and curves come next as custom
-primitives, then the variants above, then motion. Time mode R on rtbench_meshes and on a real scene
-(gallery.ftsl needs the custom primitives) paired against the CUDA kernel.
+**What OptiX's compiler does with the device code (2026-12-07):** kBackward's body
+(bkSamples, now shared by the CUDA kernel and an OptiX raygen) compiles under nvcc to OptiX-IR in 16 s.
+optixModuleCreate on it, though, ran to 37 GB and 22 min before it was stopped, and the same with the
+CUDA walks compiled out ran an hour under 25 GB without finishing. Every variant without an OptiX call
+inside a helper compiled in 15.6 s and 0.7 GB. The cause: OptiX compiles any function holding an OptiX call
+(optixTraverse, optixGetLaunchIndex, optixDirectCall) into each of its callers, recursively -- `__noinline__`
+does not hold for them, nor did the `__optix_enabled__` name prefix -- so everything on the way to a trace
+is copied into every call site: modelled from the PTX's call graph (tools/optix_inline_size.py), the raygen comes to
+157 M PTX lines where the whole module is 0.3 M. Direct callables are programs of their own, which callers
+do not inline: with the 22 heaviest functions on the tracing path behind them (bkRadianceHeroLoop's four
+instances, bkRadiance's two, bkInteract's two, bkInteractHair, the gathers, the NEE functions, the
+medium, hair and dielectric steps, bkEmitterGeom, dCavityOf) the model gives 0.53 M lines over all
+programs, the largest 66 k.
+
+**Mode R done (0.453.0, `-rtcores`; design.md, *The OptiX render build*):** kBackward's body runs as an
+OptiX raygen compiled from the same device code; the walks are OptiX's, the CUDA kernel the fallback (a scene
+OptiX does not trace whole, mode W, `-rtcores off`, a build without OptiX). On rtbench_meshes at 640x360, 256
+spp, the render takes 3.56 s against the CUDA kernel's 7.24 (2.0x); images agree but for the odd ray
+(tools/check_rtcores.py). Three things decided the port, each found the hard way and recorded in design.md:
+OptiX compiles any function holding an OptiX call into each caller (so the heavy functions on the tracing
+paths are direct callables, and `cavity`, which traces from inside pattern evaluation, is compiled out); a
+reference into OptiX's launch parameters is no address to hand on (the scene and camera are in device
+memory); and OptiX reserves a thread's stack for every thread the card holds, which with OptiX's own bound,
+or the sum of all frames, filled the card and paged to host memory (6x slower than CUDA) -- the stack is now
+the heaviest chain the build's direct-call graph allows, 64.8 KB against the CUDA kernel's 23 KB.
+
+**Next steps, in order of what they buy:**
+* **The stack.** Mode R gains 2x where its traversal (85 % of the CUDA kernel's time) allows ~5x: OptiX's
+  frames are several times their CUDA twins' (it inlines every helper reaching an OptiX call and keeps their
+  locals apart), and 12.7 GB of stack over the card's threads costs the shading. Smaller frames -- more of
+  the radiance loop's inlined helpers behind direct calls, or fewer locals live across a trace -- are the lever.
+* **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
+  photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
+  `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.
+* **More scenes:** spheres and curves as OptiX's built-in primitives (exact agreement with the CUDA
+  intersectors to be measured), isosurfaces as custom primitives running `intersectImplicit` (no RT-core gain
+  for them, but the scene's triangles keep theirs), camera-hidden and light-passing materials as any-hit
+  programs, motion as motion transforms. gallery.ftsl gains little until then (its time is isosurfaces).
 
 ## DONE (0.452.2): DSCENE-GRID-CONSTANT — every kernel copied the scene's descriptor to each thread's stack
 

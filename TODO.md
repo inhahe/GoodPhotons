@@ -858,8 +858,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   because the device code has its own traversal everywhere; known-issues has what the port must keep.
   Measured first (0.452.1, `-rtbench`): on rtbench_meshes OptiX traverses 50-127x as fast as the CUDA
   walk (18-38x with the hit record made after it), hits agreeing, and mode R spends 85 % of its time
-  walking there (9 % on gallery.ftsl, whose time is its isosurfaces). Next: mode R's tracing kernel as an
-  OptiX raygen program (known-issues).
+  walking there (9 % on gallery.ftsl, whose time is its isosurfaces). Mode R ported (0.453.0, `-rtcores`):
+  2.0x on rtbench_meshes. Next (known-issues): the OptiX build's stack (64.8 KB a thread against CUDA's 23),
+  then the other modes, then spheres, curves, isosurfaces, hidden and light-passing materials, motion.
 - [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
   it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per

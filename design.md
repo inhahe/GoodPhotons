@@ -13826,13 +13826,13 @@ runs its own cases first (exit 2 where the scanner itself is wrong), and runs af
   general lesson outlived the tool: engineering a mount around a bad model is more expensive
   than replacing the model.
 
-## OptiX ray traversal on the RT cores (`optix_trace.cpp`; GPU-RT-CORES)
+## OptiX ray traversal on the RT cores (`optix_trace.cpp`, `optix_render.cpp`; GPU-RT-CORES)
 
-The device code walks its own BVH in CUDA (`closestHit`, `occludedGeometry`, `dForEachCrossing`, the
-movers' trees), so an RTX card's RT cores sit idle. `optixtrace::Tracer` builds the scene for OptiX
-and traces rays through it. Nothing renders through it yet: `-rtbench` (`optix_bench.cpp`) times it
-against the CUDA walk, the measurement the port of the renderer's traversal starts from
-(known-issues.md, GPU-RT-CORES).
+The CUDA kernels walk their own BVH (`closestHit`, `occludedGeometry`, `dForEachCrossing`, the movers'
+trees), so an RTX card's RT cores sit idle. `optixtrace::Accel` builds a scene for OptiX. Mode R renders
+through it (`-rtcores`, *The OptiX render build* below); `-rtbench` (`optix_bench.cpp`, with
+`optixtrace::Tracer`) times OptiX's traversal against the CUDA walk on the same rays (known-issues.md,
+GPU-RT-CORES).
 
 - **Acceleration structures.** A geometry AS over `Scene::tris` and one over each `Blas`'s, built
   from the host triangles narrowed to float exactly as `buildUploadScene`'s `bakeTri` narrows them,
@@ -13878,6 +13878,77 @@ against the CUDA walk, the measurement the port of the renderer's traversal star
   the RT cores what it costs now.
 - **The bench found what every kernel paid for its scene** (*Threading model (GPU)*, the scene
   parameter): kTraceBenchFill's copy of `DScene` to each thread's stack was 2.1 of its 2.3 ms.
+
+### The OptiX render build (`optix_render_dev.cu`, `optix_render.cpp`; `-rtcores`)
+
+OptiX traces only from its own programs, so the RT cores serve a render only if its device code runs as
+OptiX programs. `optix_render_dev.cu` is the renderer's device code (`render_cuda_dev.cuh`) compiled a
+second time, under `FT_OPTIX`, by nvcc to OptiX-IR (relocatable), embedded in the executable and compiled
+by the driver's OptiX the first time a render needs it -- 8 s on the i7-8700K's cores
+(`optixModuleCreateWithTasks`, which `optix_render.cpp` runs on every core), once a build, since the
+driver caches it; that first launch's render time holds it. Mode R's `kBackward` and the raygen `__raygen__backward` run the same
+`bkSamples`, thread g of G over the chunk's samples, so the two draw the same random numbers.
+
+- **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
+  instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
+  apart; and not mode W. Compiled out of the build, each a stub that traps if reached, is what its
+  scenes cannot need and what would swell it (below): a pattern reading `cavity` (`dCavityOf`, whose
+  probe traces from inside every pattern evaluation), rays bent by a GRIN (`dGrinMarch`), hair
+  (`bkHairTransmittance`, `bkTailPassesStrand`, `bkInteractHair`) and mode W's gathers (`bkGiGather`,
+  `bkGiGatherHero`); `supports` refuses a scene with any of the first three, `renderBackwardCuda` mode W. `renderBackwardCuda` asks; `-rtcores auto` (the default) renders such a scene there and any other
+  with the CUDA kernel, `on` makes the other an error, `off` never uses it. A run says once which it took.
+- **Its walks are OptiX's alone.** Under `FT_OPTIX`, `closestHit`, `occludedGeometry` and
+  `shadowTransmittance` trace the scene's traversable (`DScene::otHandle`) through `dOtTraceClosest` /
+  `dOtTraceAny`, which the unit defines with `optixTraverse` (no hit programs, any-hit off), and make the
+  hit record from the triangle found as `kTraceBenchFill` does: `dTriFill`, `instanceHitToWorld`,
+  `dFinishHit`. The CUDA walks are not compiled into it. `dForEachCrossing` (every face in a stretch) has
+  no OptiX twin and walks the CUDA tree, which the upload carries as ever; mode R does not call it.
+- **No shared memory.** OptiX programs may not use it. The path's time is the instant in this build (its
+  scenes hold still), so `dMotionU` is -1 and setting it nothing; the first-event slots of mode P's split
+  (`dFirstEvSlot`, `dFirstSecSlot`) are a `DOtThread` a launch index, which render_cuda.cu allocates.
+- **Direct callables bound OptiX's inlining.** OptiX compiles any function holding an OptiX call (a trace,
+  the launch index, a direct call) into each of its callers, recursively; `__noinline__` does not hold for
+  them (it does for a function holding none, which stays a call). Everything on the way to a trace was
+  therefore copied into every call site: 157 M PTX lines for mode R's raygen by the PTX's call graph
+  (`tools/optix_inline_size.py`), where the module is 0.3 M, and optixModuleCreate ran past 37 GB. A direct
+  callable is a program of its own, which no caller inlines -- but its caller still holds a direct call, and
+  is still inlined into its own callers, so a callable cuts the copying below it and not above: a function
+  called from many places must hold no OptiX call at all (which is why `cavity` stays with the CUDA walks).
+  The 21 heaviest functions on the tracing paths (`optix_render_dc.h`: the radiance loops, `bkInteract`,
+  the gathers, the NEE functions, the medium, hair and dielectric steps, `bkEmitterGeom`) are
+  defined as `FT_OT_DC(name)` -- the name itself in the CUDA build, `name_otdc` in this one -- and followed
+  in this build by a dispatcher of the original name and signature (generated from the body's, a
+  `static_assert` holding them equal) that packs the arguments (`DOtArgs`) and makes the direct call
+  (`dOtCall`); the program unpacks them (`dOtInvoke`). `FT_OT_DC_LIST` is the one list of them, read by
+  the device code's ids, the programs and the host's program groups. With them the module compiles in 8 s
+  and under 1 GB. A new function on a tracing path that is heavy belongs in the list; a new helper called
+  from many places must not reach an OptiX call.
+- **The stack.** OptiX reserves a thread's stack for every thread the card can hold (196,608 on the 4090),
+  so the per-thread figure is what decides whether a render fits: OptiX's own bound, the largest frame
+  times the depth, asked for more than the card has (`cblCudaReconfigureLocalMemory ... out of memory`),
+  and the sum of every callable's frame (109 KB) took 23.9 of the card's 24.5 GB, the rest paged to host
+  memory over PCIe -- a render 6x slower than CUDA's, its warps waiting thousands of cycles on local memory.
+  The pipeline takes the heaviest chain of frames the direct-call graph allows: the build reads the graph
+  from the unit's PTX (`tools/optix_dc_graph.py`, a direct call being a constant program index; it refuses
+  a cycle) into `optix_render_dc_graph.h`, and `makePipeline` sums each chain's frames as OptiX reports
+  them. What is compiled out (above) took the deepest chain from nine programs to five. Mode R's is 64.8 KB
+  (largest frame 18.4 KB, a radiance loop), 12.7 GB over the card's threads; the CUDA kernel's whole call
+  tree is 23 KB. Each frame is several times its CUDA twin's, since OptiX inlines into a program every
+  helper that reaches an OptiX call and keeps their locals apart; the stack, not the trace, is what a
+  port pays. `FTRACE_RTCORES_DEBUG` raises OptiX's stack-overflow exception (reported by
+  `__exception__report`) and puts OptiX's log on stderr; every compile prints the stack it set.
+- **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
+  extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
+  which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported
+  program reads needs the same.
+- **The launch.** `DOtLaunch` carries pointers to the scene (`otHandle` set) and the camera in device
+  memory -- a reference into OptiX's launch parameters, handed to a function, faulted -- the thread slots
+  and kBackward's arguments; `optixrender::launch` copies it and launches 2048 x 128 indices, the CUDA
+  grid's shape, on the default stream.
+- **Measured** (0.453.0, RTX 4090; `rtbench_meshes`, mode R at 640x360, 256 spp, the whole render with its
+  setup): 3.56 s on the RT cores, 7.24 s with the CUDA walk, 2.0x. Its traversal is 85 % of the CUDA
+  kernel's time, so the rest is what the OptiX build's larger stacks and its direct calls cost the shading. The acceleration structures are kept for the scene last asked about (its address, generation
+  and build). `cudaGracefulShutdown` releases them, the pipeline and the context first.
 
 ## Build & release
 

@@ -25286,6 +25286,26 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-loadmap") && i + 1 < argc) g_pmapLoad = argv[++i];
         else if (!std::strcmp(argv[i], "-sppmalpha") && i + 1 < argc) g_sppmAlpha = std::atof(argv[++i]);
         else if (!std::strcmp(argv[i], "-vcmalpha") && i + 1 < argc) g_vcmAlpha = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "-rtcores") && i + 1 < argc) {
+            // Mode R on the RT cores through the OptiX render build (render_cuda.h, cudaSetRtCores).
+            const char* v = argv[++i];
+            const int m = !std::strcmp(v, "off") ? 0 : !std::strcmp(v, "auto") ? 1 : !std::strcmp(v, "on") ? 2 : -1;
+            if (m < 0) {
+                std::fprintf(stderr, "error: -rtcores takes auto, on or off (got '%s')\n", v);
+                return 2;
+            }
+#ifndef HAVE_OPTIX_RENDER
+            if (m == 2) {
+                std::fprintf(stderr, "error: -rtcores on: this ftrace was built without the OptiX render build "
+                                     "(it needs the OptiX headers, github.com/NVIDIA/optix-dev in "
+                                     "external/optix-dev, and Python 3 at build time)\n");
+                return 2;
+            }
+#endif
+#ifdef HAVE_CUDA
+            cudaSetRtCores(m);
+#endif
+        }
         else if (!std::strcmp(argv[i], "-heroc") && i + 1 < argc) {
             g_heroC = std::atoi(argv[++i]);
             if (g_heroC < 1) g_heroC = 1;

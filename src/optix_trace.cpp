@@ -45,6 +45,46 @@ bool checkLog(OptixResult r, const char* what, const char* log, size_t logSize, 
     return false;
 }
 
+// Build a compacted acceleration structure from `input` into `out`; its handle in `handle`, which is
+// meaningful only when it returns true.
+bool buildAccel(OptixDeviceContext ctx, const OptixBuildInput& input, DevBuf& out, OptixTraversableHandle& handle,
+                std::string& err) {
+    OptixAccelBuildOptions ao{};
+    ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+    ao.operation = OPTIX_BUILD_OPERATION_BUILD;
+    OptixAccelBufferSizes sizes{};
+    if (!check(optixAccelComputeMemoryUsage(ctx, &ao, &input, 1, &sizes), "optixAccelComputeMemoryUsage", err))
+        return false;
+    DevBuf temp, full, compactedSize;
+    if (!temp.alloc(sizes.tempSizeInBytes, err) || !full.alloc(sizes.outputSizeInBytes, err) ||
+        !compactedSize.alloc(sizeof(uint64_t), err))
+        return false;
+    OptixAccelEmitDesc emit{};
+    emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+    emit.result = compactedSize.p;
+    OptixTraversableHandle h = 0;
+    if (!check(optixAccelBuild(ctx, nullptr, &ao, &input, 1, temp.p, temp.bytes, full.p, full.bytes, &h, &emit, 1),
+               "optixAccelBuild", err))
+        return false;
+    uint64_t compact = 0;
+    if (!check(cudaMemcpy(&compact, compactedSize.as<void>(), sizeof compact, cudaMemcpyDeviceToHost), "cudaMemcpy",
+               err))
+        return false;
+    if (compact == 0 || compact >= full.bytes) {
+        out = std::move(full);
+        handle = h;
+        return true;
+    }
+    DevBuf small;
+    if (!small.alloc((size_t)compact, err) ||
+        !check(optixAccelCompact(ctx, nullptr, h, small.p, small.bytes, &h), "optixAccelCompact", err) ||
+        !check(cudaDeviceSynchronize(), "optixAccelCompact", err))
+        return false;
+    out = std::move(small);
+    handle = h;
+    return true;
+}
+
 }  // namespace
 
 bool supports(const Scene& scene, std::string& why) {
@@ -55,6 +95,111 @@ bool supports(const Scene& scene, std::string& why) {
     if (scene.tris.empty() && scene.instances.empty()) { why = "it holds no triangles"; return false; }
     return true;
 }
+
+// ---- Accel -------------------------------------------------------------------------------------------
+
+struct Accel::Impl {
+    // A geometry AS per triangle set (the scene's own first, then each Blas's that has triangles), and the
+    // instance AS over them, which the rays enter (`top`; 0 until a build has succeeded).
+    std::vector<DevBuf> gas;
+    DevBuf ias, instances;
+    OptixTraversableHandle top = 0;
+};
+
+Accel::Accel() : impl_(new Impl) {}
+Accel::~Accel() { delete impl_; }
+OptixTraversableHandle Accel::handle() const { return impl_->top; }
+
+size_t Accel::bytes() const {
+    size_t b = impl_->ias.bytes;
+    for (const DevBuf& g : impl_->gas) b += g.bytes;
+    return b;
+}
+
+void Accel::release() {
+    impl_->top = 0;
+    impl_->gas.clear();
+    impl_->ias.release();
+    impl_->instances.release();
+}
+
+bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err) {
+    release();
+    Impl& m = *impl_;
+    std::string why;
+    if (!supports(scene, why)) {
+        err = "OptiX does not trace this scene: " + why;
+        return false;
+    }
+
+    // One geometry AS per triangle set; its handle, or 0 for a set with no triangles.
+    auto buildTris = [&](const std::vector<Tri>& tris, OptixTraversableHandle& handle) -> bool {
+        handle = 0;
+        if (tris.empty()) return true;
+        std::vector<float3> v;
+        v.reserve(tris.size() * 3);
+        for (const Tri& t : tris) pushTri(v, t);
+        DevBuf verts;
+        if (!verts.upload(v.data(), v.size() * sizeof(float3), err)) return false;
+        const unsigned flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+        OptixBuildInput in{};
+        in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+        in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+        in.triangleArray.vertexStrideInBytes = sizeof(float3);
+        in.triangleArray.numVertices = (unsigned)v.size();
+        in.triangleArray.vertexBuffers = &verts.p;
+        in.triangleArray.flags = &flags;
+        in.triangleArray.numSbtRecords = 1;
+        DevBuf out;
+        if (!buildAccel(ctx, in, out, handle, err)) return false;
+        m.gas.push_back(std::move(out));
+        return true;
+    };
+
+    std::vector<OptixInstance> inst;
+    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id) {
+        OptixInstance oi{};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) oi.transform[4 * r + c] = (float)toWorld.m[3 * r + c];
+        }
+        oi.transform[3] = (float)toWorld.t.x;
+        oi.transform[7] = (float)toWorld.t.y;
+        oi.transform[11] = (float)toWorld.t.z;
+        oi.instanceId = id;
+        oi.sbtOffset = 0;
+        oi.visibilityMask = 255;
+        oi.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+        oi.traversableHandle = h;
+        inst.push_back(oi);
+    };
+
+    OptixTraversableHandle world = 0;
+    if (!buildTris(scene.tris, world)) return false;
+    if (world) place(world, Affine::identity(), 0);
+    std::vector<OptixTraversableHandle> blas(scene.blasList.size(), 0);
+    for (size_t b = 0; b < scene.blasList.size(); ++b)
+        if (!buildTris(scene.blasList[b].tris, blas[b])) return false;
+    for (size_t k = 0; k < scene.instances.size(); ++k) {
+        const MeshInstance& mi = scene.instances[k];
+        if (mi.blasId < 0 || mi.blasId >= (int)blas.size() || !blas[(size_t)mi.blasId]) continue;
+        place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1);
+    }
+    if (inst.empty()) {
+        err = "the scene has no triangles to trace";
+        return false;
+    }
+    if (!m.instances.upload(inst.data(), inst.size() * sizeof(OptixInstance), err)) return false;
+    OptixBuildInput in{};
+    in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    in.instanceArray.instances = m.instances.p;
+    in.instanceArray.numInstances = (unsigned)inst.size();
+    OptixTraversableHandle top = 0;
+    if (!buildAccel(ctx, in, m.ias, top, err)) return false;
+    m.top = top;
+    return true;
+}
+
+// ---- Tracer ------------------------------------------------------------------------------------------
 
 struct Tracer::Impl {
     OptixDeviceContext ctx = nullptr;
@@ -67,14 +212,10 @@ struct Tracer::Impl {
     Params last{};
     bool haveLast = false;
     cudaStream_t lastStream = nullptr;
-    // The acceleration structures: a geometry AS per triangle set (the scene's own first, then each
-    // Blas's that has triangles), and the instance AS over them, which the rays enter (`top`; 0
-    // until a build has succeeded).
-    std::vector<DevBuf> gas;
-    DevBuf ias, instances;
-    OptixTraversableHandle top = 0;
+    Accel accel;   // destroyed before the context (members go in reverse order; ~Impl destroys ctx after)
 
     ~Impl() {
+        accel.release();
         releasePipeline();
         if (ctx) optixDeviceContextDestroy(ctx);
     }
@@ -100,9 +241,6 @@ struct Tracer::Impl {
         return false;
     }
     bool makePipeline(std::string& err);
-    // Build a compacted acceleration structure from `input` into `out`; its handle in `handle`, which
-    // is meaningful only when it returns true.
-    bool buildAccel(const OptixBuildInput& input, DevBuf& out, OptixTraversableHandle& handle, std::string& err);
 };
 
 bool Tracer::Impl::makePipeline(std::string& err) {
@@ -174,136 +312,30 @@ bool Tracer::Impl::makePipeline(std::string& err) {
     return params.alloc(sizeof(Params), err);
 }
 
-bool Tracer::Impl::buildAccel(const OptixBuildInput& input, DevBuf& out, OptixTraversableHandle& handle,
-                              std::string& err) {
-    OptixAccelBuildOptions ao{};
-    ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
-    ao.operation = OPTIX_BUILD_OPERATION_BUILD;
-    OptixAccelBufferSizes sizes{};
-    if (!check(optixAccelComputeMemoryUsage(ctx, &ao, &input, 1, &sizes), "optixAccelComputeMemoryUsage", err))
-        return false;
-    DevBuf temp, full, compactedSize;
-    if (!temp.alloc(sizes.tempSizeInBytes, err) || !full.alloc(sizes.outputSizeInBytes, err) ||
-        !compactedSize.alloc(sizeof(uint64_t), err))
-        return false;
-    OptixAccelEmitDesc emit{};
-    emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
-    emit.result = compactedSize.p;
-    OptixTraversableHandle h = 0;
-    if (!check(optixAccelBuild(ctx, nullptr, &ao, &input, 1, temp.p, temp.bytes, full.p, full.bytes, &h, &emit, 1),
-               "optixAccelBuild", err))
-        return false;
-    uint64_t compact = 0;
-    if (!check(cudaMemcpy(&compact, compactedSize.as<void>(), sizeof compact, cudaMemcpyDeviceToHost), "cudaMemcpy",
-               err))
-        return false;
-    if (compact == 0 || compact >= full.bytes) {
-        out = std::move(full);
-        handle = h;
-        return true;
-    }
-    DevBuf small;
-    if (!small.alloc((size_t)compact, err) ||
-        !check(optixAccelCompact(ctx, nullptr, h, small.p, small.bytes, &h), "optixAccelCompact", err) ||
-        !check(cudaDeviceSynchronize(), "optixAccelCompact", err))
-        return false;
-    out = std::move(small);
-    handle = h;
-    return true;
-}
-
 Tracer::Tracer() : impl_(new Impl) {}
 Tracer::~Tracer() { delete impl_; }
 
 bool Tracer::build(const Scene& scene, std::string& err) {
     Impl& m = *impl_;
-    m.top = 0;
-    m.gas.clear();
-    m.ias.release();
-    m.instances.release();
+    m.accel.release();
     std::string why;
     if (!supports(scene, why)) {
         err = "OptiX does not trace this scene: " + why;
         return false;
     }
     if (!m.pipeline(err)) return false;
-
-    // One geometry AS per triangle set; its handle, or 0 for a set with no triangles.
-    auto buildTris = [&](const std::vector<Tri>& tris, OptixTraversableHandle& handle) -> bool {
-        handle = 0;
-        if (tris.empty()) return true;
-        std::vector<float3> v;
-        v.reserve(tris.size() * 3);
-        for (const Tri& t : tris) pushTri(v, t);
-        DevBuf verts;
-        if (!verts.upload(v.data(), v.size() * sizeof(float3), err)) return false;
-        const unsigned flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
-        OptixBuildInput in{};
-        in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-        in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-        in.triangleArray.vertexStrideInBytes = sizeof(float3);
-        in.triangleArray.numVertices = (unsigned)v.size();
-        in.triangleArray.vertexBuffers = &verts.p;
-        in.triangleArray.flags = &flags;
-        in.triangleArray.numSbtRecords = 1;
-        DevBuf out;
-        if (!m.buildAccel(in, out, handle, err)) return false;
-        m.gas.push_back(std::move(out));
-        return true;
-    };
-
-    std::vector<OptixInstance> inst;
-    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id) {
-        OptixInstance oi{};
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) oi.transform[4 * r + c] = (float)toWorld.m[3 * r + c];
-        }
-        oi.transform[3] = (float)toWorld.t.x;
-        oi.transform[7] = (float)toWorld.t.y;
-        oi.transform[11] = (float)toWorld.t.z;
-        oi.instanceId = id;
-        oi.sbtOffset = 0;
-        oi.visibilityMask = 255;
-        oi.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
-        oi.traversableHandle = h;
-        inst.push_back(oi);
-    };
-
-    OptixTraversableHandle world = 0;
-    if (!buildTris(scene.tris, world)) return false;
-    if (world) place(world, Affine::identity(), 0);
-    std::vector<OptixTraversableHandle> blas(scene.blasList.size(), 0);
-    for (size_t b = 0; b < scene.blasList.size(); ++b)
-        if (!buildTris(scene.blasList[b].tris, blas[b])) return false;
-    for (size_t k = 0; k < scene.instances.size(); ++k) {
-        const MeshInstance& mi = scene.instances[k];
-        if (mi.blasId < 0 || mi.blasId >= (int)blas.size() || !blas[(size_t)mi.blasId]) continue;
-        place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1);
-    }
-    if (inst.empty()) {
-        err = "the scene has no triangles to trace";
-        return false;
-    }
-    if (!m.instances.upload(inst.data(), inst.size() * sizeof(OptixInstance), err)) return false;
-    OptixBuildInput in{};
-    in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
-    in.instanceArray.instances = m.instances.p;
-    in.instanceArray.numInstances = (unsigned)inst.size();
-    OptixTraversableHandle top = 0;
-    if (!m.buildAccel(in, m.ias, top, err)) return false;
-    m.top = top;
-    return true;
+    return m.accel.build(m.ctx, scene, err);
 }
 
 bool Tracer::trace(const float4* rays, unsigned n, bool anyHit, Hit* out, void* stream, std::string& err) {
     Impl& m = *impl_;
-    if (!m.top) {
+    if (!m.accel.handle()) {
         err = "no scene built";
         return false;
     }
     if (n == 0) return true;
     Params p{};
-    p.handle = m.top;
+    p.handle = m.accel.handle();
     p.rays = rays;
     p.out = out;
     p.n = n;
@@ -328,10 +360,6 @@ bool Tracer::trace(const float4* rays, unsigned n, bool anyHit, Hit* out, void* 
                  "optixLaunch", err);
 }
 
-size_t Tracer::accelBytes() const {
-    size_t b = impl_->ias.bytes;
-    for (const DevBuf& g : impl_->gas) b += g.bytes;
-    return b;
-}
+size_t Tracer::accelBytes() const { return impl_->accel.bytes(); }
 
 }  // namespace optixtrace
