@@ -30,10 +30,13 @@ def parse(ptx):
         ids = set()
         for m in re.finditer(r"call \([^)]*\), _optix_call_direct_callable,\s*\((%r\d+)\);", body):
             reg = m.group(1)
-            movs = re.findall(r"mov\.u32\s+" + re.escape(reg) + r",\s*(\d+);", body[:m.start()])
-            if not movs:
+            # Every constant the register is given anywhere in the function: the optimiser may merge two calls
+            # into one whose index each predecessor block sets, so the textually last is not enough. A register
+            # set from anything but a constant leaves the index unknown, which is refused.
+            movs = re.findall(r"mov\.u32\s+" + re.escape(reg) + r",\s*([^;]+);", body)
+            if not movs or any(not v.strip().isdigit() for v in movs):
                 raise SystemExit("a direct call through %s in %s whose index is no constant" % (reg, name))
-            ids.add(int(movs[-1]))
+            ids.update(int(v) for v in movs)
         dcs[name] = ids
     return funcs, calls, dcs
 
@@ -90,6 +93,8 @@ def main():
             lines.append("#define FT_OT_DC_CALLS_%s {%s}" % (lab, ", ".join(map(str, ids)) or "-1"))
         for p in sorted(n for n in table if n.startswith("__raygen__")):
             lines.append("#define FT_OT_RG_CALLS_%s {%s}" % (p[len("__raygen__"):], ", ".join(map(str, table[p])) or "-1"))
+            lines.append("#define FT_OT_RG_DEPTH_%s %d" % (p[len("__raygen__"):],
+                                                         max([depth(i) for i in table[p]] or [0])))
         open(a.header, "w", encoding="utf-8", newline="\n").write("\n".join(lines) + "\n")
     return 0
 

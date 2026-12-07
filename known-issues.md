@@ -498,6 +498,30 @@ the heaviest chain the build's direct-call graph allows, 64.8 KB against the CUD
   for them, but the scene's triangles keep theirs), camera-hidden and light-passing materials as any-hit
   programs, motion as motion transforms. gallery.ftsl gains little until then (its time is isosurfaces).
 
+## DONE (0.453.1): REVIEW-0453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
+
+Fifteen findings, each checked against the code; fixed in 0.453.1:
+* Under `-rtcores auto` a failure after the path was chosen (the programs' compile, the pipeline, a launch)
+  threw instead of falling back, and the compile ran inside the first timed chunk: the decision
+  (backwardOnRtCores) now prepares the programs first, and a later failure falls back with a warning.
+* The VRAM preflight weighed kBackward (23 KB a thread) where OptiX's stack (64.8 KB) runs: the route carries
+  the OptiX build, weighed at its pipeline's stack for every thread the card holds.
+* The FP64 configuration built and used the render build, which traces in float: float configuration only.
+* MSVC- and Windows-only flags on the render build's nvcc commands: guarded.
+* tools/optix_dc_graph.py took a direct call's index from the textually last constant; it takes every
+  constant the register is given (refusing one from anything else), and the build asserts the graph's depth.
+* check_rtcores' skip test matched neither message; `-rtcores on` refusing a scene leaked the films and the
+  upload (decided before them now); the `[rtcores]` line was said once a process (now whenever it changes).
+* kVcmLightT, kVcmCameraT, kJSurfLightT, kWfBeamEval and kIsoPreview took DCamera by value, copied to each
+  thread's stack as DScene was (DSCENE-GRID-CONSTANT): `const __grid_constant__` now.
+* checkLog and the shader-binding record were copies (optix_util.h now); DOtArgs copied by-value arguments
+  twice (it holds references); the stack line printed every run (debug only now, the compile message only
+  when it compiles); bkSamples was compiled into the register-capped units (guarded); `-rtcores` was missing
+  from the usage text.
+
+Dismissed: the render build's `-std=c++20` against CMAKE_CUDA_STANDARD 17 -- the CUDA units' own nvcc command
+line has `-std=c++20` too (build_last.log), so both parse the device code alike.
+
 ## DONE (0.452.2): DSCENE-GRID-CONSTANT — every kernel copied the scene's descriptor to each thread's stack
 
 The renderer's kernels take `DScene sc` by value and hand it by reference to out-of-line functions

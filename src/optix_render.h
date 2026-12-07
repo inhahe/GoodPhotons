@@ -25,8 +25,18 @@ bool supports(const Scene& scene, std::string& why);
 // `err`. Loads the render build first.
 unsigned long long traversable(const Scene& scene, std::string& err);
 
+// Load the render build and make its pipeline for launch parameters of `paramsBytes` bytes (a
+// gpu::DOtLaunch), once a process: the driver compiles the programs the first time a build is used (seconds;
+// it caches them). False, with why in `err`, if it cannot -- a failure kept, and returned again.
+bool prepare(size_t paramsBytes, std::string& err);
+
+// The stack the pipeline reserves a thread (its deepest chain of direct calls' frames), which OptiX
+// reserves for every thread the card holds: what the VRAM preflight weighs. 0 before prepare() succeeded.
+size_t stackBytesPerThread();
+
 // Queue raygen `raygen` (its name, e.g. "__raygen__backward") over `width` launch indices on the default
-// stream, with launch parameters `params` (`bytes` of them, a gpu::DOtLaunch). False, with why in `err`.
+// stream, with launch parameters `params` (`bytes` of them, a gpu::DOtLaunch). Needs prepare() first.
+// False, with why in `err`.
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the

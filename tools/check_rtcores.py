@@ -96,7 +96,8 @@ def main():
 
     probe = run(exe, scenes["box"][0], os.path.join(a.out, "probe.png"), ["-spp", "1", "-rtcores", "on"])
     text = probe.stdout + probe.stderr
-    if "without the OptiX headers" in text or "no CUDA" in text.lower() or "-> CPU" in text:
+    low = text.lower()
+    if "without the optix render build" in low or "no cuda" in low or "-> cpu" in low:
         print("skipped: no CUDA device, or an ftrace built without OptiX" + NL + "PASS")
         return 0
 

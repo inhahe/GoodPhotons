@@ -21301,7 +21301,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         GpuRoute route;
         const int depth = (g_maxBounceOverride >= 1) ? g_maxBounceOverride : 8;
         switch (m) {
-            case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward)); break;
+            case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene, m == 'W'); break;
             case 'D': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC); break;
             case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
                                             g_jSurf); break;
@@ -21309,7 +21309,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             case 'U': route = cudaVcmRoute(g_heroC); break;
             case 'P':
                 route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, /*stableSeed*/true);
-                if (pBackwardOnGpu(scene, cam)) route = cudaRouteJoin(route, cudaBackwardRoute(false));
+                if (pBackwardOnGpu(scene, cam)) route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene));
                 break;
             default: route = cudaForwardRoute(scene, wavefront, g_heroC); break;   // A, B, C, V
         }
@@ -24018,6 +24018,8 @@ static void printHelp(const char* prog) {
 "                        (roulette's survival probability is what a MIS weight cannot read).\n"
 "                        Implies -jsurf\n"
 "  -device auto|cpu|gpu  compute device (default: auto); -wavefront = streaming GPU backend\n"
+"  -rtcores auto|on|off  mode R on the GPU traces on the RT cores (OptiX) where the scene allows\n"
+"                        (default auto); on = an error where it does not, off = the CUDA walk\n"
 "  -rgb                  mode R fast RGB (non-spectral) backward preview on the GPU (much\n"
 "                        faster; drops dispersion/thin-film/fluorescence — Option B)\n"
 "  -heroc <N>            hero-wavelength bundle size, 1..8 (default 4); 1 = single-λ, hero off\n"
@@ -30220,9 +30222,9 @@ static int run(int argc, char** argv) {
         auto it = meterRoom.find({k, W, H, extra});
         if (it == meterRoom.end()) {
             GpuRoute route = (k == 'D') ? cudaBdptRoute(scene, false, kMeterBdptDepth, kMeterBdptHeroC)
-                           : (k == 'R') ? cudaBackwardRoute(false)
+                           : (k == 'R') ? cudaBackwardRoute(false, &scene)
                            :              cudaForwardRoute(scene, false, g_heroC);
-            if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false));
+            if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene));
             it = meterRoom.emplace(std::make_tuple(k, W, H, extra),
                                    vramPreflight(k, route, (size_t)W * H * 3 * sizeof(double) * 2 + extra, 0,
                                                  !std::strcmp(device, "gpu"))).first;

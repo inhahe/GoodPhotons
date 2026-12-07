@@ -232,13 +232,21 @@ if(CMAKE_CUDA_COMPILER)
         endif()
         # Its pipeline's stack is sized by the deepest chain of direct calls (optix_render.cpp), whose graph
         # tools/optix_dc_graph.py reads from the same unit's PTX into optix_render_dc_graph.h: so it needs Python.
+        # It is built in the float configuration alone: OptiX traces in float, where the FP64 one is the host's
+        # exact twin.
         find_package(Python3 COMPONENTS Interpreter QUIET)
-        if(Python3_Interpreter_FOUND)
+        if(Python3_Interpreter_FOUND AND FTRACE_GPU_FP32)
             set(FTRACE_OPTIX_RENDER_FLAGS -rdc=true -arch=compute_75 -std=c++20 -lineinfo
-                -ccbin "${CMAKE_CXX_COMPILER}" -Xcompiler=/Zc:preprocessor
-                -DHAVE_CUDA=1 -DHAVE_OPTIX=1 ${FTRACE_OPTIX_FP32} -DNDEBUG -D_WINDOWS -DWIN32
+                -ccbin "${CMAKE_CXX_COMPILER}"
+                -DHAVE_CUDA=1 -DHAVE_OPTIX=1 ${FTRACE_OPTIX_FP32} -DNDEBUG
                 -I "${FTRACE_OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
                 -I "${CMAKE_CURRENT_SOURCE_DIR}/src/gpda")
+            if(MSVC)   # as the CUDA units have it (CCCL needs MSVC's conforming preprocessor)
+                list(APPEND FTRACE_OPTIX_RENDER_FLAGS -Xcompiler=/Zc:preprocessor)
+            endif()
+            if(WIN32)
+                list(APPEND FTRACE_OPTIX_RENDER_FLAGS -D_WINDOWS -DWIN32)
+            endif()
             set(FTRACE_OPTIX_RENDER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dev.cu")
             set(FTRACE_OPTIX_RENDER_IR "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev.optixir")
             set(FTRACE_OPTIX_RENDER_IR_CPP "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev_ir.cpp")
@@ -270,6 +278,8 @@ if(CMAKE_CUDA_COMPILER)
                                           "${FTRACE_OPTIX_RENDER_GRAPH}")
             target_include_directories(ftrace PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_definitions(ftrace PRIVATE HAVE_OPTIX_RENDER=1)
+        elseif(NOT FTRACE_GPU_FP32)
+            message(STATUS "FTRACE_GPU_FP32 is off: the OptiX render build (-rtcores), which traces in float, is off")
         else()
             message(STATUS "Python 3 not found: the OptiX render build (-rtcores) is off")
         endif()

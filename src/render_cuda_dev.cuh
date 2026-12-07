@@ -248,13 +248,18 @@ namespace gpu {
 #define FT_OT_DC_ID(label, fn) kOtDc_##label,
 enum DOtDc { FT_OT_DC_LIST(FT_OT_DC_ID) kOtDcCount };
 #undef FT_OT_DC_ID
-template <class R, class... P> struct DOtArgs { cuda::std::tuple<P...> a; R r; };
-template <class... P> struct DOtArgs<void, P...> { cuda::std::tuple<P...> a; };
-// Function `fn`'s body run as direct callable `id` on `args`, which convert to fn's parameters as a call would.
+// A parameter as the pack holds it: a reference, to a dispatcher's own parameter, so a by-value one is copied
+// once (into the body's) rather than also into the pack, on stacks every resident thread reserves.
+template <class T>
+using DOtRef = typename cuda::std::conditional<cuda::std::is_reference<T>::value, T, const T&>::type;
+template <class R, class... P> struct DOtArgs { cuda::std::tuple<DOtRef<P>...> a; R r; };
+template <class... P> struct DOtArgs<void, P...> { cuda::std::tuple<DOtRef<P>...> a; };
+// Function `fn`'s body run as direct callable `id` on `args`: a dispatcher's own parameters, of fn's very types
+// (its static_assert), which outlive the call.
 template <class R, class... P, class... A>
 __device__ __forceinline__ R dOtCall(int id, R (*fn)(P...), A&&... args) {
     (void)fn;
-    DOtArgs<R, P...> x{cuda::std::tuple<P...>(static_cast<A&&>(args)...)};
+    DOtArgs<R, P...> x{cuda::std::tuple<DOtRef<P>...>(static_cast<A&&>(args)...)};
     optixDirectCall<void, void*>((unsigned)id, static_cast<void*>(&x));
     if constexpr (!cuda::std::is_void<R>::value) return x.r;
 }
@@ -10987,7 +10992,7 @@ __global__ void kWfBeamHits(const __grid_constant__ DScene sc, DBeamMap bm, DWfQ
 #endif
 
 #ifndef FT_FAMILY_TU
-__global__ void kWfBeamEval(const __grid_constant__ DScene sc, DBeamMap bm, DWfQueue q, double* camFilm, int resX, DCamera cam) {
+__global__ void kWfBeamEval(const __grid_constant__ DScene sc, DBeamMap bm, DWfQueue q, double* camFilm, int resX, const __grid_constant__ DCamera cam) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     const int nH = min(*q.nHits, q.hitCap);
     const DPatEnv env = dPatEnvOf(sc);
@@ -20145,6 +20150,8 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
 // specular-side surface or the sky (an env scene's), `film` the rest (host twin renderRows'
 // filmFor); `hits` counts every sample.
 //
+// Both below are render_cuda.cu's and the OptiX unit's alone: the register-capped units never launch mode R.
+#if !defined(FT_FAMILY_TU) || defined(FT_OPTIX)
 // DOtLaunch is the OptiX render build's launch (optix_render_dev.cu, __raygen__backward), which
 // renderBackwardCuda fills: the scene, with the traversable its walks trace (DScene::otHandle), and the
 // camera, both in device memory (a reference into OptiX's launch parameters is no address to hand on), a
@@ -20277,6 +20284,7 @@ __device__ __forceinline__ static void bkSamples(const DScene& sc, const DCamera
         if (hits) atomicAdd(&hits[(size_t)py * resX + px], 1.0);
     }
 }
+#endif
 #ifndef FT_FAMILY_TU
 __global__ void kBackward(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
                           long long totalSamples, long long chunkSpp, long long sppTotal,
@@ -20690,7 +20698,7 @@ __device__ static DVec3 dSkinTri(const DPTex* meta, const DVec3* texels, int ti,
 }
 
 #ifndef FT_FAMILY_TU
-__global__ void kIsoPreview(const __grid_constant__ DScene sc, DCamera cam, DPreviewLight pl,
+__global__ void kIsoPreview(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, DPreviewLight pl,
                             const DVec3* matCol, const int* matEmit, int nMats,
                             const DPTex* texMeta, const DVec3* texels,
                             const int* matTex, const double* matTri,

@@ -2016,7 +2016,7 @@ __device__ static void dVcmScatter(const DScene& sc, const DMaterial& m, const D
 // registers/local memory and stays bit-identical to the pre-hero kernel.
 #ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmLightT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, DVcmCtx ctx,
+__global__ void kVcmLightT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, DVcmCtx ctx,
                            DVcmLV* lvSlab, DVcmSec* lvSec, int secStride, int heroC,
                            int* lvCount, double* splat,
                            Real* lamBuf, double* invLamBuf, int resX, int resY, int vcmCap,
@@ -2616,7 +2616,7 @@ __global__ void kVcmMergeGather(const __grid_constant__ DScene sc, DVcmCtx ctx, 
 // vertices' hit states (null where the session keeps none: no motion, no cavity).
 #ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmCameraT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, DVcmCtx ctx, DVcmGrid grid,
+__global__ void kVcmCameraT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, DVcmCtx ctx, DVcmGrid grid,
                             const DVcmSec* lvSec, int secStride, int heroC,
                             const int* pathBegin, const int* pathEnd, const double* splat,
                             double* accum, const Real* lamBuf, const double* invLamBuf,

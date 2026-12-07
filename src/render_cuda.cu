@@ -25,7 +25,7 @@ namespace gpu {
 // Defined in render_cuda_jsurf.cu, under its own register cap.
 template <int MAXD>
 __global__ void __launch_bounds__(128, 4)
-kJSurfLightT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, int maxDepth,
+kJSurfLightT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, int maxDepth,
              long long nPaths, unsigned long long seedBase, DJSurfOut out);
 
 // ---- DEVICE PROBE (FTRACE_DEVICE_PROBE=1; 0.385.0) -------------------------------------------
@@ -4839,11 +4839,39 @@ bool cudaMemInfo(size_t* freeB, size_t* totalB) {
 
 // The local memory a launch of the most demanding of kernels `ks` reserves: its per-thread local size
 // on every resident thread (0 for a kernel the runtime cannot describe; a null entry is skipped).
+static int g_rtCores = 1;   // -rtcores (cudaSetRtCores): 0 off, 1 auto, 2 on
+void cudaSetRtCores(int mode) { g_rtCores = mode; }
+#ifdef HAVE_OPTIX_RENDER
+// Whether mode R's walk takes the OptiX render build for `scene` (-rtcores; GPU-RT-CORES): not off, not mode W
+// (`whitted`: its gathers are compiled out of that build), a scene it renders, and its programs prepared --
+// the driver's compile, before any chunk is timed, and a failure the CUDA kernel takes over from. False with
+// why. renderBackwardCuda and the VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part.
+static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why) {
+    if (g_rtCores == 0) {
+        why = "-rtcores off";
+        return false;
+    }
+    if (whitted) {
+        why = "mode W's gathers are not in the OptiX build";
+        return false;
+    }
+    return optixrender::supports(scene, why) && optixrender::prepare(sizeof(gpu::DOtLaunch), why);
+}
+// A route's entry for the OptiX render build, which mostLocalOf weighs at its pipeline's stack a thread.
+static const char g_rtCoresRoute = 0;
+#endif
+
 static size_t mostLocalOf(const std::vector<const void*>& ks) {
     if (!cudaAvailable()) return 0;
     size_t most = 0;
     for (const void* k : ks) {
         if (!k) continue;
+#ifdef HAVE_OPTIX_RENDER
+        if (k == &g_rtCoresRoute) {   // OptiX reserves its stack for every thread the card holds, as CUDA does
+            most = std::max(most, optixrender::stackBytesPerThread());
+            continue;
+        }
+#endif
         cudaFuncAttributes fa{};
         if (cudaFuncGetAttributes(&fa, k) == cudaSuccess) most = std::max(most, (size_t)fa.localSizeBytes);
         cudaGetLastError();
@@ -4901,9 +4929,17 @@ GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool be
     return GpuRoute{(const void*)kTrace};
 }
 
-GpuRoute cudaBackwardRoute(bool rgb) {
+GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene, bool whitted) {
     using namespace gpu;
-    return GpuRoute{rgb ? (const void*)kBackwardRGB : (const void*)kBackward};
+    if (rgb) return GpuRoute{(const void*)kBackwardRGB};
+#ifdef HAVE_OPTIX_RENDER
+    std::string why;
+    if (scene && backwardOnRtCores(*scene, whitted, why)) return GpuRoute{(const void*)&g_rtCoresRoute};
+#else
+    (void)scene;
+    (void)whitted;
+#endif
+    return GpuRoute{(const void*)kBackward};
 }
 
 GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool merging, bool beamQueue,
@@ -5033,9 +5069,6 @@ bool cudaBackwardWhittedSupported(const Scene& scene, const Camera& cam,
     return true;
 }
 
-static int g_rtCores = 1;   // -rtcores (cudaSetRtCores): 0 off, 1 auto, 2 on
-void cudaSetRtCores(int mode) { g_rtCores = mode; }
-
 Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                         long long spp, bool diffraction, const SppProgress* prog,
                         int maxBounce, bool directOnly, int heroC, const WhittedOpts* whitted,
@@ -5048,6 +5081,24 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     if (specOut) { *specOut = Film{}; specOut->resX = resX; specOut->resY = resY; specOut->alloc(); }
     if (!cudaAvailable() || !cudaBackwardSupported(scene, cam)) return out;
     if (whitted && !cudaBackwardWhittedSupported(scene, cam, *whitted)) return out;
+#ifdef HAVE_OPTIX_RENDER
+    // Mode R on the RT cores (-rtcores; GPU-RT-CORES), decided before anything is allocated: a refusal under
+    // -rtcores on leaves nothing behind. Said whenever the decision differs from the last said.
+    unsigned long long otHandle = 0;
+    {
+        std::string why;
+        if (backwardOnRtCores(scene, whitted != nullptr, why)) otHandle = optixrender::traversable(scene, why);
+        if (!otHandle && g_rtCores == 2)
+            throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
+        static std::string told;
+        const std::string now = otHandle ? std::string("mode R traces on the RT cores (OptiX)")
+                                         : "mode R takes the CUDA walk: " + why;
+        if (g_rtCores != 0 && now != told) {
+            told = now;
+            std::printf("[rtcores] %s\n", now.c_str());
+        }
+    }
+#endif
 
     DUpload up;
     sceneOrHeld(scene, held, up, "renderBackwardCuda");
@@ -5113,36 +5164,32 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     // The launch's shape: kBackward's grid, or as many OptiX launch indices; each walks the samples by its index.
     constexpr unsigned kBlocks = 2048, kThreads = 128;
 #ifdef HAVE_OPTIX_RENDER
-    // Mode R on the RT cores (-rtcores; GPU-RT-CORES): the OptiX render build, where it renders the scene --
-    // the same samples, the same arithmetic but the walks', which are OptiX's (optix_render.h).
-    unsigned long long otHandle = 0;
+    // The OptiX render build's launch (optix_render.h): the same samples and arithmetic, the walks OptiX's. Its
+    // scene (with the traversable) and camera in device memory, a first-event slot a launch index. A failure
+    // here, or of a launch below, renders with the CUDA kernel (a warning), unless -rtcores on asked for this.
     gpu::DOtThread* d_otThreads = nullptr;
-    gpu::DScene* d_otScene = nullptr;     // the scene with its traversable, and the camera, for the launch
+    gpu::DScene* d_otScene = nullptr;
     gpu::DCamera* d_otCam = nullptr;
-    if (g_rtCores != 0) {
-        std::string why;
-        // Mode W's gathers are compiled out of the OptiX build (they would double its deepest stack).
-        if (whitted) why = "mode W's gathers are not in the OptiX build";
-        else if (optixrender::supports(scene, why)) otHandle = optixrender::traversable(scene, why);
-        if (otHandle) {
-            gpu::DScene sc = up.sc;
-            sc.otHandle = otHandle;
-            if (cudaMalloc(&d_otThreads, (size_t)kBlocks * kThreads * sizeof(gpu::DOtThread)) != cudaSuccess ||
-                cudaMalloc(&d_otScene, sizeof(gpu::DScene)) != cudaSuccess ||
-                cudaMalloc(&d_otCam, sizeof(gpu::DCamera)) != cudaSuccess ||
-                cudaMemcpy(d_otScene, &sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess ||
-                cudaMemcpy(d_otCam, &up.dc, sizeof up.dc, cudaMemcpyHostToDevice) != cudaSuccess) {
-                why = "no device memory for its launch";
-                otHandle = 0;
-            }
+    auto rtFallBack = [&](const std::string& why) {
+        if (g_rtCores == 2) {
+            cudaFree(d_otThreads); cudaFree(d_otScene); cudaFree(d_otCam);
+            cudaFree(d_film); cudaFree(d_hits); cudaFree(d_filmSpec);
+            freeUpload(up);
+            throw std::runtime_error("-rtcores on: mode R on the RT cores failed: " + why);
         }
-        if (!otHandle && g_rtCores == 2)
-            throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
-        static bool told = false;   // once a process, whichever way it went
-        if (!told) {
-            told = true;
-            if (otHandle) std::printf("[rtcores] mode R traces on the RT cores (OptiX)\n");
-            else std::printf("[rtcores] mode R takes the CUDA walk: %s\n", why.c_str());
+        std::fprintf(stderr, "[rtcores] warning: %s -- this render takes the CUDA walk\n", why.c_str());
+        otHandle = 0;
+    };
+    if (otHandle) {
+        gpu::DScene sc = up.sc;
+        sc.otHandle = otHandle;
+        if (cudaMalloc(&d_otThreads, (size_t)kBlocks * kThreads * sizeof(gpu::DOtThread)) != cudaSuccess ||
+            cudaMalloc(&d_otScene, sizeof(gpu::DScene)) != cudaSuccess ||
+            cudaMalloc(&d_otCam, sizeof(gpu::DCamera)) != cudaSuccess ||
+            cudaMemcpy(d_otScene, &sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_otCam, &up.dc, sizeof up.dc, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            rtFallBack("no device memory for its launch");
         }
     }
 #endif
@@ -5166,10 +5213,11 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.diffraction = diffraction ? 1 : 0;
             p.heroC = effHeroC;
             std::string err;
-            if (!optixrender::launch("__raygen__backward", &p, sizeof p, kBlocks * kThreads, err))
-                throw std::runtime_error("mode R on the RT cores: " + err + " (-rtcores off renders with CUDA)");
-            cudaCheckKernel("backward (OptiX)");
-            return;
+            if (optixrender::launch("__raygen__backward", &p, sizeof p, kBlocks * kThreads, err)) {
+                cudaCheckKernel("backward (OptiX)");
+                return;
+            }
+            rtFallBack("its launch: " + err);   // the chunk is rendered below, by the CUDA kernel
         }
 #endif
         kBackward<<<kBlocks, kThreads>>>(up.sc, up.dc, d_film, d_hits, totalSamples, c, sppTotal, base, resX,

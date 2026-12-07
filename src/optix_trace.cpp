@@ -21,14 +21,11 @@ extern const size_t ftraceOptixTraceIrSize;
 namespace optixtrace {
 
 using optixcore::check;
+using optixcore::checkLog;
 using optixcore::DevBuf;
+using optixcore::SbtRecord;
 
 namespace {
-
-// A shader binding table record of ours: its header alone (no program reads data from it).
-struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record {
-    char header[OPTIX_SBT_RECORD_HEADER_SIZE];
-};
 
 // A triangle's three vertices, narrowed to float as the device scene narrows them (buildUploadScene's
 // bakeTri), so OptiX and the CUDA walk test the same triangle.
@@ -36,13 +33,6 @@ void pushTri(std::vector<float3>& v, const Tri& t) {
     v.push_back(make_float3((float)t.v0.x, (float)t.v0.y, (float)t.v0.z));
     v.push_back(make_float3((float)t.v1.x, (float)t.v1.y, (float)t.v1.z));
     v.push_back(make_float3((float)t.v2.x, (float)t.v2.y, (float)t.v2.z));
-}
-
-// An OptiX call that may leave a log: false, with the call, the error and the log in `err`.
-bool checkLog(OptixResult r, const char* what, const char* log, size_t logSize, std::string& err) {
-    if (check(r, what, err)) return true;
-    if (logSize > 1) err += std::string(": ") + log;
-    return false;
 }
 
 // Build a compacted acceleration structure from `input` into `out`; its handle in `handle`, which is
@@ -297,17 +287,17 @@ bool Tracer::Impl::makePipeline(std::string& err) {
     if (!check(optixPipelineSetStackSize(pipe, dcTrav, dcState, cont, 2), "optixPipelineSetStackSize", err))
         return false;
 
-    Record rec[3];
+    SbtRecord rec[3];
     for (int k = 0; k < 3; ++k)
         if (!check(optixSbtRecordPackHeader(groups[k], &rec[k]), "optixSbtRecordPackHeader", err)) return false;
     if (!records.upload(rec, sizeof rec, err)) return false;
     sbt = OptixShaderBindingTable{};
     sbt.raygenRecord = records.p;
-    sbt.missRecordBase = records.p + sizeof(Record);
-    sbt.missRecordStrideInBytes = sizeof(Record);
+    sbt.missRecordBase = records.p + sizeof(SbtRecord);
+    sbt.missRecordStrideInBytes = sizeof(SbtRecord);
     sbt.missRecordCount = 1;
-    sbt.hitgroupRecordBase = records.p + 2 * sizeof(Record);
-    sbt.hitgroupRecordStrideInBytes = sizeof(Record);
+    sbt.hitgroupRecordBase = records.p + 2 * sizeof(SbtRecord);
+    sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
     sbt.hitgroupRecordCount = 1;
     return params.alloc(sizeof(Params), err);
 }

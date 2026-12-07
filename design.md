@@ -13191,8 +13191,9 @@ kernel given a struct by value that hands it by reference to an out-of-line func
 thread's local memory and read it from there, through an L1 its stack already spills into;
 `__grid_constant__` lets the reference point at the parameter itself, read through the constant cache.
 Taking it so made modes J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py), and
-`-rtbench`'s fill kernel, one ray a thread, 23x. A new kernel takes it the same way; one that must
-change its scene copies it into a local of its own.
+`-rtbench`'s fill kernel, one ray a thread, 23x. Every kernel takes its camera the same way (`const
+__grid_constant__ DCamera cam`; the VCM, mode-J light, beam-evaluation and preview kernels since 0.453.1). A
+new kernel takes both so; one that must change its scene or camera copies it into a local of its own.
 
 The device kernels each mode launches are listed in its route (`GpuRoute`: `cudaBdptRoute`,
 `cudaBackwardRoute`, `cudaPhotonMapRoute`, ...), which the VRAM preflight (`vramPreflight`, main.cpp)
@@ -13891,11 +13892,19 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
-  apart; and not mode W. Compiled out of the build, each a stub that traps if reached, is what its
+  apart; and not mode W, and only the float configuration's build (`FTRACE_GPU_FP32`: OptiX traces in float,
+  where the FP64 build is the host's exact twin). Compiled out of the build, each a stub that traps if reached, is what its
   scenes cannot need and what would swell it (below): a pattern reading `cavity` (`dCavityOf`, whose
   probe traces from inside every pattern evaluation), rays bent by a GRIN (`dGrinMarch`), hair
   (`bkHairTransmittance`, `bkTailPassesStrand`, `bkInteractHair`) and mode W's gathers (`bkGiGather`,
-  `bkGiGatherHero`); `supports` refuses a scene with any of the first three, `renderBackwardCuda` mode W. `renderBackwardCuda` asks; `-rtcores auto` (the default) renders such a scene there and any other
+  `bkGiGatherHero`); `supports` refuses a scene with any of the first three, mode W goes to the CUDA kernel.
+- **One decision, made first.** `backwardOnRtCores` (render_cuda.cu) decides, and both the VRAM preflight's
+  route (`cudaBackwardRoute`, given the scene) and `renderBackwardCuda` ask it: not `-rtcores off`, not mode
+  W, a scene `supports` takes, and the programs prepared (`optixrender::prepare`: the driver's compile, before
+  any chunk is timed). `renderBackwardCuda` asks before it uploads or allocates anything, so `-rtcores on`
+  refusing a scene leaves nothing behind; a later failure (its buffers, a launch) renders with the CUDA
+  kernel and warns, under `-rtcores on` frees everything and fails. The run says which path it took
+  whenever that differs from what it last said (a flight whose scene changes says so). `renderBackwardCuda` asks; `-rtcores auto` (the default) renders such a scene there and any other
   with the CUDA kernel, `on` makes the other an error, `off` never uses it. A run says once which it took.
 - **Its walks are OptiX's alone.** Under `FT_OPTIX`, `closestHit`, `occludedGeometry` and
   `shadowTransmittance` trace the scene's traversable (`DScene::otHandle`) through `dOtTraceClosest` /
@@ -13936,7 +13945,11 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   tree is 23 KB. Each frame is several times its CUDA twin's, since OptiX inlines into a program every
   helper that reaches an OptiX call and keeps their locals apart; the stack, not the trace, is what a
   port pays. `FTRACE_RTCORES_DEBUG` raises OptiX's stack-overflow exception (reported by
-  `__exception__report`) and puts OptiX's log on stderr; every compile prints the stack it set.
+  `__exception__report`), puts OptiX's log on stderr and prints the stack. The VRAM preflight weighs that
+  stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
+  route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts the graph's
+  depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
+  references to the dispatcher's own parameters, so a by-value argument is copied once, not also into it.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported

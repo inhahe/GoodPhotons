@@ -25,6 +25,19 @@ inline bool check(cudaError_t r, const char* what, std::string& err) {
     return false;
 }
 
+// An OptiX call that may leave a log (`log`, `logSize` of it written): false, with the call, the error and
+// the log in `err`.
+inline bool checkLog(OptixResult r, const char* what, const char* log, size_t logSize, std::string& err) {
+    if (check(r, what, err)) return true;
+    if (logSize > 1) err += std::string(": ") + log;
+    return false;
+}
+
+// A shader binding table record of ours: its header alone (no program of ours reads data from one).
+struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) SbtRecord {
+    char header[OPTIX_SBT_RECORD_HEADER_SIZE];
+};
+
 // Device memory freed with its owner (moved, never copied). `p` is null and `bytes` 0 while it
 // holds nothing.
 struct DevBuf {

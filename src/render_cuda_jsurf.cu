@@ -8,7 +8,7 @@ namespace gpu {
 
 template <int MAXD>
 __global__ void __launch_bounds__(128, 4)
-kJSurfLightT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, int maxDepth,
+kJSurfLightT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, int maxDepth,
              long long nPaths, unsigned long long seedBase, DJSurfOut out) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     enum { MAXV = BDPT_MAXV_OF(MAXD) };
@@ -113,8 +113,8 @@ kJSurfLightT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, in
 // Both depth variants render_cuda.cu launches (its declaration there): it holds no definition, so
 // its launches link against these.
 template __global__ void kJSurfLightT<BDPT_MAXDEPTH>(
-    const __grid_constant__ DScene, DCamera, int, int, long long, unsigned long long, DJSurfOut);
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, int, int, long long, unsigned long long, DJSurfOut);
 template __global__ void kJSurfLightT<BDPT_DEEPDEPTH>(
-    const __grid_constant__ DScene, DCamera, int, int, long long, unsigned long long, DJSurfOut);
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, int, int, long long, unsigned long long, DJSurfOut);
 
 }  // namespace gpu

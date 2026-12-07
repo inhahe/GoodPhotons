@@ -64,7 +64,9 @@ bool cudaForwardRunsWavefront(const Scene& scene, bool wavefront, int heroC, boo
                               int nCam = 1, bool stableSeed = false);
 // The backward walk (modes R and W, mode P's camera-side layers): the RGB previewer's kernel where
 // `rgb` (-rgb, in its scope on the device), the spectral one otherwise.
-GpuRoute cudaBackwardRoute(bool rgb);
+// `scene`, where given, and `whitted` (mode W): whether the render takes the OptiX render build instead
+// (-rtcores, render_cuda.cu backwardOnRtCores), whose pipeline's stack is then what the route weighs.
+GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene = nullptr, bool whitted = false);
 // BDPT (modes D and J, the meter's D and J frames): renderBdptCuda's plain instantiation for
 // `maxDepth` and `heroC` (the bundle off through a medium, GRIN or a camera `lens`: bdptPick), which
 // mode J renders where its maps come out empty; and where mode J merges (`merging`) the merge

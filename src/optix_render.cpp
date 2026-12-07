@@ -33,7 +33,9 @@ extern const size_t ftraceOptixRenderIrSize;
 namespace optixrender {
 
 using optixcore::check;
+using optixcore::checkLog;
 using optixcore::DevBuf;
+using optixcore::SbtRecord;
 
 namespace {
 
@@ -61,10 +63,7 @@ const int kRaygenCalls[] = FT_OT_RG_CALLS_backward;
 // The deepest chain of direct calls the pipeline is linked for, with room to spare (the graph's is nine:
 // tools/optix_dc_graph.py prints it). Its stack is sized from the frames along the heaviest chain (makePipeline).
 constexpr unsigned kMaxDcDepth = 16;
-
-struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record {
-    char header[OPTIX_SBT_RECORD_HEADER_SIZE];
-};
+static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is deeper than the pipeline is linked for");
 
 struct State {
     OptixDeviceContext ctx = nullptr;
@@ -72,6 +71,7 @@ struct State {
     std::vector<OptixProgramGroup> groups;   // the raygens, the miss, the hit group, the exception, the callables
     OptixPipeline pipe = nullptr;
     size_t paramsBytes = 0;                  // the launch parameters' size the module was compiled for
+    size_t stackBytes = 0;                   // the pipeline's stack a thread (its direct calls' and continuation)
     DevBuf records, params;
     OptixShaderBindingTable sbt{};           // raygenRecord set by each launch
     // The acceleration structures, and the scene they were built for (address, generation, build).
@@ -91,6 +91,7 @@ struct State {
         records.release();
         params.release();
         paramsBytes = 0;
+        stackBytes = 0;
     }
     ~State() {
         accel.release();
@@ -101,7 +102,7 @@ struct State {
 State* g_state = nullptr;
 
 // FTRACE_RTCORES_DEBUG: OptiX's log on stderr, its exceptions raised and reported (__exception__report), and
-// the pipeline's stack sizes printed.
+// the pipeline's stack printed.
 bool debugging() {
     static const bool on = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
@@ -127,12 +128,6 @@ bool context(std::string& err) {
             return false;
     }
     return true;
-}
-
-bool checkLog(OptixResult r, const char* what, const char* log, size_t logSize, std::string& err) {
-    if (check(r, what, err)) return true;
-    if (logSize > 1) err += std::string(": ") + log;
-    return false;
 }
 
 // Compile the module from the embedded OptiX-IR, its tasks run on every core (optixModuleCreateWithTasks).
@@ -202,12 +197,13 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     pco.pipelineLaunchParamsVariableName = "params";
     pco.pipelineLaunchParamsSizeInBytes = bytes;
     pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;   // 1 << 31, a negative enum
-    std::printf("[rtcores] compiling the OptiX render programs (once a build: the driver caches them) ...\n");
-    std::fflush(stdout);
     const auto t0 = std::chrono::steady_clock::now();
     if (!compileModule(s, mco, pco, err)) return false;
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (sec > 2.0) std::printf("[rtcores] compiled in %.0f s\n", sec);
+    if (sec > 2.0) {   // a compile, not the driver's cache: once a build
+        std::printf("[rtcores] compiled the OptiX render programs in %.0f s (the driver caches them)\n", sec);
+        std::fflush(stdout);
+    }
 
     std::vector<OptixProgramGroupDesc> desc;
     for (const char* rg : kRaygens) {
@@ -283,27 +279,30 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         }
     for (const int id : kRaygenCalls)
         if (id >= 0) dcState = std::max(dcState, deepest[(size_t)id]);
-    std::printf("[rtcores] stack a thread: the deepest chain of direct calls %.1f KB (largest frame %.1f KB), "
-                "continuation %u B, from traversal %u B\n", dcState / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
-    std::fflush(stdout);
+    s.stackBytes = (size_t)dcState + cont + dcTrav;
+    if (debugging()) {
+        std::printf("[rtcores] stack a thread: the deepest chain of direct calls %.1f KB (largest frame %.1f KB), "
+                    "continuation %u B, from traversal %u B\n", dcState / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
+        std::fflush(stdout);
+    }
     // Depth 2: the instance AS, then a geometry AS.
     if (!check(optixPipelineSetStackSize(s.pipe, dcTrav, dcState, cont, 2), "optixPipelineSetStackSize", err))
         return false;
 
-    std::vector<Record> rec(s.groups.size());
+    std::vector<SbtRecord> rec(s.groups.size());
     for (size_t k = 0; k < s.groups.size(); ++k)
         if (!check(optixSbtRecordPackHeader(s.groups[k], &rec[k]), "optixSbtRecordPackHeader", err)) return false;
-    if (!s.records.upload(rec.data(), rec.size() * sizeof(Record), err)) return false;
+    if (!s.records.upload(rec.data(), rec.size() * sizeof(SbtRecord), err)) return false;
     s.sbt = OptixShaderBindingTable{};
-    s.sbt.missRecordBase = s.records.p + kNumRaygens * sizeof(Record);
-    s.sbt.missRecordStrideInBytes = sizeof(Record);
+    s.sbt.missRecordBase = s.records.p + kNumRaygens * sizeof(SbtRecord);
+    s.sbt.missRecordStrideInBytes = sizeof(SbtRecord);
     s.sbt.missRecordCount = 1;
-    s.sbt.hitgroupRecordBase = s.records.p + (kNumRaygens + 1) * sizeof(Record);
-    s.sbt.hitgroupRecordStrideInBytes = sizeof(Record);
+    s.sbt.hitgroupRecordBase = s.records.p + (kNumRaygens + 1) * sizeof(SbtRecord);
+    s.sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
     s.sbt.hitgroupRecordCount = 1;
-    s.sbt.exceptionRecord = s.records.p + (kNumRaygens + 2) * sizeof(Record);
-    s.sbt.callablesRecordBase = s.records.p + (kNumRaygens + 3) * sizeof(Record);
-    s.sbt.callablesRecordStrideInBytes = sizeof(Record);
+    s.sbt.exceptionRecord = s.records.p + (kNumRaygens + 2) * sizeof(SbtRecord);
+    s.sbt.callablesRecordBase = s.records.p + (kNumRaygens + 3) * sizeof(SbtRecord);
+    s.sbt.callablesRecordStrideInBytes = sizeof(SbtRecord);
     s.sbt.callablesRecordCount = kNumCallables;
     if (!s.params.alloc(bytes, err)) return false;
     s.paramsBytes = bytes;
@@ -338,23 +337,34 @@ unsigned long long traversable(const Scene& scene, std::string& err) {
     return s.accel.handle();
 }
 
-bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
-    if (!g_state || !g_state->ctx) {
-        err = "OptiX is not loaded";
-        return false;
-    }
+bool prepare(size_t paramsBytes, std::string& err) {
+    if (!context(err)) return false;
     State& s = *g_state;
     if (!s.loadError.empty()) {
         err = s.loadError;
         return false;
     }
-    if (s.pipe && s.paramsBytes != bytes) {
+    if (s.pipe) {
+        if (s.paramsBytes == paramsBytes) return true;
         err = "launch parameters of another size than the programs were compiled for";
         return false;
     }
-    if (!s.pipe && !makePipeline(s, bytes, err)) {
-        s.releasePipeline();
-        s.loadError = err;
+    if (makePipeline(s, paramsBytes, err)) return true;
+    s.releasePipeline();
+    s.loadError = err;
+    return false;
+}
+
+size_t stackBytesPerThread() { return g_state ? g_state->stackBytes : 0; }
+
+bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
+    if (!g_state || !g_state->pipe) {
+        err = "the OptiX render programs are not prepared";
+        return false;
+    }
+    State& s = *g_state;
+    if (s.paramsBytes != bytes) {
+        err = "launch parameters of another size than the programs were compiled for";
         return false;
     }
     unsigned rg = 0;
@@ -363,7 +373,7 @@ bool launch(const char* raygen, const void* params, size_t bytes, unsigned width
         err = std::string("no raygen ") + raygen;
         return false;
     }
-    s.sbt.raygenRecord = s.records.p + rg * sizeof(Record);
+    s.sbt.raygenRecord = s.records.p + rg * sizeof(SbtRecord);
     // A synchronous copy: the default stream's earlier launch has read the last parameters by then.
     return check(cudaMemcpy(s.params.as<void>(), params, bytes, cudaMemcpyHostToDevice), "cudaMemcpy", err) &&
            check(optixLaunch(s.pipe, nullptr, s.params.p, bytes, &s.sbt, width, 1, 1), "optixLaunch", err);
