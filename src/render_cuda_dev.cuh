@@ -1806,6 +1806,8 @@ constexpr int kMotionSlots = 256;
 struct DOtThread { signed char firstEv; signed char firstSec[hero::kHeroMax]; };
 #ifdef FT_OPTIX
 __device__ DOtThread& dOtThread();
+// Whether the launch's stack holds the split loops (DOtLaunch::splitSized).
+__device__ bool dOtSplitSized();
 __device__ static inline float dMotionU() { return -1.0f; }
 __device__ static inline void dSetMotionU(float) {}
 #define D_MOTION_CLEAR() ((void)0)
@@ -19967,6 +19969,8 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction, DVe
     static_assert(GiDepth == 0 || GiDepth == 1, "an instance optix_render_dc.h does not list");
     static_assert(cuda::std::is_same<decltype(&bkRadianceHeroLoop<AllowSplit, GiDepth>), decltype(&bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>)>::value,
                   "the dispatcher's signature is its body's");
+    // A split loop nests a whole loop in its frame; a launch whose stack leaves that out must never get here.
+    if (AllowSplit && !dOtSplitSized()) __trap();
     dOtCall(kOtDc_bkRadianceHeroLoop_0_0 + (AllowSplit ? 2 : 0) + GiDepth, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
 }
 #endif
@@ -20169,6 +20173,7 @@ struct DOtLaunch {
     long long totalSamples, chunkSpp, sppTotal, sampleBase;
     unsigned long long seedBase;
     int resX, diffraction, heroC;
+    int splitSized;   // the pipeline's stack holds the split loops (optixrender::sizedForSplit)
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the

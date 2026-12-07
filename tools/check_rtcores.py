@@ -13,6 +13,8 @@ path went on differently: a few pixels, never the image's level.
             both (the render's own report), for the record.
               box    a quad cornell box, an area light, a glass torus mesh and instanced tori (an asset
                      under three placements, one glossy), with -heroc 4
+              split  the box with -herosplit: a hero bundle splits at the glass (the split loops, which a
+                     render without -herosplit sizes its stack without)
               fog    the same box filled with a homogeneous scattering medium
               curv   scenes/pattern_curvature.ftsl: patterns of curvature on instanced tori
               meshes scenes/rtbench_meshes.ftsl at 320x180: 2.4 M triangles, glass, a textured glTF asset
@@ -91,6 +93,8 @@ def main():
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(BOX.format(torus=torus, medium=medium))
         scenes[name] = (p, ["-spp", "64"] + (["-heroc", "4"] if name == "box" else []))
+        if name == "box":
+            scenes["split"] = (p, ["-spp", "64", "-heroc", "4", "-herosplit"])
     scenes["curv"] = (os.path.join(ROOT, "scenes", "pattern_curvature.ftsl"), ["-spp", "64", "-r", "360", "200"])
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
 

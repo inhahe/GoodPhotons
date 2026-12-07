@@ -13947,12 +13947,27 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   The pipeline takes the heaviest chain of frames the direct-call graph allows: the build reads the graph
   from the unit's PTX (`tools/optix_dc_graph.py`, a direct call being a constant program index; it refuses
   a cycle) into `optix_render_dc_graph.h`, and `makePipeline` sums each chain's frames as OptiX reports
-  them. What is compiled out (above) took the deepest chain from nine programs to five. Mode R's is 64.8 KB
-  (largest frame 18.4 KB, a radiance loop), 12.7 GB over the card's threads; the CUDA kernel's whole call
-  tree is 23 KB. Each frame is several times its CUDA twin's, since OptiX inlines into a program every
-  helper that reaches an OptiX call and keeps their locals apart; the stack, not the trace, is what a
-  port pays. `FTRACE_RTCORES_DEBUG` raises OptiX's stack-overflow exception (reported by
-  `__exception__report`), puts OptiX's log on stderr and prints the stack. The VRAM preflight weighs that
+  them. What is compiled out (above) took the deepest chain from nine programs to five. A program's frame
+  (`optixProgramGroupGetStackSize`) holds its own and the deepest chain of the plain functions it calls out
+  of line, so a helper under every program counts once a level; and OptiX gives each inlined call site's
+  locals a slot of their own, so a local a helper builds is paid once a site. The first was the pattern
+  VM's environment (`dPatEnvOf`), a 456-byte copy at every pattern site: 13 slots in one radiance loop,
+  6.2 KB in `dMatRoughness` (Nsight Compute's SASS shows each function's frame, `IADD3 R1, R1, -size`, and
+  the slots' offsets). Now the scene's own by reference (`DScene::patEnv`), with the record sampler's
+  arrays (a window of four stops, `recSampleScalar`), it took mode R's chain from 70.0 to 20.5 KB a thread
+  -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB. The split loops (`-herosplit`) each run
+  a single-wavelength loop inside their own frame; a render that does not split never reaches them, so
+  `makePipeline` works out the chain without them and with them (30.6 KB) and `prepare(heroSplit)` sets the
+  pipeline's to the render's: the decision passes `-herosplit`, the launch says which it was sized for
+  (`DOtLaunch::splitSized`), `renderBackwardCuda` falls back if the scene splits under the smaller one, and
+  the split loops' dispatcher traps if one is reached under it -- never a silent overflow. Past the card's
+  memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
+  70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
+  3 %). `FTRACE_RTCORES_DEBUG=1` puts OptiX's log on stderr and prints each direct callable's frame and the
+  stack; `=2` also raises OptiX's stack-overflow exception (reported by `__exception__report`), which changes
+  the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
+  each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` compiles on one
+  thread. The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
   route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts the graph's
   depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
@@ -13965,9 +13980,11 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   memory -- a reference into OptiX's launch parameters, handed to a function, faulted -- the thread slots
   and kBackward's arguments; `optixrender::launch` copies it and launches 2048 x 128 indices, the CUDA
   grid's shape, on the default stream.
-- **Measured** (0.453.0, RTX 4090; `rtbench_meshes`, mode R at 640x360, 256 spp, the whole render with its
-  setup): 3.56 s on the RT cores, 7.24 s with the CUDA walk, 2.0x. Its traversal is 85 % of the CUDA
-  kernel's time, so the rest is what the OptiX build's larger stacks and its direct calls cost the shading. The acceleration structures are kept for the scene last asked about (its address, generation
+- **Measured** (0.453.4, RTX 4090; `rtbench_meshes`, mode R at 640x360, 256 spp, the whole render with its
+  setup): 3.47 s on the RT cores, 7.11 s with the CUDA walk, 2.05x (0.453.1 beside it: 3.88 and 7.19). Its
+  traversal is 85 % of the CUDA kernel's time, so the rest is what the OptiX build's shading costs: not its
+  stack, which is the CUDA kernel's size now, but its memory waits, instruction misses and direct calls
+  (known-issues, GPU-RT-CORES). The acceleration structures are kept for the scene last asked about (its address, generation
   and build). `cudaGracefulShutdown` releases them, the pipeline and the context first.
 
 ## Build & release

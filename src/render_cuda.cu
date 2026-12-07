@@ -4847,7 +4847,9 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why
         why = "mode W's gathers are not in the OptiX build";
         return false;
     }
-    return optixrender::supports(scene, why) && optixrender::prepare(sizeof(gpu::DOtLaunch), why);
+    // Its stack sized for the split loops only if the render splits at dispersion: outside mode W,
+    // DScene::bkHeroSplit is -herosplit (buildUploadScene).
+    return optixrender::supports(scene, why) && optixrender::prepare(sizeof(gpu::DOtLaunch), hero::gSplit, why);
 }
 // A route's entry for the OptiX render build, which mostLocalOf weighs at its pipeline's stack a thread.
 static const char g_rtCoresRoute = 0;
@@ -5172,6 +5174,8 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         std::fprintf(stderr, "[rtcores] warning: %s -- this render takes the CUDA walk\n", why.c_str());
         otHandle = 0;
     };
+    if (otHandle && up.sc.bkHeroSplit && !optixrender::sizedForSplit())   // the decision's flag is not the scene's
+        rtFallBack("its stack was sized for a render that does not split at dispersion");
     if (otHandle) {
         gpu::DScene sc = up.sc;
         sc.otHandle = otHandle;
@@ -5204,6 +5208,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.resX = resX;
             p.diffraction = diffraction ? 1 : 0;
             p.heroC = effHeroC;
+            p.splitSized = optixrender::sizedForSplit() ? 1 : 0;
             std::string err;
             if (optixrender::launch("__raygen__backward", &p, sizeof p, kBlocks * kThreads, err)) {
                 cudaCheckKernel("backward (OptiX)");

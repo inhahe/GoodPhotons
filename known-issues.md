@@ -515,11 +515,23 @@ memory); and OptiX reserves a thread's stack for every thread the card holds, wh
 or the sum of all frames, filled the card and paged to host memory (6x slower than CUDA) -- the stack is now
 the heaviest chain the build's direct-call graph allows, 64.8 KB against the CUDA kernel's 23 KB.
 
+**The stack (RT-STACK, 0.453.2-0.453.4):** 70.0 KB a thread (13.8 GB over the card's threads) became 20.5 KB
+(4.0 GB), under the CUDA kernel's 23 KB, and 30.6 KB for a render that splits at dispersion (`-herosplit`).
+Two things filled it: the pattern VM's environment, a 456-byte copy at every pattern site, which OptiX gave
+a slot of its own at each inlined site (now the scene's, by reference: PATENV), and the record sampler's
+arrays of every stop (a window of four now: RECORD-SMOOTH-64); and the split loops, which nest a whole loop
+in their frame, sized for only where a render can reach them. The stack mattered less for speed than
+expected -- 50 KB against 70 ran 3 % faster -- but it is what decides whether a scene fits: at 90 KB the
+card's 24 GB filled and a render paged to the host, 3.7x slower, so at 70 KB any scene of a few GB was past
+that edge.
+
 **Next steps, in order of what they buy:**
-* **The stack.** Mode R gains 2x where its traversal (85 % of the CUDA kernel's time) allows ~5x: OptiX's
-  frames are several times their CUDA twins' (it inlines every helper reaching an OptiX call and keeps their
-  locals apart), and 12.7 GB of stack over the card's threads costs the shading. Smaller frames -- more of
-  the radiance loop's inlined helpers behind direct calls, or fewer locals live across a trace -- are the lever.
+* **The shading's own cost.** Mode R gains 2x where its traversal (85 % of the CUDA kernel's time) would
+  allow ~5x, and the stack was not the reason. Nsight Compute on the OptiX launch: 72 % of its warps' stalls
+  wait on memory (`long_sb`), 22 % on instructions (`no_inst`: 22 k instructions in one radiance loop, a
+  direct call to another program each NEE or interaction), local loads and stores ~13 %, call and
+  convergence overhead (`BMOV`, `RET`, `CALL`, `BSYNC`) ~17 %. Fewer, larger programs on the common path
+  (a diffuse vertex's NEE inline in the loop), and the scene's data through the read-only path, are the levers.
 * **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
   photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
   `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.

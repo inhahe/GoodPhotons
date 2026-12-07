@@ -188,9 +188,13 @@ Each names the section its line is in.
     Closed: noise in one high-variance tile (16 seeds a backend agree).
 28. ~~**HAZE-BLUR-INVERSE-TR** (4.3) — a blurred mover far out in a density-field haze: modes D and
     J weigh its sun subpaths by a quadrature, not an unbiased estimate.~~ Done, 0.436.4.
-29. **RT-STACK** (4.5) — the OptiX render build's stack: mode R gains 2x on the RT cores where its traversal
+29. ~~**RT-STACK** (4.5) — the OptiX render build's stack: mode R gains 2x on the RT cores where its traversal
     share allows ~5x; every frame is several times its CUDA twin's (2026-12-07: the user asked for the
-    GPU-RT-CORES steps by importance, then on with the list).
+    GPU-RT-CORES steps by importance, then on with the list).~~ Done, 0.453.2-0.453.4: 70.0 -> 20.5 KB.
+29a. **FTSL-DBLOF-SILENT** (4.2) — most numeric fields read a stray word as 0 (a light's `power` given a
+    record ref loads at 0 W); found by RT-STACK's record check.
+29b. **RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
+    instruction misses and call overhead are.
 30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
     light-passing materials, `cavity`, motion, GRIN, hair, mode W.
@@ -867,13 +871,20 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   walking there (9 % on gallery.ftsl, whose time is its isosurfaces). Mode R ported (0.453.0, `-rtcores`):
   2.0x on rtbench_meshes. Next (known-issues): the OptiX build's stack (64.8 KB a thread against CUDA's 23),
   then the other modes, then spheres, curves, isosurfaces, hidden and light-passing materials, motion.
-- [ ] **RT-STACK** (GPU-RT-CORES' first step; order 29) — the OptiX render build reserves its stack for
-  every thread the card holds, 64.8 KB a thread for mode R (the deepest chain of direct callables' frames)
-  where the CUDA kernel's whole call tree is 23 KB, and that is what the shading pays: 2.0x on
-  rtbench_meshes where traversal (85 % of the CUDA kernel) allows ~5x. Find what fills the frames (the
-  radiance loops' 18 KB: OptiX inlines every helper that reaches an OptiX call and keeps their locals
-  apart) and shrink them -- more helpers behind direct calls, fewer locals live across a trace -- timing
-  each step paired (tools/time_gpu_modes.py) with check_rtcores passing.
+- [x] **RT-STACK** (GPU-RT-CORES' first step; order 29; 0.453.2-0.453.4) — mode R's OptiX stack 70.0 ->
+  20.5 KB a thread (13.8 -> 4.0 GB over the card's threads), under the CUDA kernel's 23 KB; 30.6 KB under
+  `-herosplit`. The pattern VM's environment was a 456-byte copy at every pattern site, each inlined site a
+  slot of its own (now the scene's, by reference); the record sampler kept arrays of every stop (a window of
+  four, which also fixed RECORD-SMOOTH-64); the split loops' nesting is sized only for a render that
+  splits. Every GPU mode 0-8 % faster besides (the CUDA kernels shed the same copies). The premise was
+  half right: below the card's memory the stack's size costs ~3 %, past it the render pages (3.7x slower
+  at 90 KB), so it decided which scenes fit, not the shading's speed -- that is RT-SHADE.
+- [ ] **RT-SHADE** (order 29b) — mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
+  CUDA kernel's time. Nsight Compute on the OptiX launch (before RT-STACK): 72 % of stalls wait on memory,
+  22 % on instruction fetch (22 k instructions in one radiance loop, a direct call per NEE or interaction),
+  ~17 % call and convergence overhead, ~13 % local loads and stores. Profile again on 0.453.4, then: the
+  common path's programs fused (a diffuse vertex's NEE inline in the loop), the scene's data through the
+  read-only path, fewer by-value structs across direct calls; each step timed paired, check_rtcores passing.
 - [ ] **RT-MODES** (order 30) — the other modes' kernels as raygens, as kBackward's is (design.md, *The OptiX
   render build*): M first (its photon pass and its gather; gallery_rain's flyby is mode M), then D and J
   (BDPT's heavier call tree), U, S and B. Each needs its own direct-callable list and stack; the footprint

@@ -64,6 +64,11 @@ const int kRaygenCalls[] = FT_OT_RG_CALLS_backward;
 // tools/optix_dc_graph.py prints it). Its stack is sized from the frames along the heaviest chain (makePipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is deeper than the pipeline is linked for");
+// The direct callables only a render that splits at dispersion reaches (-herosplit: bkRadianceHero's split
+// loops, each of which runs a single-wavelength loop inside its own frame). Without it the stack leaves their
+// chains out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
+const char* const kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoop_1_0",
+                                  "__direct_callable__bkRadianceHeroLoop_1_1"};
 
 struct State {
     OptixDeviceContext ctx = nullptr;
@@ -71,7 +76,12 @@ struct State {
     std::vector<OptixProgramGroup> groups;   // the raygens, the miss, the hit group, the exception, the callables
     OptixPipeline pipe = nullptr;
     size_t paramsBytes = 0;                  // the launch parameters' size the module was compiled for
-    size_t stackBytes = 0;                   // the pipeline's stack a thread (its direct calls' and continuation)
+    // The pipeline's stack: the direct callables' from traversal and the continuation's (OptiX's own
+    // figures), and from the raygen the deepest chain of direct calls', without the split loops [0] and
+    // with them [1]; which of the two is set (-1: neither yet), and the whole a thread.
+    unsigned dcTrav = 0, cont = 0, dcState[2] = {0, 0};
+    int split = -1;
+    size_t stackBytes = 0;
     DevBuf records, params;
     OptixShaderBindingTable sbt{};           // raygenRecord set by each launch
     // The acceleration structures, and the scene they were built for (address, generation, build).
@@ -91,6 +101,8 @@ struct State {
         records.release();
         params.release();
         paramsBytes = 0;
+        dcTrav = cont = dcState[0] = dcState[1] = 0;
+        split = -1;
         stackBytes = 0;
     }
     ~State() {
@@ -101,14 +113,22 @@ struct State {
 };
 State* g_state = nullptr;
 
-// FTRACE_RTCORES_DEBUG: OptiX's log on stderr, its exceptions raised and reported (__exception__report), and
-// the pipeline's stack printed.
-bool debugging() {
-    static const bool on = [] {
+// FTRACE_RTCORES_DEBUG=1: OptiX's log on stderr, and the pipeline's stack printed, each callable's frame with
+// it; =2 also raises OptiX's exceptions (a stack overflow, a trace too deep), reported by __exception__report --
+// which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk cache unused (a compile timed,
+// or one option against another). FTRACE_RTCORES_ONETHREAD: the module compiled by optixModuleCreate on one
+// thread, not by tasks on every core.
+int debugLevel() {
+    static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
-        return v && *v && *v != '0';   // set, and not empty or 0
+        return (v && *v) ? std::atoi(v) : 0;
     }();
-    return on;
+    return level;
+}
+bool debugging() { return debugLevel() > 0; }
+bool envSet(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && *v != '0';
 }
 
 void logToStderr(unsigned level, const char* tag, const char* msg, void*) {
@@ -126,6 +146,7 @@ bool context(std::string& err) {
         }
         if (!check(optixDeviceContextCreate(nullptr, &o, &g_state->ctx), "optixDeviceContextCreate", err))
             return false;
+        if (envSet("FTRACE_RTCORES_NOCACHE")) optixDeviceContextSetCacheEnabled(g_state->ctx, 0);
     }
     return true;
 }
@@ -192,13 +213,22 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
     pco.numPayloadValues = 0;
     pco.numAttributeValues = 2;   // a triangle's barycentrics
-    pco.exceptionFlags = debugging() ? (OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH)
-                                     : OPTIX_EXCEPTION_FLAG_NONE;
+    pco.exceptionFlags = debugLevel() >= 2 ? (OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH)
+                                           : OPTIX_EXCEPTION_FLAG_NONE;
     pco.pipelineLaunchParamsVariableName = "params";
     pco.pipelineLaunchParamsSizeInBytes = bytes;
     pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;   // 1 << 31, a negative enum
     const auto t0 = std::chrono::steady_clock::now();
-    if (!compileModule(s, mco, pco, err)) return false;
+    if (envSet("FTRACE_RTCORES_ONETHREAD")) {
+        char log1[8192];
+        size_t log1Size = sizeof log1;
+        if (!checkLog(optixModuleCreate(s.ctx, &mco, &pco, reinterpret_cast<const char*>(ftraceOptixRenderIr),
+                                        ftraceOptixRenderIrSize, log1, &log1Size, &s.module),
+                      "optixModuleCreate", log1, log1Size, err))
+            return false;
+    } else if (!compileModule(s, mco, pco, err)) {
+        return false;
+    }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 2.0) {   // a compile, not the driver's cache: once a build
         std::printf("[rtcores] compiled the OptiX render programs in %.0f s (the driver caches them)\n", sec);
@@ -260,34 +290,50 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     // The direct callables' stack from the raygen: the heaviest chain of frames the call graph allows
     // (optix_render_dc_graph.h). OptiX's own bound, the largest frame times the depth, reserves several times
     // that for every resident thread, which paged the local memory out of the card (a render 46x slower).
-    std::vector<unsigned> frame(kNumCallables), deepest(kNumCallables, 0);
+    std::vector<unsigned> frame(kNumCallables);
     for (unsigned k = 0; k < kNumCallables; ++k) {
         OptixStackSizes one{};
         if (!check(optixProgramGroupGetStackSize(s.groups[kNumRaygens + 3 + k], &one, s.pipe),
                    "optixProgramGroupGetStackSize", err))
             return false;
         frame[k] = one.dssDC;
+        if (debugging()) std::printf("[rtcores]   frame %6.1f KB  %s\n", one.dssDC / 1024.0, kCallables[k]);
+    }
+    std::vector<char> splitOnly(kNumCallables, 0);
+    for (const char* name : kSplitOnly) {
+        unsigned k = 0;
+        while (k < kNumCallables && std::strcmp(kCallables[k], name) != 0) ++k;
+        if (k == kNumCallables) {
+            err = std::string("the OptiX render build has no ") + name;
+            return false;
+        }
+        splitOnly[k] = 1;
     }
     // The graph is acyclic (tools/optix_dc_graph.py refuses a cycle), so a callee's chain is done first in an
-    // order of decreasing depth; a few passes over the list settle it.
-    for (unsigned pass = 0; pass <= kNumCallables; ++pass)
-        for (unsigned k = 0; k < kNumCallables; ++k) {
-            unsigned below = 0;
-            for (size_t c = 0; c < kCalls[k].n; ++c)
-                if (kCalls[k].ids[c] >= 0) below = std::max(below, deepest[(size_t)kCalls[k].ids[c]]);
-            deepest[k] = frame[k] + below;
-        }
-    for (const int id : kRaygenCalls)
-        if (id >= 0) dcState = std::max(dcState, deepest[(size_t)id]);
-    s.stackBytes = (size_t)dcState + cont + dcTrav;
+    // order of decreasing depth; a few passes over the list settle it. Without the split loops, a chain
+    // through one counts for nothing.
+    for (int split = 0; split <= 1; ++split) {
+        std::vector<unsigned> deepest(kNumCallables, 0);
+        for (unsigned pass = 0; pass <= kNumCallables; ++pass)
+            for (unsigned k = 0; k < kNumCallables; ++k) {
+                if (!split && splitOnly[k]) continue;
+                unsigned below = 0;
+                for (size_t c = 0; c < kCalls[k].n; ++c)
+                    if (kCalls[k].ids[c] >= 0) below = std::max(below, deepest[(size_t)kCalls[k].ids[c]]);
+                deepest[k] = frame[k] + below;
+            }
+        s.dcState[split] = 0;
+        for (const int id : kRaygenCalls)
+            if (id >= 0) s.dcState[split] = std::max(s.dcState[split], deepest[(size_t)id]);
+    }
+    s.dcTrav = dcTrav;
+    s.cont = cont;
     if (debugging()) {
-        std::printf("[rtcores] stack a thread: the deepest chain of direct calls %.1f KB (largest frame %.1f KB), "
-                    "continuation %u B, from traversal %u B\n", dcState / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
+        std::printf("[rtcores] the deepest chain of direct calls %.1f KB, %.1f KB with the split loops (largest "
+                    "frame %.1f KB); continuation %u B, from traversal %u B\n",
+                    s.dcState[0] / 1024.0, s.dcState[1] / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
         std::fflush(stdout);
     }
-    // Depth 2: the instance AS, then a geometry AS.
-    if (!check(optixPipelineSetStackSize(s.pipe, dcTrav, dcState, cont, 2), "optixPipelineSetStackSize", err))
-        return false;
 
     std::vector<SbtRecord> rec(s.groups.size());
     for (size_t k = 0; k < s.groups.size(); ++k)
@@ -337,25 +383,45 @@ unsigned long long traversable(const Scene& scene, std::string& err) {
     return s.accel.handle();
 }
 
-bool prepare(size_t paramsBytes, std::string& err) {
+bool prepare(size_t paramsBytes, bool heroSplit, std::string& err) {
     if (!context(err)) return false;
     State& s = *g_state;
     if (!s.loadError.empty()) {
         err = s.loadError;
         return false;
     }
-    if (s.pipe) {
-        if (s.paramsBytes == paramsBytes) return true;
+    if (!s.pipe) {
+        if (!makePipeline(s, paramsBytes, err)) {
+            s.releasePipeline();
+            s.loadError = err;
+            return false;
+        }
+    } else if (s.paramsBytes != paramsBytes) {
         err = "launch parameters of another size than the programs were compiled for";
         return false;
     }
-    if (makePipeline(s, paramsBytes, err)) return true;
-    s.releasePipeline();
-    s.loadError = err;
-    return false;
+    if (s.split == (int)heroSplit) return true;
+    // Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they
+    // are queued.
+    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[heroSplit], s.cont, 2),
+               "optixPipelineSetStackSize", err)) {
+        s.split = -1;
+        s.stackBytes = 0;
+        return false;
+    }
+    s.split = heroSplit ? 1 : 0;
+    s.stackBytes = (size_t)s.dcState[heroSplit] + s.cont + s.dcTrav;
+    if (debugging()) {
+        std::printf("[rtcores] stack a thread %.1f KB (%s the split loops)\n", s.stackBytes / 1024.0,
+                    heroSplit ? "with" : "without");
+        std::fflush(stdout);
+    }
+    return true;
 }
 
 size_t stackBytesPerThread() { return g_state ? g_state->stackBytes : 0; }
+
+bool sizedForSplit() { return g_state && g_state->split == 1; }
 
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
     if (!g_state || !g_state->pipe) {

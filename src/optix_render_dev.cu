@@ -25,6 +25,8 @@ __device__ static inline const DScene& otScene() { return *params.sc; }
 
 __device__ DOtThread& dOtThread() { return params.threads[optixGetLaunchIndex().x]; }
 
+__device__ bool dOtSplitSized() { return params.splitSized != 0; }
+
 __device__ double dOtLenScale() { return otScene().lenScale; }
 
 __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax) {
