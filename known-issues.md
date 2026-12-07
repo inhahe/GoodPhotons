@@ -423,6 +423,36 @@ media along the ray to the sky (`Renderer::mediaTransmittance` to infinity, at a
 sample's own: a pinhole's exact XYZ holds only where no medium is on the ray), mode M's the same, and a
 regression check of modes R, M, A and B, clear and through fog, on both devices.
 
+## OPEN (2026-12-07): FTSL-DBLOF-SILENT — most numeric fields read a word that is not a number as 0, without a word
+
+`dblOf` (ftsl.h), which some 180 fields read through, is `strtod` of the first word: anything else reads as 0
+(or as its numeric prefix) and the load goes on. Found with `light area { … power gainrec.gain(0.5) }`: FTSL.md
+says a record ref reads "anywhere a value is read", but a light's `power` is a `dblOf` field, so the light
+loaded at 0 W and rendered black. `dblParam`, the chokepoint the material scalars use (18 fields), already does
+it right: a number, a record ref (`R.chan[i]`, `R.chan(c)`), a material property (`gold.roughness`), or a
+refusal naming the field. The fix: every load-time scalar through that reader (or one strict variant of it
+for fields that cannot take a ref), the scenes under scenes/ loaded with `-parseonly` before and after to show
+no scene that loaded stops loading, and a check (`check_ftsl_numbers`) that a stray word in a numeric field is
+refused and a record ref in `power` is honoured. To be fixed straight after RT-STACK.
+
+## DONE (2026-12-07, 0.453.3): RECORD-SMOOTH-64 — a smooth record channel past its 64th stop interpolated the wrong segment
+
+`recSampleScalar` (record.h) and its device twin `dRecSampleScalar` filled arrays with every stop's value
+for `interp smooth`, capped at 64: on a channel of more, a driver past stop 63 kept its own segment's `t`
+but took stop 62's segment (`if (i > m - 2) i = m - 2`), a value from the wrong place on the curve. The GPU
+sent such a channel to the CPU (`usesRecord` in render_cuda.cu), which rendered it with that wrong value;
+a constant-driver value site (`roughness rec.chan(c)`) took it too. Both also evaluated every stop's
+expression per sample, where the cubic on `[i, i+1]` reads only stops i-1 .. i+2 (its Fritsch-Carlson
+tangents).
+
+Fixed: both twins evaluate that window of at most four stops -- the same arithmetic on the same values, so a
+channel of up to 64 stops samples bit for bit as before, and one of more samples its own segment -- and the
+GPU gate is gone. The device version was also 1.5 KB of every OptiX program that samples roughness
+(RT-STACK). `tools/check_record_smooth.py` holds the host's sampled values to the whole cubic (2, 3 and 80
+stops; first, interior, past-64 and last segments) and the GPU's per-hit driven roughness to the CPU's,
+band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
+render on the CPU.
+
 ## OPEN (2026-11-27): GPU-RT-CORES — the GPU's ray traversal runs on the CUDA cores; an RTX card's RT cores sit idle
 
 The device walks its own BVH in CUDA everywhere it traces: `closestHit`, the any-hit walks

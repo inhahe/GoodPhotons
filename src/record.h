@@ -155,24 +155,30 @@ inline double recSampleScalar(const Record& rec, const RecChannel& ch,
     double v0 = stopVal(i), v1 = stopVal(i + 1);
     if (rec.interp == RecInterp::Linear) return v0 + (v1 - v0) * t;
 
-    // Smooth: monotone cubic Hermite. Evaluate all stop values + secants once.
-    double vs[64], ps[64], sec[64];
-    int m = n < 64 ? n : 64;
-    for (int k = 0; k < m; ++k) { vs[k] = stopVal(k); ps[k] = ch.stops[k].pos; }
+    // Smooth: monotone cubic Hermite on [i, i+1]. Its tangents read the secant either side of each end,
+    // so it needs stops i-1 .. i+2 (fewer at the ends): the window [a, b], however many stops there are.
+    const int a = i > 0 ? i - 1 : i, b = i + 2 < n ? i + 2 : i + 1, m = b - a + 1;
+    double vs[4], ps[4], sec[3];
+    for (int k = 0; k < m; ++k) {
+        vs[k] = (a + k == i) ? v0 : (a + k == i + 1) ? v1 : stopVal(a + k);
+        ps[k] = ch.stops[a + k].pos;
+    }
     for (int k = 0; k < m - 1; ++k) {
         double h = ps[k + 1] - ps[k];
         sec[k] = (h > 1e-12) ? (vs[k + 1] - vs[k]) / h : 0.0;
     }
-    if (i > m - 2) i = m - 2;
-    double mk  = recFCTangent(ps, sec, m, i);
-    double mk1 = recFCTangent(ps, sec, m, i + 1);
-    double h   = ps[i + 1] - ps[i];
+    // The window's ends are the channel's only where the channel ends, so the tangents are the whole
+    // channel's.
+    const int j = i - a;
+    double mk  = recFCTangent(ps, sec, m, j);
+    double mk1 = recFCTangent(ps, sec, m, j + 1);
+    double h   = ps[j + 1] - ps[j];
     double t2 = t * t, t3 = t2 * t;
     double h00 =  2 * t3 - 3 * t2 + 1;
     double h10 =      t3 - 2 * t2 + t;
     double h01 = -2 * t3 + 3 * t2;
     double h11 =      t3 -     t2;
-    return h00 * vs[i] + h10 * h * mk + h01 * vs[i + 1] + h11 * h * mk1;
+    return h00 * vs[j] + h10 * h * mk + h01 * vs[j + 1] + h11 * h * mk1;
 }
 
 // Interpolate a Spectrum channel's stops in linear RGB at driver `d` per the interp

@@ -11477,7 +11477,9 @@ as the one at fault.
   scalar so a single expression sweeps a whole material at once. `record.h` holds the
   structural model (`RecChannel` → `RecStop`s with a redistributed domain position) plus
   stop compilation and sampling (`recSampleScalar` / `recSampleSpectrum`, nearest /
-  linear / smooth Fritsch–Carlson). Channels are named **by destination**, so a channel
+  linear / smooth Fritsch–Carlson; smooth evaluates only the stops its segment's tangents
+  read, i-1 .. i+2, so a scalar channel of any length samples alike on the host and in
+  `dRecSampleScalar`, with no array of every stop). Channels are named **by destination**, so a channel
   whose name matches a material slot auto-binds and one that doesn't is still reachable
   by dot.
   `record_ladder.h` is the **delimiter precedence ladder** a channel line's stops are

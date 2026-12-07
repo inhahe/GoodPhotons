@@ -13171,24 +13171,28 @@ __device__ static double dRecSampleScalar(const DScene& sc, const DRecScalarStop
         return dRecStopVal(sc, stops[t < 0.5 ? i : i + 1], h);
     double v0 = dRecStopVal(sc, stops[i], h), v1 = dRecStopVal(sc, stops[i + 1], h);
     if (interp == (int)RecInterp::Linear) return v0 + (v1 - v0) * t;
-    // Smooth: monotone cubic Hermite (evaluate all stop values + secants once).
-    double vs[64], ps[64], sec[64];
-    int m = n < 64 ? n : 64;
-    for (int k = 0; k < m; ++k) { vs[k] = dRecStopVal(sc, stops[k], h); ps[k] = stops[k].pos; }
+    // Smooth: monotone cubic Hermite on [i, i+1], from the window of stops its tangents read (host twin
+    // recSampleScalar).
+    const int a = i > 0 ? i - 1 : i, b = i + 2 < n ? i + 2 : i + 1, m = b - a + 1;
+    double vs[4], ps[4], sec[3];
+    for (int k = 0; k < m; ++k) {
+        vs[k] = (a + k == i) ? v0 : (a + k == i + 1) ? v1 : dRecStopVal(sc, stops[a + k], h);
+        ps[k] = stops[a + k].pos;
+    }
     for (int k = 0; k < m - 1; ++k) {
         double hh = ps[k + 1] - ps[k];
         sec[k] = (hh > 1e-12) ? (vs[k + 1] - vs[k]) / hh : 0.0;
     }
-    if (i > m - 2) i = m - 2;
-    double mk  = dRecFCTangent(ps, sec, m, i);
-    double mk1 = dRecFCTangent(ps, sec, m, i + 1);
-    double hh  = ps[i + 1] - ps[i];
+    const int j = i - a;
+    double mk  = dRecFCTangent(ps, sec, m, j);
+    double mk1 = dRecFCTangent(ps, sec, m, j + 1);
+    double hh  = ps[j + 1] - ps[j];
     double t2 = t * t, t3 = t2 * t;
     double h00 =  2 * t3 - 3 * t2 + 1;
     double h10 =      t3 - 2 * t2 + t;
     double h01 = -2 * t3 + 3 * t2;
     double h11 =      t3 -     t2;
-    return h00 * vs[i] + h10 * hh * mk + h01 * vs[i + 1] + h11 * hh * mk1;
+    return h00 * vs[j] + h10 * hh * mk + h01 * vs[j + 1] + h11 * hh * mk1;
 }
 // Host twin clampRoughness: the lobe's range [0, kMaxRoughness], NaN to 0.
 __device__ static inline double dClampRoughness(double r) {

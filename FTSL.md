@@ -1666,9 +1666,9 @@ is evaluated once at load time, so **no** per-hit variable is in scope. Writing
 a constant driver like `palette.reflect(0.3)` is allowed. This is the general rule behind
 "can a light carry a `from`?" — yes, but only a constant one.
 
-> **GPU note:** record-driven materials currently render on the **CPU only** — a scene
-> that binds a record falls back from the GPU forward/backward tracer automatically
-> (`[device] … -> CPU (…parametric record…)`). GPU parity is a later stage.
+> **GPU note:** record-driven `reflect` and `roughness` slots render on the GPU as on the
+> CPU, a channel of any number of stops (`tools/check_record_smooth.py` holds the two to
+> each other).
 
 ### 7.6 Named inputs — materials as parameterized bundles
 

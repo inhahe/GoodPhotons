@@ -579,24 +579,10 @@ bool cudaForwardSupported(const Scene& scene) {
     // backward-reference tracers: REFLECT (constant selStop baked into reflect[], driven
     // via recCoeff LUT + recDrivers → dRecordReflect / dReflectSlot / dDiffuseRho) and the
     // SCALAR roughness slot (direct expr / constant selStop / driven stops evaluated
-    // per-hit → dRecordRoughness / dMatRoughness). The only remaining CPU-only case is a
-    // per-hit *driven* scalar channel with >64 stops, which overflows the device interp
-    // arrays (dRecSampleScalar vs[64]) — vanishingly rare, kept on CPU for safety.
-    auto usesRecord = [&](int matId) {
-        if (matId < 0 || matId >= (int)scene.mats.size()) return false;
-        const RecBinding* rb = scene.mats[matId].recBindingFor(REC_SLOT_ROUGHNESS);
-        if (!rb) return false;
-        if (rb->recordIndex >= 0 && rb->recordIndex < (int)scene.records.size() && rb->selStop < 0) {
-            const Record& rec = scene.records[rb->recordIndex];
-            if (rb->channel >= 0 && rb->channel < (int)rec.channels.size() &&
-                (int)rec.channels[rb->channel].stops.size() > 64) return true;
-        }
-        return false;
-    };
+    // per-hit → dRecordRoughness / dMatRoughness), whatever the channel's stop count.
     auto unsupported = [&](int matId) {
         if (oversizedMultilayer(matId)) return true;
         if (usesPaletteTex(matId)) return true;
-        if (usesRecord(matId)) return true;
         // The physical layered stack (coat interface over a weighted body) RUNS ON THE DEVICE
         // since 0.317.0: uploadScene gives each coat a synthetic glossy lobe and every
         // dispatch site resolves the stack through dResolveCompound, exactly as it resolves a
@@ -607,7 +593,7 @@ bool cudaForwardSupported(const Scene& scene) {
             const Material& ly = scene.mats[matId];
             if ((int)ly.mixChildren.size() > D_MIXMAX) return true;
             for (int c : ly.mixChildren)
-                if (oversizedMultilayer(c) || usesRecord(c) || usesPaletteTex(c)) return true;
+                if (oversizedMultilayer(c) || usesPaletteTex(c)) return true;
         }
         // The fiber BCSDF (MatType::Hair) runs on the device as of 0.181.0: the dhair
         // namespace ports hair.h's single-fiber Marschner/Chiang + Yan-medulla model, the
@@ -620,7 +606,7 @@ bool cudaForwardSupported(const Scene& scene) {
             const Material& mx = scene.mats[matId];
             if ((int)mx.mixChildren.size() > D_MIXMAX) return true;
             for (int c : mx.mixChildren)
-                if (oversizedMultilayer(c) || usesRecord(c))
+                if (oversizedMultilayer(c))
                     return true;
         }
         return false;
@@ -1387,7 +1373,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
                     d.recRoughStopOff = (int)recStopPool.size();
                     d.recRoughStopN   = 1;
                     pushStop(ch.stops[rb->selStop]);
-                } else if ((int)ch.stops.size() <= 64) {                 // per-hit driven
+                } else {                                                 // per-hit driven
                     d.recRoughMode = 2;
                     appendProg(rb->driver, d.recRoughDrvOff, d.recRoughDrvN);
                     d.recRoughStopOff = (int)recStopPool.size();
@@ -1396,7 +1382,6 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
                     d.recRoughInterp = (int)rec.interp;
                     d.recRoughLo = (float)rec.lo; d.recRoughHi = (float)rec.hi;
                 }
-                // (>64 stops: recRoughMode stays -1; cudaForwardSupported gates it to CPU.)
             }
         }
         // --- hair fiber BCSDF (MatType::Hair) ---
