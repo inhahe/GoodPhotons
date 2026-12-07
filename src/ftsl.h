@@ -403,26 +403,6 @@ inline int importMetalOf(const Block& b, const std::string& ext, const std::stri
     }
     return v == "mix" ? 1 : 0;
 }
-inline bool vec3Of(const Block& b, const char* key, Vec3& out) {
-    const Stmt* s = find(b, key);
-    if (!s || s->val.words.size() < 3) return false;
-    out = {num(s->val.words[0]), num(s->val.words[1]), num(s->val.words[2])};
-    return true;
-}
-inline double dblOf(const Block& b, const char* key, double dflt) {
-    const Stmt* s = find(b, key);
-    return (s && !s->val.words.empty()) ? num(s->val.words[0]) : dflt;
-}
-// A sphere's or tube's `radius`: its magnitude, with a warning if written negative. The
-// intersectors only ever see r^2, so a negative radius used to trace as its magnitude while the
-// emitter samplers, bounds and curvature took its sign -- one value for all of them.
-inline double radiusOf(const Block& b, const char* what, double dflt) {
-    const double r = dblOf(b, "radius", dflt);
-    if (r < 0.0)
-        std::fprintf(stderr, "[ftsl] warning: %s %s: radius %g is negative -- using %g\n", what,
-                     b.name.empty() ? "(unnamed)" : ("'" + b.name + "'").c_str(), r, -r);
-    return std::fabs(r);
-}
 
 // Named film / sensor formats -> physical (width, height) in millimetres, landscape
 // orientation. Lets a camera say `film { format full-frame }` instead of `size 36 24`,
@@ -1866,7 +1846,7 @@ private:
         if (hit != B->upsampleSpecIndex_.end()) return hit->second;
         auto bit = B->spectraBlocks_.find(name);
         if (bit == B->spectraBlocks_.end()) return -1;
-        const Stmt* e = find(*bit->second, "=");
+        const Stmt* e = ftsl::find(*bit->second, "=");
         if (!e) return -1;
         const BlockDirScope dir(*bit->second);   // its `csv:` file beside its own source
         Spectrum s = B->evalSpectrum(e->val, 1);
@@ -2011,7 +1991,7 @@ private:
     std::unordered_map<std::string, int> recordIndex_;    // record name  -> Scene::records index
     const std::vector<Record>* records_ = nullptr;        // -> L.scene.records (set in build; for record refs at value sites)
     // -> the Loaded being built. Needed by materialPropRef, which reaches value sites
-    // (evalSpectrum / dblParam / bindScalarPattern) that were never handed a `Loaded&`,
+    // (evalSpectrum / dblOf / bindScalarPattern) that were never handed a `Loaded&`,
     // yet may APPEND to Scene::mats and Scene::patterns via applyMaterial. Deliberately a
     // pointer to the owner, never to an element: the vectors reallocate.
     Loaded* loadedRef_ = nullptr;
@@ -3181,70 +3161,102 @@ private:
         return lp != std::string::npos ? rest.substr(0, lp) : rest;
     }
 
-    // Records stage 5a: scalar-slot reader that also accepts a constant record channel
-    // ref (`RECORD.channel[i]` / `RECORD.channel(const)`) — the scalar analogue of
-    // spectrumParam. Absent key -> default; a plain number -> that number; a token whose
-    // head names a record -> recordConstScalarRef (which fills the value or sets fail).
-    // This is the chokepoint that gives material scalar slots (roughness, film_thickness, …)
-    // record-ref support without each call site knowing about records.
-    double dblParam(const Block& b, const char* key, double dflt) {
-        const Stmt* s = find(b, key);
-        if (!s || s->val.words.empty()) return dflt;
-        const std::string& w0 = s->val.words[0];
-        // Reaching dblParam with a table sample in hand means THIS slot has nowhere to put a
-        // per-hit value: the slots that can hold one try bindScalarPattern first and take it
-        // there. Refused rather than silently read as `num("grid:…") == 0`.
-        if (isTableCallHead(w0)) {
-            fail(std::string("`") + key + " " + w0 + "`: a table is sampled per hit, but '" +
-                 key + "' takes one number fixed at load time — the per-hit slots are "
-                 "`roughness`, `film_thickness_map`, `weight_map`, and the `_map` companion "
-                 "of a spectral slot");
-            return dflt;
+    // The number a field gives at load time: the word itself, a constant record channel ref
+    // (`RECORD.channel[i]` / `RECORD.channel(const)`), or a material property (`gold.roughness`, §3.2).
+    // Anything else fails -- naming `what`, the field, and `line` where the caller knows them -- and reads
+    // as 0: strtod's answer to a word, which the load used to take silently, is a plausible value in most
+    // fields (a light's `power` of 0 W, an `opacity` that makes the fur vanish). Shadows the free num()
+    // for the whole builder, data tables included: a number parses once, as strtod.
+    double num(const std::string& w, std::string what = std::string(), int line = 0) {
+        if (!w.empty()) {
+            char* end = nullptr;
+            const double v = std::strtod(w.c_str(), &end);
+            if (end == w.c_str() + w.size()) return v;
         }
-        if (w0.find('.') != std::string::npos && !isNumber(w0)) {
+        if (what.empty() && lastFound_ && !lastFound_->val.words.empty() &&
+            &w >= &lastFound_->val.words.front() && &w <= &lastFound_->val.words.back()) {
+            what = lastFound_->key;   // a word of the statement find last handed out
+            line = lastFound_->line;
+        }
+        const std::string at = (what.empty() ? "`" + w + "`" : "`" + what + " " + w + "`") +
+                               (line > 0 ? " on line " + std::to_string(line) : std::string());
+        // A table sample in hand means this field has nowhere to put a per-hit value: the slots
+        // that can hold one try bindScalarPattern first and take it there.
+        if (isTableCallHead(w)) {
+            fail(at + ": a table is sampled per hit, but this takes one number fixed at load time -- the "
+                 "per-hit slots are `roughness`, `film_thickness_map`, `weight_map`, and the `_map` "
+                 "companion of a spectral slot");
+            return 0.0;
+        }
+        if (w.find('.') != std::string::npos) {
             double rv;
-            if (recordConstScalarRef(w0, rv)) return rv;             // record ref (or a fail was set)
-            // §3.2 per-property access at a scalar slot: `roughness gold.roughness`,
-            // `film_thickness coat.film_thickness`. A pattern-carrying source is refused here rather
-            // than dropped — the slots that CAN hold a per-hit pattern try
-            // bindScalarPattern first (which takes the pattern), so reaching dblParam
-            // with one in hand means this particular slot has nowhere to put it.
+            if (recordConstScalarRef(w, rv)) return rv;             // record ref (or a fail was set)
+            // A pattern-carrying property is refused rather than dropped: the slots that CAN hold a
+            // per-hit pattern try bindScalarPattern first, so one in hand here has nowhere to go.
             MatProp mp;
-            if (materialPropRef(w0, mp)) {
-                if (!mp.ok) return dflt;                             // fail() already set
-                // A film's index is spectral, but a constant one reads as its number at a scalar
-                // slot; a dispersive one has no single number to give.
+            if (materialPropRef(w, mp)) {
+                if (!mp.ok) return 0.0;                              // fail() already set
+                // A film's index is spectral, but a constant one reads as its number here; a
+                // dispersive one has no single number to give.
                 if (mp.spectral && mp.slot == "film_ior") {
                     const double v = mp.spec(550.0);
                     bool flat = true;
                     for (double L = LAMBDA_MIN; L <= LAMBDA_MAX && flat; L += 5.0)
                         flat = mp.spec(L) == v;
                     if (flat) return v;
-                    fail(std::string(key) + " " + w0 + ": '" + mp.slot + "' varies with "
-                         "wavelength, but this slot takes one number");
-                    return dflt;
+                    fail(at + ": '" + mp.slot + "' varies with wavelength, but this takes one number");
+                    return 0.0;
                 }
                 if (mp.spectral) {
-                    fail(std::string(key) + " " + w0 + ": '" + mp.slot + "' is a spectral "
-                         "property, but this slot takes a scalar");
-                    return dflt;
+                    fail(at + ": '" + mp.slot + "' is a spectral property, but this takes a scalar");
+                    return 0.0;
                 }
                 if (mp.pat >= 0)
-                    fail(std::string(key) + " " + w0 + ": '" + mp.slot + "' carries a per-hit "
-                         "pattern, which the '" + key + "' slot cannot apply — write it on the "
-                         "matching '_map' slot instead");
+                    fail(at + ": '" + mp.slot + "' carries a per-hit pattern, which this cannot apply -- "
+                         "write it on the matching '_map' slot instead");
                 return mp.scalar;
             }
         }
-        // Anything else must BE a number: strtod would read a stray word as 0 (or as its numeric
-        // prefix), and 0 is a silent, plausible value in most slots -- `opacity` would make the
-        // fur vanish.
-        if (!isNumber(w0)) {
-            fail(std::string("`") + key + " " + w0 + "`: '" + key + "' takes a number, and '" + w0 +
-                 "' is neither a number nor a record or material property this slot can read");
-            return dflt;
+        fail(at + ": a number is read here, and '" + w + "' is neither a number nor a record or "
+             "material property");
+        return 0.0;
+    }
+    // The statement find or findValue last handed out, for num's message: a word read straight from it is
+    // named with its key and line. They hide the free ones in the builder (a static member calls those).
+    mutable const Stmt* lastFound_ = nullptr;
+    const Stmt* find(const Block& b, const char* key) const { return lastFound_ = ftsl::find(b, key); }
+    const Stmt* findValue(const Block& b, const char* key) const {
+        return lastFound_ = ftsl::findValue(b, key);
+    }
+    // A field's first word as num reads it, or `dflt` where the field is absent or empty.
+    double dblOf(const Block& b, const char* key, double dflt) {
+        const Stmt* st = find(b, key);
+        return (st && !st->val.words.empty()) ? num(st->val.words[0], key, st->line) : dflt;
+    }
+    // A field's first three words as num reads them; false where it is absent. One written with fewer
+    // fails rather than reading as absent (`origin 0 0 zero` is `origin 0 0` and a stray key `zero`).
+    bool vec3Of(const Block& b, const char* key, Vec3& out) {
+        const Stmt* st = find(b, key);
+        if (!st) return false;
+        if (st->val.words.size() < 3) {
+            std::string ws;
+            for (const std::string& w : st->val.words) ws += " " + w;
+            fail("`" + std::string(key) + ws + "` on line " + std::to_string(st->line) + ": takes three numbers");
+            return false;
         }
-        return num(w0);
+        out = {num(st->val.words[0], key, st->line), num(st->val.words[1], key, st->line),
+               num(st->val.words[2], key, st->line)};
+        return true;
+    }
+    // A sphere's or tube's `radius`: its magnitude, with a warning if written negative. The
+    // intersectors only ever see r^2, so a negative radius used to trace as its magnitude while the
+    // emitter samplers, bounds and curvature took its sign -- one value for all of them.
+    double radiusOf(const Block& b, const char* what, double dflt) {
+        const double r = dblOf(b, "radius", dflt);
+        if (r < 0.0)
+            std::fprintf(stderr, "[ftsl] warning: %s %s: radius %g is negative -- using %g\n", what,
+                         b.name.empty() ? "(unnamed)" : ("'" + b.name + "'").c_str(), r, -r);
+        return std::fabs(r);
     }
 
     // ---- textures ----
@@ -3659,8 +3671,8 @@ private:
         // §3.2 per-property access carrying a pattern: `roughness gold.roughness` where
         // gold's roughness is itself pattern-driven. Reported as "handled" ONLY when the
         // source actually has a pattern, so a plain-constant source falls through to
-        // dblParam and still reads its value — which is what makes the call sites'
-        // existing `bindScalarPattern(...) else dblParam(...)` ladder do the right thing
+        // dblOf and still reads its value — which is what makes the call sites'
+        // existing `bindScalarPattern(...) else dblOf(...)` ladder do the right thing
         // for both shapes without any of them knowing this form exists.
         if (w0.rfind("pattern:", 0) != 0 && w0.find('.') != std::string::npos &&
             !isNumber(w0) && loadedRef_) {
@@ -4578,7 +4590,7 @@ private:
     // e.g. `range 0-1`) or two number tokens (`range 0 1`). Requires HI > LO.
     static bool parseRecordDomain(const std::vector<std::string>& w, double& lo, double& hi) {
         if (w.size() == 2 && isNumber(w[0]) && isNumber(w[1])) {
-            lo = num(w[0]); hi = num(w[1]); return hi > lo;
+            lo = ftsl::num(w[0]); hi = ftsl::num(w[1]); return hi > lo;   // static: checked numbers
         }
         if (w.size() == 1) {
             const std::string& s = w[0];
@@ -4589,7 +4601,7 @@ private:
                 char p = s[k - 1];
                 if (p == 'e' || p == 'E' || p == '+' || p == '-') continue;
                 std::string a = s.substr(0, k), b = s.substr(k + 1);
-                if (isNumber(a) && isNumber(b)) { lo = num(a); hi = num(b); return hi > lo; }
+                if (isNumber(a) && isNumber(b)) { lo = ftsl::num(a); hi = ftsl::num(b); return hi > lo; }
             }
         }
         return false;
@@ -5080,10 +5092,10 @@ private:
             if (find(b, "roughness")) {
                 if (!bindScalarPattern(b, "roughness", m.roughnessPat) &&
                     !bindScalarTexture(b, "roughness", m.roughnessTex))
-                    m.roughness = dblParam(b, "roughness", m.roughness);
+                    m.roughness = dblOf(b, "roughness", m.roughness);
             }
             if (find(b, "film_ior"))       m.filmIor       = filmIorParam(b, b.name, m.filmIor);
-            if (find(b, "film_thickness")) m.filmThickness = dblParam(b, "film_thickness", m.filmThickness);
+            if (find(b, "film_thickness")) m.filmThickness = dblOf(b, "film_thickness", m.filmThickness);
             bindScalarMap(b, "film_thickness_map", m.filmThicknessPat, &m.filmThicknessTex);
             if (find(b, "reflect") || find(b, "reflect_map"))
                 m.reflect = reflectParam(b, m, m.reflect);
@@ -5119,7 +5131,7 @@ private:
             // `roughness pattern:<name>` (§4) or `texture:<name>` binds a per-hit map.
             if (bindScalarPattern(b, "roughness", m.roughnessPat)) m.roughness = 0.2;
             else if (bindScalarTexture(b, "roughness", m.roughnessTex)) m.roughness = 0.2;
-            else m.roughness = dblParam(b, "roughness", 0.0);
+            else m.roughness = dblOf(b, "roughness", 0.0);
             // Interior absorption sigma_a(lambda) per metre travelled inside the glass
             // (Beer-Lambert tint). 0 (default) = colorless. e.g. `absorb rgb 3 0.5 0.3`
             // (a tagged RGB triple, upsampled to a spectrum) gives green-tinted glass.
@@ -5154,14 +5166,14 @@ private:
             // roughness map (grayscale = roughness directly, both 0..1); else a constant.
             if (bindScalarPattern(b, "roughness", m.roughnessPat)) m.roughness = 0.2;
             else if (bindScalarTexture(b, "roughness", m.roughnessTex)) m.roughness = 0.2;
-            else m.roughness = dblParam(b, "roughness", 0.2);
+            else m.roughness = dblOf(b, "roughness", 0.2);
         } else if (type == "thinfilm") {
             m.type = MatType::ThinFilm;
             m.ior = spectrumParam(b, "ior", iorConstant(1.5));
             m.filmIor = filmIorParam(b, b.name, constantSpectrum(1.30));
             // `film_thickness <nm>` is the peak/scale; `film_thickness_map texture:<n>`
             // binds a 0..1 profile scaled by it (spatially-varying iridescence, §9.4).
-            m.filmThickness = dblParam(b, "film_thickness", 300.0);
+            m.filmThickness = dblOf(b, "film_thickness", 300.0);
             bindScalarMap(b, "film_thickness_map", m.filmThicknessPat, &m.filmThicknessTex);
             // Substrate extinction kappa (spectral): 0 = transparent dielectric
             // (lossless, default). Non-zero -> absorbing/metallic substrate giving
@@ -5171,9 +5183,9 @@ private:
         } else if (type == "grating") {
             m.type = MatType::Grating;
             m.reflect = reflectParam(b, m, constantSpectrum(0.9));
-            m.grooveSpacing = dblParam(b, "groove_spacing", 1000.0);
+            m.grooveSpacing = dblOf(b, "groove_spacing", 1000.0);
             Vec3 gd{0, 1, 0}; vec3Of(b, "groove_dir", gd); m.grooveDir = gd;
-            m.gratingMaxOrder = (int)dblParam(b, "max_order", 3);
+            m.gratingMaxOrder = (int)dblOf(b, "max_order", 3);
         } else if (type == "hair") {
             // Fiber BCSDF (Marschner R/TT/TRT, Chiang form) — see src/hair.h. Meant to
             // sit on `curve` / `fur` geometry, whose intersector already reports the fiber
@@ -5198,7 +5210,7 @@ private:
             // albedo: it is inverted through Chiang eq. 9 into an interior sigma_a. That
             // inversion needs the final hairBetaN, so it happens at shading time, not here.
             m.reflect   = reflectParam(b, m, constantSpectrum(0.3));
-            m.hairEta   = dblParam(b, "eta",    havePreset ? sp.eta      : 1.55);
+            m.hairEta   = dblOf(b, "eta",    havePreset ? sp.eta      : 1.55);
             // `specular` tints the cuticle reflection (the R lobe). Default 1 keeps the plain
             // dielectric Fresnel every existing scene already has. Accepts a spectrum/rgb like
             // any colour slot, or `pattern:<name>` to vary it over the fiber.
@@ -5215,23 +5227,23 @@ private:
                          "rays the fiber intercepts, the same at every wavelength -- so it takes "
                          "a number or a pattern, not a colour; tint a fiber with `reflect`");
                 else
-                    m.hairOpacity = clamp01d(dblParam(b, "opacity", 1.0));
+                    m.hairOpacity = clamp01d(dblOf(b, "opacity", 1.0));
             }
             if (bindScalarPattern(b, "specular", m.hairSpecPat)) m.hairSpecular = constantSpectrum(1.0);
             else if (find(b, "specular")) m.hairSpecular = spectrumParam(b, "specular", m.hairSpecular);
-            m.hairAlpha = dblParam(b, "alpha",  havePreset ? sp.alphaDeg : 2.0);
-            m.hairBetaM = clamp01d(dblParam(b, "beta_m",
+            m.hairAlpha = dblOf(b, "alpha",  havePreset ? sp.alphaDeg : 2.0);
+            m.hairBetaM = clamp01d(dblOf(b, "beta_m",
                                    havePreset ? hair::betaMFromDegrees(sp.betaMDeg) : 0.3));
-            m.hairBetaN = clamp01d(dblParam(b, "beta_n",
+            m.hairBetaN = clamp01d(dblOf(b, "beta_n",
                                    havePreset ? hair::betaNFromDegrees(sp.betaNDeg) : 0.3));
 
             // The medulla (Yan et al. 2017). `medulla` is kappa, the scattering core's
             // radius as a fraction of the fiber's; 0 leaves a solid Marschner cylinder and
             // makes the other three inert, so an existing `hair` material is untouched.
-            m.hairKappa      = clamp01d(dblParam(b, "medulla",
+            m.hairKappa      = clamp01d(dblOf(b, "medulla",
                                                  havePreset ? sp.kappa : 0.0));
             m.hairMedullaG   = std::max(-0.999, std::min(0.999,
-                                        dblParam(b, "medulla_g", havePreset ? sp.mG : 0.0)));
+                                        dblOf(b, "medulla_g", havePreset ? sp.mG : 0.0)));
             m.hairMedullaSigmaS = spectrumParam(b, "medulla_sigma_s",
                                     constantSpectrum(havePreset ? sp.mSigmaS : 0.0));
             m.hairMedullaSigmaA = spectrumParam(b, "medulla_sigma_a",
@@ -5257,7 +5269,7 @@ private:
             m.reflect = reflectParam(b, m, constantSpectrum(0.1));
             m.fluoAbsorb = spectrumParam(b, "absorb", shortPass(490.0, 0.15, 1.0));
             m.fluoEmit = spectrumParam(b, "emit", gaussianBand(560.0, 25.0, 1.0));
-            m.fluoYield = dblParam(b, "yield", 1.0);
+            m.fluoYield = dblOf(b, "yield", 1.0);
             m.fluoEmitSampler.build(m.fluoEmit, 1.0);
         } else if (type == "multilayer") {
             // Multilayer thin-film stack (Bragg / dichroic). Substrate index/kappa
@@ -5440,7 +5452,7 @@ private:
         if (parse) {
             if (bindScalarPattern(b, "roughness", m.roughnessPat)) m.roughness = 0.2;
             else if (bindScalarTexture(b, "roughness", m.roughnessTex)) m.roughness = 0.2;
-            else m.roughness = dblParam(b, "roughness", 0.0);
+            else m.roughness = dblOf(b, "roughness", 0.0);
         }
         if (m.roughnessPat < 0 && m.roughnessTex < 0 && !(m.roughness > 0.0)) return true;
         if (const double L = m.firstClearNm(); L >= 0.0) {

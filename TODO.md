@@ -191,8 +191,8 @@ Each names the section its line is in.
 29. ~~**RT-STACK** (4.5) — the OptiX render build's stack: mode R gains 2x on the RT cores where its traversal
     share allows ~5x; every frame is several times its CUDA twin's (2026-12-07: the user asked for the
     GPU-RT-CORES steps by importance, then on with the list).~~ Done, 0.453.2-0.453.4: 70.0 -> 20.5 KB.
-29a. **FTSL-DBLOF-SILENT** (4.2) — most numeric fields read a stray word as 0 (a light's `power` given a
-    record ref loads at 0 W); found by RT-STACK's record check.
+29a. ~~**FTSL-DBLOF-SILENT** (4.2) — most numeric fields read a stray word as 0 (a light's `power` given a
+    record ref loads at 0 W); found by RT-STACK's record check.~~ Done, 0.453.6.
 29b. **RT-SPLIT-FLAT** (4.5) — the split loops nest a whole single-wavelength loop in their frame (30.6 KB
     a thread on the RT cores against 20.5); a split could hand its sub-paths back to `bkRadianceHero` as
     siblings, one stack for every render (REVIEW-0453S, finding 11).

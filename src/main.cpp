@@ -12721,7 +12721,7 @@ static int checkProp() {
         "material \"probe\" { type diffuse  reflect 0.62 }");
 
     // (g) Scalar properties, read back through the scalar ladder
-    //     (bindScalarPattern -> bindScalarTexture -> dblParam).
+    //     (bindScalarPattern -> bindScalarTexture -> dblOf).
     {
         ftsl::Loaded A, B;
         if (loadMats("material \"src\" { type glossy  reflect 0.6  roughness 0.35 }\n"

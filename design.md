@@ -9518,7 +9518,10 @@ as the one at fault.
   compiles the token with the ordinary `compilePatternExpr` and appends the result to
   `scene.patterns` — the slot ends up holding exactly the index a hand-written one-line
   `pattern { expr "grid:ramp(u)" }` would have produced, so there is no second evaluation
-  path to keep in step. `dblParam` and `evalSpectrum` are the load-time-constant readers and
+  path to keep in step. `dblOf` and `evalSpectrum` are the load-time-constant readers (every
+  load-time number goes through the builder's one `num` -- a number, a constant record ref or a
+  material property, else a refusal naming the field and line; `dblOf`, `vec3Of` and `radiusOf`
+  read through it, and it hides the free `num` there, so a word never reads as 0) and
   **refuse**, each naming the slots that can take a per-hit value.
 
   Two consequences are worth recording. First, **only the scoped spelling is accepted**: a
@@ -11556,8 +11559,8 @@ as the one at fault.
   `[a…, b…, Mul]` — valid postfix for the same "each program pushes one value" reason the
   splice is), `evalSpectrum` (pattern-less spectral sites), `bindScalarPattern` (reports
   "handled" only when the source actually carries a pattern, so the call sites' existing
-  `bindScalarPattern -> bindScalarTexture -> dblParam` ladder routes both shapes without
-  knowing the form exists), and `dblParam`. Record-driven, texture-bound, and un-appliable
+  `bindScalarPattern -> bindScalarTexture -> dblOf` ladder routes both shapes without
+  knowing the form exists), and `dblOf`. Record-driven, texture-bound, and un-appliable
   pattern slots are **refused**, never approximated, since each would hand the reader a
   number the source does not use. `recordIndex_` is checked first so `R.chan` cannot change
   meaning when a material is named `R`. Reaching those sites needs a `Loaded&` they were

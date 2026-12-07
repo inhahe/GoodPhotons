@@ -423,7 +423,7 @@ media along the ray to the sky (`Renderer::mediaTransmittance` to infinity, at a
 sample's own: a pinhole's exact XYZ holds only where no medium is on the ray), mode M's the same, and a
 regression check of modes R, M, A and B, clear and through fog, on both devices.
 
-## OPEN (2026-12-07): FTSL-DBLOF-SILENT — most numeric fields read a word that is not a number as 0, without a word
+## DONE (2026-12-07, 0.453.6): FTSL-DBLOF-SILENT — most numeric fields read a word that is not a number as 0, without a word
 
 `dblOf` (ftsl.h), which some 180 fields read through, is `strtod` of the first word: anything else reads as 0
 (or as its numeric prefix) and the load goes on. Found with `light area { … power gainrec.gain(0.5) }`: FTSL.md
@@ -433,7 +433,18 @@ it right: a number, a record ref (`R.chan[i]`, `R.chan(c)`), a material property
 refusal naming the field. The fix: every load-time scalar through that reader (or one strict variant of it
 for fields that cannot take a ref), the scenes under scenes/ loaded with `-parseonly` before and after to show
 no scene that loaded stops loading, and a check (`check_ftsl_numbers`) that a stray word in a numeric field is
-refused and a record ref in `power` is honoured. To be fixed straight after RT-STACK.
+refused and a record ref in `power` is honoured.
+
+Fixed: one reader of a load-time number in the builder, `num` (a number, parsed once as before; a constant
+record ref; a material property; else a refusal naming the field and line where known), which `dblOf`,
+`vec3Of` and `radiusOf` read through and which the direct reads of a word take too (it hides the free `num`
+in the builder; `dblParam`, the old chokepoint, is `dblOf` now). A vector field written with fewer than three
+numbers is refused rather than read as absent: a word that is no number starts a new statement, so
+`origin 0 0 zero` was `origin 0 0` (the default origin) and a stray key `zero`, only warned about.
+`tools/parse_all_scenes.py` loads every scene under scenes/ and compares: 190 of 193 load before and after
+(the three that do not are `include` parts) and none says anything new; `tools/check_ftsl_numbers.py` refuses
+a stray word in `power`, `origin` (quoted, and short) and `res`, and renders `power gainrec.gain(0.5)` as
+`power 2` bit for bit -- on 0.453.4 every one of its cases fails. check_bitid identical.
 
 ## DONE (2026-12-07, 0.453.5): REVIEW-0453S — the Opus (xhigh) review of 0.453.2-0.453.4 (RT-STACK)
 
