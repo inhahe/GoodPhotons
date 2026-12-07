@@ -464,9 +464,10 @@ Fourteen findings, each checked against the code; fixed in 0.453.5:
   exceptions; `DPatEnvT::slice`'s comment told its history.
 
 Dismissed: the `-nd` slice through a pointer costing the march a global load per leaf -- measured, an `-nd 4`
-gyroid at 640x360, 64 spp, 6.87 s against 6.90 on 0.453.1 (4 rounds paired). Taken up as its own task: the
-split loops nest a whole loop in their frame, where a split could hand its sub-paths back to `bkRadianceHero`
-as siblings (TODO 29b, RT-SPLIT-FLAT). Fixed in 0.453.6: FTSL-DBLOF-SILENT, which the review notes was left
+gyroid at 640x360, 64 spp, 6.87 s against 6.90 on 0.453.1 (4 rounds paired). Considered and declined (TODO 29b,
+RT-SPLIT-FLAT): flattening the split loops' nesting by handing the sub-paths back to `bkRadianceHero` -- their
+starts would sit in the raygen's frame, +0.7 KB on every render to save 10 KB on a `-herosplit` one, which is
+the only kind that still pays the nesting. Fixed in 0.453.6: FTSL-DBLOF-SILENT, which the review notes was left
 open.
 
 ## DONE (2026-12-07, 0.453.3): RECORD-SMOOTH-64 — a smooth record channel past its 64th stop interpolated the wrong segment

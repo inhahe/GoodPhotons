@@ -193,9 +193,10 @@ Each names the section its line is in.
     GPU-RT-CORES steps by importance, then on with the list).~~ Done, 0.453.2-0.453.4: 70.0 -> 20.5 KB.
 29a. ~~**FTSL-DBLOF-SILENT** (4.2) — most numeric fields read a stray word as 0 (a light's `power` given a
     record ref loads at 0 W); found by RT-STACK's record check.~~ Done, 0.453.6.
-29b. **RT-SPLIT-FLAT** (4.5) — the split loops nest a whole single-wavelength loop in their frame (30.6 KB
+29b. ~~**RT-SPLIT-FLAT** (4.5) — the split loops nest a whole single-wavelength loop in their frame (30.6 KB
     a thread on the RT cores against 20.5); a split could hand its sub-paths back to `bkRadianceHero` as
-    siblings, one stack for every render (REVIEW-0453S, finding 11).
+    siblings, one stack for every render (REVIEW-0453S, finding 11).~~ Declined: it costs every render to
+    save a `-herosplit` render (4.5).
 29c. **RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
     instruction misses and call overhead are.
 30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
@@ -882,7 +883,15 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   splits. Every GPU mode 0-8 % faster besides (the CUDA kernels shed the same copies). The premise was
   half right: below the card's memory the stack's size costs ~3 %, past it the render pages (3.7x slower
   at 90 KB), so it decided which scenes fit, not the shading's speed -- that is RT-SHADE.
-- [ ] **RT-SPLIT-FLAT** (order 29b) — under `-herosplit` a hero bundle that splits at a dispersive vertex
+- [x] ~~**RT-SPLIT-FLAT** (order 29b)~~ — declined, 2026-12-07. The sub-paths' starts (~200 bytes each, up
+  to three: origin, direction, medium stack, wavelength, weights, the glossy record, the gather context) must
+  outlive the split loop, so they would live in `bkRadianceHero`'s frame -- inlined into the raygen, on every
+  chain: +0.7 KB (3 %) on every render to take 10 KB off a `-herosplit` render, which since REVIEW-0453S is the
+  only one that pays the nesting (`prepare` sizes a render that cannot split without it). A per-thread buffer
+  in global memory instead would have to reach both kBackward and the raygen, more plumbing than the
+  stack-sizing it would retire; and in the CUDA build the nesting is ~1.8 KB of kBackward's 19.5. Revisit if
+  `-herosplit` becomes a default, or mode W moves to the RT cores (it forces the split). The original plan:
+  under `-herosplit` a hero bundle that splits at a dispersive vertex
   runs each secondary's sub-path as `bkRadianceHeroLoop<false>` inside the split loop's own frame, the deepest
   chain on the RT cores (30.6 KB a thread against 20.5) and in kBackward. The split could instead record each
   sub-path's start (its interaction done, as now) and leave it to `bkRadianceHero`, which already runs the
