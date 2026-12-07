@@ -26,6 +26,9 @@
 # The check is deliberately coarse — ANY header newer than a .cu re-touches it (~1.5 min of
 # nvcc) rather than risk a mixed binary. It is idempotent: the touch sets the mtime to now,
 # so the next build sees the .cu as newer than every header and does nothing.
+#
+# -DSKIP=<name;name>: .cu files built by a custom command that names its headers itself (the OptiX
+# tracer's programs, optix_trace_dev.cu), which a touch would only rebuild for nothing.
 
 if(NOT DEFINED SRC_DIR)
     message(FATAL_ERROR "touch_stale_cu.cmake: SRC_DIR must be set (-DSRC_DIR=...)")
@@ -33,6 +36,9 @@ endif()
 
 file(GLOB _headers "${SRC_DIR}/*.h" "${SRC_DIR}/*.cuh")
 file(GLOB _cus     "${SRC_DIR}/*.cu")
+foreach(_skip IN LISTS SKIP)
+    list(FILTER _cus EXCLUDE REGEX "/${_skip}$")
+endforeach()
 
 # Fixed-width "YYYYMMDDHHMMSS" compares correctly as a string, so no arithmetic is needed.
 set(_newest "0")

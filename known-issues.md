@@ -449,12 +449,15 @@ denoisers do, and path tracing has no matrix math for them.)
   arithmetic, so those checks need tolerances, and anything that relies on a face's distance coming out
   the same twice from one origin (the footprint walk's places) must hold under OptiX's too.
 
-**Measured (0.452.0, `-rtbench`, design.md *OptiX ray traversal on the RT cores*):** on
-`scenes/rtbench_meshes.ftsl` (2.4 M triangles, 15 instances, 1280x720, RTX 4090) OptiX traced camera rays
-41.6x as fast as the CUDA walk (0.090 against 3.68 ms for 921,600 rays), cosine bounces 81.2x and shadow
-rays 84.7x, the hits agreeing on all but 0 to 7 rays a set. The CUDA time includes the hit record's fill,
-one triangle's work a ray, which OptiX's does not. Traversal on the RT cores is not several times faster
-here but nearly two orders of magnitude: what a mode gains is the share of its time spent walking.
+**Measured (0.452.1, `-rtbench`, design.md *OptiX ray traversal on the RT cores*):** on
+`scenes/rtbench_meshes.ftsl` (2.4 M triangles, 15 instances, 1280x720, RTX 4090) OptiX's traversal ran
+49.7x as fast as the CUDA walk for camera rays, 112.8x for cosine bounces and 126.6x for shadow rays;
+with the hit record made from OptiX's hit (what a port pays after it), 17.8x and 37.7x. The records agree
+on every camera and bounce ray. And Nsight Compute puts 85 % of mode R's kernel time on that scene in
+the walks, so mode R there would run several times faster. On `gallery.ftsl` the walks are 9 % and the
+isosurfaces' sphere tracing 78 %: an isosurface keeps its own intersection program on the RT cores, and
+such a scene gains little. The port pays where meshes dominate (assets, glTF figures, gallery_rain's
+hall); an isosurface-heavy scene would gain only by its isosurfaces becoming meshes.
 
 **Next step:** port mode R's tracing kernel (kBackward). OptiX traces only from its own programs, so the
 kernel's body becomes a raygen program compiled from the same device code as OptiX-IR, where `closestHit`
@@ -464,6 +467,21 @@ or block synchronisation, so the per-thread slots kept there (`s_dMotionU`, `s_d
 move to per-launch-index arrays in that build. Spheres, isosurfaces and curves come next as custom
 primitives, then the variants above, then motion. Time mode R on rtbench_meshes and on a real scene
 (gallery.ftsl needs the custom primitives) paired against the CUDA kernel.
+
+## OPEN (2026-12-07): DSCENE-GRID-CONSTANT — every kernel copies the scene's descriptor to each thread's stack
+
+The renderer's kernels take `DScene sc` by value and hand it by reference to out-of-line functions
+(`closestHit`, `shadowTransmittance`, `dApplyNormalMap`, ...), which makes the compiler copy the whole
+descriptor from the parameter space to each thread's local memory at the kernel's start and read every
+`sc.` field from there afterwards. Found in `-rtbench`'s fill kernel, one ray a thread, where the copy
+was 2.1 of its 2.3 ms (1.9 KB of DRAM traffic a ray; Nsight Compute put 56 % of its stalls on the
+kernel's signature line); marking the parameter `const __grid_constant__` (as kBackward's `cam` already
+is) made it 0.10 ms, and the CUDA walk's own bench kernel 0.8-1.2 ms faster a launch. A megakernel copies
+once a thread and then loops, so the copy itself costs it less; but its reads of `sc` then go through L1,
+where its stack already spills, instead of the constant cache.
+
+**Fix:** take `const __grid_constant__ DScene sc` in every kernel that does not write it, and time each
+mode paired against the build before (check_bitid must stay identical: the values read are the same).
 
 ## OPEN (2026-11-20, needs a decision): THINLENS-VIGNETTING — through a thin lens, mode A's image has natural vignetting and an irradiance scale that the other modes' do not
 

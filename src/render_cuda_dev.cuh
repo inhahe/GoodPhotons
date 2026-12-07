@@ -5770,6 +5770,19 @@ __device__ __noinline__ static bool dTimedAny(const DScene& sc, const DVec3& o, 
 // texture samplers (which depend on dWrapIndex), but is called from closestHit's tail.
 __device__ static inline void dApplyNormalMap(const DScene& sc, DHit& h);
 
+// What a nearest hit takes once it is found and in world space, whoever found it (closestHit; the
+// fill of an OptiX hit, kTraceBenchFill): a surface emitting from both faces met from behind is its
+// back face (host twin Scene::markBackFace), the side a pattern reads (Scene::markPatSide), and the
+// shading normal a bound normal map perturbs (C6).
+__device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
+    if (h.valid && h.back && h.matId >= 0 && sc.mats[h.matId].emitsBack) {
+        h.ng = -h.ng; h.back = false; h.solid = -h.solid; h.bitangentSign = -h.bitangentSign;
+        if (h.emitter >= 0) h.emitter += 1;
+    }
+    h.patOwnSide = h.valid && h.matId >= 0 && sc.mats[h.matId].patOwnSide;
+    dApplyNormalMap(sc, h);
+}
+
 // `camHide` marks this as a CAMERA (primary) ray, which is the one and only ray type that
 // `DMaterial::hideCamera` applies to — device twin of Scene::closestHit's `skipCamHidden`.
 // Callers pass it as `bounce == 0` on a camera path and never on a photon / light-subpath
@@ -5886,13 +5899,7 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
         if constexpr (kTri) *boundsOut = moverBounds;
     }
     if (hInst >= 0) instanceHitToWorld(sc, sc.instances[hInst], h);
-    // A surface emitting from both faces met from behind is its back face (host twin Scene::markBackFace).
-    if (h.valid && h.back && h.matId >= 0 && sc.mats[h.matId].emitsBack) {
-        h.ng = -h.ng; h.back = false; h.solid = -h.solid; h.bitangentSign = -h.bitangentSign;
-        if (h.emitter >= 0) h.emitter += 1;
-    }
-    h.patOwnSide = h.valid && h.matId >= 0 && sc.mats[h.matId].patOwnSide;   // host twin Scene::markPatSide
-    dApplyNormalMap(sc, h);   // C6: perturb shading normal by a bound normal map
+    dFinishHit(sc, h);
     return h;
 }
 

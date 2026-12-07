@@ -2412,12 +2412,21 @@ bool cudaHitProbe(const Scene& scene, const DevHitProbeRay* rays, int n, DevHitP
     return ok;
 }
 
-bool cudaTraceBench(const CudaSceneHold* held, const float* rays, int n, bool anyHit, float* outT,
-                    int* outMat, void* stream) {
-    if (!held || n <= 0) return false;
+const char* cudaTraceBench(const CudaSceneHold* held, const float* rays, int n, bool anyHit, float* outT,
+                           int* outMat, void* stream) {
+    if (!held || n <= 0) return "no scene or no rays";
     gpu::kTraceBench<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>(
         held->up.sc, reinterpret_cast<const float4*>(rays), n, anyHit ? 1 : 0, outT, outMat);
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? nullptr : cudaGetErrorString(e);
+}
+const char* cudaTraceBenchFill(const CudaSceneHold* held, const float* rays, const DevTraceHit* hits, int n,
+                               float* outT, int* outMat, void* stream) {
+    if (!held || n <= 0) return "no scene or no rays";
+    gpu::kTraceBenchFill<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>(
+        held->up.sc, reinterpret_cast<const float4*>(rays), hits, n, outT, outMat);
+    const cudaError_t e = cudaGetLastError();
+    return e == cudaSuccess ? nullptr : cudaGetErrorString(e);
 }
 
 // Assemble a device DCamSet: upload the DCamera array plus the arrays of per-camera

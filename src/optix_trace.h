@@ -40,6 +40,8 @@ public:
 
     // Trace `n` rays laid out as Params says (device memory) into `out` (device memory), on
     // `stream` (a cudaStream_t; null for the default stream). Returns once the launch is queued.
+    // The launch's parameters live in one device buffer, copied there only when they change; a
+    // call on another stream than the last waits for that stream first.
     bool trace(const float4* rays, unsigned n, bool anyHit, Hit* out, void* stream, std::string& err);
 
     // The acceleration structures' device memory, compacted.

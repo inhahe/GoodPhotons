@@ -27053,7 +27053,7 @@ static int run(int argc, char** argv) {
         if (toRender.empty()) { std::fprintf(stderr, "[rtbench] no camera selected\n"); return 1; }
         const RenderCam& rc = toRender.front();
         const int rtRc = rtBenchReport(scene, rc.cam, rc.res, rc.resY, 20);
-        cudaGracefulShutdown(true);   // the context goes back before exit, as at the end of a render
+        if (optixcore::usedCuda()) g_optixUsedCuda = true;   // main's teardown, after run(), as for the denoiser
         return rtRc;
 #else
         std::fprintf(stderr, "error: -rtbench: this ftrace was built without the OptiX headers "

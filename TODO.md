@@ -856,8 +856,12 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   (`closestHit`, the any-hit walks, `dForEachCrossing`, the movers' trees), so an RTX card's RT cores sit
   idle. Moving ray traversal onto OptiX could speed up every GPU mode a lot. A large change, though,
   because the device code has its own traversal everywhere; known-issues has what the port must keep.
-  Measured first (0.452.0, `-rtbench`): OptiX traverses 42-85x as fast as the CUDA walk on
-  rtbench_meshes, hits agreeing. Next: mode R's tracing kernel as an OptiX raygen program (known-issues).
+  Measured first (0.452.1, `-rtbench`): on rtbench_meshes OptiX traverses 50-127x as fast as the CUDA
+  walk (18-38x with the hit record made after it), hits agreeing, and mode R spends 85 % of its time
+  walking there (9 % on gallery.ftsl, whose time is its isosurfaces). Next: mode R's tracing kernel as an
+  OptiX raygen program (known-issues).
+- [ ] **DSCENE-GRID-CONSTANT** — every kernel copies `DScene` to each thread's stack (known-issues): take
+  it `const __grid_constant__`, time each mode paired, check_bitid identical.
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per
   segment and per eye vertex, chromatic scene or not: VRAM (~0.5 GB, ~3.2 GB on the deep kernel),
   not speed. The slow camera pass measured against it was the MIS weights' per-connection

@@ -179,7 +179,7 @@ if(CMAKE_CUDA_COMPILER)
     # pre-build step bumps the mtime of any .cu older than the headers, which is the one
     # signal CudaCompile does honour. Full rationale in cmake/touch_stale_cu.cmake.
     add_custom_command(TARGET ftrace PRE_BUILD
-        COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src"
+        COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src" -DSKIP=optix_trace_dev.cu
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/touch_stale_cu.cmake"
         COMMENT "Checking .cu header dependencies (MSBuild CudaCompile does not)")
 

@@ -7229,10 +7229,13 @@ first mismatch of each kind. Skips (and passes) without a CUDA device.
 `-rtbench` (with a scene) times **OptiX's ray traversal on the RT cores against the CUDA walk the
 renderer traces by** (GPU-RT-CORES in known-issues.md), on the same rays through the same scene: one
 through each pixel's centre of the first camera, a cosine bounce from each surface those meet, and a
-shadow ray from each such surface to a point drawn in the scene's box. For each set it prints the
-median time of a launch over 20 repetitions (paired, the order alternating, after a warm-up), rays
-per second, the speedup, and how far the two agree: hits only one of them found, a `t` more than
-1e-4 apart (relative), a different material. It traces only scenes of triangles and instances that
+shadow ray from each such surface to a point drawn in the scene's box. Each set is traced by three
+arms: **CUDA** (the renderer's own walk, with the hit record it fills), **OptiX** (traversal alone)
+and **+fill** (OptiX, then the same hit record made from its hit: what a port would pay). It prints
+the median time of a launch over 20 repetitions of 10 launches an arm (the arms' order rotating,
+after a warm-up), the speedups of traversal alone and with the fill, and how far the two agree: hits
+only one of them found, a `t` more than 1e-4 apart (relative), a different material. A shadow ray
+has no record, so no fill. It traces only scenes of triangles and instances that
 hold still, which is all OptiX traces yet; `scenes/rtbench_meshes.ftsl` (2.4 M triangles, 15
 instances) is made for it. Needs an RTX-era card and an R590 or later driver, and an ftrace built
 with the OptiX headers.

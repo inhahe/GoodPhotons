@@ -13848,13 +13848,29 @@ against the CUDA walk, the measurement the port of the renderer's traversal star
   (`optix_function_table_definition.h`, which one translation unit may include); the denoiser and the
   tracer both load OptiX through it, and a run that used it tears its CUDA context down
   (`cudaGracefulShutdown`) before exit.
-- **Measured** (RTX 4090, driver 617.70, `rtbench_meshes` at 1280x720: 2.4 M triangles, 15
-  instances; 921,600 rays a set): camera rays CUDA 3.68 ms, OptiX 0.090 ms (41.6x); cosine bounces
-  8.91 and 0.110 ms (81.2x); shadow rays 9.97 and 0.118 ms (84.7x). The hits agree on all but 0 to 7
-  rays a set. The CUDA side's time includes filling the hit record (`dTriFill`, the normal map) and
-  OptiX's does not: one triangle's work a ray, against a walk of tens of nodes. OptiX's acceleration
+- **The hit record.** OptiX hands back a triangle (its set and index), t and barycentrics;
+  `kTraceBenchFill` makes from them the record `closestHit` makes -- `dTriFill` in the instance's
+  space, `instanceHitToWorld`, then `dFinishHit`, the finish both share -- which is what a port of
+  the renderer's traversal pays after OptiX's. `-rtbench` times it as a third arm and compares the
+  two walks' records (t and material, the instance's override and routing included).
+- **Measured** (0.452.1; RTX 4090, driver 617.70; `rtbench_meshes` at 1280x720: 2.4 M triangles,
+  15 instances; 921,600 rays a set; a launch's time, the median of 20 repetitions of 10 launches):
+  camera rays CUDA 2.82 ms, OptiX 0.057 ms (49.7x), OptiX and the fill 0.158 ms (17.8x); cosine
+  bounces 7.66, 0.068 and 0.203 ms (112.8x, 37.7x); shadow rays 8.75 and 0.069 ms (126.6x). Every
+  camera and bounce ray's record agrees; 11 shadow rays in 921,600 differ. OptiX's acceleration
   structures take 61 MB; the CUDA walk reads its triangles from the 168-byte `DTri` records the
   shading reads (0.46 GB here), beside its own BVH nodes.
+- **What it buys a render depends on the scene.** Nsight Compute's warp samples of mode R's
+  `kBackward` (0.452.0, 4 spp at 1280x720): on `rtbench_meshes` 85 % of the kernel's time is in the
+  walks (`shadowTransmittance` 39.9 %, `closestHit` 38.8 %, `blasClosest` 6.2 %), so a port would make
+  mode R several times faster there; on `gallery.ftsl` 78 % is the isosurfaces' sphere tracing
+  (`dPatternEvalF` 59.5 %, `dFieldEvalF` 12.6 %, `intersectImplicit` 3.6 %, `dFieldEval` 2.1 %) and
+  9 % the walks, so it would gain little: an isosurface met by its own intersection program costs on
+  the RT cores what it costs now.
+- **A bench kernel takes the scene `__grid_constant__`.** A kernel given `DScene` by value that hands
+  it by reference to an out-of-line function copies it to each thread's stack: for kTraceBenchFill,
+  one ray a thread, that copy was 2.1 of its 2.3 ms (1.9 KB of DRAM traffic a ray). The renderer's
+  kernels take it by value too (known-issues, DSCENE-GRID-CONSTANT).
 
 ## Build & release
 

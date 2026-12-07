@@ -7,10 +7,7 @@
 #endif
 #include "optix_denoise.h"
 #include "optix_core.h"
-
-#include <cuda_runtime.h>
-#include <optix.h>
-#include <optix_stubs.h>
+#include "optix_util.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -21,12 +18,13 @@
 
 namespace optixdn {
 
-namespace {
-const char* name(OptixResult r) { return optixGetErrorName(r); }
+using optixcore::check;
+using optixcore::DevBuf;
 
-OptixImage2D image(CUdeviceptr p, int W, int H, OptixPixelFormat f, unsigned pixelBytes) {
+namespace {
+OptixImage2D image(const DevBuf& b, int W, int H, OptixPixelFormat f, unsigned pixelBytes) {
     OptixImage2D im{};
-    im.data = p;
+    im.data = b.p;
     im.width = (unsigned)W;
     im.height = (unsigned)H;
     im.pixelStrideInBytes = pixelBytes;
@@ -41,56 +39,48 @@ struct Temporal::Impl {
     OptixDenoiser den = nullptr;
     int W = 0, H = 0;
     OptixDenoiserSizes sizes{};
-    CUdeviceptr state = 0, scratch = 0, intensity = 0;
-    size_t scratchBytes = 0;
-    CUdeviceptr color = 0, albedo = 0, normal = 0, flow = 0, out = 0, prevOut = 0, guideA = 0, guideB = 0;
+    DevBuf state, scratch, intensity;
+    DevBuf color, albedo, normal, flow, out, prevOut, guideA, guideB;
     bool havePrev = false;
 
     ~Impl() { release(); if (ctx) optixDeviceContextDestroy(ctx); }
 
     void release() {
         if (den) { optixDenoiserDestroy(den); den = nullptr; }
-        for (CUdeviceptr* p : {&state, &scratch, &intensity, &color, &albedo, &normal, &flow, &out,
-                               &prevOut, &guideA, &guideB})
-            if (*p) { cudaFree(reinterpret_cast<void*>(*p)); *p = 0; }
+        for (DevBuf* b : {&state, &scratch, &intensity, &color, &albedo, &normal, &flow, &out, &prevOut,
+                          &guideA, &guideB})
+            b->release();
         W = H = 0;
         havePrev = false;
-    }
-
-    bool alloc(CUdeviceptr& p, size_t bytes, std::string& err) {
-        void* q = nullptr;
-        if (cudaMalloc(&q, bytes) != cudaSuccess) { err = "cudaMalloc failed"; return false; }
-        p = reinterpret_cast<CUdeviceptr>(q);
-        return true;
     }
 
     bool setup(int w, int h, std::string& err) {
         release();
         if (!ctx) {
             OptixDeviceContextOptions o{};
-            const OptixResult r = optixDeviceContextCreate(nullptr, &o, &ctx);   // the current context
-            if (r != OPTIX_SUCCESS) { err = std::string("optixDeviceContextCreate: ") + name(r); return false; }
+            if (!check(optixDeviceContextCreate(nullptr, &o, &ctx), "optixDeviceContextCreate", err))   // the current context
+                return false;
         }
         OptixDenoiserOptions o{};
         o.guideAlbedo = 1;
         o.guideNormal = 1;
         o.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-        OptixResult r = optixDenoiserCreate(ctx, OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV, &o, &den);
-        if (r != OPTIX_SUCCESS) { err = std::string("optixDenoiserCreate: ") + name(r); return false; }
-        r = optixDenoiserComputeMemoryResources(den, (unsigned)w, (unsigned)h, &sizes);
-        if (r != OPTIX_SUCCESS) { err = std::string("optixDenoiserComputeMemoryResources: ") + name(r); return false; }
-        scratchBytes = std::max(sizes.withoutOverlapScratchSizeInBytes, sizes.computeIntensitySizeInBytes);
-        const size_t px = (size_t)w * (size_t)h;
-        if (!alloc(state, sizes.stateSizeInBytes, err) || !alloc(scratch, scratchBytes, err) ||
-            !alloc(intensity, sizeof(float), err) || !alloc(color, px * 12, err) ||
-            !alloc(albedo, px * 12, err) || !alloc(normal, px * 12, err) || !alloc(flow, px * 8, err) ||
-            !alloc(out, px * 12, err) || !alloc(prevOut, px * 12, err) ||
-            !alloc(guideA, px * sizes.internalGuideLayerPixelSizeInBytes, err) ||
-            !alloc(guideB, px * sizes.internalGuideLayerPixelSizeInBytes, err))
+        if (!check(optixDenoiserCreate(ctx, OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV, &o, &den), "optixDenoiserCreate", err) ||
+            !check(optixDenoiserComputeMemoryResources(den, (unsigned)w, (unsigned)h, &sizes),
+                   "optixDenoiserComputeMemoryResources", err))
             return false;
-        r = optixDenoiserSetup(den, nullptr, (unsigned)w, (unsigned)h, state, sizes.stateSizeInBytes,
-                               scratch, scratchBytes);
-        if (r != OPTIX_SUCCESS) { err = std::string("optixDenoiserSetup: ") + name(r); return false; }
+        const size_t scratchBytes = std::max(sizes.withoutOverlapScratchSizeInBytes, sizes.computeIntensitySizeInBytes);
+        const size_t px = (size_t)w * (size_t)h;
+        if (!state.alloc(sizes.stateSizeInBytes, err) || !scratch.alloc(scratchBytes, err) ||
+            !intensity.alloc(sizeof(float), err) || !color.alloc(px * 12, err) || !albedo.alloc(px * 12, err) ||
+            !normal.alloc(px * 12, err) || !flow.alloc(px * 8, err) || !out.alloc(px * 12, err) ||
+            !prevOut.alloc(px * 12, err) || !guideA.alloc(px * sizes.internalGuideLayerPixelSizeInBytes, err) ||
+            !guideB.alloc(px * sizes.internalGuideLayerPixelSizeInBytes, err))
+            return false;
+        if (!check(optixDenoiserSetup(den, nullptr, (unsigned)w, (unsigned)h, state.p, state.bytes, scratch.p,
+                                      scratch.bytes),
+                   "optixDenoiserSetup", err))
+            return false;
         W = w; H = h;
         return true;
     }
@@ -106,8 +96,8 @@ bool Temporal::denoise(float* color, const float* albedo, const float* normal, c
     if (W != m.W || H != m.H || !m.den)
         if (!m.setup(W, H, err)) return false;
     const size_t px = (size_t)W * (size_t)H;
-    const auto up = [&](CUdeviceptr d, const float* s, size_t bytes) {
-        return cudaMemcpy(reinterpret_cast<void*>(d), s, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    const auto up = [&](const DevBuf& d, const float* s, size_t bytes) {
+        return cudaMemcpy(d.as<void>(), s, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     };
     if (!up(m.color, color, px * 12) || !up(m.albedo, albedo, px * 12) || !up(m.normal, normal, px * 12) ||
         !up(m.flow, motionBack, px * 8)) {
@@ -115,10 +105,11 @@ bool Temporal::denoise(float* color, const float* albedo, const float* normal, c
         return false;
     }
     const OptixImage2D in = image(m.color, W, H, OPTIX_PIXEL_FORMAT_FLOAT3, 12);
-    OptixResult r = optixDenoiserComputeIntensity(m.den, nullptr, &in, m.intensity, m.scratch, m.scratchBytes);
-    if (r != OPTIX_SUCCESS) { err = std::string("optixDenoiserComputeIntensity: ") + name(r); return false; }
+    if (!check(optixDenoiserComputeIntensity(m.den, nullptr, &in, m.intensity.p, m.scratch.p, m.scratch.bytes),
+               "optixDenoiserComputeIntensity", err))
+        return false;
     OptixDenoiserParams p{};
-    p.hdrIntensity = m.intensity;
+    p.hdrIntensity = m.intensity.p;
     p.blendFactor = 0.0f;
     p.temporalModeUsePreviousLayers = m.havePrev ? 1u : 0u;
     // OptiX's flow runs from the previous frame to this one; ours points back, so it is negated.
@@ -141,10 +132,11 @@ bool Temporal::denoise(float* color, const float* albedo, const float* normal, c
     L.previousOutput = m.havePrev ? image(m.prevOut, W, H, OPTIX_PIXEL_FORMAT_FLOAT3, 12) : in;
     L.output = image(m.out, W, H, OPTIX_PIXEL_FORMAT_FLOAT3, 12);
     L.type = OPTIX_DENOISER_AOV_TYPE_BEAUTY;
-    r = optixDenoiserInvoke(m.den, nullptr, &p, m.state, m.sizes.stateSizeInBytes, &g, &L, 1, 0, 0,
-                            m.scratch, m.scratchBytes);
-    if (r != OPTIX_SUCCESS) { err = std::string("optixDenoiserInvoke: ") + name(r); return false; }
-    if (cudaMemcpy(color, reinterpret_cast<void*>(m.out), px * 12, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (!check(optixDenoiserInvoke(m.den, nullptr, &p, m.state.p, m.state.bytes, &g, &L, 1, 0, 0, m.scratch.p,
+                                   m.scratch.bytes),
+               "optixDenoiserInvoke", err))
+        return false;
+    if (cudaMemcpy(color, m.out.as<void>(), px * 12, cudaMemcpyDeviceToHost) != cudaSuccess) {
         err = "cudaMemcpy from the device failed";
         return false;
     }

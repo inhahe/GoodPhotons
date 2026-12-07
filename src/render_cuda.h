@@ -807,9 +807,18 @@ bool cudaHitProbe(const Scene& scene, const DevHitProbeRay* rays, int n, DevHitP
 // closestHit (`anyHit`: occludedGeometry), on `stream` (a cudaStream_t; null for the default).
 // `rays` (device): ray i at rays[2i] (origin x, y, z, tmin) and rays[2i + 1] (direction, tmax), as
 // floats. outT (device): the hit's t, or -1 for a miss (a shadow ray: 1 blocked, -1 clear); outMat
-// (device) its material, -1 for none. False if the launch was refused.
-bool cudaTraceBench(const CudaSceneHold* held, const float* rays, int n, bool anyHit, float* outT,
-                    int* outMat, void* stream);
+// (device) its material, -1 for none. Returns null once queued, or why the launch was refused.
+const char* cudaTraceBench(const CudaSceneHold* held, const float* rays, int n, bool anyHit, float* outT,
+                           int* outMat, void* stream);
+// A triangle hit OptiX found (optixtrace::Hit's layout, which optix_bench.cpp asserts): t (-1 a miss),
+// the triangle's index in its set, the set (0 the scene's own triangles, k + 1 instance k's asset's),
+// and the barycentrics of its second and third vertices.
+struct DevTraceHit { float t; unsigned prim, inst; float b1, b2; };
+// -rtbench: queue one launch making, from the hits OptiX found for `rays` (`hits`, device), the hit
+// record closestHit would make -- what a port of the traversal pays after OptiX's -- and writing its t
+// and material as cudaTraceBench does. Returns null once queued, or why the launch was refused.
+const char* cudaTraceBenchFill(const CudaSceneHold* held, const float* rays, const DevTraceHit* hits, int n,
+                               float* outT, int* outMat, void* stream);
 
 // `sizeof(Real)` — the device's working float width (4 with the default FTRACE_GPU_FP32,
 // 8 in an exact-FP64 build). The lattice helpers are `double` either way, but `gridUV`

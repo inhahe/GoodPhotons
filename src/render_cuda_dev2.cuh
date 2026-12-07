@@ -3585,8 +3585,11 @@ __global__ static void kHitProbe(DScene sc, const DevHitProbeRay* rays, int n, D
 // -rtbench (cudaTraceBench): one ray per thread through the walk the renderer traces by, closestHit
 // (a shadow ray: occludedGeometry), timed against OptiX's on the same rays (optix_bench.cpp). Ray i is
 // rays[2i] (origin, tmin) and rays[2i + 1] (direction, tmax), optixtrace::Params' layout. outT: the
-// hit's t, or -1 for a miss (a shadow ray: 1 blocked, -1 clear); outMat its material.
-__global__ static void kTraceBench(DScene sc, const float4* rays, int n, int anyHit, float* outT, int* outMat) {
+// hit's t, or -1 for a miss (a shadow ray: 1 blocked, -1 clear); outMat its material. The scene is
+// __grid_constant__: one ray a thread, and a DScene copied to each thread's stack (which a by-value
+// parameter handed to an out-of-line function by reference is) costs more than the ray.
+__global__ static void kTraceBench(const __grid_constant__ DScene sc, const float4* rays, int n, int anyHit, float* outT,
+                                   int* outMat) {
     D_MOTION_CLEAR();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -3602,6 +3605,38 @@ __global__ static void kTraceBench(DScene sc, const float4* rays, int n, int any
     const DHit h = closestHit(sc, ro, rd, (Real)a.w, (Real)b.w);
     outT[i] = h.valid ? (float)h.t : -1.0f;
     outMat[i] = h.valid ? h.matId : -1;
+}
+
+// -rtbench (cudaTraceBenchFill): the hit record closestHit would make, from the triangle OptiX found
+// (DevTraceHit): dTriFill at its t and barycentrics -- in the instance's space for an instance's
+// triangle, then carried out -- and closestHit's finish. What a port of the renderer's traversal pays
+// after OptiX's, timed beside it. Writes as kTraceBench does.
+__global__ static void kTraceBenchFill(const __grid_constant__ DScene sc, const float4* rays, const DevTraceHit* hits,
+                                       int n, float* outT, int* outMat) {
+    D_MOTION_CLEAR();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const DevTraceHit q = hits[i];
+    if (q.t < 0.0f) {
+        outT[i] = -1.0f;
+        outMat[i] = -1;
+        return;
+    }
+    const float4 b = rays[2 * i + 1];
+    const DVec3 rd{(Real)b.x, (Real)b.y, (Real)b.z};
+    const Real b1 = (Real)q.b1, b2 = (Real)q.b2, b0 = (Real)1 - b1 - b2;
+    DHit h;
+    h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
+    if (q.inst == 0) {
+        dTriFill(rd, sc.tris[q.prim], (Real)q.t, b0, b1, b2, h);
+    } else {
+        const DInstance& inst = sc.instances[q.inst - 1];
+        dTriFill(affDir(inst.Lm, rd), sc.blasTris[sc.blas[inst.blasId].triOff + (int)q.prim], (Real)q.t, b0, b1, b2, h);
+        instanceHitToWorld(sc, inst, h);
+    }
+    dFinishHit(sc, h);
+    outT[i] = (float)h.t;
+    outMat[i] = h.matId;
 }
 #endif
 
