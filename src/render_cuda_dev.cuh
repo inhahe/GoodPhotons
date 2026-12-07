@@ -18248,7 +18248,8 @@ __device__ __noinline__ static void bkNeeEnvVolumeHero(const DScene& sc, const D
 // (ro, rd) is the scattered ray and contBsdfPdf its density; false = the path ended. Split out
 // and __noinline__ for the reason bkInteractHair gives: its arrays are live only at a medium
 // vertex, instead of in the hero loop's frame -- VRAM times every resident thread, scene with
-// media or not.
+// media or not. Not in the OptiX build, which inlines it (it traces): there its locals and its NEE's
+// join the walk's frame, which costs less than a direct call's saves (optix_render_dc.h).
 __device__ __noinline__ static bool bkMediumHeroStep(const DScene& sc, const DMedium& med,
         Real tMed, const DMediumStack& stk, bool directOnly, DVec3& ro, DVec3& rd, double* L,
         double* thr, const Real* lam, const double* invPdf, int nUp, double* specR,
@@ -19274,7 +19275,7 @@ __device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro,
     static_assert(cuda::std::is_same<decltype(&bkRadiance<GiDepth>), decltype(&bkRadiance_otdc<GiDepth>)>::value,
                   "the dispatcher's signature is its body's");
     static_assert(GiDepth == 0, "a gather ray's walk: the OptiX build's gathers are compiled out");
-    return dOtCall(kOtDc_bkRadiance_0, &bkRadiance_otdc<GiDepth>, sc, diffraction, ro, rd, lambda, invPdfLambda, rng, stk0, gi);
+    return dOtCall(kOtDc_bkRadiance, &bkRadiance_otdc<GiDepth>, sc, diffraction, ro, rd, lambda, invPdfLambda, rng, stk0, gi);
 }
 #endif
 
@@ -19888,7 +19889,7 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction, DVe
     // A split loop nests a whole loop in its frame; a launch whose stack leaves that out must never get here.
     if (AllowSplit && !dOtSplitSized()) __trap();
     static_assert(GiDepth == 0, "a gather ray's loop: the OptiX build's gathers are compiled out");
-    dOtCall(AllowSplit ? kOtDc_bkRadianceHeroLoop_1_0 : kOtDc_bkRadianceHeroLoop_0_0, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
+    dOtCall(AllowSplit ? kOtDc_bkRadianceHeroLoopSplit : kOtDc_bkRadianceHeroLoop, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
 }
 #endif
 

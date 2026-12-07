@@ -423,14 +423,38 @@ media along the ray to the sky (`Renderer::mediaTransmittance` to infinity, at a
 sample's own: a pinhole's exact XYZ holds only where no medium is on the ray), mode M's the same, and a
 regression check of modes R, M, A and B, clear and through fog, on both devices.
 
+## DONE (2026-12-07, 0.453.10): REVIEW-0453INL — the Opus (xhigh) review of 0.453.9 (the walks' callees inlined)
+
+Thirteen findings, each checked against the code; fixed in 0.453.10:
+* REVIEW-0453REG's gate left every card but compute capability 8.9 at OptiX's own 128 registers, the budget
+  measured slowest (16-37 % more time than 176 after the inlining): 176 applies everywhere again, unmeasured
+  elsewhere but where the mechanism (frames outgrowing the L2) holds the more the smaller the cache.
+* The two-minute compile printed nothing until it finished: it says so after three seconds. It ran a thread a
+  core whatever the memory (9 GB at the peak over 32): its threads are capped by the free memory (400 MB a
+  thread), and a compile on many that fails is tried once more on one, rather than losing the RT cores for
+  the process.
+* The split-only guard checked only `kSplitOnly[0]`: every entry. The labels shed their GiDepth suffixes
+  (`bkRadianceHeroLoop`, `bkRadianceHeroLoopSplit`, `bkRadiance`).
+* Stale: design.md's 8 s compile, "nine programs to five", the compiled-out list without `bkHairHeroStep`,
+  the split loops in the plural; REFERENCE.md's "(seconds)" and pre-inlining 168 figure, its unmeasured
+  "2-3x"; the depth and split-only comments; `optix_render_dev.cu`'s header; optix_render_dc.h's account of
+  who calls the walks; bkMediumHeroStep's `__noinline__` rationale, which the OptiX build no longer keeps;
+  the register comment's history.
+
+Dismissed, measured: the trapping stubs as plain `__noinline__` functions rather than programs (they would
+shed their argument packs from the walks' frames, 12.8 -> 11.4 KB) -- OptiX sees that such a call never
+returns, the warps lost their reconvergence as with the stubs inlined, and every scene ran 2-3x slower (the
+glass box at one wavelength 1.39 -> 4.14 s). Acknowledged: 0.453.9 carried REVIEW-0453REG's follow-up with
+the inlining, which shared its comment and its docs; they would have been better apart.
+
 ## DONE (2026-12-07, 0.453.9): REVIEW-0453REG — the Opus (xhigh) review of 0.453.7 (the register budget)
 
 Nine findings, each checked against the code; fixed:
 * `FTRACE_RTCORES_MAXREG` was `atoi`'d and never reported: a word read as 0 (OptiX's own budget) and a
   negative number wrapped. `envUInt` validates it (0..255, a warning and the default otherwise), and
   `FTRACE_RTCORES_DEBUG` prints the budget compiled to.
-* 176 applied to every card, measured on one: `registerBudget` applies it on compute capability 8.9 (the RTX
-  40 series, where it was measured) and keeps OptiX's own elsewhere until measured there.
+* 176 applied to every card, measured on one: `registerBudget` applied it on compute capability 8.9 alone --
+  reverted in 0.453.10 (REVIEW-0453INL: OptiX's own is the budget measured slow).
 * The occupancy the comments gave was the register file divided by warps (11 at 176): Nsight measures ~8 warps
   an SM active at 176 and ~16 at 128 (the launch's blocks set it), and the docs now give those.
 * The figures were "% faster" for cuts in time, and "on every scene" for four on one card; the *Measured*

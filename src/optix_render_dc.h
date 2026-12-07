@@ -10,22 +10,23 @@
 // Why so few: a direct call costs the caller its live registers, saved to local memory and loaded back, and
 // that traffic was the shading's time (RT-SHADE, design.md). The functions a walk calls at every vertex --
 // light and environment sampling, the interaction, the dielectric step, the medium step -- are inlined into
-// the walks, each a copy at each of its call sites; the module compiles in about two minutes (the driver
-// caches it). What stays a program:
-//   - the walks themselves, the hero loops and the single-wavelength walk, called once a path by the raygen
-//     (the split loop also by itself, `-herosplit`); a gather ray's (GiDepth 1) are compiled out with the
-//     gathers;
-//   - the stubs of what the build compiles out (hair, the gathers), whose bodies trap: inlined, a trap that
-//     never returns moved the warps' reconvergence points, and the single-wavelength walk ran 2.7x slower.
+// the walks, a copy at each of its call sites; the module compiles in about two minutes (the driver caches
+// it). What stays a program is the walks themselves: the hero loop and the single-wavelength walk, which the
+// raygen calls once a path (under `-herosplit`, once a wavelength where the path splits from its start), and
+// the split loop, which runs the hero loop for each wavelength it splits off at a dispersive vertex; a gather
+// ray's walks are compiled out with the gathers. So does each stub of what the build compiles out (hair,
+// the gathers), whose body traps: a trap that never returns, inlined into a walk or out of line in a plain
+// function, moves the warps' reconvergence points (the walks ran 2-3x slower, a few lanes in 32 active); as a
+// program of its own it does not.
 //
 // X(label, function): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code.
 #pragma once
 
 #define FT_OT_DC_LIST(X)                                                                  \
-    X(bkRadianceHeroLoop_0_0, (bkRadianceHeroLoop_otdc<false, 0>))                       \
-    X(bkRadianceHeroLoop_1_0, (bkRadianceHeroLoop_otdc<true, 0>))                        \
-    X(bkRadiance_0, (bkRadiance_otdc<0>))                                                \
+    X(bkRadianceHeroLoop, (bkRadianceHeroLoop_otdc<false, 0>))                           \
+    X(bkRadianceHeroLoopSplit, (bkRadianceHeroLoop_otdc<true, 0>))                       \
+    X(bkRadiance, (bkRadiance_otdc<0>))                                                  \
     X(bkInteractHair, (bkInteractHair_otdc))                                             \
     X(bkGiGather, (bkGiGather_otdc))                                                     \
     X(bkGiGatherHero, (bkGiGatherHero_otdc))                                             \

@@ -26,6 +26,12 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 // The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (cmake/embed_binary.cmake).
 extern const unsigned char ftraceOptixRenderIr[];
@@ -61,30 +67,34 @@ struct Callees {
 const Callees kCalls[] = {FT_OT_DC_LIST(FT_OT_DC_CALLS_REF)};
 #undef FT_OT_DC_CALLS_REF
 const int kRaygenCalls[] = FT_OT_RG_CALLS_backward;
-// The deepest chain of direct calls the pipeline is linked for, with room to spare (the graph's is nine:
-// tools/optix_dc_graph.py prints it). Its stack is sized from the frames along the heaviest chain (makePipeline).
+// The deepest chain of direct calls the pipeline is linked for, with room to spare (tools/optix_dc_graph.py
+// prints the graph's). Its stack is sized from the frames along the heaviest chain (makePipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is deeper than the pipeline is linked for");
-// The registers a thread the programs are compiled to on the architecture it was measured on (compute
-// capability 8.9: an RTX 4090), where registerBudget applies it; elsewhere OptiX's own until measured there.
-// The shading's time is local memory: at OptiX's 128, Nsight counts ~16 warps an SM active, whose frames and
-// spills outgrow the L2 and stream to DRAM (3.3 GB written in an 8.6 ms launch on rtbench_meshes); at 176,
-// ~8, the L2 holding 95 % of reads. Against 128, with the walks' callees inlined (optix_render_dc.h), 176
-// took 16 % off rtbench_meshes' time, 30 % off a glass box's, 37 % off it at one wavelength, 34 % off the box
-// in fog's; 160 less, 192 the same, 232 and 255 a little less (before the inlining 168 was slower than 128).
-// The step is sharp, so a change to the programs can move it: FTRACE_RTCORES_MAXREG sweeps it again.
+// The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The shading's
+// time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
+// outgrow the L2 and stream to DRAM; at 176, ~8, the L2 holding 95 % of reads. Measured on an RTX 4090
+// against 128: 16 % off rtbench_meshes' time, 30 % off a glass box's, 37 % off it at one wavelength, 34 % off
+// the box in fog's; 160 less, 192 the same, 232 and 255 a little less. Unmeasured on other cards, where the
+// same mechanism holds (the smaller their L2, the more). The step is sharp, so a change to the programs can
+// move it: sweep FTRACE_RTCORES_MAXREG again.
 constexpr unsigned kMaxRegisters = 176;
 // The direct callables only a render that splits at dispersion reaches (-herosplit: bkRadianceHero's split
-// loops, each of which runs a single-wavelength loop inside its own frame). Without it the stack leaves their
-// chains out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
-constexpr const char* kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoop_1_0"};
+// loop, which runs the single-wavelength loop inside its own frame). Without it the stack leaves their chains
+// out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
+constexpr const char* kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoopSplit"};
 // kCallables' index of `name`, or -1.
 constexpr int callableIndex(std::string_view name) {
     for (unsigned k = 0; k < sizeof(kCallables) / sizeof(kCallables[0]); ++k)
         if (name == kCallables[k]) return (int)k;
     return -1;
 }
-static_assert(callableIndex(kSplitOnly[0]) >= 0, "a split-only direct callable is not in FT_OT_DC_LIST");
+constexpr bool splitOnlyListed() {
+    for (const char* name : kSplitOnly)
+        if (callableIndex(name) < 0) return false;
+    return true;
+}
+static_assert(splitOnlyListed(), "a split-only direct callable is not in FT_OT_DC_LIST");
 
 struct State {
     OptixDeviceContext ctx = nullptr;
@@ -134,7 +144,7 @@ State* g_state = nullptr;
 // by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
 // cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
 // frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
-// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (registerBudget).
+// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters).
 int debugLevel() {
     static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
@@ -160,14 +170,23 @@ unsigned envUInt(const char* name, unsigned fallback, unsigned lo, unsigned hi) 
     }
     return (unsigned)n;
 }
-// The registers a thread to compile the programs to on the current device (kMaxRegisters).
-unsigned registerBudget() {
-    int dev = 0, major = 0, minor = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    const unsigned measured = (major == 8 && minor == 9) ? kMaxRegisters : OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
-    return envUInt("FTRACE_RTCORES_MAXREG", measured, 0, 255);
+// The threads to compile on: every core, as far as the free memory allows -- a compile holds a few hundred MB
+// a thread at once (9 GB at the peak over 32) -- or one under FTRACE_RTCORES_ONETHREAD.
+bool envSet(const char* name);
+unsigned compileThreads() {
+    if (envSet("FTRACE_RTCORES_ONETHREAD")) return 1;
+    unsigned n = std::max(1u, std::thread::hardware_concurrency());
+    constexpr unsigned long long kPerThread = 400ull << 20;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) n = (unsigned)std::max(1ull, std::min((unsigned long long)n, ms.ullAvailPhys / kPerThread));
+#elif defined(_SC_AVPHYS_PAGES)
+    const long pages = sysconf(_SC_AVPHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0)
+        n = (unsigned)std::max(1ull, std::min((unsigned long long)n, (unsigned long long)pages * (unsigned long long)page / kPerThread));
+#endif
+    return n;
 }
 bool envSet(const char* name) {
     const char* v = std::getenv(name);
@@ -194,10 +213,10 @@ bool context(std::string& err) {
     return true;
 }
 
-// Compile the module from the embedded OptiX-IR, its tasks run on every core (optixModuleCreateWithTasks), or
-// on one under FTRACE_RTCORES_ONETHREAD.
+// Compile the module from the embedded OptiX-IR, its tasks run on `threads` threads (optixModuleCreateWithTasks).
+// The driver's cache answers at once; a compile says so if it runs past a few seconds (it takes minutes).
 bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPipelineCompileOptions& pco,
-                   std::string& err) {
+                   unsigned threads, std::string& err) {
     char log[8192];
     size_t logSize = sizeof log;
     OptixTask first = nullptr;
@@ -233,10 +252,26 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
             cv.notify_all();
         }
     };
-    const unsigned n = envSet("FTRACE_RTCORES_ONETHREAD") ? 1u : std::max(1u, std::thread::hardware_concurrency());
+    std::mutex wmu;
+    std::condition_variable wcv;
+    bool done = false;
+    std::thread watch([&] {
+        std::unique_lock<std::mutex> lk(wmu);
+        if (!wcv.wait_for(lk, std::chrono::seconds(3), [&] { return done; })) {
+            std::printf("[rtcores] compiling the OptiX render programs on %u threads (a few minutes at most, once a "
+                        "build: the driver caches them) ...\n", threads);
+            std::fflush(stdout);
+        }
+    });
     std::vector<std::thread> pool;
-    for (unsigned k = 0; k < n; ++k) pool.emplace_back(worker);
+    for (unsigned k = 0; k < threads; ++k) pool.emplace_back(worker);
     for (std::thread& t : pool) t.join();
+    {
+        std::lock_guard<std::mutex> lk(wmu);
+        done = true;
+    }
+    wcv.notify_all();
+    watch.join();
     OptixModuleCompileState state{};
     optixModuleGetCompilationState(s.module, &state);
     if (failed || state != OPTIX_MODULE_COMPILE_STATE_COMPLETED) {
@@ -249,7 +284,7 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
 // The module, its program groups and the pipeline, for launch parameters of `bytes` bytes.
 bool makePipeline(State& s, size_t bytes, std::string& err) {
     OptixModuleCompileOptions mco{};
-    mco.maxRegisterCount = registerBudget();
+    mco.maxRegisterCount = envUInt("FTRACE_RTCORES_MAXREG", kMaxRegisters, 0, 255);
     if (debugging()) std::printf("[rtcores] compiling to %u registers a thread (0: OptiX's own)\n", mco.maxRegisterCount);
     mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
@@ -264,7 +299,15 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     pco.pipelineLaunchParamsSizeInBytes = bytes;
     pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;   // 1 << 31, a negative enum
     const auto t0 = std::chrono::steady_clock::now();
-    if (!compileModule(s, mco, pco, err)) return false;
+    const unsigned threads = compileThreads();
+    if (!compileModule(s, mco, pco, threads, err)) {
+        // A compile on many threads can run out of memory where one would not: once more on one.
+        if (threads == 1) return false;
+        std::fprintf(stderr, "[rtcores] warning: %s -- compiling again on one thread\n", err.c_str());
+        if (s.module) optixModuleDestroy(s.module);
+        s.module = nullptr;
+        if (!compileModule(s, mco, pco, 1, err)) return false;
+    }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 2.0) {   // a compile, not the driver's cache: once a build
         std::printf("[rtcores] compiled the OptiX render programs in %.0f s (the driver caches them)\n", sec);

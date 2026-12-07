@@ -13897,9 +13897,10 @@ GPU-RT-CORES).
 OptiX traces only from its own programs, so the RT cores serve a render only if its device code runs as
 OptiX programs. `optix_render_dev.cu` is the renderer's device code (`render_cuda_dev.cuh`) compiled a
 second time, under `FT_OPTIX`, by nvcc to OptiX-IR (relocatable), embedded in the executable and compiled
-by the driver's OptiX the first time a render needs it -- 8 s on the i7-8700K's cores
-(`optixModuleCreateWithTasks`, which `optix_render.cpp` runs on every core), once a build, since the
-driver caches it; that first launch's render time holds it. Mode R's `kBackward` and the raygen `__raygen__backward` run the same
+by the driver's OptiX the first time a render needs it -- about two minutes and a 9 GB peak over 32 threads
+(`optixModuleCreateWithTasks`, whose tasks `optix_render.cpp` runs on every core the free memory allows, at
+400 MB a thread, saying so once it runs past three seconds, and once more on one thread if a compile on many
+fails), once a build, since the driver caches it; that first launch's render time holds it. Mode R's `kBackward` and the raygen `__raygen__backward` run the same
 `bkSamples`, thread g of G over the chunk's samples, so the two draw the same random numbers.
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
@@ -13908,7 +13909,7 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   where the FP64 build is the host's exact twin). Compiled out of the build, each a stub that traps if reached, is what its
   scenes cannot need and what would swell it (below): a pattern reading `cavity` (`dCavityOf`, whose
   probe traces from inside every pattern evaluation), rays bent by a GRIN (`dGrinMarch`), hair
-  (`bkHairTransmittance`, `bkTailPassesStrand`, `bkInteractHair`) and mode W's gathers (`bkGiGather`,
+  (`bkHairTransmittance`, `bkTailPassesStrand`, `bkInteractHair`, `bkHairHeroStep`) and mode W's gathers (`bkGiGather`,
   `bkGiGatherHero`); `supports` refuses a scene with any of the first three, mode W goes to the CUDA kernel.
 - **One decision, made first.** `backwardOnRtCores` (render_cuda.cu) decides, and both the VRAM preflight's
   route (`cudaBackwardRoute`, given the scene) and `renderBackwardCuda` ask it: not `-rtcores off`, not mode
@@ -13945,7 +13946,8 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   light and environment sampling, `bkInteract`, the dielectric and medium steps, the volume NEE -- was a
   direct callable too until RT-SHADE measured what one costs: the caller's live registers saved to local
   memory and loaded back around it, the traffic the shading's time was (*The register budget*). Inlined into
-  the walks, a copy at each call site, they took 25-57 % off every RT-core scene's time (0.453.9) and the
+  the walks, a copy at each call site, they took 25-57 % off the time of the five RT-core scenes measured
+  (0.453.9) and the
   stack from 20.5 to 12.8 KB; the module compiles in ~130 s (peak 9 GB over 32 threads; the driver caches
   it). The split path's hero interaction shares the default's call site, one copy fewer. A trapping stub
   stays a program: inlined, a trap that never returns moved the warps' reconvergence points, and the
@@ -13959,7 +13961,8 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   The pipeline takes the heaviest chain of frames the direct-call graph allows: the build reads the graph
   from the unit's PTX (`tools/optix_dc_graph.py`, a direct call being a constant program index; it refuses
   a cycle) into `optix_render_dc_graph.h`, and `makePipeline` sums each chain's frames as OptiX reports
-  them. What is compiled out (above) took the deepest chain from nine programs to five. A program's frame
+  them. What is compiled out (above) and the inlining (above) leave a chain of three programs: the raygen,
+  the split loop, the hero loop (tools/optix_dc_graph.py prints the graph). A program's frame
   (`optixProgramGroupGetStackSize`) holds its own and the deepest chain of the plain functions it calls out
   of line, so a helper under every program counts once a level; and OptiX gives each inlined call site's
   locals a slot of their own, so a local a helper builds is paid once a site. The first was the pattern
@@ -13968,15 +13971,16 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   the slots' offsets). Now the scene's own by reference (`DScene::patEnv`), with the record sampler's
   arrays (a window of four stops, `recSampleScalar`), it took mode R's chain from 70.0 to 20.5 KB a thread
   -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB; inlining the walks' callees (above) took
-  it to 12.8 KB. The split loops (`-herosplit`) each run
-  a single-wavelength loop inside their own frame; a render that does not split never reaches them, so
-  `makePipeline` works out the chain without them and with them (29.5 KB) and `prepare(heroSplit)` sets the
+  it to 12.8 KB. The split loop (`-herosplit`) runs the hero loop for each wavelength it splits off, inside
+  its own frame; a render that does not split never reaches it, so
+  `makePipeline` works out the chain without it and with it (29.5 KB) and `prepare(heroSplit)` sets the
   pipeline's: the decision passes `-herosplit` (the most a render can need, which the VRAM preflight weighs),
-  and `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loops only
+  and `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loop only
   for a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
   varies with the wavelength leaves one wavelength a path). The launch says which it was sized for
-  (`DOtLaunch::splitSized`), and the split loops' dispatcher traps if one is reached under the smaller --
-  never a silent overflow. `kSplitOnly` names them, checked against `FT_OT_DC_LIST` as the build compiles. Past the card's
+  (`DOtLaunch::splitSized`), and the split loop's dispatcher traps if it is reached under the smaller --
+  never a silent overflow. `kSplitOnly` names it, every entry checked against `FT_OT_DC_LIST` as the build
+  compiles. Past the card's
   memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
   3 %). `FTRACE_RTCORES_DEBUG=1` (or any word but a number) puts OptiX's log on stderr and prints each direct callable's frame and the
@@ -13992,8 +13996,9 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   registers a thread, Nsight counts ~16 warps an SM active, and their frames and spills outgrow the L2 -- one
   launch on rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms, its warps waiting ~108 cycles an instruction,
   where the CUDA kernel (254 registers, ~4 warps active) keeps its working set in cache. `kMaxRegisters`
-  (176, ~8 warps active) spills less and holds fewer, on compute capability 8.9 (an RTX 4090, where it was
-  measured; `registerBudget`), OptiX's own elsewhere. Against 128 it took 13-23 % off the time of the four
+  (176, ~8 warps active) spills less and holds fewer -- measured on an RTX 4090, applied on every card: OptiX's
+  own 128 is measured slow, 176 elsewhere unmeasured, and the mechanism holds the more the smaller a card's
+  L2. Against 128 it took 13-23 % off the time of the four
   RT-core scenes measured (0.453.7), and after the inlining above, swept again, 16-37 %; 168 was slower than
   128, 192 tied, 232 and 255 a little behind. `FTRACE_RTCORES_MAXREG` overrides it (validated, reported under
   `FTRACE_RTCORES_DEBUG`), to measure another card or the next change to the programs: the step is sharp.

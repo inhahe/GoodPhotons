@@ -6,8 +6,9 @@
 //
 // What differs from the CUDA build is in the header under FT_OPTIX: the walks are OptiX's alone (the scene
 // a launch renders is one OptiX traces whole: optixtrace::supports), the path's time is the instant, the
-// first-event slots are an array a launch index, and the heaviest functions on the tracing paths are direct
-// callables (optix_render_dc.h says why). This unit defines what the header leaves to it: the launch, the
+// first-event slots are an array a launch index, and the walks (and the trapping stubs of what the build
+// compiles out) are direct callables, with what they call at each vertex inlined into them (optix_render_dc.h
+// says why). This unit defines what the header leaves to it: the launch, the
 // slot and the traversal, the direct callables' programs and the raygen.
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
