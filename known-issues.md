@@ -423,6 +423,29 @@ media along the ray to the sky (`Renderer::mediaTransmittance` to infinity, at a
 sample's own: a pinhole's exact XYZ holds only where no medium is on the ray), mode M's the same, and a
 regression check of modes R, M, A and B, clear and through fog, on both devices.
 
+## DONE (2026-12-07, 0.453.8): REVIEW-0453DBLOF — the Opus (xhigh) review of 0.453.6 (FTSL-DBLOF-SILENT)
+
+Eleven findings, each checked against the code; fixed in 0.453.8:
+* The `settle` block's fields are read after build()'s last check of its errors, so a refusal there was
+  recorded and dropped -- `iterations banana` loaded as 0: build() now fails on any error it ends with.
+* `photons`, `rain_mm_h` and a texture palette's index still read a word as 0 (`atoll`, `atof`, `atoi`).
+* A record ref in a field read before the records (`scene { }`, a pattern's) was refused as "neither a number
+  nor a record": the refusal says the field is read before the records and materials, and FTSL.md says which
+  fields take a ref.
+* `scale 1 2` was a uniform 1, the 2 dropped (scaleOf: one number or three); `smooth "fourty"` was 40° and
+  `smooth off` smoothed (smoothAngleOf: a number, an on or an off word); a stray word in `uv triplanar` was
+  ignored; `rgbline`'s optional width read a word as "automatic".
+* The `lastFound_` side channel that named a refused word kept a pointer into a Block's statements, which
+  groom's preview frees between calls: gone, with its unordered pointer comparison, for `num(stmt, i)` at the
+  direct reads (61 of them), which names the statement and its line.
+* `mode_spp D=fast` lost its own message to the generic refusal, as a spectrum `table` entry, the bracketed
+  `data` of a grid or scatter and a curve point's `r=` did: each checks its numbers with its own message
+  first (or names its key), the data loops in one parse a sample (`parseNumber`).
+* parse_all_scenes.py died on a scene that would not load within its timeout; `num` built a string from the
+  field's name on every number it read.
+
+check_ftsl_numbers.py gained the cases (each fails on 0.453.6); parse_all_scenes: no scene that loaded stops.
+
 ## DONE (2026-12-07, 0.453.6): FTSL-DBLOF-SILENT — most numeric fields read a word that is not a number as 0, without a word
 
 `dblOf` (ftsl.h), which some 180 fields read through, is `strtod` of the first word: anything else reads as 0

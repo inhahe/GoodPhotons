@@ -119,6 +119,13 @@ inline bool isNumber(const std::string& s) {
     return end == s.c_str() + s.size();
 }
 inline double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
+// Whether `s` is a number (isNumber), its value in `out` if it is: one parse, for a loop over data.
+inline bool parseNumber(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    out = std::strtod(s.c_str(), &end);
+    return end == s.c_str() + s.size();
+}
 
 // `<space>:<upsampler>` with a non-empty name. Split out so isColourHead and evalSpectrum
 // cannot drift on what counts as one.
@@ -1097,8 +1104,8 @@ public:
             else { fail("unknown units '" + u + "' (meters|centimeters|millimeters|inches|feet)"); return false; }
             const Stmt* sp = find(b, "spectral");
             if (sp && sp->val.words.size() >= 3) {
-                double lo = num(sp->val.words[0]), hi = num(sp->val.words[1]);
-                binWidth_ = num(sp->val.words[2]);
+                double lo = num(*sp, 0), hi = num(*sp, 1);
+                binWidth_ = num(*sp, 2);
                 if (binWidth_ <= 0) binWidth_ = 1.0;
                 if (lo != LAMBDA_MIN || hi != LAMBDA_MAX)
                     std::fprintf(stderr, "[ftsl] warning: spectral range %g..%g nm requested but the "
@@ -1118,7 +1125,7 @@ public:
             // over which every `motion { key ... }` block spreads its keys evenly (ROADMAP 11).
             if (const Stmt* mi = find(b, "motion_interval")) {
                 if (mi->val.words.size() != 2) { fail("`motion_interval` takes two times, a b (frames)"); return false; }
-                const double a = num(mi->val.words[0]), bb = num(mi->val.words[1]);
+                const double a = num(*mi, 0), bb = num(*mi, 1);
                 if (!(bb > a)) { fail("`motion_interval a b` needs b > a"); return false; }
                 if (!(a <= 0.0 && bb >= 0.0)) {
                     fail("`motion_interval` must contain the frame's instant, 0: the keyed geometry is "
@@ -1216,6 +1223,7 @@ public:
             const BlockDirScope dir(b);
             if (!addRecord(b, L)) return false;
         }
+        refsBuilt_ = true;   // a field read from here on can name a record (and, as they come, a material)
 
         // Pass 2: materials (must exist before geometry references them).
         for (const auto& b : blocks) {
@@ -1490,7 +1498,9 @@ public:
                 "choose it explicitly.\n", L.scene.cavityRadius);
         // LAST: collapse repeated subexpressions in every shading-hot program.
         optimizePatterns(L);
-        return true;
+        // A refusal recorded since the check above -- the settle block's fields are read after it -- fails
+        // the load as well.
+        return err.empty();
     }
 
     // Run the CSE pass over every pattern program that a render will evaluate per
@@ -2799,8 +2809,11 @@ private:
             for (const auto& w : v.block->words) {
                 if (w.rfind("interp=", 0) == 0) { cubic = interpIsCubic(w); continue; }
                 auto p = w.find(':');
-                if (p == std::string::npos) { fail("table entry '" + w + "' not λ:value"); continue; }
-                pairs.push_back({num(w.substr(0, p)), num(w.substr(p + 1))});
+                double lamv = 0.0, val = 0.0;
+                if (p == std::string::npos || !parseNumber(w.substr(0, p), lamv) || !parseNumber(w.substr(p + 1), val)) {
+                    fail("table entry '" + w + "' not λ:value"); continue;
+                }
+                pairs.push_back({lamv, val});
             }
             return cubic ? tabulatedSpectrumMono(std::move(pairs))
                          : tabulatedSpectrum(std::move(pairs));
@@ -2854,9 +2867,9 @@ private:
             }
         }
 
-        if (h == "blackbody")  return blackbody(w.size() > 1 ? num(w[1]) : 6500.0);
-        if (h == "ior")        return iorConstant(w.size() > 1 ? num(w[1]) : 1.5);
-        if (h == "whitewall")  return whiteWall(w.size() > 1 ? num(w[1]) : 0.75);
+        if (h == "blackbody")  return blackbody(w.size() > 1 ? num(w[1], "blackbody") : 6500.0);
+        if (h == "ior")        return iorConstant(w.size() > 1 ? num(w[1], "ior") : 1.5);
+        if (h == "whitewall")  return whiteWall(w.size() > 1 ? num(w[1], "whitewall") : 0.75);
         if (h == "redwall")    return redWall();
         if (h == "greenwall")  return greenWall();
         // `gaussian center=560 sigma=25 amp=1` / `shortpass edge=480 slope=0.2 amp=1`,
@@ -2875,7 +2888,7 @@ private:
             for (size_t k = 1; k < w.size(); ++k) {
                 std::string key, val;
                 if (splitEq(w[k], key, val)) {
-                    double x = num(val);
+                    double x = num(val, (h + " " + key).c_str());
                     if      (key == "center" || key == "edge")  a = x;
                     else if (key == "sigma"  || key == "slope") b = x;
                     else if (key == "amp")                      c = x;
@@ -2885,7 +2898,7 @@ private:
                         return constantSpectrum(0);
                     }
                 } else {                                  // positional
-                    double x = num(w[k]);
+                    double x = num(w[k], h.c_str());
                     if      (pos == 0) a = x;
                     else if (pos == 1) b = x;
                     else if (pos == 2) c = x;
@@ -2938,11 +2951,13 @@ private:
                 std::string space = (isLine || isIllum || isSmits || isBox || isMeng || isUser)
                                         ? h.substr(0, 3) : h;
                 Vec3 c;
-                if      (space == "rgb") c = {num(w[1]), num(w[2]), num(w[3])};
-                else if (space == "hsv") c = hsvToRgb(num(w[1]), num(w[2]), num(w[3]));
-                else                     c = hslToRgb(num(w[1]), num(w[2]), num(w[3]));
+                const char* hd = h.c_str();
+                if      (space == "rgb") c = {num(w[1], hd), num(w[2], hd), num(w[3], hd)};
+                else if (space == "hsv") c = hsvToRgb(num(w[1], hd), num(w[2], hd), num(w[3], hd));
+                else                     c = hslToRgb(num(w[1], hd), num(w[2], hd), num(w[3], hd));
                 if (isLine) {
-                    double sigma = (w.size() > 4 && isNumber(w[4])) ? num(w[4]) : -1.0;
+                    // The optional fourth number is the line's width; absent, an automatic one.
+                    double sigma = (w.size() > 4) ? num(w[4], hd) : -1.0;
                     return rgbToLineEmission(c.x, c.y, c.z, sigma);
                 }
                 // A user upsampler runs AFTER the space conversion, so it always sees
@@ -3167,18 +3182,13 @@ private:
     // as 0: strtod's answer to a word, which the load used to take silently, is a plausible value in most
     // fields (a light's `power` of 0 W, an `opacity` that makes the fur vanish). Shadows the free num()
     // for the whole builder, data tables included: a number parses once, as strtod.
-    double num(const std::string& w, std::string what = std::string(), int line = 0) {
+    double num(const std::string& w, const char* what = nullptr, int line = 0) {
         if (!w.empty()) {
             char* end = nullptr;
             const double v = std::strtod(w.c_str(), &end);
             if (end == w.c_str() + w.size()) return v;
         }
-        if (what.empty() && lastFound_ && !lastFound_->val.words.empty() &&
-            &w >= &lastFound_->val.words.front() && &w <= &lastFound_->val.words.back()) {
-            what = lastFound_->key;   // a word of the statement find last handed out
-            line = lastFound_->line;
-        }
-        const std::string at = (what.empty() ? "`" + w + "`" : "`" + what + " " + w + "`") +
+        const std::string at = (what ? "`" + std::string(what) + " " + w + "`" : "`" + w + "`") +
                                (line > 0 ? " on line " + std::to_string(line) : std::string());
         // A table sample in hand means this field has nowhere to put a per-hit value: the slots
         // that can hold one try bindScalarPattern first and take it there.
@@ -3218,16 +3228,15 @@ private:
             }
         }
         fail(at + ": a number is read here, and '" + w + "' is neither a number nor a record or "
-             "material property");
+             "material property" + (w.find('.') != std::string::npos && !refsBuilt_
+                                        ? " -- and this is read before the scene's records and materials are, "
+                                          "so it can name neither"
+                                        : ""));
         return 0.0;
     }
-    // The statement find or findValue last handed out, for num's message: a word read straight from it is
-    // named with its key and line. They hide the free ones in the builder (a static member calls those).
-    mutable const Stmt* lastFound_ = nullptr;
-    const Stmt* find(const Block& b, const char* key) const { return lastFound_ = ftsl::find(b, key); }
-    const Stmt* findValue(const Block& b, const char* key) const {
-        return lastFound_ = ftsl::findValue(b, key);
-    }
+    bool refsBuilt_ = false;   // the records are built (build's Pass 1d): a ref to one can resolve
+    // Word `i` of statement `st` as num reads it, a refusal naming the statement's key and line.
+    double num(const Stmt& st, size_t i) { return num(st.val.words[i], st.key.c_str(), st.line); }
     // A field's first word as num reads it, or `dflt` where the field is absent or empty.
     double dblOf(const Block& b, const char* key, double dflt) {
         const Stmt* st = find(b, key);
@@ -3247,6 +3256,22 @@ private:
         out = {num(st->val.words[0], key, st->line), num(st->val.words[1], key, st->line),
                num(st->val.words[2], key, st->line)};
         return true;
+    }
+    // A `scale`: one number (uniform) or three, into `out`; anything else fails, naming the statement.
+    bool scaleOf(const Stmt& st, Vec3& out) {
+        const size_t n = st.val.words.size();
+        if (n == 1) { const double k = num(st, 0); out = {k, k, k}; return err.empty(); }
+        if (n == 3) { out = {num(st, 0), num(st, 1), num(st, 2)}; return err.empty(); }
+        fail("`scale` on line " + std::to_string(st.line) + ": takes one number (uniform) or three, not " +
+             std::to_string(n));
+        return false;
+    }
+    // A mesh's `smooth`: its crease angle in degrees -- the number written, or 40 bare or with an on word
+    // (yes/on/true/1); -1 (no smoothing) with an off word. Anything else fails, naming the statement.
+    double smoothAngleOf(const Stmt& st) {
+        if (st.val.words.empty() || isOnWord(st.val.words[0])) return 40.0;
+        if (isOffWord(st.val.words[0])) return -1.0;
+        return num(st, 0);
     }
     // A sphere's or tube's `radius`: its magnitude, with a warning if written negative. The
     // intersectors only ever see r^2, so a negative radius used to trace as its magnitude while the
@@ -3439,8 +3464,9 @@ private:
                 std::vector<std::pair<int, Spectrum>> entries;
                 int maxIdx = -1;
                 for (size_t k = 0; k + 1 < w.size(); k += 2) {
-                    int idx = std::atoi(w[k].c_str());
-                    if (idx < 0 || idx > 255) { fail("texture '" + b.name + "': palette index out of 0..255"); return false; }
+                    const double idxv = num(w[k], "palette index");
+                    const int idx = (int)idxv;
+                    if ((double)idx != idxv || idx < 0 || idx > 255) { fail("texture '" + b.name + "': palette index out of 0..255"); return false; }
                     Value ref; ref.words.push_back(w[k + 1]);
                     entries.emplace_back(idx, evalSpectrum(ref));
                     if (idx > maxIdx) maxIdx = idx;
@@ -4194,14 +4220,19 @@ private:
             // bracketed spelling of the flat list, so an explicit `shape` still folds it.
             if (shape.size() < 2) shape.clear();
             samples.reserve(words.size());
-            for (const auto& w : words) samples.push_back((float)num(w));
+            for (const auto& w : words) {
+                double v;
+                if (!parseNumber(w, v)) { fail(who + ": non-numeric sample '" + w + "' in `data`"); return false; }
+                samples.push_back((float)v);
+            }
         } else {
             if (ds->val.block) markAllUsed(*ds->val.block);   // a flat numeric sample list
             const std::vector<std::string>& dw = ds->val.block ? ds->val.block->words : ds->val.words;
             samples.reserve(dw.size());
             for (const auto& w : dw) {
-                if (!isNumber(w)) { fail(who + ": non-numeric sample '" + w + "' in `data`"); return false; }
-                samples.push_back((float)num(w));
+                double v;
+                if (!parseNumber(w, v)) { fail(who + ": non-numeric sample '" + w + "' in `data`"); return false; }
+                samples.push_back((float)v);
             }
         }
         if (samples.empty()) { fail(who + ": `data` is empty"); return false; }
@@ -4503,7 +4534,7 @@ private:
             if (ds->val.words.empty() || !isNumber(ds->val.words[0])) {
                 fail(who + ": `dim` needs a number"); return false;
             }
-            s.ndim = (int)num(ds->val.words[0]);
+            s.ndim = (int)num(*ds, 0);
             if (s.ndim < 1 || s.ndim > PAT_ND_MAX_DIM) {
                 fail(who + ": `dim` must be 1.." + std::to_string((int)PAT_ND_MAX_DIM));
                 return false;
@@ -4514,14 +4545,14 @@ private:
             if (ps->val.words.empty() || !isNumber(ps->val.words[0])) {
                 fail(who + ": `power` needs a number"); return false;
             }
-            s.power = num(ps->val.words[0]);
+            s.power = num(*ps, 0);
             if (!(s.power > 0.0)) { fail(who + ": `power` must be > 0"); return false; }
         }
         if (const Stmt* es = find(b, "eps")) {
             if (es->val.words.empty() || !isNumber(es->val.words[0])) {
                 fail(who + ": `eps` needs a number"); return false;
             }
-            s.eps = num(es->val.words[0]);
+            s.eps = num(*es, 0);
             if (s.eps < 0.0) { fail(who + ": `eps` must be >= 0"); return false; }
         }
 
@@ -4558,14 +4589,19 @@ private:
                 return false;
             }
             flat.reserve(words.size());
-            for (const auto& w : words) flat.push_back((float)num(w));
+            for (const auto& w : words) {
+                double v;
+                if (!parseNumber(w, v)) { fail(who + ": non-numeric entry '" + w + "' in `data`"); return false; }
+                flat.push_back((float)v);
+            }
         } else {
             if (ds->val.block) markAllUsed(*ds->val.block);   // a flat numeric sample list
             const std::vector<std::string>& dw = ds->val.block ? ds->val.block->words : ds->val.words;
             flat.reserve(dw.size());
             for (const auto& w : dw) {
-                if (!isNumber(w)) { fail(who + ": non-numeric entry '" + w + "' in `data`"); return false; }
-                flat.push_back((float)num(w));
+                double v;
+                if (!parseNumber(w, v)) { fail(who + ": non-numeric entry '" + w + "' in `data`"); return false; }
+                flat.push_back((float)v);
             }
         }
         if (flat.empty()) { fail(who + ": `data` is empty"); return false; }
@@ -5283,9 +5319,9 @@ private:
                 if (s.key != "layer") continue;
                 s.used = true;
                 if (s.val.words.size() < 3) { fail("multilayer 'layer' needs: <n> <k> <thickness_nm>"); return m; }
-                m.layerN.push_back(num(s.val.words[0]));
-                m.layerK.push_back(num(s.val.words[1]));
-                m.layerThick.push_back(num(s.val.words[2]));
+                m.layerN.push_back(num(s, 0));
+                m.layerK.push_back(num(s, 1));
+                m.layerThick.push_back(num(s, 2));
             }
             if (m.layerN.empty()) { fail("multilayer material has no 'layer' entries"); return m; }
             if (!coatingIndicesOk(b.name, m)) return m;
@@ -5517,7 +5553,7 @@ private:
                          "'encoding linear' — normal vectors will be de-gammaed\n", nm.c_str());
         // Optional trailing `strength <s>` token on the normal_map statement.
         for (size_t i = 1; i + 1 < s->val.words.size(); ++i)
-            if (s->val.words[i] == "strength") m.normalStrength = num(s->val.words[i + 1]);
+            if (s->val.words[i] == "strength") m.normalStrength = num(*s, i + 1);
     }
 
     // Second material pass: resolve a Mix material's `layer "name" weight` entries
@@ -5537,7 +5573,7 @@ private:
             s.used = true;
             if (s.val.words.size() < 2) { fail("mix 'layer' needs a material name and a weight"); return false; }
             const std::string& cname = s.val.words[0];
-            double w = num(s.val.words[1]);
+            double w = num(s, 1);
             int child = lookupMaterial(cname, L);
             if (child < 0) { fail("mix layer references unknown material '" + cname + "'"); return false; }
             if (L.scene.mats[child].type == MatType::Mix ||
@@ -5755,12 +5791,12 @@ private:
             if (s.key != "point") continue;
             s.used = true;
             if (s.val.words.size() < 3) { fail("curve: `point` needs x y z"); return false; }
-            pts.push_back(Vec3{num(s.val.words[0]), num(s.val.words[1]), num(s.val.words[2])});
+            pts.push_back(Vec3{num(s, 0), num(s, 1), num(s, 2)});
             double pr = 0.0; bool haveR = false;
             for (size_t k = 3; k < s.val.words.size(); ++k) {
                 std::string key, val;
                 if (!splitEq(s.val.words[k], key, val)) continue;
-                if (key == "r" || key == "radius") { pr = num(val); haveR = true; }
+                if (key == "r" || key == "radius") { pr = num(val, "point r=", s.line); haveR = true; }
             }
             radii.push_back(pr);
             explicitR.push_back(haveR ? 1 : 0);
@@ -5883,7 +5919,7 @@ private:
                 if (s.key != "density_at") continue;
                 s.used = true;
                 if (s.val.words.size() < 2) { fail("curve: density_at needs: <t> <rho>"); return false; }
-                dkeys.push_back({num(s.val.words[0]), num(s.val.words[1]) / L_});
+                dkeys.push_back({num(s, 0), num(s, 1) / L_});
             }
             std::sort(dkeys.begin(), dkeys.end(), [](const DKey& a, const DKey& c2){ return a.t < c2.t; });
             const double constDensity = find(b, "density") ? dblOf(b, "density", 0.0) / L_ : -1.0;
@@ -6193,10 +6229,10 @@ private:
                     return false;
                 }
                 z.center = ball->second.center;             // already in internal units
-                z.radius = ball->second.radius + (w.size() > 1 ? Len(num(w[1])) : 0.0);
+                z.radius = ball->second.radius + (w.size() > 1 ? Len(num(s, 1)) : 0.0);
             } else if (w.size() >= 4) {
-                z.center = P(Vec3{num(w[0]), num(w[1]), num(w[2])});
-                z.radius = Len(num(w[3]));
+                z.center = P(Vec3{num(s, 0), num(s, 1), num(s, 2)});
+                z.radius = Len(num(s, 3));
             } else {
                 fail("fur '" + sp.name + "' bald needs `\"<sphere name>\" [margin]` or `<x> <y> <z> <r>`");
                 return false;
@@ -6687,11 +6723,7 @@ private:
         // scale accepts a single uniform value or a vec3.
         const Stmt* sc = find(b, "scale");
         if (sc) {
-            if (sc->val.words.size() >= 3)
-                mx.scale = {num(sc->val.words[0]), num(sc->val.words[1]), num(sc->val.words[2])};
-            else if (!sc->val.words.empty()) {
-                double k = num(sc->val.words[0]); mx.scale = {k, k, k};
-            }
+            if (!scaleOf(*sc, mx.scale)) return false;
         }
         // Compose the enclosing group's authored-space transform with the mesh's
         // own local transform, then fold the unit scale into the OUTPUT so the
@@ -6737,8 +6769,8 @@ private:
                 const auto& w = uvs->val.words;
                 for (size_t i = 1; i < w.size(); ++i) {
                     std::string k, val;
-                    if (splitEq(w[i], k, val)) { if (k == "scale") tpScale = num(val); }
-                    else if (isNumber(w[i]))   tpScale = num(w[i]);
+                    if (splitEq(w[i], k, val)) { if (k == "scale") tpScale = num(val, "uv triplanar scale=", uvs->line); }
+                    else                       tpScale = num(*uvs, i);   // a bare number; a word is refused
                 }
             }
             if (id >= 0 && id < (int)L.scene.mats.size()) L.scene.mats[id].triplanarScale = tpScale;
@@ -6829,11 +6861,7 @@ private:
             // procedural `uv` projections behave identically; PLY additionally honours
             // authored `nx/ny/nz` and texture coordinates when the file carries them.
             double creaseAngleDeg = -1.0;
-            if (const Stmt* sm = find(b, "smooth")) {
-                creaseAngleDeg = 40.0;
-                if (!sm->val.words.empty() && isNumber(sm->val.words[0]))
-                    creaseAngleDeg = num(sm->val.words[0]);
-            }
+            if (const Stmt* sm = find(b, "smooth")) creaseAngleDeg = smoothAngleOf(*sm);
             std::string merr;
             {
                 detail::AssetTimer _at;
@@ -6859,11 +6887,7 @@ private:
             // .ftmesh that carries its own normals skips smoothing, exactly as an OBJ
             // with `vn` does.
             double creaseAngleDeg = -1.0;
-            if (const Stmt* sm = find(b, "smooth")) {
-                creaseAngleDeg = 40.0;
-                if (!sm->val.words.empty() && isNumber(sm->val.words[0]))
-                    creaseAngleDeg = num(sm->val.words[0]);
-            }
+            if (const Stmt* sm = find(b, "smooth")) creaseAngleDeg = smoothAngleOf(*sm);
             std::string merr;
             {
                 detail::AssetTimer _at;
@@ -6879,11 +6903,7 @@ private:
             // smooth shading normals, merging faces across edges softer than <deg>
             // (default 40°) and leaving sharper creases faceted. Authored `vn` wins.
             double creaseAngleDeg = -1.0;
-            if (const Stmt* sm = find(b, "smooth")) {
-                creaseAngleDeg = 40.0;
-                if (!sm->val.words.empty() && isNumber(sm->val.words[0]))
-                    creaseAngleDeg = num(sm->val.words[0]);
-            }
+            if (const Stmt* sm = find(b, "smooth")) creaseAngleDeg = smoothAngleOf(*sm);
             {
                 detail::AssetTimer _at;
                 const MtlResolver* res = (useNames && main) ? &resolver : nullptr;
@@ -7138,11 +7158,7 @@ private:
             }
         } else if (ext == ".ply" || ext == ".stl") {
             double creaseAngleDeg = -1.0;                 // see the mesh block
-            if (const Stmt* sm = find(b, "smooth")) {
-                creaseAngleDeg = 40.0;
-                if (!sm->val.words.empty() && isNumber(sm->val.words[0]))
-                    creaseAngleDeg = num(sm->val.words[0]);
-            }
+            if (const Stmt* sm = find(b, "smooth")) creaseAngleDeg = smoothAngleOf(*sm);
             std::string merr;
             {
                 detail::AssetTimer _at;
@@ -7162,11 +7178,7 @@ private:
             }
         } else if (ext == ".ftmesh") {
             double creaseAngleDeg = -1.0;                 // see the mesh block
-            if (const Stmt* sm = find(b, "smooth")) {
-                creaseAngleDeg = 40.0;
-                if (!sm->val.words.empty() && isNumber(sm->val.words[0]))
-                    creaseAngleDeg = num(sm->val.words[0]);
-            }
+            if (const Stmt* sm = find(b, "smooth")) creaseAngleDeg = smoothAngleOf(*sm);
             std::string merr;
             {
                 detail::AssetTimer _at;
@@ -7179,11 +7191,7 @@ private:
             }
         } else {
             double creaseAngleDeg = -1.0;
-            if (const Stmt* sm = find(b, "smooth")) {
-                creaseAngleDeg = 40.0;
-                if (!sm->val.words.empty() && isNumber(sm->val.words[0]))
-                    creaseAngleDeg = num(sm->val.words[0]);
-            }
+            if (const Stmt* sm = find(b, "smooth")) creaseAngleDeg = smoothAngleOf(*sm);
             {
                 detail::AssetTimer _at;
                 const MtlResolver* res = useNames ? &resolver : nullptr;
@@ -7240,11 +7248,7 @@ private:
         vec3Of(b, "rotate", mx.rotDeg);
         const Stmt* sc = find(b, "scale");
         if (sc) {
-            if (sc->val.words.size() >= 3)
-                mx.scale = {num(sc->val.words[0]), num(sc->val.words[1]), num(sc->val.words[2])};
-            else if (!sc->val.words.empty()) {
-                double k = num(sc->val.words[0]); mx.scale = {k, k, k};
-            }
+            if (!scaleOf(*sc, mx.scale)) return false;
         }
         // world = (parent group) ∘ (instance local); then fold in the unit scale so the
         // placement lands in metres (mirrors addMesh's transform construction).
@@ -7868,11 +7872,7 @@ private:
         vec3Of(b, "rotate", p.rot);
         const Stmt* sc = find(b, "scale");
         if (sc) {
-            if (sc->val.words.size() >= 3)
-                p.scl = {num(sc->val.words[0]), num(sc->val.words[1]), num(sc->val.words[2])};
-            else if (!sc->val.words.empty()) {
-                double k = num(sc->val.words[0]); p.scl = {k, k, k};
-            }
+            if (!scaleOf(*sc, p.scl)) return p;   // refused: build() fails on it
         }
         vec3Of(b, "shear", p.shr);
         return p;
@@ -7926,7 +7926,7 @@ private:
         Vec3 tr{0, 0, 0}, rot{0, 0, 0}; double sc = 1.0;
         vec3Of(b, "translate", tr); vec3Of(b, "rotate", rot);
         const Stmt* scs = find(b, "scale");
-        if (scs && !scs->val.words.empty()) sc = num(scs->val.words[0]);
+        if (scs && !scs->val.words.empty()) sc = num(*scs, 0);
         return parentXf.compose(affineFromTRS(tr, rot, Vec3{sc, sc, sc}));
     }
 
@@ -8080,7 +8080,7 @@ private:
                     "difference, smooth_union/smooth_intersect/smooth_difference, blob)"); return false; }
         double kBlend = 0.0;
         const Stmt* kk = find(*b, "k");
-        if (kk && !kk->val.words.empty()) kBlend = num(kk->val.words[0]) * L_;   // authored -> metres
+        if (kk && !kk->val.words.empty()) kBlend = num(*kk, 0) * L_;   // authored -> metres
         (void)smooth;
         int nChild = 0;
         for (const auto& cs : b->stmts) {
@@ -9642,7 +9642,7 @@ private:
                     // (a^2) weighted mean radius is 3/(2*Lambda) mm. Shape k = 1 -> dispersion
                     // 1/sqrt(3) = 0.577, independent of R (MP moves the size, not the width).
                     if (const Stmt* s = find(*pb, "rain_mm_h")) {
-                        double R = s->val.words.empty() ? 0.0 : std::atof(s->val.words[0].c_str());
+                        double R = s->val.words.empty() ? 0.0 : num(*s, 0);
                         if (!(R > 0.0)) { fail("medium `phase rainbow` needs a positive `rain_mm_h`"); return false; }
                         prm.dropletRadius_m = 1.5e-3 / (4.1 * std::pow(R, -0.21));
                         prm.dispersion = 1.0 / std::sqrt(3.0);
@@ -9860,9 +9860,9 @@ private:
             const Block& fb = *film->val.block;
             const Stmt* r = find(fb, "res");
             if (r && !r->val.words.empty()) {
-                cs.res  = (int)num(r->val.words[0]);
+                cs.res  = (int)num(*r, 0);
                 // `res W H` gives a non-square film; `res W` stays square (resY=W).
-                cs.resY = (r->val.words.size() >= 2) ? (int)num(r->val.words[1]) : cs.res;
+                cs.resY = (r->val.words.size() >= 2) ? (int)num(*r, 1) : cs.res;
             }
             // Named sensor/film format -> physical size in mm (e.g. `format full-frame`,
             // `format medium-format`, `format 4x5`). Words are joined so a spaced
@@ -9881,8 +9881,8 @@ private:
             }
             const Stmt* sz = find(fb, "size");     // explicit physical sensor, millimetres
             if (sz && sz->val.words.size() >= 2) {
-                cs.filmW_mm = num(sz->val.words[0]);
-                cs.filmH_mm = num(sz->val.words[1]);
+                cs.filmW_mm = num(*sz, 0);
+                cs.filmH_mm = num(*sz, 1);
             }
             cs.iso      = dblOf(fb, "iso", 0.0);
             cs.shutter  = dblOf(fb, "shutter", 0.0);
@@ -9897,7 +9897,7 @@ private:
         // `lens`/`fstop` default to the archetype preset's values when one is named, so
         // the preset supplies focal length + aperture unless the block overrides them.
         const Stmt* lensV = findValue(b, "lens");          // `lens <mm>`, not a `lens { }` block
-        double lensMM = (lensV && !lensV->val.words.empty()) ? num(lensV->val.words[0])
+        double lensMM = (lensV && !lensV->val.words.empty()) ? num(*lensV, 0)
                                                              : (hasPreset ? preset.lensMM : 0.0);   // focal length in mm
         // `zoom <x>` multiplies the focal length (x>1 = tele/narrower fov; x<1 = wider).
         // It is the animatable "zoom ring" and composes on top of `lens`/`fov_y`.
@@ -10003,15 +10003,15 @@ private:
                                        "<radius_mm> <thickness_mm> <ior> <semi_aperture_mm> [stop] "
                                        "(a glass name in the ior column must be quoted: \"BK7\")"); return false; }
             LensSurface e;
-            const double r = num(wds[0]);
+            const double r = num(s, 0);
             e.radius    = (r == 0.0) ? 0.0 : -r;            // 0 = planar (a stop or a flat)
-            e.thickness = num(wds[1]);
+            e.thickness = num(s, 1);
             if (!lensIorOf(wds[2], e.ior)) {
                 fail("camera '" + cs.name + "' lens: surface ior '" + wds[2] + "' is neither a "
                      "glass name (quote it: \"BK7\") nor a number that is 0 (air) or at least 1");
                 return false;
             }
-            e.aperture  = num(wds[3]);
+            e.aperture  = num(s, 3);
             if (wds.size() >= 5 && wds[4] == "stop") { e.isStop = true; }   // a quoted "stop"
             sys->surf.push_back(e);
             ++nSurf;
@@ -10400,12 +10400,12 @@ private:
         }
         if (v0 == "index" || v0 == "frame") {
             cs.expLockSel = CamSpec::EXPLOCK_INDEX;
-            cs.expLockIndex = (w.size() >= 2) ? (int)num(w[1]) : 0;
+            cs.expLockIndex = (w.size() >= 2) ? (int)num(*el, 1) : 0;
             return true;
         }
         if (v0 == "near") {
             cs.expLockSel = CamSpec::EXPLOCK_NEAR;
-            if (w.size() >= 4) cs.expLockPoint = P(Vec3{num(w[1]), num(w[2]), num(w[3])});
+            if (w.size() >= 4) cs.expLockPoint = P(Vec3{num(*el, 1), num(*el, 2), num(*el, 3)});
             else fail("exposure_lock near needs: near X Y Z");
             return true;
         }
@@ -10539,13 +10539,13 @@ private:
                 fail("camera_path key needs: t ex ey ez [lx ly lz] [fov_deg]"); return false;
             }
             Key k;
-            k.t = num(w[0]);
-            k.eye = P(Vec3{num(w[1]), num(w[2]), num(w[3])});
+            k.t = num(s, 0);
+            k.eye = P(Vec3{num(s, 1), num(s, 2), num(s, 3)});
             k.hasLook = (n >= 7);
-            k.look = k.hasLook ? P(Vec3{num(w[4]), num(w[5]), num(w[6])}) : shared.look;
+            k.look = k.hasLook ? P(Vec3{num(s, 4), num(s, 5), num(s, 6)}) : shared.look;
             k.fov = shared.fov;                        // default: the shared/path fov
-            if (n == 5) k.fov = num(w[4]);             // t,eye,fov
-            else if (n == 8) k.fov = num(w[7]);        // t,eye,look,fov
+            if (n == 5) k.fov = num(s, 4);             // t,eye,fov
+            else if (n == 8) k.fov = num(s, 7);        // t,eye,look,fov
             keys.push_back(k);
         }
         if (keys.size() < 2) { fail("camera_path '" + base + "' needs >= 2 keys"); return false; }
@@ -10746,7 +10746,7 @@ private:
             if (s.key != "point") continue;
             s.used = true;
             if (s.val.words.size() < 3) { fail("camera_curve '" + base + "' point needs x y z"); return false; }
-            pts.push_back(P(Vec3{num(s.val.words[0]), num(s.val.words[1]), num(s.val.words[2])}));
+            pts.push_back(P(Vec3{num(s, 0), num(s, 1), num(s, 2)}));
         }
         if (pts.size() < 2) { fail("camera_curve '" + base + "' needs >= 2 `point` control points"); return false; }
 
@@ -10767,7 +10767,7 @@ private:
             if      (v == "uniform")     splineAlpha = 0.0;
             else if (v == "centripetal") splineAlpha = 0.5;
             else if (v == "chordal")     splineAlpha = 1.0;
-            else                         splineAlpha = num(v);   // raw alpha
+            else                         splineAlpha = num(*sp, 0);   // raw alpha
             if (splineAlpha < 0.0) splineAlpha = 0.0;
         }
 
@@ -10781,7 +10781,7 @@ private:
             if (s.key != "density_at") continue;
             s.used = true;
             if (s.val.words.size() < 2) { fail("camera_curve '" + base + "' density_at needs: <t> <rho>"); return false; }
-            dkeys.push_back({num(s.val.words[0]), num(s.val.words[1]) / L_});
+            dkeys.push_back({num(s, 0), num(s, 1) / L_});
         }
         std::sort(dkeys.begin(), dkeys.end(), [](const DKey& a, const DKey& b2){ return a.t < b2.t; });
         double constDensity = find(b, "density") ? dblOf(b, "density", 0.0) / L_ : -1.0;
@@ -10880,7 +10880,7 @@ private:
             if (s.key != "look_point") continue;
             s.used = true;
             if (s.val.words.size() < 3) { fail("camera_curve '" + base + "' look_point needs x y z"); return false; }
-            lookPts.push_back(P(Vec3{num(s.val.words[0]), num(s.val.words[1]), num(s.val.words[2])}));
+            lookPts.push_back(P(Vec3{num(s, 0), num(s, 1), num(s, 2)}));
         }
         std::string lookKw = strOf(b, "look", "tangent");
         bool lookCurve = (!lookPts.empty() || lookKw == "curve" || lookKw == "look_curve" || find(b, "look_curve"));
@@ -10922,7 +10922,7 @@ private:
                     fail("camera_curve '" + base + "' " + atKey + " needs: <t> <value>");
                     trkOk = false; continue;
                 }
-                tk.keys.push_back({num(s.val.words[0]), num(s.val.words[1])});
+                tk.keys.push_back({num(s, 0), num(s, 1)});
             }
             tk.sort();
             return tk;
@@ -11059,8 +11059,8 @@ private:
                     fail("camera_curve '" + base + "' " + atKey + " needs: <t> <x> <y> <z>");
                     vecTrkOk = false; continue;
                 }
-                tk.keys.push_back({num(s.val.words[0]),
-                                   Vec3{num(s.val.words[1]), num(s.val.words[2]), num(s.val.words[3])}});
+                tk.keys.push_back({num(s, 0),
+                                   Vec3{num(s, 1), num(s, 2), num(s, 3)}});
             }
             tk.sort();
             return tk;
@@ -11104,7 +11104,7 @@ private:
         double rollConst  = dblOf(b, "roll",  0.0);
         double baseFovDeg = dblOf(b, "fov_y", 40.0);
         const Stmt* lensV = findValue(b, "lens");          // `lens <mm>`, not a `lens { }` block
-        double baseLensMM = (lensV && !lensV->val.words.empty()) ? num(lensV->val.words[0]) : 0.0;
+        double baseLensMM = (lensV && !lensV->val.words.empty()) ? num(*lensV, 0) : 0.0;
         double baseZoom   = dblOf(b, "zoom",  1.0);
         double baseFstop  = dblOf(b, "fstop", 0.0);
         double hmm        = (shared.filmH_mm > 0.0) ? shared.filmH_mm : 24.0;
@@ -11387,7 +11387,7 @@ private:
     // ---- render controls (overridable by CLI later) ----
     bool applyRender(const Block& b, Loaded& L) {
         const Stmt* p = find(b, "photons");
-        if (p && !p->val.words.empty()) L.photons = std::atoll(p->val.words[0].c_str());
+        if (p && !p->val.words.empty()) L.photons = (long long)num(*p, 0);
         std::string dev = strOf(b, "device");
         if (!dev.empty()) L.device = dev;
         std::string md = strOf(b, "mode");
@@ -11395,15 +11395,15 @@ private:
         std::string o = strOf(b, "out");
         if (!o.empty()) L.out = o;
         const Stmt* r = find(b, "res");
-        if (r && !r->val.words.empty()) L.res = (int)num(r->val.words[0]);
+        if (r && !r->val.words.empty()) L.res = (int)num(*r, 0);
         const Stmt* mb = find(b, "max_bounce");
         if (mb && !mb->val.words.empty()) {
-            int n = (int)num(mb->val.words[0]);
+            int n = (int)num(*mb, 0);
             if (n < 1) { fail("render: max_bounce must be >= 1"); return false; }
             L.maxBounce = n;
         }
         if (const Stmt* jr = find(b, "jsurf_radius")) {
-            const double v = jr->val.words.empty() ? 0.0 : num(jr->val.words[0]);
+            const double v = jr->val.words.empty() ? 0.0 : num(*jr, 0);
             if (!(v > 0.0)) { fail("render: jsurf_radius must be > 0"); return false; }
             L.jsurfRadius = v * L_;
         }
@@ -11422,8 +11422,9 @@ private:
             for (const std::string& w : ms->val.words) {
                 const size_t eq = w.find('=');
                 const std::string k = (eq == std::string::npos) ? w : w.substr(0, eq);
-                const double v = (eq == std::string::npos) ? 0.0 : num(w.substr(eq + 1));
-                if (!(v > 0.0) || (k != "D" && k != "J" && k != "d" && k != "j")) {
+                double v = 0.0;
+                if (eq == std::string::npos || !parseNumber(w.substr(eq + 1), v) || !(v > 0.0) ||
+                    (k != "D" && k != "J" && k != "d" && k != "j")) {
                     fail("render: mode_spp takes D=<x> and/or J=<y>, each > 0 (got '" + w + "')");
                     return false;
                 }

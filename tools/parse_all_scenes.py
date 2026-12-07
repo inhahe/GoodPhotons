@@ -20,8 +20,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def parse(exe, path):
-    r = subprocess.run([exe, path, "-parseonly"], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", cwd=ROOT, timeout=600)
+    try:
+        r = subprocess.run([exe, path, "-parseonly"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", cwd=ROOT, timeout=600)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "said": ["(did not load within 600 s)"]}
     text = r.stdout + r.stderr
     said = sorted(set(ln.strip() for ln in text.splitlines()
                       if re.search(r"warning|error|refus|unknown key|needs|takes a number", ln, re.I)))

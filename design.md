@@ -9520,8 +9520,10 @@ as the one at fault.
   `pattern { expr "grid:ramp(u)" }` would have produced, so there is no second evaluation
   path to keep in step. `dblOf` and `evalSpectrum` are the load-time-constant readers (every
   load-time number goes through the builder's one `num` -- a number, a constant record ref or a
-  material property, else a refusal naming the field and line; `dblOf`, `vec3Of` and `radiusOf`
-  read through it, and it hides the free `num` there, so a word never reads as 0) and
+  material property, else a refusal naming the field and line: `num(stmt, i)` names the statement,
+  `dblOf`, `vec3Of`, `scaleOf`, `smoothAngleOf` and `radiusOf` read through it, and it hides the
+  free `num` there, so a word never reads as 0; a ref resolves only once the records are built,
+  Pass 1d, and build() fails on any refusal it ends with) and
   **refuse**, each naming the slots that can take a per-hit value.
 
   Two consequences are worth recording. First, **only the scoped spelling is accepted**: a

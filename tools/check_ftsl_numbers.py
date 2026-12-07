@@ -6,7 +6,10 @@ refuse anything else -- never a stray word read as 0 (FTSL-DBLOF-SILENT).
   refuse  a word that is no number, put in a field of each of the loader's readers -- a light's `power`
           (dblOf), a quad's `origin` (vec3Of), a film's `res` (a word read directly) -- fails the load
           (`-parseonly`), and the message names the field, the word and its line; so does a vector field
-          written with fewer than three numbers.
+          written with fewer than three numbers; so do a `settle` field (read after the loader's last check
+          of its errors), a `photons` count, a `scale` of two numbers, a mesh's `smooth` given a word (`off`
+          turns smoothing off), `mode_spp D=fast` (with its own message), and a record ref in a field read
+          before the records (a `pattern`'s), saying so.
   honour  a light's `power` given a record ref (`gainrec.gain(0.5)`) renders as the same light given the
           number it samples (CPU, mode R, bit for bit), and not black.
 
@@ -73,6 +76,24 @@ def main():
         ok &= good
         print("  %-7s %-10s %s" % (field, bad, "refused, naming it" if good else "NOT REFUSED AS IT SHOULD BE:" + NL +
                                     out[-400:]))
+
+    # A block added to the well-formed scene, and what the refusal must say (or None: it must load).
+    torus = os.path.join(ROOT, "scenes", "torus_fat.obj").replace(chr(92), "/")
+    mesh = 'mesh {{ file "%s"  material white  %s }}' % (torus, "{}")
+    for label, extra, said in (
+            ("a settle field", "settle {\n    iterations banana\n}", "`iterations banana`"),
+            ("render photons", "render { photons lots }", "`photons lots`"),
+            ("mesh scale 1 2", mesh.format("scale 1 2"), "takes one number (uniform) or three"),
+            ("mesh smooth word", mesh.format('smooth "fourty"'), "`smooth fourty`"),
+            ("mesh smooth off", mesh.format("smooth off"), None),
+            ("mode_spp D=fast", "render { mode_spp D=fast }", "mode_spp takes D=<x> and/or J=<y>"),
+            ("ref before records", 'pattern "s" { type bands axis x freq gainrec.gain(0.5) }',
+             "read before the scene's records and materials")):
+        code, out = run(exe, SCENE.format(**GOOD) + extra + NL, os.path.join(a.out, "extra.ftsl"), ["-parseonly"])
+        good = (code == 0) if said is None else (code != 0 and said in out)
+        ok &= good
+        print("  %-19s %s" % (label, ("loads" if said is None else "refused, saying so") if good else
+                                  "WRONG:" + NL + out[-400:]))
 
     print("honour:")
     imgs = {}

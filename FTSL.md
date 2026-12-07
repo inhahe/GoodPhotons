@@ -1639,9 +1639,11 @@ scalar expression to `reflect` is an error.
 **Record refs as plain values** — a record channel can also be read *anywhere a value
 is read*, not just inside an override block, as long as the reference resolves to a
 **constant** (a record is a curve, so a value site needs one point on it). Every field that
-reads a number takes a number, such a ref or a material property (`gold.roughness`), and
-refuses anything else, naming the field and its line; a field of three numbers (`origin`,
-`center`, `translate`, …) written with fewer is refused too. Two forms:
+reads a number refuses anything that is not one, naming the field and its line, and a field of
+three numbers (`origin`, `center`, `translate`, …) written with fewer, or a `scale` of two;
+one read after the scene's records and materials -- a material's, an object's, a light's, a
+camera's -- also takes such a ref or a material property (`gold.roughness`). `scene { }`, a
+`pattern`, a `grid`, a `scatter` and a `texture` are read before them. Two forms:
 
 ```
 spectrum "cu" = palette.reflect[2]              # top-level spectrum = the 3rd reflect stop

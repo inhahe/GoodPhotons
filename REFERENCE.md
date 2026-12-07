@@ -3867,7 +3867,8 @@ OBJ **vertex normals (`vn`) are read as smooth shading normals** — a hit
 barycentric-interpolates them (CPU and GPU) for smooth-shaded curved meshes, with
 no visible faceting; a mesh with no `vn` stays exactly flat-shaded (geometric
 normal). For low-poly OBJs that ship **no** `vn`, opt into **crease-angle
-auto-smoothing** with `mesh { smooth [<deg>] }` (default `40°`): the loader welds
+auto-smoothing** with `mesh { smooth [<deg>] }` (default `40°`, as `on`/`yes` give; `off`/`no` leave it
+unsmoothed, and any other word is refused): the loader welds
 coincident positions (so split-vertex exporters still smooth), then synthesizes a
 per-corner shading normal as the **angle-weighted** average (Thürmer & Wüthrich) of
 the adjacent faces whose dihedral angle is **below** the threshold — so a sphere's
