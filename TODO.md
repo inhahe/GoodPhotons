@@ -200,6 +200,10 @@ Each names the section its line is in.
 29c. ~~**RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
     instruction misses and call overhead are.~~ Done, 0.453.7-0.453.9: 3.16x the CUDA walk.
 30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
+    Measured 2026-12-07: mode M on rtbench_meshes spends 2/3 of its GPU time in kTrace (the photon pass,
+    which modes A, B, C and S share through launchForward) and 1/3 in kGather -- kTrace first serves five
+    modes. But the flyby's scene, gallery_rain, is off the RT cores whatever the mode: it holds 19 spheres,
+    41 isosurfaces and 437,645 curves (16 M segments, hair), so for it RT-SCENES (31) comes first.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
     light-passing materials, `cavity`, motion, GRIN, hair, mode W.
 
