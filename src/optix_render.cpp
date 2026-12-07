@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -43,7 +44,7 @@ namespace {
 // their shader binding table records.
 const char* const kRaygens[] = {"__raygen__backward"};
 #define FT_OT_DC_NAME(label, fn) "__direct_callable__" #label,
-const char* const kCallables[] = {FT_OT_DC_LIST(FT_OT_DC_NAME)};
+constexpr const char* kCallables[] = {FT_OT_DC_LIST(FT_OT_DC_NAME)};
 #undef FT_OT_DC_NAME
 constexpr unsigned kNumRaygens = sizeof(kRaygens) / sizeof(kRaygens[0]);
 constexpr unsigned kNumCallables = sizeof(kCallables) / sizeof(kCallables[0]);
@@ -67,8 +68,16 @@ static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is 
 // The direct callables only a render that splits at dispersion reaches (-herosplit: bkRadianceHero's split
 // loops, each of which runs a single-wavelength loop inside its own frame). Without it the stack leaves their
 // chains out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
-const char* const kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoop_1_0",
-                                  "__direct_callable__bkRadianceHeroLoop_1_1"};
+constexpr const char* kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoop_1_0",
+                                      "__direct_callable__bkRadianceHeroLoop_1_1"};
+// kCallables' index of `name`, or -1.
+constexpr int callableIndex(std::string_view name) {
+    for (unsigned k = 0; k < sizeof(kCallables) / sizeof(kCallables[0]); ++k)
+        if (name == kCallables[k]) return (int)k;
+    return -1;
+}
+static_assert(callableIndex(kSplitOnly[0]) >= 0 && callableIndex(kSplitOnly[1]) >= 0,
+              "a split-only direct callable is not in FT_OT_DC_LIST");
 
 struct State {
     OptixDeviceContext ctx = nullptr;
@@ -113,15 +122,18 @@ struct State {
 };
 State* g_state = nullptr;
 
-// FTRACE_RTCORES_DEBUG=1: OptiX's log on stderr, and the pipeline's stack printed, each callable's frame with
-// it; =2 also raises OptiX's exceptions (a stack overflow, a trace too deep), reported by __exception__report --
-// which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk cache unused (a compile timed,
-// or one option against another). FTRACE_RTCORES_ONETHREAD: the module compiled by optixModuleCreate on one
-// thread, not by tasks on every core.
+// FTRACE_RTCORES_DEBUG=1 (or any word but a number): OptiX's log on stderr, and the pipeline's stack printed,
+// each callable's frame with it; =2 also raises OptiX's exceptions (a stack overflow, a trace too deep), reported
+// by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
+// cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
+// frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
 int debugLevel() {
     static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
-        return (v && *v) ? std::atoi(v) : 0;
+        if (!v || !*v) return 0;
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        return *end == '\0' ? (int)n : 1;
     }();
     return level;
 }
@@ -151,7 +163,8 @@ bool context(std::string& err) {
     return true;
 }
 
-// Compile the module from the embedded OptiX-IR, its tasks run on every core (optixModuleCreateWithTasks).
+// Compile the module from the embedded OptiX-IR, its tasks run on every core (optixModuleCreateWithTasks), or
+// on one under FTRACE_RTCORES_ONETHREAD.
 bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPipelineCompileOptions& pco,
                    std::string& err) {
     char log[8192];
@@ -189,7 +202,7 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
             cv.notify_all();
         }
     };
-    const unsigned n = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n = envSet("FTRACE_RTCORES_ONETHREAD") ? 1u : std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::thread> pool;
     for (unsigned k = 0; k < n; ++k) pool.emplace_back(worker);
     for (std::thread& t : pool) t.join();
@@ -219,16 +232,7 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     pco.pipelineLaunchParamsSizeInBytes = bytes;
     pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;   // 1 << 31, a negative enum
     const auto t0 = std::chrono::steady_clock::now();
-    if (envSet("FTRACE_RTCORES_ONETHREAD")) {
-        char log1[8192];
-        size_t log1Size = sizeof log1;
-        if (!checkLog(optixModuleCreate(s.ctx, &mco, &pco, reinterpret_cast<const char*>(ftraceOptixRenderIr),
-                                        ftraceOptixRenderIrSize, log1, &log1Size, &s.module),
-                      "optixModuleCreate", log1, log1Size, err))
-            return false;
-    } else if (!compileModule(s, mco, pco, err)) {
-        return false;
-    }
+    if (!compileModule(s, mco, pco, err)) return false;
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 2.0) {   // a compile, not the driver's cache: once a build
         std::printf("[rtcores] compiled the OptiX render programs in %.0f s (the driver caches them)\n", sec);
@@ -300,15 +304,7 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         if (debugging()) std::printf("[rtcores]   frame %6.1f KB  %s\n", one.dssDC / 1024.0, kCallables[k]);
     }
     std::vector<char> splitOnly(kNumCallables, 0);
-    for (const char* name : kSplitOnly) {
-        unsigned k = 0;
-        while (k < kNumCallables && std::strcmp(kCallables[k], name) != 0) ++k;
-        if (k == kNumCallables) {
-            err = std::string("the OptiX render build has no ") + name;
-            return false;
-        }
-        splitOnly[k] = 1;
-    }
+    for (const char* name : kSplitOnly) splitOnly[(size_t)callableIndex(name)] = 1;
     // The graph is acyclic (tools/optix_dc_graph.py refuses a cycle), so a callee's chain is done first in an
     // order of decreasing depth; a few passes over the list settle it. Without the split loops, a chain
     // through one counts for nothing.

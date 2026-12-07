@@ -8,13 +8,15 @@ of the hardware's triangle test a rounding apart from the CUDA walk's -- a grazi
 path went on differently: a few pixels, never the image's level.
 
   match     each scene below, mode R on the GPU with -rtcores on and with -rtcores off (same seed): the on
-            run says it traced on the RT cores, and the two HDR images agree -- the whole image's light
+            run says it traced on the RT cores with the stack its case can reach (the split loops' for
+            split alone: FTRACE_RTCORES_DEBUG=1 prints it), and the two HDR images agree -- the whole image's light
             within 0.2 %, and all but 0.5 % of the pixels within 1 % of the pixel -- at 64 spp. Times
             both (the render's own report), for the record.
               box    a quad cornell box, an area light, a glass torus mesh and instanced tori (an asset
                      under three placements, one glossy), with -heroc 4
               split  the box with -herosplit: a hero bundle splits at the glass (the split loops, which a
                      render without -herosplit sizes its stack without)
+              split1 the same with -heroc 1: no bundle, so no split loop, and the smaller stack
               fog    the same box filled with a homogeneous scattering medium
               curv   scenes/pattern_curvature.ftsl: patterns of curvature on instanced tori
               meshes scenes/rtbench_meshes.ftsl at 320x180: 2.4 M triangles, glass, a textured glTF asset
@@ -66,9 +68,10 @@ camera "cam" {{
 SPHERE = BOX.replace('mesh "glass_torus"', 'sphere {{ center 0.5 0.3 0.45  radius 0.2  material glass }}\n# mesh "glass_torus"')
 
 
-def run(exe, scene, png, extra):
+def run(exe, scene, png, extra, env=None):
     cmd = [exe, "-in", scene, "-device", "gpu", "-mode", "R", "-hdr", "-no-meter", "-seed", "7", "-o", png] + extra
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
+                          env=dict(os.environ, **(env or {})))
 
 
 def seconds(out):
@@ -95,6 +98,7 @@ def main():
         scenes[name] = (p, ["-spp", "64"] + (["-heroc", "4"] if name == "box" else []))
         if name == "box":
             scenes["split"] = (p, ["-spp", "64", "-heroc", "4", "-herosplit"])
+            scenes["split1"] = (p, ["-spp", "64", "-heroc", "1", "-herosplit"])
     scenes["curv"] = (os.path.join(ROOT, "scenes", "pattern_curvature.ftsl"), ["-spp", "64", "-r", "360", "200"])
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
 
@@ -111,7 +115,7 @@ def main():
         imgs, times = {}, {}
         for mode in ("on", "off"):
             png = os.path.join(a.out, "%s_%s.png" % (name, mode))
-            r = run(exe, scene, png, extra + ["-rtcores", mode])
+            r = run(exe, scene, png, extra + ["-rtcores", mode], {"FTRACE_RTCORES_DEBUG": "1"} if mode == "on" else None)
             out = r.stdout + r.stderr
             if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
                 print("%-7s -rtcores %s failed (exit %d)%s%s" % (name, mode, r.returncode, NL, out[-600:]))
@@ -120,6 +124,15 @@ def main():
             if mode == "on" and "[rtcores] mode R traces on the RT cores" not in out:
                 print("%-7s -rtcores on did not trace on the RT cores:%s%s" % (name, NL, out[-600:]))
                 ok = False
+            if mode == "on":
+                # The stack it rendered with: the last one set (the decision sizes it for -herosplit, the render
+                # then for what it can reach).
+                sized = re.findall(r"\[rtcores\] stack a thread [\d.]+ KB \((with|without) the split loops\)", out)
+                want = "with" if name == "split" else "without"
+                if not sized or sized[-1] != want:
+                    print("%-7s rendered with the stack %s the split loops, not %s" % (
+                        name, sized[-1] if sized else "(none printed)", want))
+                    ok = False
             imgs[mode] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[mode] = seconds(out)
         if len(imgs) < 2:

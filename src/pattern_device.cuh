@@ -42,8 +42,8 @@ struct DPatEnvT {
     const PatScatter* scatters; int nScatters;
     const float*      dataPool; int dataPoolN;
     // N-D slice (host PatTables::slice): in device memory, or null where it is inactive (3
-    // dimensions or fewer). By pointer, as on the host: by value it was 392 of the env's
-    // 456 bytes, and every site that built an env kept a copy of its own in local memory.
+    // dimensions or fewer). By pointer, as on the host, so the env stays small: an env a site
+    // builds for itself lives in local memory.
     const PatSlice*   slice;
 };
 

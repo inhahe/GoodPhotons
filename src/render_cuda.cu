@@ -1799,18 +1799,14 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
     // their numbers by offset into the shared pool, never by pointer, so no fix-up is
     // needed and the device samplers are literally the same functions the host runs.
     // One pool serves both kinds, so this is one allocation however many tables.
-    sc.grids     = scene.grids.empty()    ? nullptr : (const PatGrid*)keep(uploadVec(scene.grids));
-    sc.nGrids    = (int)scene.grids.size();
-    sc.scatters  = scene.scatters.empty() ? nullptr : (const PatScatter*)keep(uploadVec(scene.scatters));
-    sc.nScatters = (int)scene.scatters.size();
-    sc.dataPool  = scene.dataPool.empty() ? nullptr : (const float*)keep(uploadVec(scene.dataPool));
-    sc.dataPoolN = (int)scene.dataPool.size();
-    // The pattern VM's tables, gathered once (DScene::patEnv) from the fields above; the -nd slice in device
-    // memory where it is active, as the host's PatTables points at it.
-    sc.patEnv.tex      = sc.textures; sc.patEnv.nTex      = sc.nTex;
-    sc.patEnv.grids    = sc.grids;    sc.patEnv.nGrids    = sc.nGrids;
-    sc.patEnv.scatters = sc.scatters; sc.patEnv.nScatters = sc.nScatters;
-    sc.patEnv.dataPool = sc.dataPool; sc.patEnv.dataPoolN = sc.dataPoolN;
+    sc.patEnv.tex       = sc.textures; sc.patEnv.nTex = sc.nTex;
+    sc.patEnv.grids     = scene.grids.empty() ? nullptr : (const PatGrid*)keep(uploadVec(scene.grids));
+    sc.patEnv.nGrids    = (int)scene.grids.size();
+    sc.patEnv.scatters  = scene.scatters.empty() ? nullptr : (const PatScatter*)keep(uploadVec(scene.scatters));
+    sc.patEnv.nScatters = (int)scene.scatters.size();
+    sc.patEnv.dataPool  = scene.dataPool.empty() ? nullptr : (const float*)keep(uploadVec(scene.dataPool));
+    sc.patEnv.dataPoolN = (int)scene.dataPool.size();
+    // The -nd slice in device memory where it is active, as the host's PatTables points at it.
     sc.patEnv.slice = scene.ndSlice.dims > 3
                           ? (const PatSlice*)keep(uploadVec(std::vector<PatSlice>{scene.ndSlice})) : nullptr;
     sc.fluoCdfAll = d_fluoCdf;
@@ -4847,8 +4843,9 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why
         why = "mode W's gathers are not in the OptiX build";
         return false;
     }
-    // Its stack sized for the split loops only if the render splits at dispersion: outside mode W,
-    // DScene::bkHeroSplit is -herosplit (buildUploadScene).
+    // Its stack sized for the split loops if the render may split at dispersion (-herosplit: outside mode W,
+    // DScene::bkHeroSplit): the most it can need, which the VRAM preflight weighs. renderBackwardCuda sizes
+    // it for what the render can reach once its hero bundle is known.
     return optixrender::supports(scene, why) && optixrender::prepare(sizeof(gpu::DOtLaunch), hero::gSplit, why);
 }
 // A route's entry for the OptiX render build, which mostLocalOf weighs at its pipeline's stack a thread.
@@ -5174,8 +5171,14 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         std::fprintf(stderr, "[rtcores] warning: %s -- this render takes the CUDA walk\n", why.c_str());
         otHandle = 0;
     };
-    if (otHandle && up.sc.bkHeroSplit && !optixrender::sizedForSplit())   // the decision's flag is not the scene's
-        rtFallBack("its stack was sized for a render that does not split at dispersion");
+    // The stack for what this render can reach: the split loops only where it splits at dispersion and carries
+    // a hero bundle (bkSamples takes bkRadianceHero for a bundle alone; a lens or a medium that varies with the
+    // wavelength leaves one wavelength a path).
+    if (otHandle) {
+        std::string why;
+        if (!optixrender::prepare(sizeof(gpu::DOtLaunch), up.sc.bkHeroSplit != 0 && effHeroC > 1, why))
+            rtFallBack("its stack: " + why);
+    }
     if (otHandle) {
         gpu::DScene sc = up.sc;
         sc.otHandle = otHandle;

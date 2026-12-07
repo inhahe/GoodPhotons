@@ -77,8 +77,8 @@ extern "C" __global__ void __raygen__backward() {
 // Never invoked (optixTraverse does not), but a pipeline's shader binding table names one.
 extern "C" __global__ void __miss__none() {}
 
-// With FTRACE_RTCORES_DEBUG set the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),
-// and this reports them; without it none is raised and this never runs.
+// With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),
+// and this reports them; otherwise none is raised and this never runs.
 extern "C" __global__ void __exception__report() {
     printf("[rtcores] OptiX exception %d at launch index %u\n", optixGetExceptionCode(), optixGetLaunchIndex().x);
 }

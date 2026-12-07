@@ -13958,15 +13958,18 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB. The split loops (`-herosplit`) each run
   a single-wavelength loop inside their own frame; a render that does not split never reaches them, so
   `makePipeline` works out the chain without them and with them (30.6 KB) and `prepare(heroSplit)` sets the
-  pipeline's to the render's: the decision passes `-herosplit`, the launch says which it was sized for
-  (`DOtLaunch::splitSized`), `renderBackwardCuda` falls back if the scene splits under the smaller one, and
-  the split loops' dispatcher traps if one is reached under it -- never a silent overflow. Past the card's
+  pipeline's: the decision passes `-herosplit` (the most a render can need, which the VRAM preflight weighs),
+  and `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loops only
+  for a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
+  varies with the wavelength leaves one wavelength a path). The launch says which it was sized for
+  (`DOtLaunch::splitSized`), and the split loops' dispatcher traps if one is reached under the smaller --
+  never a silent overflow. `kSplitOnly` names them, checked against `FT_OT_DC_LIST` as the build compiles. Past the card's
   memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
-  3 %). `FTRACE_RTCORES_DEBUG=1` puts OptiX's log on stderr and prints each direct callable's frame and the
+  3 %). `FTRACE_RTCORES_DEBUG=1` (or any word but a number) puts OptiX's log on stderr and prints each direct callable's frame and the
   stack; `=2` also raises OptiX's stack-overflow exception (reported by `__exception__report`), which changes
   the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
-  each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` compiles on one
+  each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread. The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
   route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts the graph's

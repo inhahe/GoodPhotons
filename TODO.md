@@ -193,7 +193,10 @@ Each names the section its line is in.
     GPU-RT-CORES steps by importance, then on with the list).~~ Done, 0.453.2-0.453.4: 70.0 -> 20.5 KB.
 29a. **FTSL-DBLOF-SILENT** (4.2) — most numeric fields read a stray word as 0 (a light's `power` given a
     record ref loads at 0 W); found by RT-STACK's record check.
-29b. **RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
+29b. **RT-SPLIT-FLAT** (4.5) — the split loops nest a whole single-wavelength loop in their frame (30.6 KB
+    a thread on the RT cores against 20.5); a split could hand its sub-paths back to `bkRadianceHero` as
+    siblings, one stack for every render (REVIEW-0453S, finding 11).
+29c. **RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
     instruction misses and call overhead are.
 30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
@@ -879,7 +882,15 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   splits. Every GPU mode 0-8 % faster besides (the CUDA kernels shed the same copies). The premise was
   half right: below the card's memory the stack's size costs ~3 %, past it the render pages (3.7x slower
   at 90 KB), so it decided which scenes fit, not the shading's speed -- that is RT-SHADE.
-- [ ] **RT-SHADE** (order 29b) — mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
+- [ ] **RT-SPLIT-FLAT** (order 29b) — under `-herosplit` a hero bundle that splits at a dispersive vertex
+  runs each secondary's sub-path as `bkRadianceHeroLoop<false>` inside the split loop's own frame, the deepest
+  chain on the RT cores (30.6 KB a thread against 20.5) and in kBackward. The split could instead record each
+  sub-path's start (its interaction done, as now) and leave it to `bkRadianceHero`, which already runs the
+  start-of-path split as siblings, to run after the hero: no loop nested in a loop, one stack for every render,
+  and the stack's two sizes, the launch flag and the trap gone. Keep: each wavelength's radiance in its own
+  slot, the first-event slots (`dFirstSecSlot`), the pass-through refund, GiDepth inherited; check_rtcores'
+  split case and a -herosplit CPU/GPU comparison as the measure (the order of the random numbers changes).
+- [ ] **RT-SHADE** (order 29c) — mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
   CUDA kernel's time. Nsight Compute on the OptiX launch (before RT-STACK): 72 % of stalls wait on memory,
   22 % on instruction fetch (22 k instructions in one radiance loop, a direct call per NEE or interaction),
   ~17 % call and convergence overhead, ~13 % local loads and stores. Profile again on 0.453.4, then: the

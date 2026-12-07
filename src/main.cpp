@@ -21245,8 +21245,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 else         std::printf("[device] auto -> CPU (%s)\n", why);
             }
         } else if (!cudaForwardSupported(scene)) {
-            const char* why = scene.hasObjectSpacePatterns() ? kObjectSpaceWhy : "the scene has a GPU-unsupported feature (layered material, indexed "
-                              "palette, parametric record, oversized multilayer/mix "
+            const char* why = scene.hasObjectSpacePatterns() ? kObjectSpaceWhy : "the scene has a GPU-unsupported feature (an indexed "
+                              "palette, an oversized multilayer, mix or layered "
                               "material, or an emissive 'fire' volume)";
             if (wantGpu) std::fprintf(stderr, "[device] %s; using CPU\n", why);
             else         std::printf("[device] auto -> CPU (%s)\n", why);

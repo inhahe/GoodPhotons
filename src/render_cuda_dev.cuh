@@ -1549,9 +1549,12 @@ struct DScene {
     // since it is a pure function of colour and shared by every backend.
     const float* vertColors;  int nVertColors;
     const float* jhLut;
-    // The pattern VM's tables (dPatEnvOf): `textures`, `grids`, `scatters` and `dataPool` below, and -nd's
-    // slice of N-space fields are evaluated on. Built once at upload, so a site reads the scene's own rather
-    // than building a copy in local memory.
+    // The pattern VM's tables (dPatEnvOf), built once at upload: `textures` below; the N-D data tables
+    // (§grids), reached from a pattern as `grid:<name>(c0, …)` (a regular lattice) or `scatter:<name>(c0, …)`
+    // (ragged) and uploaded VERBATIM -- the host's headers are POD that refer to their numbers by OFFSET into
+    // the same flat float pool, so patGridSample / patScatterSample (pattern.h, __host__ __device__) run here
+    // unchanged and the backends agree bit for bit; and -nd's slice of N-space fields are evaluated on. A
+    // site reads this one, never a copy of its own in local memory.
     DPatEnvT<DTexture> patEnv;
     const DTri*      tris;  int nTris;
     const DSphere*   sph;   int nSph;
@@ -1677,15 +1680,6 @@ struct DScene {
     int              bkLightSamples; // -light-samples
     const double*    lightCdfAll;   // flattened per-emitter wavelength CDFs
     const DTexture*  textures; int nTex;   // reflectance textures (mat.reflectTex)
-    // N-D data tables (§grids), reached from a pattern as `grid:<name>(c0, …)` (regular
-    // lattice) or `scatter:<name>(c0, …)` (ragged). Uploaded VERBATIM: the host headers
-    // are already POD that refer to their numbers by OFFSET (never a pointer), and
-    // dataPool is the same flat float run the host reads, so patGridSample /
-    // patScatterSample — the shared __host__ __device__ samplers in pattern.h — run here
-    // unchanged and the two backends agree bit-for-bit.
-    const PatGrid*    grids;    int nGrids;
-    const PatScatter* scatters; int nScatters;
-    const float*      dataPool; int dataPoolN;
     const double*    fluoCdfAll;    // flattened per-material fluorescence emission CDFs
     // BDPT shared wavelength sampler (mirrors Scene::emitSampler): the combined
     // g(lambda)=sum_k geomWeight_k*SPD_k CDF, its bin step, and emitG = its integral.

@@ -435,6 +435,29 @@ for fields that cannot take a ref), the scenes under scenes/ loaded with `-parse
 no scene that loaded stops loading, and a check (`check_ftsl_numbers`) that a stray word in a numeric field is
 refused and a record ref in `power` is honoured. To be fixed straight after RT-STACK.
 
+## DONE (2026-12-07, 0.453.5): REVIEW-0453S — the Opus (xhigh) review of 0.453.2-0.453.4 (RT-STACK)
+
+Fourteen findings, each checked against the code; fixed in 0.453.5:
+* A `-herosplit` render whose hero bundle is one wavelength (`-heroc 1`, a lens, a medium that varies with the
+  wavelength) reserved the split loops' stack, which only `bkRadianceHero` can reach: `renderBackwardCuda`
+  sizes the stack again once it knows the bundle. That also gives `prepare`'s resizing, which the review
+  found could never change, its use. check_rtcores asserts each render's stack (a `split1` case; it fails on
+  0.453.4).
+* `DScene` kept the pattern tables twice (`grids`, `scatters`, `dataPool` and `patEnv`'s): only `patEnv`'s now.
+* `FTRACE_RTCORES_DEBUG=yes` had turned debugging off (the level was `atoi`'d): any word but a number is 1.
+* The split-only callables were named apart from `FT_OT_DC_LIST`, a misspelling found only at run time (and
+  the RT cores lost for the process): checked against the list as the build compiles.
+* `FTRACE_RTCORES_ONETHREAD` had a module-compile path of its own: it runs the one path's tasks on one thread.
+* Stale: the CPU-fallback message still named records; gpu-fallbacks.md listed the record cap and the
+  layered material (on the device since 0.317.0); `__exception__report`'s comment said level 1 raises
+  exceptions; `DPatEnvT::slice`'s comment told its history.
+
+Dismissed: the `-nd` slice through a pointer costing the march a global load per leaf -- measured, an `-nd 4`
+gyroid at 640x360, 64 spp, 6.87 s against 6.90 on 0.453.1 (4 rounds paired). Taken up as its own task: the
+split loops nest a whole loop in their frame, where a split could hand its sub-paths back to `bkRadianceHero`
+as siblings (TODO 29b, RT-SPLIT-FLAT). Fixed in 0.453.6: FTSL-DBLOF-SILENT, which the review notes was left
+open.
+
 ## DONE (2026-12-07, 0.453.3): RECORD-SMOOTH-64 — a smooth record channel past its 64th stop interpolated the wrong segment
 
 `recSampleScalar` (record.h) and its device twin `dRecSampleScalar` filled arrays with every stop's value
