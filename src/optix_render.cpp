@@ -65,6 +65,13 @@ const int kRaygenCalls[] = FT_OT_RG_CALLS_backward;
 // tools/optix_dc_graph.py prints it). Its stack is sized from the frames along the heaviest chain (makePipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is deeper than the pipeline is linked for");
+// The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it, to measure another).
+// The shading's time is local memory: OptiX's default, 128, keeps 16 warps an SM resident, whose frames and
+// spills outgrow the L2 and stream to DRAM (3.3 GB written in an 8.6 ms launch on rtbench_meshes). More
+// registers spill less and hold fewer warps, and 176 (11 warps) measured fastest on an RTX 4090: against 128,
+// rtbench_meshes 13 %, a glass box 23 %, the box in fog 22 %, the curvature patterns 18 % faster; 168 (12
+// warps) was slower than 128, 192 and up between.
+constexpr unsigned kMaxRegisters = 176;
 // The direct callables only a render that splits at dispersion reaches (-herosplit: bkRadianceHero's split
 // loops, each of which runs a single-wavelength loop inside its own frame). Without it the stack leaves their
 // chains out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
@@ -127,6 +134,7 @@ State* g_state = nullptr;
 // by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
 // cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
 // frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
+// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread (kMaxRegisters).
 int debugLevel() {
     static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
@@ -218,7 +226,8 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
 // The module, its program groups and the pipeline, for launch parameters of `bytes` bytes.
 bool makePipeline(State& s, size_t bytes, std::string& err) {
     OptixModuleCompileOptions mco{};
-    mco.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    mco.maxRegisterCount = kMaxRegisters;
+    if (const char* r = std::getenv("FTRACE_RTCORES_MAXREG"); r && *r) mco.maxRegisterCount = (unsigned)std::atoi(r);
     mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
     OptixPipelineCompileOptions pco{};

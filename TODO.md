@@ -899,7 +899,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   and the stack's two sizes, the launch flag and the trap gone. Keep: each wavelength's radiance in its own
   slot, the first-event slots (`dFirstSecSlot`), the pass-through refund, GiDepth inherited; check_rtcores'
   split case and a -herosplit CPU/GPU comparison as the measure (the order of the random numbers changes).
-- [ ] **RT-SHADE** (order 29c) — mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
+- [ ] **RT-SHADE** (order 29c) — 0.453.7: the register budget (176, against OptiX's 128) took 13-23 % off
+  every scene the RT cores take -- the local memory had streamed to DRAM (3.3 GB written in an 8.6 ms launch);
+  rtbench_meshes 2.36x the CUDA walk. Next below. Was: mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
   CUDA kernel's time. Nsight Compute on the OptiX launch (before RT-STACK): 72 % of stalls wait on memory,
   22 % on instruction fetch (22 k instructions in one radiance loop, a direct call per NEE or interaction),
   ~17 % call and convergence overhead, ~13 % local loads and stores. Profile again on 0.453.4, then: the

@@ -13978,6 +13978,13 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts the graph's
   depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
   references to the dispatcher's own parameters, so a by-value argument is copied once, not also into it.
+- **The register budget.** The shading's time is local memory, not arithmetic: under OptiX's default of 128
+  registers a thread, 16 warps an SM are resident and their frames and spills outgrow the L2 -- one launch on
+  rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms, its warps waiting ~108 cycles an instruction, where the CUDA
+  kernel (254 registers, 4 warps) keeps its working set in cache. `kMaxRegisters` (176, 11 warps) spills less
+  and holds fewer: measured on an RTX 4090 against 128, rtbench_meshes 13 %, the glass box 23 %, the box in
+  fog 22 %, the curvature patterns 18 % faster; 168 (12 warps) was slower than 128, and 192 and up between.
+  `FTRACE_RTCORES_MAXREG` overrides it, to measure another card.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported
@@ -13987,9 +13994,9 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   and kBackward's arguments; `optixrender::launch` copies it and launches 2048 x 128 indices, the CUDA
   grid's shape, on the default stream.
 - **Measured** (0.453.4, RTX 4090; `rtbench_meshes`, mode R at 640x360, 256 spp, the whole render with its
-  setup): 3.47 s on the RT cores, 7.11 s with the CUDA walk, 2.05x (0.453.1 beside it: 3.88 and 7.19). Its
-  traversal is 85 % of the CUDA kernel's time, so the rest is what the OptiX build's shading costs: not its
-  stack, which is the CUDA kernel's size now, but its memory waits, instruction misses and direct calls
+  setup): 3.02 s on the RT cores (0.453.7), 7.14 s with the CUDA walk, 2.36x (0.453.1 beside it: 3.88 and
+  7.19). Its traversal is 85 % of the CUDA kernel's time, so the rest is what the OptiX build's shading costs:
+  its local memory's traffic to DRAM (the register budget above), instruction misses and direct calls
   (known-issues, GPU-RT-CORES). The acceleration structures are kept for the scene last asked about (its address, generation
   and build). `cudaGracefulShutdown` releases them, the pipeline and the context first.
 

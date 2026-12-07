@@ -561,12 +561,15 @@ card's 24 GB filled and a render paged to the host, 3.7x slower, so at 70 KB any
 that edge.
 
 **Next steps, in order of what they buy:**
-* **The shading's own cost.** Mode R gains 2x where its traversal (85 % of the CUDA kernel's time) would
-  allow ~5x, and the stack was not the reason. Nsight Compute on the OptiX launch: 72 % of its warps' stalls
-  wait on memory (`long_sb`), 22 % on instructions (`no_inst`: 22 k instructions in one radiance loop, a
-  direct call to another program each NEE or interaction), local loads and stores ~13 %, call and
-  convergence overhead (`BMOV`, `RET`, `CALL`, `BSYNC`) ~17 %. Fewer, larger programs on the common path
-  (a diffuse vertex's NEE inline in the loop), and the scene's data through the read-only path, are the levers.
+* **The shading's own cost (RT-SHADE).** Mode R gained 2x where its traversal (85 % of the CUDA kernel's
+  time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One OptiX launch
+  on rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms (local loads and stores 9.5 GB through the L1): under
+  OptiX's default 128 registers, 16 warps an SM, their frames and spills outgrow the L2. 0.453.7 compiles to
+  176 registers (11 warps): 13-23 % faster on every scene the RT cores take, 2.36x the CUDA walk on
+  rtbench_meshes. Left, from the profile before it: 22 % of stalls on instruction fetch (`no_inst`: 22 k
+  instructions in one radiance loop, a direct call per NEE or interaction), ~17 % call and convergence
+  overhead (`BMOV`, `RET`, `CALL`, `BSYNC`). Fewer, larger programs on the common path (a diffuse vertex's
+  NEE inline in the loop) and less local traffic per call are the levers.
 * **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
   photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
   `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.
