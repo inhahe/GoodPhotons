@@ -65,26 +65,26 @@ const int kRaygenCalls[] = FT_OT_RG_CALLS_backward;
 // tools/optix_dc_graph.py prints it). Its stack is sized from the frames along the heaviest chain (makePipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is deeper than the pipeline is linked for");
-// The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it, to measure another).
-// The shading's time is local memory: OptiX's default, 128, keeps 16 warps an SM resident, whose frames and
-// spills outgrow the L2 and stream to DRAM (3.3 GB written in an 8.6 ms launch on rtbench_meshes). More
-// registers spill less and hold fewer warps, and 176 (11 warps) measured fastest on an RTX 4090: against 128,
-// rtbench_meshes 13 %, a glass box 23 %, the box in fog 22 %, the curvature patterns 18 % faster; 168 (12
-// warps) was slower than 128, 192 and up between.
+// The registers a thread the programs are compiled to on the architecture it was measured on (compute
+// capability 8.9: an RTX 4090), where registerBudget applies it; elsewhere OptiX's own until measured there.
+// The shading's time is local memory: at OptiX's 128, Nsight counts ~16 warps an SM active, whose frames and
+// spills outgrow the L2 and stream to DRAM (3.3 GB written in an 8.6 ms launch on rtbench_meshes); at 176,
+// ~8, the L2 holding 95 % of reads. Against 128, with the walks' callees inlined (optix_render_dc.h), 176
+// took 16 % off rtbench_meshes' time, 30 % off a glass box's, 37 % off it at one wavelength, 34 % off the box
+// in fog's; 160 less, 192 the same, 232 and 255 a little less (before the inlining 168 was slower than 128).
+// The step is sharp, so a change to the programs can move it: FTRACE_RTCORES_MAXREG sweeps it again.
 constexpr unsigned kMaxRegisters = 176;
 // The direct callables only a render that splits at dispersion reaches (-herosplit: bkRadianceHero's split
 // loops, each of which runs a single-wavelength loop inside its own frame). Without it the stack leaves their
 // chains out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
-constexpr const char* kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoop_1_0",
-                                      "__direct_callable__bkRadianceHeroLoop_1_1"};
+constexpr const char* kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoop_1_0"};
 // kCallables' index of `name`, or -1.
 constexpr int callableIndex(std::string_view name) {
     for (unsigned k = 0; k < sizeof(kCallables) / sizeof(kCallables[0]); ++k)
         if (name == kCallables[k]) return (int)k;
     return -1;
 }
-static_assert(callableIndex(kSplitOnly[0]) >= 0 && callableIndex(kSplitOnly[1]) >= 0,
-              "a split-only direct callable is not in FT_OT_DC_LIST");
+static_assert(callableIndex(kSplitOnly[0]) >= 0, "a split-only direct callable is not in FT_OT_DC_LIST");
 
 struct State {
     OptixDeviceContext ctx = nullptr;
@@ -134,7 +134,7 @@ State* g_state = nullptr;
 // by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
 // cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
 // frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
-// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread (kMaxRegisters).
+// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (registerBudget).
 int debugLevel() {
     static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
@@ -146,6 +146,29 @@ int debugLevel() {
     return level;
 }
 bool debugging() { return debugLevel() > 0; }
+// An environment knob's whole number: `fallback` where it is unset or empty, and where it is not a number in
+// [lo, hi] (with a warning).
+unsigned envUInt(const char* name, unsigned fallback, unsigned lo, unsigned hi) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < (long)lo || n > (long)hi) {
+        std::fprintf(stderr, "[rtcores] warning: %s=%s is not a whole number in %u..%u -- using %u\n", name, v, lo,
+                     hi, fallback);
+        return fallback;
+    }
+    return (unsigned)n;
+}
+// The registers a thread to compile the programs to on the current device (kMaxRegisters).
+unsigned registerBudget() {
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    const unsigned measured = (major == 8 && minor == 9) ? kMaxRegisters : OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    return envUInt("FTRACE_RTCORES_MAXREG", measured, 0, 255);
+}
 bool envSet(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && *v != '0';
@@ -226,8 +249,8 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
 // The module, its program groups and the pipeline, for launch parameters of `bytes` bytes.
 bool makePipeline(State& s, size_t bytes, std::string& err) {
     OptixModuleCompileOptions mco{};
-    mco.maxRegisterCount = kMaxRegisters;
-    if (const char* r = std::getenv("FTRACE_RTCORES_MAXREG"); r && *r) mco.maxRegisterCount = (unsigned)std::atoi(r);
+    mco.maxRegisterCount = registerBudget();
+    if (debugging()) std::printf("[rtcores] compiling to %u registers a thread (0: OptiX's own)\n", mco.maxRegisterCount);
     mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
     OptixPipelineCompileOptions pco{};

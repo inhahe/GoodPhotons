@@ -423,6 +423,21 @@ media along the ray to the sky (`Renderer::mediaTransmittance` to infinity, at a
 sample's own: a pinhole's exact XYZ holds only where no medium is on the ray), mode M's the same, and a
 regression check of modes R, M, A and B, clear and through fog, on both devices.
 
+## DONE (2026-12-07, 0.453.9): REVIEW-0453REG — the Opus (xhigh) review of 0.453.7 (the register budget)
+
+Nine findings, each checked against the code; fixed:
+* `FTRACE_RTCORES_MAXREG` was `atoi`'d and never reported: a word read as 0 (OptiX's own budget) and a
+  negative number wrapped. `envUInt` validates it (0..255, a warning and the default otherwise), and
+  `FTRACE_RTCORES_DEBUG` prints the budget compiled to.
+* 176 applied to every card, measured on one: `registerBudget` applies it on compute capability 8.9 (the RTX
+  40 series, where it was measured) and keeps OptiX's own elsewhere until measured there.
+* The occupancy the comments gave was the register file divided by warps (11 at 176): Nsight measures ~8 warps
+  an SM active at 176 and ~16 at 128 (the launch's blocks set it), and the docs now give those.
+* The figures were "% faster" for cuts in time, and "on every scene" for four on one card; the *Measured*
+  bullet carried 0.453.7's numbers under 0.453.4; TODO's RT-SHADE said to profile 0.453.4 again; the stack
+  after the budget went unreported (the docs give the new figures, measured).
+* The `FTRACE_RTCORES_*` diagnostics were documented only in design.md: REFERENCE.md lists them.
+
 ## DONE (2026-12-07, 0.453.8): REVIEW-0453DBLOF — the Opus (xhigh) review of 0.453.6 (FTSL-DBLOF-SILENT)
 
 Eleven findings, each checked against the code; fixed in 0.453.8:
@@ -584,15 +599,17 @@ card's 24 GB filled and a render paged to the host, 3.7x slower, so at 70 KB any
 that edge.
 
 **Next steps, in order of what they buy:**
-* **The shading's own cost (RT-SHADE).** Mode R gained 2x where its traversal (85 % of the CUDA kernel's
-  time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One OptiX launch
-  on rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms (local loads and stores 9.5 GB through the L1): under
-  OptiX's default 128 registers, 16 warps an SM, their frames and spills outgrow the L2. 0.453.7 compiles to
-  176 registers (11 warps): 13-23 % faster on every scene the RT cores take, 2.36x the CUDA walk on
-  rtbench_meshes. Left, from the profile before it: 22 % of stalls on instruction fetch (`no_inst`: 22 k
-  instructions in one radiance loop, a direct call per NEE or interaction), ~17 % call and convergence
-  overhead (`BMOV`, `RET`, `CALL`, `BSYNC`). Fewer, larger programs on the common path (a diffuse vertex's
-  NEE inline in the loop) and less local traffic per call are the levers.
+* **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
+  CUDA kernel's time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One
+  OptiX launch on rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms (local loads and stores 9.5 GB through the
+  L1). 0.453.7 compiled to 176 registers (~8 warps an SM active against ~16): 13-23 % off the time of the four
+  scenes measured. 0.453.9 inlined into the walks what they call at every vertex (light and environment
+  sampling, the interaction, the dielectric and medium steps), each direct call having cost the caller's
+  live registers through local memory: 25-57 % off again (rtbench_meshes 3.04 -> 2.26 s, the glass box 4.36
+  -> 2.59, with one wavelength 3.22 -> 1.39, in fog 6.45 -> 3.17), 3.16x the CUDA walk, the stack 12.8 KB; the
+  module compiles in ~130 s (the driver caches it). Left: the walks' own frames still write 1.7 GB to DRAM a
+  4.7 ms launch, and ~10 of a warp's 32 lanes are active an instruction -- paths diverge (a wavefront that
+  sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
   photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
   `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.

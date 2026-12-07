@@ -197,8 +197,8 @@ Each names the section its line is in.
     a thread on the RT cores against 20.5); a split could hand its sub-paths back to `bkRadianceHero` as
     siblings, one stack for every render (REVIEW-0453S, finding 11).~~ Declined: it costs every render to
     save a `-herosplit` render (4.5).
-29c. **RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
-    instruction misses and call overhead are.
+29c. ~~**RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
+    instruction misses and call overhead are.~~ Done, 0.453.7-0.453.9: 3.16x the CUDA walk.
 30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
     light-passing materials, `cavity`, motion, GRIN, hair, mode W.
@@ -899,9 +899,12 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   and the stack's two sizes, the launch flag and the trap gone. Keep: each wavelength's radiance in its own
   slot, the first-event slots (`dFirstSecSlot`), the pass-through refund, GiDepth inherited; check_rtcores'
   split case and a -herosplit CPU/GPU comparison as the measure (the order of the random numbers changes).
-- [ ] **RT-SHADE** (order 29c) — 0.453.7: the register budget (176, against OptiX's 128) took 13-23 % off
-  every scene the RT cores take -- the local memory had streamed to DRAM (3.3 GB written in an 8.6 ms launch);
-  rtbench_meshes 2.36x the CUDA walk. Next below. Was: mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
+- [x] **RT-SHADE** (order 29c; 0.453.7-0.453.9) — the local memory had streamed to DRAM (3.3 GB written in an
+  8.6 ms launch): the register budget (176 against OptiX's 128) took 13-23 % off the four RT-core scenes
+  measured, and inlining what the walks call at every vertex (each direct call saved the caller's live
+  registers through local memory) 25-57 % more; rtbench_meshes 3.16x the CUDA walk (1.85x at 0.453.1), the
+  stack 12.8 KB, the module ~130 s to compile. Left (known-issues, GPU-RT-CORES): the walks' own frames, and
+  divergence (~10 of 32 lanes). Was: mode R on the RT cores is 2x the CUDA walk where the walk is 85 % of the
   CUDA kernel's time. Nsight Compute on the OptiX launch (before RT-STACK): 72 % of stalls wait on memory,
   22 % on instruction fetch (22 k instructions in one radiance loop, a direct call per NEE or interaction),
   ~17 % call and convergence overhead, ~13 % local loads and stores. Profile again on 0.453.4, then: the

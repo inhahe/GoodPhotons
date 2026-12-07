@@ -13935,15 +13935,22 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   callable is a program of its own, which no caller inlines -- but its caller still holds a direct call, and
   is still inlined into its own callers, so a callable cuts the copying below it and not above: a function
   called from many places must hold no OptiX call at all (which is why `cavity` stays with the CUDA walks).
-  The 21 heaviest functions on the tracing paths (`optix_render_dc.h`: the radiance loops, `bkInteract`,
-  the gathers, the NEE functions, the medium, hair and dielectric steps, `bkEmitterGeom`) are
-  defined as `FT_OT_DC(name)` -- the name itself in the CUDA build, `name_otdc` in this one -- and followed
-  in this build by a dispatcher of the original name and signature (generated from the body's, a
+  The walks themselves -- the hero loops, the split loop and the single-wavelength walk, a gather ray's
+  compiled out -- are direct callables (`optix_render_dc.h`), as are the trapping stubs of what the build
+  compiles out (hair, the gathers); each is defined as `FT_OT_DC(name)` -- the name itself in the CUDA build,
+  `name_otdc` in this one -- and followed in this build by a dispatcher of the original name and signature (a
   `static_assert` holding them equal) that packs the arguments (`DOtArgs`) and makes the direct call
-  (`dOtCall`); the program unpacks them (`dOtInvoke`). `FT_OT_DC_LIST` is the one list of them, read by
-  the device code's ids, the programs and the host's program groups. With them the module compiles in 8 s
-  and under 1 GB. A new function on a tracing path that is heavy belongs in the list; a new helper called
-  from many places must not reach an OptiX call.
+  (`dOtCall`); the program unpacks them (`dOtInvoke`). `FT_OT_DC_LIST` is the one list of them, read by the
+  device code's ids, the programs and the host's program groups. Everything a walk calls at each vertex --
+  light and environment sampling, `bkInteract`, the dielectric and medium steps, the volume NEE -- was a
+  direct callable too until RT-SHADE measured what one costs: the caller's live registers saved to local
+  memory and loaded back around it, the traffic the shading's time was (*The register budget*). Inlined into
+  the walks, a copy at each call site, they took 25-57 % off every RT-core scene's time (0.453.9) and the
+  stack from 20.5 to 12.8 KB; the module compiles in ~130 s (peak 9 GB over 32 threads; the driver caches
+  it). The split path's hero interaction shares the default's call site, one copy fewer. A trapping stub
+  stays a program: inlined, a trap that never returns moved the warps' reconvergence points, and the
+  single-wavelength walk ran 2.7x slower (2 lanes in 32 active, against 8). A new helper called from many
+  places must still not reach an OptiX call.
 - **The stack.** OptiX reserves a thread's stack for every thread the card can hold (196,608 on the 4090),
   so the per-thread figure is what decides whether a render fits: OptiX's own bound, the largest frame
   times the depth, asked for more than the card has (`cblCudaReconfigureLocalMemory ... out of memory`),
@@ -13960,9 +13967,10 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   6.2 KB in `dMatRoughness` (Nsight Compute's SASS shows each function's frame, `IADD3 R1, R1, -size`, and
   the slots' offsets). Now the scene's own by reference (`DScene::patEnv`), with the record sampler's
   arrays (a window of four stops, `recSampleScalar`), it took mode R's chain from 70.0 to 20.5 KB a thread
-  -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB. The split loops (`-herosplit`) each run
+  -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB; inlining the walks' callees (above) took
+  it to 12.8 KB. The split loops (`-herosplit`) each run
   a single-wavelength loop inside their own frame; a render that does not split never reaches them, so
-  `makePipeline` works out the chain without them and with them (30.6 KB) and `prepare(heroSplit)` sets the
+  `makePipeline` works out the chain without them and with them (29.5 KB) and `prepare(heroSplit)` sets the
   pipeline's: the decision passes `-herosplit` (the most a render can need, which the VRAM preflight weighs),
   and `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loops only
   for a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
@@ -13981,12 +13989,15 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
   references to the dispatcher's own parameters, so a by-value argument is copied once, not also into it.
 - **The register budget.** The shading's time is local memory, not arithmetic: under OptiX's default of 128
-  registers a thread, 16 warps an SM are resident and their frames and spills outgrow the L2 -- one launch on
-  rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms, its warps waiting ~108 cycles an instruction, where the CUDA
-  kernel (254 registers, 4 warps) keeps its working set in cache. `kMaxRegisters` (176, 11 warps) spills less
-  and holds fewer: measured on an RTX 4090 against 128, rtbench_meshes 13 %, the glass box 23 %, the box in
-  fog 22 %, the curvature patterns 18 % faster; 168 (12 warps) was slower than 128, and 192 and up between.
-  `FTRACE_RTCORES_MAXREG` overrides it, to measure another card.
+  registers a thread, Nsight counts ~16 warps an SM active, and their frames and spills outgrow the L2 -- one
+  launch on rtbench_meshes wrote 3.3 GB to DRAM in 8.6 ms, its warps waiting ~108 cycles an instruction,
+  where the CUDA kernel (254 registers, ~4 warps active) keeps its working set in cache. `kMaxRegisters`
+  (176, ~8 warps active) spills less and holds fewer, on compute capability 8.9 (an RTX 4090, where it was
+  measured; `registerBudget`), OptiX's own elsewhere. Against 128 it took 13-23 % off the time of the four
+  RT-core scenes measured (0.453.7), and after the inlining above, swept again, 16-37 %; 168 was slower than
+  128, 192 tied, 232 and 255 a little behind. `FTRACE_RTCORES_MAXREG` overrides it (validated, reported under
+  `FTRACE_RTCORES_DEBUG`), to measure another card or the next change to the programs: the step is sharp.
+  After both, a launch writes 1.7 GB to DRAM in 4.7 ms; ~10 of a warp's 32 lanes are active an instruction.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported
@@ -13995,11 +14006,10 @@ driver caches it; that first launch's render time holds it. Mode R's `kBackward`
   memory -- a reference into OptiX's launch parameters, handed to a function, faulted -- the thread slots
   and kBackward's arguments; `optixrender::launch` copies it and launches 2048 x 128 indices, the CUDA
   grid's shape, on the default stream.
-- **Measured** (0.453.4, RTX 4090; `rtbench_meshes`, mode R at 640x360, 256 spp, the whole render with its
-  setup): 3.02 s on the RT cores (0.453.7), 7.14 s with the CUDA walk, 2.36x (0.453.1 beside it: 3.88 and
-  7.19). Its traversal is 85 % of the CUDA kernel's time, so the rest is what the OptiX build's shading costs:
-  its local memory's traffic to DRAM (the register budget above), instruction misses and direct calls
-  (known-issues, GPU-RT-CORES). The acceleration structures are kept for the scene last asked about (its address, generation
+- **Measured** (0.453.9, RTX 4090; `rtbench_meshes`, mode R at 640x360, 256 spp, the whole render with its
+  setup): 2.26 s on the RT cores, 7.14 s with the CUDA walk, 3.16x (0.453.1 beside it: 3.88 and 7.19, 1.85x).
+  Its traversal is 85 % of the CUDA kernel's time, so the rest is what the OptiX build's shading costs: its
+  frames' traffic to DRAM and the warps' divergence (known-issues, GPU-RT-CORES). The acceleration structures are kept for the scene last asked about (its address, generation
   and build). `cudaGracefulShutdown` releases them, the pipeline and the context first.
 
 ## Build & release
