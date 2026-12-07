@@ -3581,6 +3581,28 @@ __global__ static void kHitProbe(DScene sc, const DevHitProbeRay* rays, int n, D
     }
     out[i] = o;
 }
+
+// -rtbench (cudaTraceBench): one ray per thread through the walk the renderer traces by, closestHit
+// (a shadow ray: occludedGeometry), timed against OptiX's on the same rays (optix_bench.cpp). Ray i is
+// rays[2i] (origin, tmin) and rays[2i + 1] (direction, tmax), optixtrace::Params' layout. outT: the
+// hit's t, or -1 for a miss (a shadow ray: 1 blocked, -1 clear); outMat its material.
+__global__ static void kTraceBench(DScene sc, const float4* rays, int n, int anyHit, float* outT, int* outMat) {
+    D_MOTION_CLEAR();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float4 a = rays[2 * i], b = rays[2 * i + 1];
+    const DVec3 ro{(Real)a.x, (Real)a.y, (Real)a.z};
+    const DVec3 rd{(Real)b.x, (Real)b.y, (Real)b.z};
+    if (anyHit) {
+        // occludedGeometry walks to maxDist - tmin.
+        outT[i] = occludedGeometry(sc, ro, rd, (Real)b.w + (Real)a.w, (Real)a.w) ? 1.0f : -1.0f;
+        outMat[i] = -1;
+        return;
+    }
+    const DHit h = closestHit(sc, ro, rd, (Real)a.w, (Real)b.w);
+    outT[i] = h.valid ? (float)h.t : -1.0f;
+    outMat[i] = h.valid ? h.matId : -1;
+}
 #endif
 
 // ================ MODE J'S SURFACE-PHOTON LIGHT PASS, ON THE DEVICE ====================

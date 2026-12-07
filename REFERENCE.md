@@ -7187,7 +7187,8 @@ alone can't restore, so they are not disk-resumable.
 `-checksdf`, `-checksun`, `-checkbind`, `-checkprop`, `-checkhair`,
 `-checkarray`, `-checklattice`, `-checknd`, `-checkpatops`, `-checkdevhits`. Each runs deterministically without a scene and prints
 `PASS`/`FAIL`. (`-misaudit` / `-misaudit-poison` and `-checkjsurfw`, described at the end of
-this section, are also diagnostics but need a scene — they instrument a live render's MIS weights.)
+this section, are also diagnostics but need a scene — they instrument a live render's MIS weights;
+so does `-rtbench`, a benchmark, below.)
 
 `-checkpatops` guards **the pattern VM against itself**. The VM is implemented three
 times — `patternEval` on the host, the fp64 device template `dPatternEval`, and
@@ -7225,6 +7226,16 @@ scale, curvature, strand radius, vertex colour, and the height above the surface
 a pattern reads there. It also hands each device intersector alone a hit record full of another
 primitive's values, which every field it owns must overwrite as its host twin does. Prints the
 first mismatch of each kind. Skips (and passes) without a CUDA device.
+`-rtbench` (with a scene) times **OptiX's ray traversal on the RT cores against the CUDA walk the
+renderer traces by** (GPU-RT-CORES in known-issues.md), on the same rays through the same scene: one
+through each pixel's centre of the first camera, a cosine bounce from each surface those meet, and a
+shadow ray from each such surface to a point drawn in the scene's box. For each set it prints the
+median time of a launch over 20 repetitions (paired, the order alternating, after a warm-up), rays
+per second, the speedup, and how far the two agree: hits only one of them found, a `t` more than
+1e-4 apart (relative), a different material. It traces only scenes of triangles and instances that
+hold still, which is all OptiX traces yet; `scenes/rtbench_meshes.ftsl` (2.4 M triangles, 15
+instances) is made for it. Needs an RTX-era card and an R590 or later driver, and an ftrace built
+with the OptiX headers.
 `-checkpaths` guards **asset path resolution** (see *Where asset paths
 are looked for*): it builds a throwaway project tree in the temp directory, `cd`s
 somewhere unrelated, and asserts that a scene loads from there with its texture found

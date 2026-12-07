@@ -2412,6 +2412,14 @@ bool cudaHitProbe(const Scene& scene, const DevHitProbeRay* rays, int n, DevHitP
     return ok;
 }
 
+bool cudaTraceBench(const CudaSceneHold* held, const float* rays, int n, bool anyHit, float* outT,
+                    int* outMat, void* stream) {
+    if (!held || n <= 0) return false;
+    gpu::kTraceBench<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>(
+        held->up.sc, reinterpret_cast<const float4*>(rays), n, anyHit ? 1 : 0, outT, outMat);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // Assemble a device DCamSet: upload the DCamera array plus the arrays of per-camera
 // film / hits device pointers. All three device arrays are recorded in up.frees; the
 // film/hits buffers themselves stay owned by the caller.

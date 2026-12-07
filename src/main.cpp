@@ -183,6 +183,8 @@
 #include "temporal.h"           // -denoise-shot svgf: the SVGF-style temporal accumulator
 #ifdef HAVE_OPTIX
 #include "optix_denoise.h"      // -denoise-shot optix: OptiX's temporal denoiser
+#include "optix_core.h"         // whether OptiX made a CUDA context, which main tears down
+#include "optix_bench.h"        // -rtbench: OptiX on the RT cores against the CUDA walk
 #endif
 #include "viewer_gui.h"         // -viewer: loom native viewer host (Dear ImGui + Win32/D3D11)
 #include "fur_grid.h"           // -checkfurgrid / -dual-grid: voxel fiber density + orientation grid
@@ -24490,6 +24492,7 @@ static int run(int argc, char** argv) {
     bool checkFurVolOnly = false;
     bool checkContainerOnly = false;
     bool bvhStatsOnly = false;
+    bool rtBenchOnly = false;     // -rtbench: OptiX on the RT cores against the CUDA walk (optix_bench.h)
     bool checkLensOnly = false;
     bool checkFluoroOnly = false;
     bool checkNdOnly = false;     // -checknd: N-D warp algebra + prism combinatorics (ndwarp.h)
@@ -25335,6 +25338,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-checkfurvol")) checkFurVolOnly = true;
         else if (!std::strcmp(argv[i], "-checkcontainer")) checkContainerOnly = true;
         else if (!std::strcmp(argv[i], "-bvhstats")) bvhStatsOnly = true;
+        else if (!std::strcmp(argv[i], "-rtbench")) rtBenchOnly = true;
         else if (!std::strcmp(argv[i], "-checklens")) checkLensOnly = true;
         else if (!std::strcmp(argv[i], "-checkfluoro")) checkFluoroOnly = true;
         else if (!std::strcmp(argv[i], "-checknd")) checkNdOnly = true;
@@ -27043,6 +27047,20 @@ static int run(int argc, char** argv) {
     }
     if (g_whitted && !wPreview) { warnWhittedDeHeroSpp(scene, spp); noteWhittedMediaSpp(scene, spp); }
 
+    // -rtbench: time OptiX's traversal against the CUDA walk on the first camera's rays (optix_bench.h).
+    if (rtBenchOnly) {
+#ifdef HAVE_OPTIX
+        if (toRender.empty()) { std::fprintf(stderr, "[rtbench] no camera selected\n"); return 1; }
+        const RenderCam& rc = toRender.front();
+        const int rtRc = rtBenchReport(scene, rc.cam, rc.res, rc.resY, 20);
+        cudaGracefulShutdown(true);   // the context goes back before exit, as at the end of a render
+        return rtRc;
+#else
+        std::fprintf(stderr, "error: -rtbench: this ftrace was built without the OptiX headers "
+                             "(github.com/NVIDIA/optix-dev, in external/optix-dev)\n");
+        return 2;
+#endif
+    }
     // -roiboxes: derive per-material ROIs from primary visibility, print them, exit.
     // Placed HERE, after `toRender` is final, so the boxes come from exactly the camera
     // and resolution the render would have used. An ROI derived against a different
@@ -32217,7 +32235,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
 #else
     optixdn::Temporal optix;
     // On every way out, error or not: main tears down the CUDA context OptiX made.
-    struct NoteOptixCuda { ~NoteOptixCuda() { if (optixdn::usedCuda()) g_optixUsedCuda = true; } } noteOptixCuda;
+    struct NoteOptixCuda { ~NoteOptixCuda() { if (optixcore::usedCuda()) g_optixUsedCuda = true; } } noteOptixCuda;
 #endif
     if (method == "oidn" && !oidnStartup()) return 2;
     temporal::Svgf svgf(so);

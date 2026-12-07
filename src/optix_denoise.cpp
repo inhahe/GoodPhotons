@@ -6,10 +6,10 @@
 #define NOMINMAX   // optix_stubs.h brings <windows.h>, whose min/max macros would eat std::max
 #endif
 #include "optix_denoise.h"
+#include "optix_core.h"
 
 #include <cuda_runtime.h>
 #include <optix.h>
-#include <optix_function_table_definition.h>
 #include <optix_stubs.h>
 
 #include <algorithm>
@@ -22,31 +22,7 @@
 namespace optixdn {
 
 namespace {
-bool g_usedCuda = false;
-
 const char* name(OptixResult r) { return optixGetErrorName(r); }
-
-// optixInit loads the driver's OptiX; tried once, its verdict kept.
-bool ensureInit(std::string& err) {
-    static bool tried = false, ok = false;
-    static std::string why;
-    if (!tried) {
-        tried = true;
-        if (cudaFree(nullptr) != cudaSuccess) {
-            why = "no CUDA device";
-        } else {
-            g_usedCuda = true;
-            const OptixResult r = optixInit();
-            if (r != OPTIX_SUCCESS)
-                why = std::string("optixInit failed (") + std::to_string((int)r) +
-                      "): the display driver's OptiX did not load";
-            else
-                ok = true;
-        }
-    }
-    if (!ok) err = why;
-    return ok;
-}
 
 OptixImage2D image(CUdeviceptr p, int W, int H, OptixPixelFormat f, unsigned pixelBytes) {
     OptixImage2D im{};
@@ -59,8 +35,6 @@ OptixImage2D image(CUdeviceptr p, int W, int H, OptixPixelFormat f, unsigned pix
     return im;
 }
 }  // namespace
-
-bool usedCuda() { return g_usedCuda; }
 
 struct Temporal::Impl {
     OptixDeviceContext ctx = nullptr;
@@ -127,7 +101,7 @@ Temporal::~Temporal() { delete impl_; }
 
 bool Temporal::denoise(float* color, const float* albedo, const float* normal, const float* motionBack,
                        int W, int H, std::string& err) {
-    if (!ensureInit(err)) return false;
+    if (!optixcore::init(err)) return false;
     Impl& m = *impl_;
     if (W != m.W || H != m.H || !m.den)
         if (!m.setup(W, H, err)) return false;

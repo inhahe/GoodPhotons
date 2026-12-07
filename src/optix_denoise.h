@@ -34,7 +34,4 @@ private:
     Impl* impl_;
 };
 
-// Whether denoise() made a CUDA context (main's teardown must then run).
-bool usedCuda();
-
 }  // namespace optixdn

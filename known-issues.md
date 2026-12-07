@@ -449,8 +449,21 @@ denoisers do, and path tracing has no matrix math for them.)
   arithmetic, so those checks need tolerances, and anything that relies on a face's distance coming out
   the same twice from one origin (the footprint walk's places) must hold under OptiX's too.
 
-**Next step:** a prototype on one kernel -- mode R's camera pass, triangles and instances only -- timed
-paired against the CUDA traversal on gallery.ftsl and gallery_rain, before committing to the port.
+**Measured (0.452.0, `-rtbench`, design.md *OptiX ray traversal on the RT cores*):** on
+`scenes/rtbench_meshes.ftsl` (2.4 M triangles, 15 instances, 1280x720, RTX 4090) OptiX traced camera rays
+41.6x as fast as the CUDA walk (0.090 against 3.68 ms for 921,600 rays), cosine bounces 81.2x and shadow
+rays 84.7x, the hits agreeing on all but 0 to 7 rays a set. The CUDA time includes the hit record's fill,
+one triangle's work a ray, which OptiX's does not. Traversal on the RT cores is not several times faster
+here but nearly two orders of magnitude: what a mode gains is the share of its time spent walking.
+
+**Next step:** port mode R's tracing kernel (kBackward). OptiX traces only from its own programs, so the
+kernel's body becomes a raygen program compiled from the same device code as OptiX-IR, where `closestHit`
+and the any-hit walks call `optixTraverse` and fill the hit as today (`dTriFill` on the triangle found);
+the CUDA build stays as the fallback (no OptiX, an older driver). OptiX programs may not use shared memory
+or block synchronisation, so the per-thread slots kept there (`s_dMotionU`, `s_dFirstEv`, `s_dFirstSec`)
+move to per-launch-index arrays in that build. Spheres, isosurfaces and curves come next as custom
+primitives, then the variants above, then motion. Time mode R on rtbench_meshes and on a real scene
+(gallery.ftsl needs the custom primitives) paired against the CUDA kernel.
 
 ## OPEN (2026-11-20, needs a decision): THINLENS-VIGNETTING — through a thin lens, mode A's image has natural vignetting and an irradiance scale that the other modes' do not
 

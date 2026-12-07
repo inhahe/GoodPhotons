@@ -803,6 +803,14 @@ struct DevHitProbeOut {
 };
 bool cudaHitProbe(const Scene& scene, const DevHitProbeRay* rays, int n, DevHitProbeOut* out);
 
+// -rtbench: queue one launch tracing `n` rays through `held`'s scene by the renderer's own walk,
+// closestHit (`anyHit`: occludedGeometry), on `stream` (a cudaStream_t; null for the default).
+// `rays` (device): ray i at rays[2i] (origin x, y, z, tmin) and rays[2i + 1] (direction, tmax), as
+// floats. outT (device): the hit's t, or -1 for a miss (a shadow ray: 1 blocked, -1 clear); outMat
+// (device) its material, -1 for none. False if the launch was refused.
+bool cudaTraceBench(const CudaSceneHold* held, const float* rays, int n, bool anyHit, float* outT,
+                    int* outMat, void* stream);
+
 // `sizeof(Real)` — the device's working float width (4 with the default FTRACE_GPU_FP32,
 // 8 in an exact-FP64 build). The lattice helpers are `double` either way, but `gridUV`
 // hands its result back as `Real`, so `-checklattice` must narrow the host's double to the

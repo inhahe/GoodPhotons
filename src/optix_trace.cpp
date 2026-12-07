@@ -1,0 +1,337 @@
+// Ray traversal by OptiX: see optix_trace.h.
+#ifndef NOMINMAX
+#define NOMINMAX   // optix_stubs.h brings <windows.h>, whose min/max macros would eat std::max
+#endif
+#include "optix_trace.h"
+
+#include "optix_core.h"
+#include "scene.h"
+
+#include <cuda_runtime.h>
+#include <optix.h>
+#include <optix_stack_size.h>
+#include <optix_stubs.h>
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+// The device programs (optix_trace_dev.cu) as OptiX-IR, embedded by the build (cmake/embed_binary.cmake).
+extern const unsigned char ftraceOptixTraceIr[];
+extern const size_t ftraceOptixTraceIrSize;
+
+namespace optixtrace {
+
+namespace {
+
+const char* name(OptixResult r) { return optixGetErrorName(r); }
+
+bool check(OptixResult r, const char* what, std::string& err) {
+    if (r == OPTIX_SUCCESS) return true;
+    err = std::string(what) + ": " + name(r);
+    return false;
+}
+
+bool check(cudaError_t r, const char* what, std::string& err) {
+    if (r == cudaSuccess) return true;
+    err = std::string(what) + ": " + cudaGetErrorString(r);
+    return false;
+}
+
+// A shader binding table record of ours: its header alone (no program reads data from it).
+struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record {
+    char header[OPTIX_SBT_RECORD_HEADER_SIZE];
+};
+
+// Device memory freed with its owner.
+struct DevBuf {
+    CUdeviceptr p = 0;
+    size_t bytes = 0;
+    DevBuf() = default;
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    DevBuf(DevBuf&& o) noexcept : p(o.p), bytes(o.bytes) { o.p = 0; o.bytes = 0; }
+    DevBuf& operator=(DevBuf&& o) noexcept {
+        if (this != &o) { release(); p = o.p; bytes = o.bytes; o.p = 0; o.bytes = 0; }
+        return *this;
+    }
+    ~DevBuf() { release(); }
+    void release() {
+        if (p) cudaFree(reinterpret_cast<void*>(p));
+        p = 0;
+        bytes = 0;
+    }
+    bool alloc(size_t n, std::string& err) {
+        release();
+        void* q = nullptr;
+        if (!check(cudaMalloc(&q, n ? n : 1), "cudaMalloc", err)) return false;
+        p = reinterpret_cast<CUdeviceptr>(q);
+        bytes = n;
+        return true;
+    }
+    bool upload(const void* src, size_t n, std::string& err) {
+        return alloc(n, err) &&
+               check(cudaMemcpy(reinterpret_cast<void*>(p), src, n, cudaMemcpyHostToDevice), "cudaMemcpy", err);
+    }
+};
+
+// A triangle's three vertices, narrowed to float as the device scene narrows them (buildUploadScene's
+// bakeTri), so OptiX and the CUDA walk test the same triangle.
+void pushTri(std::vector<float3>& v, const Tri& t) {
+    v.push_back(make_float3((float)t.v0.x, (float)t.v0.y, (float)t.v0.z));
+    v.push_back(make_float3((float)t.v1.x, (float)t.v1.y, (float)t.v1.z));
+    v.push_back(make_float3((float)t.v2.x, (float)t.v2.y, (float)t.v2.z));
+}
+
+}  // namespace
+
+bool supports(const Scene& scene, std::string& why) {
+    if (!scene.spheres.empty()) { why = "it holds spheres"; return false; }
+    if (!scene.implicits.empty()) { why = "it holds isosurfaces"; return false; }
+    if (!scene.curveSegs.empty()) { why = "it holds curves"; return false; }
+    if (scene.hasMotion()) { why = "something in it moves"; return false; }
+    if (scene.tris.empty() && scene.instances.empty()) { why = "it holds no triangles"; return false; }
+    return true;
+}
+
+struct Tracer::Impl {
+    OptixDeviceContext ctx = nullptr;
+    OptixModule module = nullptr;
+    OptixProgramGroup groups[3] = {nullptr, nullptr, nullptr};   // raygen, miss, hit group
+    OptixPipeline pipe = nullptr;
+    OptixShaderBindingTable sbt{};
+    DevBuf records, params;
+    // The acceleration structures: a geometry AS per triangle set (the scene's own first, then each
+    // Blas's that has triangles), and the instance AS over them, which the rays enter.
+    std::vector<DevBuf> gas;
+    DevBuf ias, instances;
+    OptixTraversableHandle top = 0;
+
+    ~Impl() {
+        if (pipe) optixPipelineDestroy(pipe);
+        for (OptixProgramGroup g : groups)
+            if (g) optixProgramGroupDestroy(g);
+        if (module) optixModuleDestroy(module);
+        if (ctx) optixDeviceContextDestroy(ctx);
+    }
+
+    bool pipeline(std::string& err);
+    // Build a compacted acceleration structure from `input` into `out`; its handle in `handle`.
+    bool buildAccel(const OptixBuildInput& input, DevBuf& out, OptixTraversableHandle& handle, std::string& err);
+};
+
+bool Tracer::Impl::pipeline(std::string& err) {
+    if (pipe) return true;
+    if (!optixcore::init(err)) return false;
+    if (!ctx) {
+        OptixDeviceContextOptions o{};
+        if (!check(optixDeviceContextCreate(nullptr, &o, &ctx), "optixDeviceContextCreate", err)) return false;
+    }
+    OptixModuleCompileOptions mco{};
+    mco.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+    mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
+    OptixPipelineCompileOptions pco{};
+    pco.usesMotionBlur = 0;
+    pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+    pco.numPayloadValues = 0;
+    pco.numAttributeValues = 2;   // a triangle's barycentrics
+    pco.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+    pco.pipelineLaunchParamsVariableName = "params";
+    pco.pipelineLaunchParamsSizeInBytes = sizeof(Params);
+    pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;   // 1 << 31, a negative enum
+    char log[4096];
+    size_t logSize = sizeof log;
+    OptixResult r = optixModuleCreate(ctx, &mco, &pco, reinterpret_cast<const char*>(ftraceOptixTraceIr),
+                                      ftraceOptixTraceIrSize, log, &logSize, &module);
+    if (r != OPTIX_SUCCESS) {
+        err = std::string("optixModuleCreate: ") + name(r) + (logSize > 1 ? std::string(": ") + log : std::string());
+        return false;
+    }
+    OptixProgramGroupDesc desc[3] = {};
+    desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    desc[0].raygen.module = module;
+    desc[0].raygen.entryFunctionName = "__raygen__trace";
+    desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    desc[1].miss.module = module;
+    desc[1].miss.entryFunctionName = "__miss__none";
+    desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // no programs: the RT cores' triangle test alone
+    OptixProgramGroupOptions pgo{};
+    logSize = sizeof log;
+    r = optixProgramGroupCreate(ctx, desc, 3, &pgo, log, &logSize, groups);
+    if (r != OPTIX_SUCCESS) {
+        err = std::string("optixProgramGroupCreate: ") + name(r) + (logSize > 1 ? std::string(": ") + log : std::string());
+        return false;
+    }
+    OptixPipelineLinkOptions plo{};
+    plo.maxTraceDepth = 1;
+    logSize = sizeof log;
+    r = optixPipelineCreate(ctx, &pco, &plo, groups, 3, log, &logSize, &pipe);
+    if (r != OPTIX_SUCCESS) {
+        err = std::string("optixPipelineCreate: ") + name(r) + (logSize > 1 ? std::string(": ") + log : std::string());
+        return false;
+    }
+    OptixStackSizes ss{};
+    for (OptixProgramGroup g : groups)
+        if (!check(optixUtilAccumulateStackSizes(g, &ss, pipe), "optixUtilAccumulateStackSizes", err)) return false;
+    unsigned dcTrav = 0, dcState = 0, cont = 0;
+    if (!check(optixUtilComputeStackSizes(&ss, 1, 0, 0, &dcTrav, &dcState, &cont), "optixUtilComputeStackSizes", err))
+        return false;
+    // Depth 2: the instance AS, then a geometry AS.
+    if (!check(optixPipelineSetStackSize(pipe, dcTrav, dcState, cont, 2), "optixPipelineSetStackSize", err))
+        return false;
+
+    Record rec[3];
+    for (int k = 0; k < 3; ++k)
+        if (!check(optixSbtRecordPackHeader(groups[k], &rec[k]), "optixSbtRecordPackHeader", err)) return false;
+    if (!records.upload(rec, sizeof rec, err)) return false;
+    sbt = OptixShaderBindingTable{};
+    sbt.raygenRecord = records.p;
+    sbt.missRecordBase = records.p + sizeof(Record);
+    sbt.missRecordStrideInBytes = sizeof(Record);
+    sbt.missRecordCount = 1;
+    sbt.hitgroupRecordBase = records.p + 2 * sizeof(Record);
+    sbt.hitgroupRecordStrideInBytes = sizeof(Record);
+    sbt.hitgroupRecordCount = 1;
+    return params.alloc(sizeof(Params), err);
+}
+
+bool Tracer::Impl::buildAccel(const OptixBuildInput& input, DevBuf& out, OptixTraversableHandle& handle,
+                              std::string& err) {
+    OptixAccelBuildOptions ao{};
+    ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+    ao.operation = OPTIX_BUILD_OPERATION_BUILD;
+    OptixAccelBufferSizes sizes{};
+    if (!check(optixAccelComputeMemoryUsage(ctx, &ao, &input, 1, &sizes), "optixAccelComputeMemoryUsage", err))
+        return false;
+    DevBuf temp, full, compactedSize;
+    if (!temp.alloc(sizes.tempSizeInBytes, err) || !full.alloc(sizes.outputSizeInBytes, err) ||
+        !compactedSize.alloc(sizeof(uint64_t), err))
+        return false;
+    OptixAccelEmitDesc emit{};
+    emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+    emit.result = compactedSize.p;
+    if (!check(optixAccelBuild(ctx, nullptr, &ao, &input, 1, temp.p, temp.bytes, full.p, full.bytes, &handle,
+                               &emit, 1),
+               "optixAccelBuild", err))
+        return false;
+    uint64_t compact = 0;
+    if (!check(cudaMemcpy(&compact, reinterpret_cast<void*>(compactedSize.p), sizeof compact, cudaMemcpyDeviceToHost),
+               "cudaMemcpy", err))
+        return false;
+    if (compact == 0 || compact >= full.bytes) {
+        out = std::move(full);
+        return true;
+    }
+    if (!out.alloc((size_t)compact, err)) return false;
+    return check(optixAccelCompact(ctx, nullptr, handle, out.p, out.bytes, &handle), "optixAccelCompact", err) &&
+           check(cudaDeviceSynchronize(), "optixAccelCompact", err);
+}
+
+Tracer::Tracer() : impl_(new Impl) {}
+Tracer::~Tracer() { delete impl_; }
+
+bool Tracer::build(const Scene& scene, std::string& err) {
+    std::string why;
+    if (!supports(scene, why)) {
+        err = "OptiX does not trace this scene: " + why;
+        return false;
+    }
+    Impl& m = *impl_;
+    if (!m.pipeline(err)) return false;
+    m.gas.clear();
+    m.ias.release();
+    m.instances.release();
+    m.top = 0;
+
+    // One geometry AS per triangle set; its handle, or 0 for a set with no triangles.
+    auto buildTris = [&](const std::vector<Tri>& tris, OptixTraversableHandle& handle) -> bool {
+        handle = 0;
+        if (tris.empty()) return true;
+        std::vector<float3> v;
+        v.reserve(tris.size() * 3);
+        for (const Tri& t : tris) pushTri(v, t);
+        DevBuf verts;
+        if (!verts.upload(v.data(), v.size() * sizeof(float3), err)) return false;
+        const unsigned flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+        OptixBuildInput in{};
+        in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+        in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+        in.triangleArray.vertexStrideInBytes = sizeof(float3);
+        in.triangleArray.numVertices = (unsigned)v.size();
+        in.triangleArray.vertexBuffers = &verts.p;
+        in.triangleArray.flags = &flags;
+        in.triangleArray.numSbtRecords = 1;
+        DevBuf out;
+        if (!m.buildAccel(in, out, handle, err)) return false;
+        m.gas.push_back(std::move(out));
+        return true;
+    };
+
+    std::vector<OptixInstance> inst;
+    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id) {
+        OptixInstance oi{};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) oi.transform[4 * r + c] = (float)toWorld.m[3 * r + c];
+        }
+        oi.transform[3] = (float)toWorld.t.x;
+        oi.transform[7] = (float)toWorld.t.y;
+        oi.transform[11] = (float)toWorld.t.z;
+        oi.instanceId = id;
+        oi.sbtOffset = 0;
+        oi.visibilityMask = 255;
+        oi.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+        oi.traversableHandle = h;
+        inst.push_back(oi);
+    };
+
+    OptixTraversableHandle world = 0;
+    if (!buildTris(scene.tris, world)) return false;
+    if (world) place(world, Affine::identity(), 0);
+    std::vector<OptixTraversableHandle> blas(scene.blasList.size(), 0);
+    for (size_t b = 0; b < scene.blasList.size(); ++b)
+        if (!buildTris(scene.blasList[b].tris, blas[b])) return false;
+    for (size_t k = 0; k < scene.instances.size(); ++k) {
+        const MeshInstance& mi = scene.instances[k];
+        if (mi.blasId < 0 || mi.blasId >= (int)blas.size() || !blas[(size_t)mi.blasId]) continue;
+        place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1);
+    }
+    if (inst.empty()) {
+        err = "the scene has no triangles to trace";
+        return false;
+    }
+    if (!m.instances.upload(inst.data(), inst.size() * sizeof(OptixInstance), err)) return false;
+    OptixBuildInput in{};
+    in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    in.instanceArray.instances = m.instances.p;
+    in.instanceArray.numInstances = (unsigned)inst.size();
+    return m.buildAccel(in, m.ias, m.top, err);
+}
+
+bool Tracer::trace(const float4* rays, unsigned n, bool anyHit, Hit* out, void* stream, std::string& err) {
+    Impl& m = *impl_;
+    if (!m.top) {
+        err = "no scene built";
+        return false;
+    }
+    if (n == 0) return true;
+    Params p{};
+    p.handle = m.top;
+    p.rays = rays;
+    p.out = out;
+    p.n = n;
+    p.anyHit = anyHit ? 1u : 0u;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    return check(cudaMemcpyAsync(reinterpret_cast<void*>(m.params.p), &p, sizeof p, cudaMemcpyHostToDevice, s),
+                 "cudaMemcpyAsync", err) &&
+           check(optixLaunch(m.pipe, reinterpret_cast<CUstream>(s), m.params.p, sizeof(Params), &m.sbt, n, 1, 1),
+                 "optixLaunch", err);
+}
+
+size_t Tracer::accelBytes() const {
+    size_t b = impl_->ias.bytes;
+    for (const DevBuf& g : impl_->gas) b += g.bytes;
+    return b;
+}
+
+}  // namespace optixtrace

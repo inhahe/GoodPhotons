@@ -192,11 +192,34 @@ if(CMAKE_CUDA_COMPILER)
     set(FTRACE_OPTIX_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/external/optix-dev/include" CACHE PATH
         "OptiX headers (optix.h), for -denoise-shot optix")
     if(EXISTS "${FTRACE_OPTIX_INCLUDE}/optix.h")
-        target_sources(ftrace PRIVATE src/optix_denoise.cpp)
+        target_sources(ftrace PRIVATE src/optix_core.cpp src/optix_denoise.cpp src/optix_trace.cpp
+                                      src/optix_bench.cpp)
         target_include_directories(ftrace PRIVATE "${FTRACE_OPTIX_INCLUDE}"
                                                   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_compile_definitions(ftrace PRIVATE HAVE_OPTIX=1)
-        message(STATUS "OptiX headers: ${FTRACE_OPTIX_INCLUDE} (-denoise-shot optix)")
+        # The OptiX tracer's device programs (optix_trace.h) are not ftrace's CUDA code: nvcc compiles
+        # them to OptiX-IR, which is embedded in the executable and compiled by the driver's OptiX for
+        # the card it meets, when first used. compute_75 (Turing, the first RT cores), so one binary
+        # serves every RTX card.
+        set(FTRACE_OPTIX_IR "${CMAKE_CURRENT_BINARY_DIR}/optix_trace_dev.optixir")
+        set(FTRACE_OPTIX_IR_CPP "${CMAKE_CURRENT_BINARY_DIR}/optix_trace_dev_ir.cpp")
+        add_custom_command(OUTPUT "${FTRACE_OPTIX_IR}"
+            COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir -arch=compute_75 -std=c++17 -lineinfo
+                    -ccbin "${CMAKE_CXX_COMPILER}"
+                    -I "${FTRACE_OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                    -o "${FTRACE_OPTIX_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_dev.cu"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_dev.cu"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_shared.h"
+            COMMENT "OptiX-IR of src/optix_trace_dev.cu"
+            VERBATIM)
+        add_custom_command(OUTPUT "${FTRACE_OPTIX_IR_CPP}"
+            COMMAND "${CMAKE_COMMAND}" "-DIN=${FTRACE_OPTIX_IR}" "-DOUT=${FTRACE_OPTIX_IR_CPP}"
+                    -DSYM=ftraceOptixTraceIr -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+            DEPENDS "${FTRACE_OPTIX_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+            COMMENT "Embedding the OptiX tracer's programs"
+            VERBATIM)
+        target_sources(ftrace PRIVATE "${FTRACE_OPTIX_IR_CPP}")
+        message(STATUS "OptiX headers: ${FTRACE_OPTIX_INCLUDE} (-denoise-shot optix, -rtbench)")
     else()
         message(STATUS "OptiX headers not found (${FTRACE_OPTIX_INCLUDE}): -denoise-shot optix is off")
     endif()

@@ -8324,8 +8324,9 @@ as the one at fault.
     negated (`flowMulX/Y = -1`); internal guide layers and the previous output are swapped each
     frame. It is built only when CMake finds the OptiX headers in `external/optix-dev`
     (HAVE_OPTIX). They are not vendored, because their licence allows redistributing binaries,
-    not the headers. OptiX itself is reached through the driver (`optixInit`), and the CUDA
-    context it makes is torn down by main (`g_optixUsedCuda`).
+    not the headers. OptiX itself is reached through the driver (`optixcore::init`, shared with
+    the tracer: *OptiX ray traversal on the RT cores*), and the CUDA context it makes is torn down
+    by main (`g_optixUsedCuda`).
   - `oidn`: `oidnrt::denoise`, frame by frame.
   - `none`.
   `tools/temporal_compare.py` scores them on one shot: error and flicker against a converged
@@ -13815,6 +13816,45 @@ runs its own cases first (exit 2 where the scanner itself is wrong), and runs af
   that is the body the sim collides — at the cost of a visible gap in the render. The
   general lesson outlived the tool: engineering a mount around a bad model is more expensive
   than replacing the model.
+
+## OptiX ray traversal on the RT cores (`optix_trace.cpp`; GPU-RT-CORES)
+
+The device code walks its own BVH in CUDA (`closestHit`, `occludedGeometry`, `dForEachCrossing`, the
+movers' trees), so an RTX card's RT cores sit idle. `optixtrace::Tracer` builds the scene for OptiX
+and traces rays through it. Nothing renders through it yet: `-rtbench` (`optix_bench.cpp`) times it
+against the CUDA walk, the measurement the port of the renderer's traversal starts from
+(known-issues.md, GPU-RT-CORES).
+
+- **Acceleration structures.** A geometry AS over `Scene::tris` and one over each `Blas`'s, built
+  from the host triangles narrowed to float exactly as `buildUploadScene`'s `bakeTri` narrows them,
+  so both walks test the same vertices; and an instance AS over them: the scene's own at instance id
+  0 with the identity, `MeshInstance` k at id k + 1 with its `toWorld` narrowed to float (OptiX
+  inverts it itself, where the CUDA walk carries the host's double `toLocal`). Built
+  PREFER_FAST_TRACE and compacted. A hit names its triangle by its index in its set:
+  `Scene::tris[prim]`, or `blasList[instances[inst - 1].blasId].tris[prim]`.
+- **Programs.** `optix_trace_dev.cu` is not ftrace's CUDA code. nvcc compiles it to OptiX-IR at
+  build time (compute_75, the first RT cores, so one binary serves every RTX card),
+  `cmake/embed_binary.cmake` embeds it in the executable, and the driver's OptiX compiles it for the
+  card when the pipeline is first made. One raygen traces a ray a launch index with
+  `optixTraverse`, which fills the hit object without calling a program: the hit group has none, so
+  a triangle is met by the RT cores' own test, and any-hit is off (a shadow ray stops at its first
+  hit). The launch's parameters and a hit's record are `optix_trace_shared.h`, which both compilers
+  read.
+- **Not traced yet** (`optixtrace::supports` refuses the scene): spheres, isosurfaces, curves and
+  movers. Each needs its own: a custom primitive whose intersection program calls the device
+  intersector, motion transforms, and the walk's variants (camera-hidden materials, pass-through
+  gels, soft fibres, the footprint's every face in a stretch) as ray types or any-hit programs.
+- **Loading.** `optix_core.cpp` calls optixInit, once a process, and holds the one function table
+  (`optix_function_table_definition.h`, which one translation unit may include); the denoiser and the
+  tracer both load OptiX through it, and a run that used it tears its CUDA context down
+  (`cudaGracefulShutdown`) before exit.
+- **Measured** (RTX 4090, driver 617.70, `rtbench_meshes` at 1280x720: 2.4 M triangles, 15
+  instances; 921,600 rays a set): camera rays CUDA 3.68 ms, OptiX 0.090 ms (41.6x); cosine bounces
+  8.91 and 0.110 ms (81.2x); shadow rays 9.97 and 0.118 ms (84.7x). The hits agree on all but 0 to 7
+  rays a set. The CUDA side's time includes filling the hit record (`dTriFill`, the normal map) and
+  OptiX's does not: one triangle's work a ray, against a walk of tens of nodes. OptiX's acceleration
+  structures take 61 MB; the CUDA walk reads its triangles from the 168-byte `DTri` records the
+  shading reads (0.46 GB here), beside its own BVH nodes.
 
 ## Build & release
 
