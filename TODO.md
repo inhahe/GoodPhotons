@@ -860,8 +860,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   walk (18-38x with the hit record made after it), hits agreeing, and mode R spends 85 % of its time
   walking there (9 % on gallery.ftsl, whose time is its isosurfaces). Next: mode R's tracing kernel as an
   OptiX raygen program (known-issues).
-- [ ] **DSCENE-GRID-CONSTANT** — every kernel copies `DScene` to each thread's stack (known-issues): take
-  it `const __grid_constant__`, time each mode paired, check_bitid identical.
+- [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
+  it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per
   segment and per eye vertex, chromatic scene or not: VRAM (~0.5 GB, ~3.2 GB on the deep kernel),
   not speed. The slow camera pass measured against it was the MIS weights' per-connection

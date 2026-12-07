@@ -7,7 +7,7 @@ namespace gpu {
 // Defined in render_cuda_bdpt.cu, under its own register cap.
 template <int NS, int MAXD, bool MERGE, bool STRAT>
 __global__ void __launch_bounds__(128, 3)
-kBdptT(DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* splatFilm,
+kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* splatFilm,
                       long long totalSamples, long long chunkSpp, long long sppTotal,
                       long long sampleBase, int resX, int maxDepth,
                       int diffraction, unsigned long long seedBase, int heroC,
@@ -22,7 +22,7 @@ namespace gpu {
 // Defined in render_cuda_jsurf.cu, under its own register cap.
 template <int MAXD>
 __global__ void __launch_bounds__(128, 4)
-kJSurfLightT(DScene sc, DCamera cam, int diffraction, int maxDepth,
+kJSurfLightT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, int maxDepth,
              long long nPaths, unsigned long long seedBase, DJSurfOut out);
 
 // ---- DEVICE PROBE (FTRACE_DEVICE_PROBE=1; 0.385.0) -------------------------------------------

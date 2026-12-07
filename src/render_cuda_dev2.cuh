@@ -1153,7 +1153,7 @@ __device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
 static constexpr int kGatherGrid  = 2048;
 static constexpr int kGatherBlock = 128;
 #ifndef FT_FAMILY_TU
-__global__ void kGather(DScene sc, DPhotonMap pm, DPhotonMap pmC, DBeamMap bm, const __grid_constant__ DCamera cam,
+__global__ void kGather(const __grid_constant__ DScene sc, DPhotonMap pm, DPhotonMap pmC, DBeamMap bm, const __grid_constant__ DCamera cam,
                         double* film, double* hits,
                         long long idxBase, long long idxEnd,
                         long long chunkSpp, long long sppTotal,
@@ -1488,7 +1488,7 @@ struct DSppmState {
 // Phase 1: resample each pixel's camera visible point for this pass and accumulate its
 // direct term. One thread per pixel. Seeds mirror kBackward/kGather (global sample index).
 #ifndef FT_FAMILY_TU
-__global__ void kSppmVisiblePoint(DScene sc, const __grid_constant__ DCamera cam, DSppmState st, int resX,
+__global__ void kSppmVisiblePoint(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, DSppmState st, int resX,
                                   int resY, int maxBounce, unsigned long long seedBase, long long passIdx,
                                   int perPixel) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
@@ -1549,7 +1549,7 @@ __global__ void kSppmVisiblePoint(DScene sc, const __grid_constant__ DCamera cam
 // carry pX/pY/pZ = cie(lambda)*power/pi (NO area/nEmitted fold — those depend on the current
 // per-pixel radius and are applied at resolve), so phi? += rho(lambda_p) * p?.
 #ifndef FT_FAMILY_TU
-__global__ void kSppmGather(DScene sc, DPhotonMap pm, DSppmState st, int resX, int resY,
+__global__ void kSppmGather(const __grid_constant__ DScene sc, DPhotonMap pm, DSppmState st, int resX, int resY,
                             double alpha, unsigned long long seedBase, long long passIdx) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2016,7 +2016,7 @@ __device__ static void dVcmScatter(const DScene& sc, const DMaterial& m, const D
 // registers/local memory and stays bit-identical to the pre-hero kernel.
 #ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmLightT(DScene sc, DCamera cam, int diffraction, DVcmCtx ctx,
+__global__ void kVcmLightT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, DVcmCtx ctx,
                            DVcmLV* lvSlab, DVcmSec* lvSec, int secStride, int heroC,
                            int* lvCount, double* splat,
                            Real* lamBuf, double* invLamBuf, int resX, int resY, int vcmCap,
@@ -2588,7 +2588,7 @@ __device__ __noinline__ static void dVcmMergeSumInline(const DScene& sc, const D
 // site's sum to the accumulator. Launched in blocks of kSiteWarpBlock threads (dSiteWarpBuf).
 #ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmMergeGather(DScene sc, DVcmCtx ctx, DVcmGrid grid, int secStride,
+__global__ void kVcmMergeGather(const __grid_constant__ DScene sc, DVcmCtx ctx, DVcmGrid grid, int secStride,
                                 DVcmMergeQueue mq, int n, double* accum) {
     int* const buf = dSiteWarpBuf();
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU), as the camera walk's
@@ -2616,7 +2616,7 @@ __global__ void kVcmMergeGather(DScene sc, DVcmCtx ctx, DVcmGrid grid, int secSt
 // vertices' hit states (null where the session keeps none: no motion, no cavity).
 #ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmCameraT(DScene sc, DCamera cam, int diffraction, DVcmCtx ctx, DVcmGrid grid,
+__global__ void kVcmCameraT(const __grid_constant__ DScene sc, DCamera cam, int diffraction, DVcmCtx ctx, DVcmGrid grid,
                             const DVcmSec* lvSec, int secStride, int heroC,
                             const int* pathBegin, const int* pathEnd, const double* splat,
                             double* accum, const Real* lamBuf, const double* invLamBuf,
@@ -3537,7 +3537,7 @@ __global__ static void kPatOpProbe(const PatNode* prog, const PatNodeF* progF,
 // The intersectors are the renderer's own; the record handed to one alone is full of another
 // primitive's values, which every field it owns must overwrite.
 #ifndef FT_FAMILY_TU
-__global__ static void kHitProbe(DScene sc, const DevHitProbeRay* rays, int n, DevHitProbeOut* out) {
+__global__ static void kHitProbe(const __grid_constant__ DScene sc, const DevHitProbeRay* rays, int n, DevHitProbeOut* out) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;

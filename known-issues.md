@@ -468,7 +468,7 @@ move to per-launch-index arrays in that build. Spheres, isosurfaces and curves c
 primitives, then the variants above, then motion. Time mode R on rtbench_meshes and on a real scene
 (gallery.ftsl needs the custom primitives) paired against the CUDA kernel.
 
-## OPEN (2026-12-07): DSCENE-GRID-CONSTANT — every kernel copies the scene's descriptor to each thread's stack
+## DONE (0.452.2): DSCENE-GRID-CONSTANT — every kernel copied the scene's descriptor to each thread's stack
 
 The renderer's kernels take `DScene sc` by value and hand it by reference to out-of-line functions
 (`closestHit`, `shadowTransmittance`, `dApplyNormalMap`, ...), which makes the compiler copy the whole
@@ -480,8 +480,10 @@ is) made it 0.10 ms, and the CUDA walk's own bench kernel 0.8-1.2 ms faster a la
 once a thread and then loops, so the copy itself costs it less; but its reads of `sc` then go through L1,
 where its stack already spills, instead of the constant cache.
 
-**Fix:** take `const __grid_constant__ DScene sc` in every kernel that does not write it, and time each
-mode paired against the build before (check_bitid must stay identical: the values read are the same).
+**Fixed (0.452.2):** every kernel takes `const __grid_constant__ DScene sc` (none writes it), so its
+reads go to the parameter space through the constant cache. check_bitid identical. `tools/time_gpu_modes.py`,
+6 paired rounds, wall time with the load: cornell J 6.48 -> 5.94 s (-8.2 %), S -7.1 %, U -6.8 %, fog_cornell
+J -6.5 %, M -5.3 %, R -3.8 %, D -2.4 %, rtbench_meshes R -2.0 %, B -0.4 %, gallery R unchanged.
 
 ## OPEN (2026-11-20, needs a decision): THINLENS-VIGNETTING — through a thin lens, mode A's image has natural vignetting and an irradiance scale that the other modes' do not
 

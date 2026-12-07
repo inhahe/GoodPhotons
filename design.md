@@ -13185,6 +13185,15 @@ That same cursor is the program's **load-time cancellation seam** (0.138.2) — 
 
 ## Threading model (GPU)
 
+**Every kernel takes its scene `const __grid_constant__ DScene sc`** (DSCENE-GRID-CONSTANT, 0.452.2). A
+kernel given a struct by value that hands it by reference to an out-of-line function (`closestHit`,
+`shadowTransmittance`, `dApplyNormalMap`, ...) has the compiler copy it from the parameter space to each
+thread's local memory and read it from there, through an L1 its stack already spills into;
+`__grid_constant__` lets the reference point at the parameter itself, read through the constant cache.
+Taking it so made modes J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py), and
+`-rtbench`'s fill kernel, one ray a thread, 23x. A new kernel takes it the same way; one that must
+change its scene copies it into a local of its own.
+
 The device kernels each mode launches are listed in its route (`GpuRoute`: `cudaBdptRoute`,
 `cudaBackwardRoute`, `cudaPhotonMapRoute`, ...), which the VRAM preflight (`vramPreflight`, main.cpp)
 weighs (`cudaRouteLocalBytes`) for every GPU render and meter frame before anything launches; some
@@ -13867,10 +13876,8 @@ against the CUDA walk, the measurement the port of the renderer's traversal star
   (`dPatternEvalF` 59.5 %, `dFieldEvalF` 12.6 %, `intersectImplicit` 3.6 %, `dFieldEval` 2.1 %) and
   9 % the walks, so it would gain little: an isosurface met by its own intersection program costs on
   the RT cores what it costs now.
-- **A bench kernel takes the scene `__grid_constant__`.** A kernel given `DScene` by value that hands
-  it by reference to an out-of-line function copies it to each thread's stack: for kTraceBenchFill,
-  one ray a thread, that copy was 2.1 of its 2.3 ms (1.9 KB of DRAM traffic a ray). The renderer's
-  kernels take it by value too (known-issues, DSCENE-GRID-CONSTANT).
+- **The bench found what every kernel paid for its scene** (*Threading model (GPU)*, the scene
+  parameter): kTraceBenchFill's copy of `DScene` to each thread's stack was 2.1 of its 2.3 ms.
 
 ## Build & release
 

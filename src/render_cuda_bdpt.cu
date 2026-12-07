@@ -43,7 +43,7 @@ namespace gpu {
 // nothing to merge.
 template <int NS, int MAXD, bool MERGE, bool STRAT>
 __global__ void __launch_bounds__(128, 3)
-kBdptT(DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* splatFilm,
+kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* splatFilm,
                       long long totalSamples, long long chunkSpp, long long sppTotal,
                       long long sampleBase, int resX, int maxDepth,
                       int diffraction, unsigned long long seedBase, int heroC,
@@ -608,28 +608,28 @@ kBdptT(DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* 
 
 // Every variant render_cuda.cu launches or asks the attributes of (its declaration there).
 template __global__ void kBdptT<0, BDPT_MAXDEPTH, false, false>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<0, BDPT_DEEPDEPTH, false, false>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<0, BDPT_MAXDEPTH, true, false>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<0, BDPT_DEEPDEPTH, true, false>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<0, BDPT_MAXDEPTH, true, true>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<0, BDPT_DEEPDEPTH, true, true>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<BDPT_NSEC, BDPT_MAXDEPTH, false, false>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 template __global__ void kBdptT<BDPT_NSEC, BDPT_DEEPDEPTH, false, false>(
-    DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
+    const __grid_constant__ DScene, const __grid_constant__ DCamera, double*, double*, long long, long long, long long, long long, int, int, int,
     unsigned long long, int, DBeamMap, DSurfMap, DWfQueue, long long, long long, DSurfQueue);
 
 }  // namespace gpu

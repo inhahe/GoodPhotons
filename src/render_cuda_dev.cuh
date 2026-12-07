@@ -10729,7 +10729,7 @@ struct DQBeamTr0 {
 // One thread per PARENT beam: one ratio-tracking walk down it, read off at each sub-beam's s0
 // (see DBeamRec::tr0). `pStart` is the CSR of parents over the sub-beam array.
 #ifndef FT_FAMILY_TU
-__global__ void kBeamTr0(DScene sc, const DBeamRec* beams, float* tr0, const int* pStart, int nP,
+__global__ void kBeamTr0(const __grid_constant__ DScene sc, const DBeamRec* beams, float* tr0, const int* pStart, int nP,
                          unsigned long long salt) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nP; j += gridDim.x * blockDim.x) {
@@ -10751,7 +10751,7 @@ __global__ void kBeamTr0(DScene sc, const DBeamRec* beams, float* tr0, const int
 // in kWfBeamEval, with the random numbers its (segment, beam) pair keys whichever pass queued it.
 // A stop ends the walk and defers nothing: renderBdptCuda drops the chunk (DStopPoll).
 #ifndef FT_FAMILY_TU
-__global__ void kWfBeamHits(DScene sc, DBeamMap bm, DWfQueue q, int resumePass) {
+__global__ void kWfBeamHits(const __grid_constant__ DScene sc, DBeamMap bm, DWfQueue q, int resumePass) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     const int nS = min(*q.nSegs, q.segCap);
     DStopPoll stopPoll;
@@ -10814,7 +10814,7 @@ __global__ void kWfBeamHits(DScene sc, DBeamMap bm, DWfQueue q, int resumePass) 
 #endif
 
 #ifndef FT_FAMILY_TU
-__global__ void kWfBeamEval(DScene sc, DBeamMap bm, DWfQueue q, double* camFilm, int resX, DCamera cam) {
+__global__ void kWfBeamEval(const __grid_constant__ DScene sc, DBeamMap bm, DWfQueue q, double* camFilm, int resX, DCamera cam) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     const int nH = min(*q.nHits, q.hitCap);
     const DPatEnv env = dPatEnvOf(sc);
@@ -12343,7 +12343,7 @@ __device__ static bool dSphEnqueue(const DCamSet& cs, int c, const DSphere& S, c
 // The queued glass-sphere connections (DSphReq), a thread each, so a warp's lanes run connections together
 // -- inline, only the lanes at a vertex together did (GPU-SPHERE-CONNECT-SLOW). `n`: the requests held.
 #ifndef FT_FAMILY_TU
-__global__ void kSphConnect(DScene sc, DCamSet cs, int n) {
+__global__ void kSphConnect(const __grid_constant__ DScene sc, DCamSet cs, int n) {
     D_MOTION_CLEAR();   // this thread's time, set to each request's below
     const DSphReq* reqs = (const DSphReq*)cs.sphReqs;
     const int stride = gridDim.x * blockDim.x;
@@ -15696,7 +15696,7 @@ __device__ static void traceHeroPhoton(const DScene& sc, const DCamSet& cs, int 
 }
 
 #ifndef FT_FAMILY_TU
-__global__ void kTrace(DScene sc, DCamSet cs, double* energy,
+__global__ void kTrace(const __grid_constant__ DScene sc, DCamSet cs, double* energy,
                        long long N, int diffraction, unsigned long long seedBase, int maxBounce,
                        int camMode, int heroC, int perPhotonSeed, long long photonBase) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
@@ -15891,7 +15891,7 @@ __device__ static bool wfSpawn(const DScene& sc, const DCamSet& cs,
 
 // Seed each slot's RNG and fill it with a first photon.
 #ifndef FT_FAMILY_TU
-__global__ void kWfInit(DScene sc, DCamSet cs, double* energy,
+__global__ void kWfInit(const __grid_constant__ DScene sc, DCamSet cs, double* energy,
                         WFState st, long long N, int W, unsigned long long* dispatched,
                         int* liveCount, unsigned long long seedBase, int camMode) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
@@ -15910,7 +15910,7 @@ __global__ void kWfInit(DScene sc, DCamSet cs, double* energy,
 // gradient-index region first (writing the bent ro/rd back so kWfShade sees them) — exactly
 // as the megakernel marches before closestHit. Non-GRIN scenes skip it (bit-identical).
 #ifndef FT_FAMILY_TU
-__global__ void kWfExtend(DScene sc, DCamSet cs, WFState st, int W) {
+__global__ void kWfExtend(const __grid_constant__ DScene sc, DCamSet cs, WFState st, int W) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
     int slot = blockIdx.x * blockDim.x + threadIdx.x;
     if (slot >= W || !st.alive[slot]) return;
@@ -15937,7 +15937,7 @@ __global__ void kWfExtend(DScene sc, DCamSet cs, WFState st, int W) {
 
 // Shade: advance each live slot by one bounce; regenerate on termination / bounce cap.
 #ifndef FT_FAMILY_TU
-__global__ void kWfShade(DScene sc, DCamSet cs, double* energy,
+__global__ void kWfShade(const __grid_constant__ DScene sc, DCamSet cs, double* energy,
                          WFState st, int W, long long N, int diffraction, int maxBounce,
                          unsigned long long* dispatched, int* liveCount, int camMode,
                          unsigned long long seedBase) {
@@ -19798,7 +19798,7 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
 // specular-side surface or the sky (an env scene's), `film` the rest (host twin renderRows'
 // filmFor); `hits` counts every sample.
 #ifndef FT_FAMILY_TU
-__global__ void kBackward(DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
+__global__ void kBackward(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
                           long long totalSamples, long long chunkSpp, long long sppTotal,
                           long long sampleBase, int resX,
                           int diffraction, unsigned long long seedBase, int heroC, double* filmSpec) {
@@ -20188,7 +20188,7 @@ __device__ static DVec3 bkRadianceRGB(const DScene& sc, int diffraction, DVec3 r
 // (converted to XYZ) into the film. The specular interfaces use a fixed representative
 // wavelength (LREP_RGB); the camera lens ray uses it too (RGB drops lens dispersion).
 #ifndef FT_FAMILY_TU
-__global__ void kBackwardRGB(DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
+__global__ void kBackwardRGB(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
                              long long totalSamples, long long chunkSpp, long long sppTotal,
                              long long sampleBase, int resX,
                              int diffraction, unsigned long long seedBase) {
@@ -20317,7 +20317,7 @@ __device__ static DVec3 dSkinTri(const DPTex* meta, const DVec3* texels, int ti,
 }
 
 #ifndef FT_FAMILY_TU
-__global__ void kIsoPreview(DScene sc, DCamera cam, DPreviewLight pl,
+__global__ void kIsoPreview(const __grid_constant__ DScene sc, DCamera cam, DPreviewLight pl,
                             const DVec3* matCol, const int* matEmit, int nMats,
                             const DPTex* texMeta, const DVec3* texels,
                             const int* matTex, const double* matTri,
@@ -22456,7 +22456,7 @@ __device__ static int dSurfMergeAt(const DScene& sc, const DSurfMap& sm, const D
 // adds the warp's sum to the film. A stop ends it early; its chunk is dropped (DeviceStopScope).
 // Launched in blocks of kSiteWarpBlock threads (dSiteWarpBuf).
 #ifndef FT_FAMILY_TU
-__global__ void kWfSurfGather(DScene sc, DSurfMap sm, DSurfQueue sq, int n, double* camFilm) {
+__global__ void kWfSurfGather(const __grid_constant__ DScene sc, DSurfMap sm, DSurfQueue sq, int n, double* camFilm) {
     int* const buf = dSiteWarpBuf();
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU)
     const int lane = threadIdx.x & 31;
