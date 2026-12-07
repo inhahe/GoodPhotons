@@ -188,6 +188,12 @@ Each names the section its line is in.
     Closed: noise in one high-variance tile (16 seeds a backend agree).
 28. ~~**HAZE-BLUR-INVERSE-TR** (4.3) — a blurred mover far out in a density-field haze: modes D and
     J weigh its sun subpaths by a quadrature, not an unbiased estimate.~~ Done, 0.436.4.
+29. **RT-STACK** (4.5) — the OptiX render build's stack: mode R gains 2x on the RT cores where its traversal
+    share allows ~5x; every frame is several times its CUDA twin's (2026-12-07: the user asked for the
+    GPU-RT-CORES steps by importance, then on with the list).
+30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
+31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
+    light-passing materials, `cavity`, motion, GRIN, hair, mode W.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -861,6 +867,21 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   walking there (9 % on gallery.ftsl, whose time is its isosurfaces). Mode R ported (0.453.0, `-rtcores`):
   2.0x on rtbench_meshes. Next (known-issues): the OptiX build's stack (64.8 KB a thread against CUDA's 23),
   then the other modes, then spheres, curves, isosurfaces, hidden and light-passing materials, motion.
+- [ ] **RT-STACK** (GPU-RT-CORES' first step; order 29) — the OptiX render build reserves its stack for
+  every thread the card holds, 64.8 KB a thread for mode R (the deepest chain of direct callables' frames)
+  where the CUDA kernel's whole call tree is 23 KB, and that is what the shading pays: 2.0x on
+  rtbench_meshes where traversal (85 % of the CUDA kernel) allows ~5x. Find what fills the frames (the
+  radiance loops' 18 KB: OptiX inlines every helper that reaches an OptiX call and keeps their locals
+  apart) and shrink them -- more helpers behind direct calls, fewer locals live across a trace -- timing
+  each step paired (tools/time_gpu_modes.py) with check_rtcores passing.
+- [ ] **RT-MODES** (order 30) — the other modes' kernels as raygens, as kBackward's is (design.md, *The OptiX
+  render build*): M first (its photon pass and its gather; gallery_rain's flyby is mode M), then D and J
+  (BDPT's heavier call tree), U, S and B. Each needs its own direct-callable list and stack; the footprint
+  walk (`dForEachCrossing`, modes M and S) an any-hit program enumerating faces.
+- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: spheres and curves (OptiX's
+  built-in primitives, agreement with the CUDA intersectors to measure), isosurfaces (custom primitives
+  running `intersectImplicit`), camera-hidden and light-passing materials (any-hit programs), `cavity`,
+  GRIN, hair and mode W (compiled out of the build for its stack), motion (motion transforms).
 - [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
   it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per
