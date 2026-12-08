@@ -13982,14 +13982,16 @@ fails), once a build, since the driver caches it; that first launch's render tim
   varies with the wavelength leaves one wavelength a path), the hair code where a material is hair. The
   launch says what it was sized for (`DOtLaunch::reach`), and the dispatcher of each callable outside it
   traps if it is reached -- never a silent overflow. `kReachOnly` names them, every entry checked against
-  `FT_OT_DC_LIST` as the build compiles. Past the card's
+  `FT_OT_DC_LIST` as the build compiles. A third bit, `kReachMotion`, picks the programs for motion (below),
+  whose continuation stack alone holds the movers' intersection program (OptiX's own figure). Past the card's
   memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
   3 %). `FTRACE_RTCORES_DEBUG=1` (or any word but a number) puts OptiX's log on stderr and prints each direct callable's frame and the
   stack; `=2` also raises OptiX's stack-overflow exception (reported by `__exception__report`), which changes
   the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
-  thread. The VRAM preflight weighs that
+  thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
+  one). The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
   route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts the graph's
   depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
@@ -14042,8 +14044,48 @@ fails), once a build, since the driver caches it; that first launch's render tim
 - **Light-passing materials** (a gel, a half mirror) need nothing of their own in mode R: its walks meet
   them as any material, and they block an occlusion query in both walks. Only the forward modes' camera legs
   walk through them (`dLegThrough`, `skipPassThrough`), and the OptiX `occludedGeometry` traps if asked to.
-- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): `cavity`, GRIN,
-  motion; mode W.
+- **No per-thread state out of line.** OptiX inlines every caller of a function that calls one of its API
+  functions (`optixGetLaunchIndex`, a trace) or reads a special register (`threadIdx`, which it makes the
+  launch index), transitively, and its split compile then leaves some of those callers unresolved at link.
+  So a function the walks keep out of line -- the pattern evaluators, the light-motion helpers -- may read
+  no launch index's slot. The path's time (motion blur) reached them through one (`dMotionU`): read by
+  `optixGetLaunchIndex` it inlined 54 such functions into the walks and the module's compile grew past 60
+  GB; read by `threadIdx`, the pipeline failed to link. So the time is data where it is needed out of line:
+  a hit on a mover carries the time it was met at (`DHit::motionU`, beside `motionRef`, which packs
+  `motionSet` and `deformTri` so DHit keeps its 124 bytes) for the patterns read there (`dPatIn`), and the
+  light family takes it from its caller (`dTimedAt`, the "Out" helpers' `tu`, `dEmitterSamplePointAt`,
+  `dPickEmittersAt`, `dLightSelPdfAt`, with wrappers of the old signatures that read it where the walks
+  are). The CUDA kernels compute the same (check_bitid's `motion` case).
+  The cores stay out of line (`__noinline__`), as the functions they were cut from were: the wrappers
+  inlined, nvcc took to inlining the cores too, into every NEE function (bkEmitterGeom's frame 80 bytes to
+  448), and the walks' stack went from 12.9 KB to 18.6, the module's compile from 137 s and 7 GB to 218 s and
+  16 GB, a still scene 2-8 % slower.
+- **Two variants of the programs.** With the time live, every branch on it stays in the walks: a still scene
+  renders up to 2.5 % slower (rtbench_meshes 2.5 %, gallery 0, hair_basics 1.8 %; `FTRACE_RTCORES_MOTION=1`
+  renders any scene with the programs for motion, to measure it). So optix_render_dev.cu is compiled twice:
+  as before, its time the constant instant (`kMotionLive` false: every timed branch compiled out, the time
+  carried as data too), within 0.6 % of 0.456.0, and for motion (`FT_OT_MOTION`), both embedded; `prepare`
+  loads the one a render's reach wants (`kReachMotion`: the scene moves), each on first use
+  (`optixrender::Programs`, `Variant`; 139 and 129 s to compile, 12.7 and 12.6 KB a thread). The build checks
+  the two have one direct-call graph, which sizes both stacks.
+- **Motion** (moving and deforming geometry under a shutter) keeps the CUDA walk's own design: the scene's
+  tree holds every primitive where it stands at the frame's instant, and a query with a time
+  (`kOtTimed`: `dTimed`, the path's time a launch index's slot, `DOtThread::motionU`, read by `threadIdx`
+  in what the walks inline) passes the movers there by and meets them where its time has them. The movers -- every moving or deforming primitive, of any kind
+  -- are boxes over the whole interval (`Scene::moverBoxes`, which the CPU's segment trees build from too) in
+  a geometry AS of their own, whose intersection program (`__intersection__mover`) runs the CUDA walk's timed
+  tests (`dIntersectTriNow`, `dIntersectOtherNow`; a moving instance's asset by the CUDA BLAS walk), its record
+  kept in the launch index's slot (`DOtSlot`) with the solid its triangle bounds. What a timed query passes
+  by: a moving triangle of the scene's own by the filtered triangles' any-hit program (`__anyhit__triFilter`,
+  the camera-hidden ones' too), a moving custom primitive in its intersection program (`dOtStillHere`), a
+  moving instance by visibility mask (`optixtrace::kMaskInstant` against `kRayMaskTimed`; the movers'
+  geometry is `kMaskTimed`, so a query without a time does not visit it). A scene that holds still pays
+  nothing (it renders with the programs whose time is constant); the movers' program's frame joins the stack
+  only in the programs for motion. Whole-
+  interval boxes are looser than the CPU's per-stretch trees, which matters only for fast movers (OptiX's own
+  motion AABBs, keyed per stretch, would tighten them at the price of a motion pipeline).
+- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): `cavity`, GRIN;
+  mode W.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported

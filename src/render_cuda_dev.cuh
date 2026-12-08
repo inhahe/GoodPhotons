@@ -1793,11 +1793,11 @@ struct DScene {
 // launch's pass time (DMotion::passU, -1 but for a pass that takes one time); one that blurs per
 // path sets it per path.
 constexpr int kMotionSlots = 256;
-// The OptiX build (optix_render_dev.cu) has no shared memory, and renders only scenes that hold still
-// (optixtrace::supports), whose paths are all at the instant: there the time is that, and setting it is
-// nothing. Its first-event slots (dFirstEvSlot) are its launch index's record in an array the launch hands
-// (render_cuda.cu allocates it), which dOtThread (defined there) returns.
-struct DOtThread { signed char firstEv; signed char firstSec[hero::kHeroMax]; };
+// The OptiX build (optix_render_dev.cu) has no shared memory: its time (in the programs for motion,
+// FT_OT_MOTION) and its first-event slots (dFirstEvSlot) are its launch index's record in an array the launch
+// hands (render_cuda.cu allocates it), which dOtThread (defined there) returns. Its raygen sets the time as a
+// kernel does (D_MOTION_CLEAR).
+struct DOtThread { float motionU; signed char firstEv; signed char firstSec[hero::kHeroMax]; };
 // What the OptiX launch's stack holds that only some renders reach (DOtLaunch::reach, a mask; the host's twins
 // optixrender::kReachSplit and kReachHair): a direct callable outside it is never called under that stack.
 enum : unsigned { kOtReachSplit = 1u,   // the split loops (-herosplit)
@@ -1806,9 +1806,18 @@ enum : unsigned { kOtReachSplit = 1u,   // the split loops (-herosplit)
 __device__ DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtLaunch::reach).
 __device__ bool dOtReaches(unsigned bit);
+#if FT_OT_MOTION
+// The programs for a scene that moves (optix_render.cpp, kMoving): the path's time its launch index's.
+__device__ static inline float dMotionU() { return dOtThread().motionU; }
+__device__ static inline void dSetMotionU(float u) { dOtThread().motionU = u; }
+#define D_MOTION_CLEAR() ::gpu::dSetMotionU(sc.mo.passU)
+#else
+// The programs for a scene that holds still (kStill): its paths are all at the instant, and every branch on a
+// time is compiled out -- what live motion code would cost them is a few per cent and a larger stack.
 __device__ static inline float dMotionU() { return -1.0f; }
 __device__ static inline void dSetMotionU(float) {}
 #define D_MOTION_CLEAR() ((void)0)
+#endif
 #else
 static __shared__ float s_dMotionU[kMotionSlots];
 __device__ static inline float dMotionU() { return s_dMotionU[threadIdx.x]; }
@@ -1822,6 +1831,18 @@ __device__ static inline void dSetMotionU(float u) { s_dMotionU[threadIdx.x] = u
 // Whether a query must look at time: the scene moves and the path has one (host twin
 // Scene::sweptQuery as well as timedQuery).
 __device__ static inline bool dTimed(const DScene& sc) { return sc.mo.sets && dMotionU() >= 0.0f; }
+// Whether anything can be at a time other than the frame's instant: false in the OptiX programs for a scene that
+// holds still (FT_OT_MOTION off), whose dMotionU is the constant instant, so every branch on a time compiles out
+// there -- the time carried as data too (DHit::motionU, dTimedAt's), which the compiler cannot see is never set.
+#if defined(FT_OPTIX) && !FT_OT_MOTION
+constexpr bool kMotionLive = false;
+#else
+constexpr bool kMotionLive = true;
+#endif
+// dTimed at the time `tu` a caller read (dMotionU): what a function takes that the OptiX build keeps out of line,
+// which reads no per-thread state -- OptiX inlines every caller of a function that does (optix_render_dev.cu,
+// dOtThread), so the time is read where a walk is and handed down.
+__device__ static inline bool dTimedAt(const DScene& sc, double tu) { return kMotionLive && sc.mo.sets && tu >= 0.0; }
 // The radius of the sphere about sceneCenter the sky's and the suns' light enters through, for the
 // current path (host twin Scene::lightRadius): the scene's own, or for a path with a time the one
 // that holds the movers' sweep; and that over the scene's own (Scene::lightScale), which a quantity
@@ -4074,12 +4095,22 @@ struct DHit {
     // distance stands in) elsewhere.
     Real pscale = (Real)0;
     // Where a hit with a time reads its patterns (host twins Hit::motionSet / deformTri): the
-    // moving primitive's motion set, or the deforming triangle, whose point at the instant the
-    // hit's own barycentrics (vb0, vb1; the host keeps a copy, deformB1/B2) place -- dPatIn carries
-    // the point back there through them. -1 for a still primitive, or a hit without a time;
-    // written only by the timed intersectors, so they default.
-    int motionSet = -1, deformTri = -1;
+    // moving primitive's motion set (motionRef >= 0), or the deforming triangle (-2 - motionRef),
+    // whose point at the instant the hit's own barycentrics (vb0, vb1; the host keeps a copy,
+    // deformB1/B2) place -- dPatIn carries the point back there through them -- and the path's time
+    // it was met at (motionU). -1 for a still primitive, or a hit without a time; written only by the
+    // timed intersectors, so they default. One field for the two (DVertHitState's encoding), so the
+    // time fits: DHit is in every kernel's registers.
+    int motionRef = -1;
+    float motionU = -1.0f;
+    __device__ int motionSet() const { return motionRef >= 0 ? motionRef : -1; }
+    __device__ int deformTri() const { return motionRef <= -2 ? -2 - motionRef : -1; }
 };
+// The OptiX render build's custom hit slot, a launch index's (DOtLaunch::slots, dOtSlot): the record of the
+// isosurface or mover a closest query's intersection program last accepted -- an isosurface is sphere-traced and
+// a mover tested at the path's time, so its record is kept, not found again -- and a mover's `bounds`
+// (closestHit<true>'s: the solid its triangle bounds, -1 for none).
+struct DOtSlot { DHit hit; int bounds; };
 #if FTRACE_GPU_FP32
 // Held in every kernel's registers or local memory and in the wavefront state arrays.
 static_assert(sizeof(DHit) == 124, "DHit changed size");   // every kernel's registers and local memory
@@ -5307,10 +5338,12 @@ __device__ static inline double dAffScale(const DAff& a) {
 // the movers it meets share the set (the host keeps it per thread: Scene::motionCache).
 namespace {
 struct DMotionNow {
+    double u;   // the path's time it holds the motions at (dMotionU, read where the query is made)
     int set = -1; bool inv = false;
     DAff D, Di;
+    __device__ explicit DMotionNow(double tu) : u(tu) {}
     __device__ const DAff& at(const DScene& sc, int s) {
-        if (s != set) { dMotionAt(sc.mo, s, (double)dMotionU(), D); set = s; inv = false; }
+        if (s != set) { dMotionAt(sc.mo, s, u, D); set = s; inv = false; }
         return D;
     }
     __device__ const DAff& inverse(const DScene& sc, int s) {
@@ -5333,40 +5366,40 @@ struct DMotionNow {
 // dLightCarry2 carries a second direction as well (a photon's: its emission direction and the
 // light's axis); dLightCarry is it with one.
 struct DPointDir2 { DVec3 p, d1, d2; };
-__device__ __noinline__ static DPointDir2 dLightCarry2Out(const DScene& sc, int set, DVec3 p, DVec3 d1,
+__device__ __noinline__ static DPointDir2 dLightCarry2Out(const DScene& sc, int set, double tu, DVec3 p, DVec3 d1,
                                                          DVec3 d2) {
     DAff D;
-    dMotionAt(sc.mo, set, (double)dMotionU(), D);
+    dMotionAt(sc.mo, set, tu, D);
     return DPointDir2{affPoint(D.m, D.t, p), normalize(affDir(D.m, d1)), normalize(affDir(D.m, d2))};
 }
 __device__ static inline void dLightCarry2(const DScene& sc, const DEmitter& em, DVec3& p, DVec3& d1,
                                            DVec3& d2) {
     if (em.motion >= 0 && dTimed(sc)) {
-        const DPointDir2 r = dLightCarry2Out(sc, em.motion, p, d1, d2);
+        const DPointDir2 r = dLightCarry2Out(sc, em.motion, (double)dMotionU(), p, d1, d2);
         p = r.p; d1 = r.d1; d2 = r.d2;
     }
 }
 __device__ static inline void dLightCarry(const DScene& sc, const DEmitter& em, DVec3& p, DVec3& d) {
     if (em.motion >= 0 && dTimed(sc)) {
-        const DPointDir2 r = dLightCarry2Out(sc, em.motion, p, d, d);
+        const DPointDir2 r = dLightCarry2Out(sc, em.motion, (double)dMotionU(), p, d, d);
         p = r.p; d = r.d1;
     }
 }
 // A unit direction carried out (`out`) or back to the instant (host twins Scene::lightDirNow /
 // lightDirThen), out of line and by value as dLightCarry2Out is.
-__device__ __noinline__ static DVec3 dLightDirOut(const DScene& sc, int set, DVec3 d, bool out) {
+__device__ __noinline__ static DVec3 dLightDirOut(const DScene& sc, int set, double tu, DVec3 d, bool out) {
     DAff D;
-    dMotionAt(sc.mo, set, (double)dMotionU(), D);
+    dMotionAt(sc.mo, set, tu, D);
     if (out) return normalize(affDir(D.m, d));
     DAff Di;
     dAffInverse(D, Di);
     return normalize(affDir(Di.m, d));
 }
 __device__ static inline DVec3 dLightDirNow(const DScene& sc, const DEmitter& em, const DVec3& d) {
-    return (em.motion >= 0 && dTimed(sc)) ? dLightDirOut(sc, em.motion, d, true) : d;
+    return (em.motion >= 0 && dTimed(sc)) ? dLightDirOut(sc, em.motion, (double)dMotionU(), d, true) : d;
 }
 __device__ static inline DVec3 dLightDirThen(const DScene& sc, const DEmitter& em, const DVec3& d) {
-    return (em.motion >= 0 && dTimed(sc)) ? dLightDirOut(sc, em.motion, d, false) : d;
+    return (em.motion >= 0 && dTimed(sc)) ? dLightDirOut(sc, em.motion, (double)dMotionU(), d, false) : d;
 }
 // An AIMED quad as the current path sees it (host twins Scene::aimFaceNow, aimCosNow,
 // aimRadianceNow, aimDirPdfNow, sampleAimDirNow): its face and lean turn with it, so a reading
@@ -5400,10 +5433,10 @@ __device__ static inline bool dLightScales(const DScene& sc, const DEmitter& em)
 // dLightCarry carries a direction. J: |det D| / |D^T n| about the carried normal (s^2 under a
 // similarity, 0 where the keys flatten it), 1 under rigid keys.
 struct DLightNow { DVec3 p, n; double J; };
-__device__ __noinline__ static DLightNow dLightSampleNowOut(const DScene& sc, int set, bool ball, DVec3 c,
+__device__ __noinline__ static DLightNow dLightSampleNowOut(const DScene& sc, int set, double tu, bool ball, DVec3 c,
                                                             double r, DVec3 p, DVec3 n) {
     DAff D;
-    dMotionAt(sc.mo, set, (double)dMotionU(), D);
+    dMotionAt(sc.mo, set, tu, D);
     const int shape = sc.mo.sets[set].shape;
     DLightNow o;
     if (ball) {
@@ -5428,14 +5461,14 @@ __device__ __noinline__ static DLightNow dLightSampleNowOut(const DScene& sc, in
 // How much the light's area grows at the path's time about a point whose unit normal there is
 // `nNow`: |det D| / |D^T nNow| (s^2 under a similarity, 0 where the keys flatten it); 1 for a light
 // its keys do not scale. The hit side's (dLightAreaScaleAt); a sample's comes with its carry.
-__device__ __noinline__ static double dLightAreaScaleOut(const DScene& sc, int set, DVec3 nNow) {
+__device__ __noinline__ static double dLightAreaScaleOut(const DScene& sc, int set, double tu, DVec3 nNow) {
     DAff D;
-    dMotionAt(sc.mo, set, (double)dMotionU(), D);
+    dMotionAt(sc.mo, set, tu, D);
     const double l = (double)length(dAffDirT(D, nNow));
     return l > 0.0 ? fabs(dAffDet(D)) / l : (double)length(dAffCofactor(D, nNow));   // Scene::lightAreaScale
 }
 __device__ static inline double dLightAreaScale(const DScene& sc, const DEmitter& em, const DVec3& nNow) {
-    return dLightScales(sc, em) ? dLightAreaScaleOut(sc, em.motion, nNow) : 1.0;
+    return dLightScales(sc, em) ? dLightAreaScaleOut(sc, em.motion, (double)dMotionU(), nNow) : 1.0;
 }
 // Tri::finalize's twin: the face normal, reach, tangent frame and curvature of a triangle
 // rebuilt at a time (its corner normals falling back to the face's where zero).
@@ -5488,11 +5521,11 @@ __device__ __noinline__ static void dDeformedCorners(const DScene& sc, int tri, 
         }
     const int set = sc.mo.triMotion ? sc.mo.triMotion[tri] : -1;
     if (!carried || set < 0) return;
-    DMotionNow local;
+    DMotionNow local(u);
     DMotionNow& m = mc ? *mc : local;
     DAff Du;
     const DAff* D = &Du;
-    if (mc && (float)u == dMotionU()) D = &m.at(sc, set);
+    if (mc && u == mc->u) D = &m.at(sc, set);
     else dMotionAt(sc.mo, set, u, Du);
     for (int c = 0; c < 3; ++c) p[c] = affPoint(D->m, D->t, p[c]);
     if (!n) return;
@@ -5521,7 +5554,7 @@ __device__ static double dDeformSelectArea2(const DScene& sc, int tri) {
     }
     return sum / (double)vk.y;
 }
-__device__ __noinline__ static DEmitNow dDeformedEmitOut(const DScene& sc, const DEmitTri* et, double b1,
+__device__ __noinline__ static DEmitNow dDeformedEmitOut(const DScene& sc, double tu, const DEmitTri* et, double b1,
                                                          double b2) {
     DEmitNow r;
     r.ok = 0;
@@ -5534,9 +5567,9 @@ __device__ __noinline__ static DEmitNow dDeformedEmitOut(const DScene& sc, const
     if (flat) {
         l0 = dDeformSelectArea2(sc, tri);
         if (!(l0 > 0.0)) return r;
-        dDeformedCorners(sc, tri, (double)dMotionU(), p, nk, nullptr);
+        dDeformedCorners(sc, tri, tu, p, nk, nullptr);
     } else {
-        dDeformedCorners(sc, tri, (double)dMotionU(), p, nullptr, nullptr);
+        dDeformedCorners(sc, tri, tu, p, nullptr, nullptr);
     }
     const DVec3 e1 = p[1] - p[0], e2 = p[2] - p[0];
     const DVec3 c = cross(e1, e2);
@@ -5554,9 +5587,9 @@ __device__ __noinline__ static DEmitNow dDeformedEmitOut(const DScene& sc, const
 }
 // How much a deforming triangle's area has grown at the path's time (the hit side of
 // dDeformedEmitOut's J).
-__device__ __noinline__ static double dDeformedAreaScaleOut(const DScene& sc, int tri) {
+__device__ __noinline__ static double dDeformedAreaScaleOut(const DScene& sc, int tri, double tu) {
     DVec3 p[3];
-    dDeformedCorners(sc, tri, (double)dMotionU(), p, nullptr, nullptr);
+    dDeformedCorners(sc, tri, tu, p, nullptr, nullptr);
     const DTri& t = sc.tris[tri];
     const double l = (double)length(cross(p[1] - p[0], p[2] - p[0]));
     double l0 = (double)length(cross(t.v1 - t.v0, t.v2 - t.v0));
@@ -5566,11 +5599,17 @@ __device__ __noinline__ static double dDeformedAreaScaleOut(const DScene& sc, in
 // How much a light's area has grown about a hit on it at the path's time (host twin
 // Scene::lightAreaScaleAt): its deforming triangle's (DHit::deformTri), else dLightAreaScale about
 // the hit's normal. A light with no area then has no hit on it, so a 0 (rounding's) reads as 1.
-__device__ static inline double dLightAreaScaleAt(const DScene& sc, const DEmitter& em, const DVec3& nNow,
+// At the path's time `tu`.
+__device__ static inline double dLightAreaScaleAt(const DScene& sc, double tu, const DEmitter& em, const DVec3& nNow,
                                                   int deformTri) {
-    const double J = (deformTri >= 0 && dTimed(sc)) ? dDeformedAreaScaleOut(sc, deformTri)
-                                                    : dLightAreaScale(sc, em, nNow);
+    const double J = (deformTri >= 0 && dTimedAt(sc, tu)) ? dDeformedAreaScaleOut(sc, deformTri, tu)
+                   : (em.motion >= 0 && dTimedAt(sc, tu) && sc.mo.sets[em.motion].shape != kMotionRigid)
+                       ? dLightAreaScaleOut(sc, em.motion, tu, nNow) : 1.0;   // dLightAreaScale's
     return J > 0.0 ? J : 1.0;
+}
+__device__ __forceinline__ static double dLightAreaScaleAt(const DScene& sc, const DEmitter& em, const DVec3& nNow,
+                                                           int deformTri) {
+    return dLightAreaScaleAt(sc, (double)dMotionU(), em, nNow, deformTri);
 }
 // A moving or deforming triangle (global index `i`) at the path's time (host twins
 // intersectMovingTri / intersectDeformingTri): its corners tested first, the triangle rebuilt in
@@ -5581,7 +5620,7 @@ __device__ static bool dIntersectTriNow(const DScene& sc, const DTriShear& sh, c
     const DTri& t0 = sc.tris[i];
     const bool deforms = sc.mo.triVkeys && sc.mo.triVkeys[i].x >= 0;
     const int set = sc.mo.triMotion ? sc.mo.triMotion[i] : -1;
-    const double u = (double)dMotionU();
+    const double u = mc.u;
     DVec3 p[3], n[3];
     if (deforms) {
         dDeformedCorners(sc, i, u, p, nullptr, &mc);   // the normals once it crosses nearer (below)
@@ -5605,13 +5644,13 @@ __device__ static bool dIntersectTriNow(const DScene& sc, const DTriShear& sh, c
     }
     dFinalizeTri(tt);
     dTriFill(rd, tt, t, b0, b1, b2, h);
-    h.motionSet = deforms ? -1 : set;
-    h.deformTri = deforms ? i : -1;   // its point at the instant: dTriFill's barycentrics
+    h.motionRef = deforms ? -2 - i : set;   // a deforming one's point at the instant: dTriFill's barycentrics
+    h.motionU = (float)u;
     return true;
 }
 // A hit met where a mover sits at the instant, carried out by its motion D (Di its inverse)
 // to where the path's time has it (host twin Scene::hitToMoved).
-__device__ static void dHitToMoved(const DAff& D, const DAff& Di, int set, DHit& h) {
+__device__ static void dHitToMoved(const DAff& D, const DAff& Di, int set, double tu, DHit& h) {
     h.p = affPoint(D.m, D.t, h.p);
     h.n = normalize(dAffDirT(Di, h.n));
     h.ng = normalize(dAffDirT(Di, h.ng));
@@ -5627,8 +5666,8 @@ __device__ static void dHitToMoved(const DAff& D, const DAff& Di, int set, DHit&
     for (int k = 0; k < 9; ++k) f2 += D.m[k] * D.m[k];
     h.pscale = (Real)(sqrt(f2) * (double)h.pscale +
                       sqrt(D.t[0] * D.t[0] + D.t[1] * D.t[1] + D.t[2] * D.t[2]));
-    h.motionSet = set;
-    h.deformTri = -1;
+    h.motionRef = set;
+    h.motionU = (float)tu;
 }
 // Sphere `s0` moved by D (host twin Scene::movedSphere): its centre carried, its radius by the
 // motion's mean scale. (Its axes, which only a hit's UV reads, are turned by the caller.)
@@ -5670,7 +5709,7 @@ __device__ static bool dIntersectOtherNow(const DScene& sc, const DVec3& ro, con
         const DVec3 ax[3] = {normalize(affDir(D.m, base[0])), normalize(affDir(D.m, base[1])),
                              normalize(affDir(D.m, base[2]))};
         if (!intersectSphere(ro, rd, s, tmin, h, ax)) return false;
-        h.motionSet = set; h.deformTri = -1;
+        h.motionRef = set; h.motionU = (float)mc.u;
         if (sc.sphEmitter) h.emitter = sc.sphEmitter[k];
         return true;
     }
@@ -5702,7 +5741,7 @@ __device__ static bool dIntersectOtherNow(const DScene& sc, const DVec3& ro, con
         hit = true;
     }
     if (!hit) return false;
-    if (!anyHit) dHitToMoved(mc.D, Di, set, h);
+    if (!anyHit) dHitToMoved(mc.D, Di, set, mc.u, h);
     return true;
 }
 // A primitive's material by global number, or -1 for an instance (whose materials are per BLAS
@@ -5739,7 +5778,7 @@ __device__ __noinline__ static bool dTimedClosest(const DScene& sc, const DVec3&
     const int root = dMotionSegRoot(sc);
     if (root < 0) return false;
     const DNode* N = sc.mo.segNodes;
-    DMotionNow mc;
+    DMotionNow mc((double)dMotionU());
     bool found = false;
     int stack[64]; Real tStack[64]; int sp = 0;
     Real tRoot;
@@ -5790,7 +5829,7 @@ __device__ __noinline__ static bool dTimedAny(const DScene& sc, const DVec3& o, 
     const int root = dMotionSegRoot(sc);
     if (root < 0) return false;
     const DNode* N = sc.mo.segNodes;
-    DMotionNow mc;
+    DMotionNow mc((double)dMotionU());
     Real tRoot;
     if (!boxHit(N[root], o, invD, tmin, tMax, tRoot)) return false;
     int stack[64]; int sp = 0; stack[sp++] = root;
@@ -5846,9 +5885,8 @@ __device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
 
 #ifdef FT_OPTIX
 // The OptiX build's walks (optix_render_dev.cu; GPU-RT-CORES): through the scene's traversable on the RT
-// cores. That build renders only a scene OptiX traces whole -- its primitives holding still
-// (optixrender::supports) -- so closestHit, occludedGeometry and shadowTransmittance there are these alone,
-// and the CUDA walks are not compiled into it.
+// cores. That build renders only a scene OptiX traces whole (optixrender::supports), so closestHit,
+// occludedGeometry and shadowTransmittance there are these alone, and the CUDA walks are not compiled into it.
 // The geometry is the CUDA walk's own (the same float vertices; each instance's toWorld narrowed to float,
 // which OptiX inverts itself), and the hit record is made as closestHit makes it, from the triangle
 // OptiX found: dTriFill at its t and barycentrics, in the instance's space for an instance's triangle.
@@ -5859,16 +5897,21 @@ __device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
 // vertices -- and whether it meets any. OptiX compiles a function holding a trace into each caller, so
 // this one boundary is the only place the rest of the device code meets one.
 // What a hit is: a triangle, or the kind of custom primitive the intersection program reported as the hit's kind
-// (optix_render_dev.cu, __intersection__custom).
-enum DOtKind : unsigned { kOtSphere = 0, kOtImplicit = 1, kOtCurve = 2, kOtTriangle = 0xFFu };
+// (optix_render_dev.cu, __intersection__custom), or a mover (__intersection__mover: any primitive that moves,
+// met where a query with a time has it).
+enum DOtKind : unsigned { kOtSphere = 0, kOtImplicit = 1, kOtCurve = 2, kOtMover = 3, kOtTriangle = 0xFFu };
 struct DOtHit { float t; unsigned prim, inst, kind; float b1, b2; };
 // The per-ray state the intersection program reads from the payload: the query's flags, the curves' own tmin
 // (closestHit's curveTmin) and the sphere it does not see (skipSph).
 enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early outs, any hit ends it
                   kOtCamHide = 2u,     // a camera ray's: camera-hidden materials are not there (any-hit on:
-                                       // __anyhit__camHidden passes a camera-hidden triangle)
-                  kOtSoftFibers = 4u };   // a shadow ray's transmittance: a hair fibre whose opacity is below
-                                          // 1 attenuates it rather than blocking (dOtSoftFibre)
+                                       // __anyhit__triFilter passes a camera-hidden triangle)
+                  kOtSoftFibers = 4u,  // a shadow ray's transmittance: a hair fibre whose opacity is below
+                                       // 1 attenuates it rather than blocking (dOtSoftFibre)
+                  kOtTimed = 8u };     // a query at the path's time (dTimed): the movers are where it has them
+                                       // (the movers' geometry), not where they stand at the instant (any-hit
+                                       // on: __anyhit__triFilter passes a moving triangle; the ray's mask a
+                                       // moving instance, optixtrace::kRayMaskTimed)
 // The hit kind's bit that marks a soft fibre a transmittance query crossed (kOtSoftFibers): the any-hit program
 // multiplies what it lets through (the hit's two attributes, a double) into the query's transmittance.
 constexpr unsigned kOtSoftHit = 0x40u;
@@ -5877,12 +5920,13 @@ __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d,
 __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
                             float curveTmin, int skipSph);
 // An occlusion query that multiplies `T` by what each soft fibre it crosses lets through (kOtSoftFibers); true if
-// something opaque blocks it, or T falls to nothing.
+// something opaque blocks it, or T falls to nothing. `flags` kOtTimed or 0.
 __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                 float curveTmin, double& T);
-// The hit record of the isosurface a closest query's intersection program last accepted (DOtLaunch::isoHits):
-// an isosurface is sphere-traced, so its record is kept, not found again.
-__device__ DHit& dOtIsoSlot();
+                                 unsigned flags, float curveTmin, double& T);
+// The launch index's custom hit slot (DOtSlot).
+__device__ DOtSlot& dOtSlot();
+// The flags a query at the path's time adds (kOtTimed where dTimed).
+__device__ static inline unsigned dOtTimeFlags(const DScene& sc) { return dTimed(sc) ? kOtTimed : 0u; }
 
 // The kind of custom build input `k` of the custom geometry: spheres, isosurfaces and curves, those the scene
 // holds, in that order (optix_trace.cpp, Accel::build).
@@ -5934,6 +5978,50 @@ __device__ static inline bool dOtSoftFibre(const DScene& sc, unsigned prim, cons
     return true;
 }
 
+// Whether a query (`flags`) meets custom primitive `prim` of kind `kind` where it stands at the instant: not where
+// it moves and the query has a time (kOtTimed), which meets it in the movers' geometry instead.
+__device__ static inline bool dOtStillHere(const DScene& sc, unsigned kind, unsigned prim, unsigned flags) {
+    if (!(flags & kOtTimed) || !sc.mo.primMoves) return true;
+    int g = sc.nTris + (int)prim;
+    if (kind >= kOtImplicit) g += sc.nSph;
+    if (kind >= kOtCurve) g += sc.nImplicits;
+    return sc.mo.primMoves[g] == 0;
+}
+// Whether the ray (ro, rd) meets mover `g` (a global primitive number) where the path's time has it, with t in
+// [tmin, h.t) -- a camera ray's (`flags`) not one that hides from it, sphere `skipSph` unseen: the CUDA walk's
+// timed tests (dTimedClosest, dTimedAny). Its record in `h`, and in `bounds` the solid its triangle bounds
+// (dTimedClosest's boundsOut: -1 for none).
+__device__ static inline bool dOtIntersectMover(const DScene& sc, int g, const DVec3& ro, const DVec3& rd, Real tmin,
+                                                unsigned flags, Real curveTmin, int skipSph, DHit& h, int& bounds) {
+    const bool anyHit = (flags & kOtAnyHit) != 0;
+    if (skipSph >= 0 && g == sc.nTris + skipSph) return false;
+    if ((flags & kOtCamHide) && sc.camHiddenAny) {
+        const int matId = dPrimMat(sc, g);
+        if (matId >= 0 && sc.mats[matId].hideCamera != 0) return false;
+    }
+    DMotionNow mc((double)dMotionU());
+    bounds = -1;
+    if (g < sc.nTris) {
+        if (!dIntersectTriNow(sc, makeTriShear(rd), ro, rd, g, tmin, h, mc, anyHit)) return false;
+        bounds = sc.tris[g].bounds;
+        return true;
+    }
+    return dIntersectOtherNow(sc, ro, rd, g, tmin, curveTmin, h, mc, anyHit, anyHit ? nullptr : &bounds);
+}
+// dOtSoftFibre for mover `g` (the timed shadowTransmittance's): false unless it is a curve segment of a fibre
+// that lets light through, met where the path's time has it.
+__device__ static inline bool dOtSoftMover(const DScene& sc, int g, const DVec3& ro, const DVec3& rd, Real tmin,
+                                           Real curveTmin, DHit& h, bool& crossed, double& pass) {
+    const int k = g - sc.nTris - sc.nSph - sc.nImplicits;
+    if (k < 0 || k >= sc.nCurveSegs) return false;
+    const DMaterial& cm = sc.mats[sc.curveSegs[k].matId];
+    if (!(cm.type == D_HAIR && (cm.hairOpacity < 1.0 || cm.hairOpacityPat >= 0))) return false;
+    DMotionNow mc((double)dMotionU());
+    crossed = dIntersectOtherNow(sc, ro, rd, g, tmin, curveTmin, h, mc, false);
+    pass = crossed ? 1.0 - dHairOpacityAt(sc, cm, h) : 1.0;
+    return true;
+}
+
 // The nearest primitive the ray (ro, rd) meets with t in [tmin, tCap] -- a camera ray's (`flags`) without what
 // hides from it, curves past `curveTmin`, sphere `skipSph` unseen: its hit record in `h` (closestHit's, before
 // dFinishHit), and in `*boundsOut`, where given, the solid it bounds (closestHit<true>'s; -1 off a triangle).
@@ -5944,11 +6032,13 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
                                      flags, (float)curveTmin, skipSph);
     if (q.t < 0.0f) return;
     if (q.kind != kOtTriangle) {
-        if (boundsOut) *boundsOut = -1;
-        if (q.kind == kOtImplicit) {
-            h = dOtIsoSlot();
+        if (q.kind == kOtImplicit || q.kind == kOtMover) {   // kept by the intersection program (DOtSlot)
+            const DOtSlot& slot = dOtSlot();
+            h = slot.hit;
+            if (boundsOut) *boundsOut = q.kind == kOtMover ? slot.bounds : -1;
             return;
         }
+        if (boundsOut) *boundsOut = -1;
         // The test the intersection program made, made again: the nearest root past tmin, the hit's.
         dOtIntersectCustom(sc, q.kind, q.prim, ro, rd, tmin, flags, curveTmin, skipSph, h);
         if (q.kind == kOtSphere && sc.sphEmitter) h.emitter = sc.sphEmitter[q.prim];
@@ -5975,7 +6065,8 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
                                          bool camLeg = false, Real curveTmin = (Real)0, int skipSph = -1) {
     return dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
                        make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax,
-                       kOtAnyHit | ((camLeg && sc.camHiddenAny) ? kOtCamHide : 0u), (float)curveTmin, skipSph);
+                       kOtAnyHit | ((camLeg && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc),
+                       (float)curveTmin, skipSph);
 }
 #endif
 
@@ -5994,9 +6085,10 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
 // `skipSph`: a sphere it does not see (a specular connection's legs end on theirs, which in float a grazing
 // leg's end rounds inside as often as out), or -1.
 #ifdef FT_OPTIX
-// The OptiX build's (dOtClosest): what hides from a camera ray is passed by the camera-hidden triangles' any-hit
+// The OptiX build's (dOtClosest): what hides from a camera ray is passed by the filtered triangles' any-hit
 // program and the custom primitives' intersection program, as the CUDA walk passes it (kOtCamHide, set only
-// where the scene has any: it turns any-hit on).
+// where the scene has any: it turns any-hit on); a query at the path's time meets the movers where it has them
+// (kOtTimed).
 template <bool kTri = false>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
@@ -6005,8 +6097,8 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
     if (tmin < (Real)0) tmin = dEpsAt(ro);
     DHit h; h.t = tCap; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
     int b = -1;
-    dOtClosest(sc, ro, rd, tmin, tCap, (camHide && sc.camHiddenAny) ? kOtCamHide : 0u, curveTmin, skipSph, h,
-               kTri ? &b : nullptr);
+    dOtClosest(sc, ro, rd, tmin, tCap, ((camHide && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc),
+               curveTmin, skipSph, h, kTri ? &b : nullptr);
     if constexpr (kTri) { if (h.valid) *boundsOut = b; }   // the CUDA walk's: written by a hit alone
     dFinishHit(sc, h);
     return h;
@@ -6519,7 +6611,7 @@ __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, con
     double T = 1.0;
     if (dOtTraceTransmit(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
                          make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)(maxDist - tmin),
-                         (float)curveTmin, T))
+                         dOtTimeFlags(sc), (float)curveTmin, T))
         return (Real)0;
     return (T > 0.0 && dCrossesGrin(sc, o, dir, maxDist)) ? (Real)0 : (Real)T;   // after the geometry
 }
@@ -9090,7 +9182,7 @@ __device__ static void dInstanceCrossings(const DScene& sc, const DInstance& ins
         DHit lh = dHitUpTo(tm);
         if (!intersectTri(sh, lro, lrd, T[P[s]], tmin, lh)) return;
         instanceHitToWorld(sc, inst, lh);
-        if (set >= 0) dHitToMoved(mc.D, mc.Di, set, lh);
+        if (set >= 0) dHitToMoved(mc.D, mc.Di, set, mc.u, lh);
         leaf(lh, tm);
     });
 }
@@ -9105,7 +9197,7 @@ __device__ static void dForEachCrossing(const DScene& sc, const DVec3& ro, const
     const DVec3 invD{(Real)1 / rd.x, (Real)1 / rd.y, (Real)1 / rd.z};
     const DTriShear sh = makeTriShear(rd);
     const int iBase = sc.nTris + sc.nSph + sc.nImplicits + sc.nCurveSegs;
-    DMotionNow mc;
+    DMotionNow mc((double)dMotionU());
     const bool timed = dTimed(sc);
     // The still primitives, the movers skipped where the query has a time; then the movers' tree for it.
     dTraverseNear(sc.nodes, 0, ro, invD, tmin, tMax, [&](int s, Real& tm) {
@@ -12238,7 +12330,7 @@ __device__ __noinline__ static const DMirrorPlane* dMirrorPlaneNow(const DScene&
         // motion when it rides a moving group.
         const double u = (double)dMotionU();
         DVec3 c[3];
-        DMotionNow mc;
+        DMotionNow mc(u);
         dDeformedCorners(sc, mp.deformTri, u, c, nullptr, &mc);
         const D3 a(c[0]), e1 = D3(c[1]) - a, e2 = D3(c[2]) - a;
         const D3 f{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
@@ -12292,8 +12384,8 @@ __device__ __noinline__ static const DMirrorPlane* dMirrorPlaneNow(const DScene&
 __device__ static bool dMirrorClaims(const DScene& sc, const DMirrorPlane& mp, const DHit& h) {
     if (!mp.part) return true;
     if (mp.deformTri >= 0)
-        return h.deformTri >= 0 && sc.mo.mirrorDeformPart && sc.mo.mirrorDeformPart[h.deformTri] == mp.partId;
-    return h.deformTri < 0 && h.motionSet == mp.motionSet;
+        return h.deformTri() >= 0 && sc.mo.mirrorDeformPart && sc.mo.mirrorDeformPart[h.deformTri()] == mp.partId;
+    return h.deformTri() < 0 && h.motionSet() == mp.motionSet;
 }
 // Is the surface the eye actually sees along the connection's eye-side leg the mirror we
 // solved the geometry for? One traversal settles BOTH questions the connection needs —
@@ -13171,11 +13263,12 @@ __device__ __forceinline__ static DPatIn dPatIn(const DScene& sc, const DHit& h)
     in.nx = s * (double)h.n.x; in.ny = s * (double)h.n.y; in.nz = s * (double)h.n.z;
     in.curv = s * (double)h.curv;
     in.fw = (double)h.fw;
-    const bool timed = dTimed(sc);
-    if (timed && h.deformTri >= 0) {
-        const DTri& t = sc.tris[h.deformTri];
+    // A hit on a mover carries the time it was met at (DHit::motionU), which a timed query alone writes.
+    const int deformTri = kMotionLive ? h.deformTri() : -1;
+    if (deformTri >= 0) {
+        const DTri& t = sc.tris[deformTri];
         DVec3 c[3];
-        dDeformedCorners(sc, h.deformTri, (double)dMotionU(), c, nullptr, nullptr);
+        dDeformedCorners(sc, deformTri, (double)h.motionU, c, nullptr, nullptr);
         const DVec3 e1 = c[1] - c[0], e2 = c[2] - c[0], E1 = t.v1 - t.v0, E2 = t.v2 - t.v0;
         const DVec3 fNow = cross(e1, e2), fThen = cross(E1, E2);
         const DVec3 pThen = t.v0 + E1 * h.vb1 + E2 * ((Real)1 - h.vb0 - h.vb1);
@@ -13197,9 +13290,9 @@ __device__ __forceinline__ static DPatIn dPatIn(const DScene& sc, const DHit& h)
     } else {
         patNudgedPoint((double)h.p.x, (double)h.p.y, (double)h.p.z, (double)h.ng.x, (double)h.ng.y,
                        (double)h.ng.z, (double)h.pscale, in.x, in.y, in.z);
-        if (timed && h.motionSet >= 0) {
+        if (kMotionLive && h.motionRef >= 0) {
             DAff D, Di;
-            dMotionAt(sc.mo, h.motionSet, (double)dMotionU(), D);
+            dMotionAt(sc.mo, h.motionRef, (double)h.motionU, D);
             dAffInverse(D, Di);
             const DVec3 q = affPoint(Di.m, Di.t, DVec3((Real)in.x, (Real)in.y, (Real)in.z));
             in.x = q.x; in.y = q.y; in.z = q.z;
@@ -13905,10 +13998,12 @@ __device__ static bool dGlowSamplePoint(const DScene& sc, const DEmitter& em, DR
     return true;
 }
 
-__device__ static double dEmitterSamplePoint(const DScene& sc, const DEmitter& em,
-                                             double u1, double u2,
-                                             DVec3& y, DVec3& nOut, double* areaScaleOut = nullptr,
-                                             DRng* rng = nullptr) {
+// At the path's time `tu` (dEmitterSamplePoint reads it). Out of line, as the walks have always called it: inlined,
+// it grew every NEE function's frame (bkEmitterGeom's 80 bytes to 448), and the walks' with them.
+__device__ __noinline__ static double dEmitterSamplePointAt(const DScene& sc, double tu, const DEmitter& em,
+                                               double u1, double u2,
+                                               DVec3& y, DVec3& nOut, double* areaScaleOut,
+                                               DRng* rng) {
     const bool deform = em.deforms;   // its triangle wanted, timed or not (a flat one, below)
     int mt = -1;
     double bary[2] = {0.0, 0.0};
@@ -13938,14 +14033,14 @@ __device__ static double dEmitterSamplePoint(const DScene& sc, const DEmitter& e
     }
     double J = 1.0;
     bool placed = false;
-    if (mt >= 0 && dTimed(sc)) {
-        const DEmitNow r = dDeformedEmitOut(sc, em.meshTris + mt, bary[0], bary[1]);
+    if (mt >= 0 && dTimedAt(sc, tu)) {
+        const DEmitNow r = dDeformedEmitOut(sc, tu, em.meshTris + mt, bary[0], bary[1]);
         if (r.ok) { y = r.y; nOut = r.n; J = r.J; placed = true; }
     } else if (mt >= 0 && !((double)length(cross(em.meshTris[mt].e1, em.meshTris[mt].e2)) > 0.0)) {
         J = 0.0; placed = true;   // a triangle with no area at the instant, drawn by a path without a time
     }
-    if (!placed && em.motion >= 0 && dTimed(sc)) {
-        const DLightNow r = dLightSampleNowOut(sc, em.motion, em.shape == 1, em.origin, em.radius, y, nOut);
+    if (!placed && em.motion >= 0 && dTimedAt(sc, tu)) {
+        const DLightNow r = dLightSampleNowOut(sc, em.motion, tu, em.shape == 1, em.origin, em.radius, y, nOut);
         y = r.p; nOut = r.n; J = r.J;
     }
     // No area at the path's time (a triangle collapsed, keys that flatten it): it emits nothing
@@ -13953,6 +14048,12 @@ __device__ static double dEmitterSamplePoint(const DScene& sc, const DEmitter& e
     if (!(J > 0.0)) { J = 1.0; pmul = 0.0; }
     if (areaScaleOut) *areaScaleOut = J;
     return pmul;
+}
+// The path's time read here, where the walks are: inlined, as an OptiX program must read it (dTimedAt).
+__device__ __forceinline__ static double dEmitterSamplePoint(const DScene& sc, const DEmitter& em, double u1,
+                                                             double u2, DVec3& y, DVec3& nOut,
+                                                             double* areaScaleOut = nullptr, DRng* rng = nullptr) {
+    return dEmitterSamplePointAt(sc, (double)dMotionU(), em, u1, u2, y, nOut, areaScaleOut, rng);
 }
 
 // Sample a Stokes-shifted emission wavelength lambda' ~ M for a fluorescent
@@ -16303,14 +16404,16 @@ struct DVertHitState {
 __device__ static inline DVertHitState dHitStateOf(const DScene& sc, const DHit& h) {
     DVertHitState s;
     if (sc.needsCavity && h.matId >= 0 && sc.mats[h.matId].readsCavity) s.cavity = (Real)dCavityOf(sc, h);
-    s.motionRef = (h.deformTri >= 0) ? -2 - h.deformTri : h.motionSet;
+    s.motionRef = h.motionRef;
     return s;
 }
 // ...and back onto a rebuilt hit, whose barycentrics (dVertHit's, within dPackBary's quantum of the
 // walk's) place a deforming triangle's point at the instant.
 __device__ static inline void dRestoreHitState(DHit& h, const DVertHitState& s) {
-    h.motionSet = (s.motionRef >= 0) ? s.motionRef : -1;
-    h.deformTri = (s.motionRef <= -2) ? -2 - s.motionRef : -1;
+    h.motionRef = s.motionRef;
+    // Met at the sample's time, which its connections are made at (CUDA kernels alone: an OptiX program reads
+    // no per-thread state out of line).
+    h.motionU = (s.motionRef != -1) ? dMotionU() : -1.0f;
     if (s.cavity >= (Real)0) { h.cavity = s.cavity; h.cavityDone = true; }
 }
 
@@ -17208,6 +17311,7 @@ struct DGlossyMis {
     double pdf;
     DVec3  from;
     DVec3  n;        // the glossy vertex's shading normal -- dLightSelPdf re-walks from there
+    double tu;       // the path's time there (dMotionU), which the light densities are taken at (dTimedAt)
     __device__ void clear() { pdf = 0.0; }
 };
 }  // namespace
@@ -17415,8 +17519,8 @@ struct DLightTreeRef {
     const int* always; int nAlways;
     const int* parent; const int* leaf; int nLeaf;
 };
-__device__ static inline DLightTreeRef dLightTreeOf(const DScene& sc) {
-    if (sc.mo.ltNodes && dTimed(sc))
+__device__ static inline DLightTreeRef dLightTreeOf(const DScene& sc, double tu) {
+    if (sc.mo.ltNodes && dTimedAt(sc, tu))
         return DLightTreeRef{sc.mo.ltNodes, sc.mo.ltRoot, sc.mo.ltAlways, sc.mo.nLtAlways,
                              sc.mo.ltParent, sc.mo.ltLeaf, sc.mo.nLtLeaf};
     return DLightTreeRef{sc.lightTree, sc.lightTreeRoot, sc.lightTreeAlways, sc.nLightTreeAlways,
@@ -17426,9 +17530,10 @@ __device__ static inline DLightTreeRef dLightTreeOf(const DScene& sc) {
 // at vertex (p, n). Both halves of the glossy MIS weight call this, so they cannot disagree; the
 // ESTIMATOR keeps ltSample's own exact pdf. See the host comment for why leaving the factor out
 // is unbiased and measurably noisier.
-__device__ static inline double dLightSelPdf(const DScene& sc, int e, const DVec3& p,
-                                             const DVec3& nrm) {
-    const DLightTreeRef lt = dLightTreeOf(sc);
+// At the path's time `tu` (dLightSelPdf reads it). Out of line, as dEmitterSamplePointAt is.
+__device__ __noinline__ static double dLightSelPdfAt(const DScene& sc, double tu, int e, const DVec3& p,
+                                               const DVec3& nrm) {
+    const DLightTreeRef lt = dLightTreeOf(sc, tu);
     if (!sc.bkLightTree || sc.bkWhitted || lt.root < 0 || !lt.nodes) return 1.0;
     // Only the prefix dPickEmitters draws (it stops at kDMaxLightPick) -- host twin's note.
     const int nAlw = (lt.nAlways < kDMaxLightPick) ? lt.nAlways : kDMaxLightPick;
@@ -17439,6 +17544,10 @@ __device__ static inline double dLightSelPdf(const DScene& sc, int e, const DVec
     const double nn[3] = {(double)nrm.x, (double)nrm.y, (double)nrm.z};
     return ltSelectPdf<32>(lt.nodes, lt.root, lt.parent, lt.leaf[e], pp, nn, true, (double)sc.bkLightSplit);
 }
+// The path's time read here, where the walks are: inlined, as an OptiX program must read it (dTimedAt).
+__device__ __forceinline__ static double dLightSelPdf(const DScene& sc, int e, const DVec3& p, const DVec3& nrm) {
+    return dLightSelPdfAt(sc, (double)dMotionU(), e, p, nrm);
+}
 
 // Host twin: BackwardRenderer::lightPdfW -- the density that WOULD have produced direction `wi`
 // from `from`, for the BSDF-sampling side of the weight. 0 = not covered (delta, env, outside
@@ -17448,7 +17557,7 @@ __device__ static inline double dLightSelPdf(const DScene& sc, int e, const DVec
 // cone / visible-arc importance sampling, so the area form below is the right one for BOTH here.
 // `hit`: the hit on the light, null for a sun (host twin lightPdfW says why its geometric normal,
 // and its deforming triangle).
-__device__ static inline double dLightPdfWShape(const DScene& sc, int e, const DVec3& from,
+__device__ static inline double dLightPdfWShape(const DScene& sc, double tu, int e, const DVec3& from,
                                                 const DVec3& wi, const DHit* hit) {
     if (e < 0 || e >= sc.nEmitters) return 0.0;
     const DEmitter& em = sc.emitters[e];
@@ -17463,15 +17572,16 @@ __device__ static inline double dLightPdfWShape(const DScene& sc, int e, const D
     const double dist2 = (double)ddot(d, d);
     const double cosLight = (double)ddot(hit->ng, wi * (Real)(-1));
     if (!(dist2 > 0.0) || !(cosLight > 0.0)) return 0.0;
-    return dist2 / ((double)em.area * dLightAreaScaleAt(sc, em, hit->ng, hit->deformTri) * cosLight);   // its area now
+    return dist2 / ((double)em.area * dLightAreaScaleAt(sc, tu, em, hit->ng, hit->deformTri()) * cosLight);   // its area now
 }
 // ...and the whole NEE density: p_select * p_light. Host twin: lightPdfW.
-__device__ static inline double dLightPdfWAt(const DScene& sc, int e, const DVec3& from,
+// At the path's time `tu`.
+__device__ static inline double dLightPdfWAt(const DScene& sc, double tu, int e, const DVec3& from,
                                              const DVec3& fromN, const DVec3& wi,
                                              const DHit* hit) {
-    const double selP = dLightSelPdf(sc, e, from, fromN);
+    const double selP = dLightSelPdfAt(sc, tu, e, from, fromN);
     if (!(selP > 0.0)) return 0.0;
-    return dLightPdfWShape(sc, e, from, wi, hit) * selP;
+    return dLightPdfWShape(sc, tu, e, from, wi, hit) * selP;
 }
 
 // Balance-heuristic weight for an emitter reached by the CONTINUATION; 1 when the previous
@@ -17479,7 +17589,7 @@ __device__ static inline double dLightPdfWAt(const DScene& sc, int e, const DVec
 __device__ static inline double dGlossyHitWeight(const DScene& sc, const DGlossyMis& gm, int e,
                                                  const DVec3& wi, const DHit* hit) {
     if (!(gm.pdf > 0.0)) return 1.0;
-    const double pL = dLightPdfWAt(sc, e, gm.from, gm.n, wi, hit);
+    const double pL = dLightPdfWAt(sc, gm.tu, e, gm.from, gm.n, wi, hit);
     if (!(pL > 0.0)) return 1.0;
     const double sum = gm.pdf + pL;
     return (sum > 0.0) ? gm.pdf / sum : 1.0;
@@ -17728,10 +17838,11 @@ struct DEmitterDraw {
 
 // `nrm` is the receiver normal, or null at a volume vertex (which has none to bound with).
 // Mode W keeps the exact path: its deterministic G x G lattice has no variance to trade.
-__device__ static void dPickEmitters(const DScene& sc, const DVec3& p, const DVec3* nrm,
-                                     DRng& rng, DEmitterDraw& d) {
+// At the path's time `tu` (dPickEmitters reads it). Out of line, as dEmitterSamplePointAt is.
+__device__ __noinline__ static void dPickEmittersAt(const DScene& sc, double tu, const DVec3& p, const DVec3* nrm,
+                                       DRng& rng, DEmitterDraw& d) {
     d.n = 0; d.all = false; d.selExact = true;
-    const DLightTreeRef lt = dLightTreeOf(sc);
+    const DLightTreeRef lt = dLightTreeOf(sc, tu);
     if (!sc.bkLightTree || sc.bkWhitted || lt.root < 0 || !lt.nodes) {
         d.all = true; d.n = sc.nEmitters; return;
     }
@@ -17752,6 +17863,11 @@ __device__ static void dPickEmitters(const DScene& sc, const DVec3& p, const DVe
                    sc.bkLightSplit, budget, d.s + d.n, rng, &limited);
         d.selExact = !limited;
     }
+}
+// The path's time read here, where the walks are: inlined, as an OptiX program must read it (dTimedAt).
+__device__ __forceinline__ static void dPickEmitters(const DScene& sc, const DVec3& p, const DVec3* nrm, DRng& rng,
+                                                     DEmitterDraw& d) {
+    dPickEmittersAt(sc, (double)dMotionU(), p, nrm, rng, d);
 }
 
 // `giDepth` selects mode W's shadow-ray grid: 0 = a primary vertex (bkGrid), 1 = a gather
@@ -19766,7 +19882,7 @@ __device__ static void FT_OT_DC(bkRadianceHeroLoop)(const DScene& sc, int diffra
                     }
                     if (sc.bkGlossyNee)   // the other half of the weight -- see the scalar twin
                         { gmis.pdf = dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o);
-                          gmis.from = h.p; gmis.n = h.n; }
+                          gmis.from = h.p; gmis.n = h.n; gmis.tu = (double)dMotionU(); }
                     if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return;
                 } else {
                     const DGlossyDraw gd = dDrawGlossy(sc, *mp, h, h.n, rd * (Real)(-1), rng);
@@ -19777,7 +19893,7 @@ __device__ static void FT_OT_DC(bkRadianceHeroLoop)(const DScene& sc, int diffra
                         thr[i] *= (double)gd.w * (gd.irid ? (double)gd.R(lam[i]) : 1.0);
                     if (sc.bkGlossyNee)      // the other half of the weight, for what `o` hits
                         { gmis.pdf = dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o);
-                          gmis.from = h.p; gmis.n = h.n; }
+                          gmis.from = h.p; gmis.n = h.n; gmis.tu = (double)dMotionU(); }
                     if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return;
                 }
                 specularArrival = true;
@@ -20160,7 +20276,9 @@ struct DOtLaunch {
     unsigned long long seedBase;
     int resX, diffraction, heroC;
     unsigned reach;   // what the pipeline's stack holds (kOtReach bits; optixrender::sizedFor)
-    DHit* isoHits;    // a launch index's isosurface hit record (dOtIsoSlot)
+    DOtSlot* slots;     // a launch index's custom hit slot (dOtSlot), where the scene has isosurfaces or movers
+    const int* movers;  // the movers' global primitive numbers, by their index in the movers' geometry
+    unsigned nMovers;   // (optixtrace::Accel::movers)
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the
@@ -21183,7 +21301,7 @@ __device__ static void dRandomWalk(const DScene& sc, const DCamera& cam, int dif
         // (dVertexLe is called later from several MIS strategies with no hit available).
         // Host twin: bdpt.h's slotPatMul at the same hit.
         v.emitPatW = (mp->emitPat >= 0) ? (Real)dEmitPatMul(sc, mp->emitPat, h) : (Real)1;
-        v.areaScale = (v.lightIdx >= 0) ? dLightAreaScaleAt(sc, sc.emitters[v.lightIdx], h.ng, h.deformTri) : 1.0;
+        v.areaScale = (v.lightIdx >= 0) ? dLightAreaScaleAt(sc, sc.emitters[v.lightIdx], h.ng, h.deformTri()) : 1.0;
         v.mediumId = -1;
         v.u = h.u; v.v = h.v; v.curv = h.curv;   // per-hit texcoords + curvature for textured/patterned/record BSDF eval (M9, O3)
         v.vcol = h.vcol; v.vb0q = dPackBary(h.vb0); v.vb1q = dPackBary(h.vb1);   // its colour and deform point

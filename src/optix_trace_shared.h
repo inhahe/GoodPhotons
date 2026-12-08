@@ -8,6 +8,13 @@
 
 namespace optixtrace {
 
+// The render build's visibility masks, an instance's (Accel::build) against a query's (its device code). A
+// query without a time sees the scene at the frame's instant -- every instance where it stands, a moving one
+// too (kMaskInstant) -- and one with a time sees what holds still and the movers' own geometry, tested where
+// the path's time has them (kMaskTimed), but no moving instance where it stands at the instant.
+constexpr unsigned kMaskStill = 1u, kMaskInstant = 2u, kMaskTimed = 4u;
+constexpr unsigned kRayMaskInstant = kMaskStill | kMaskInstant, kRayMaskTimed = kMaskStill | kMaskTimed;
+
 // One ray's hit, as OptiX found it on the RT cores. `t` is -1 for a miss. `inst` is 0 for a
 // triangle of the scene's own (Scene::tris, numbered `prim`) and k + 1 for one of instance k
 // (Scene::instances[k], numbered `prim` in its asset's Blas::tris). (b1, b2) are the barycentrics

@@ -25,14 +25,21 @@ bool supports(const Scene& scene, std::string& why);
 // `err`. Loads the render build first.
 unsigned long long traversable(const Scene& scene, std::string& err);
 
+// The movers' global primitive numbers in device memory, as the traversable last built places them
+// (optixtrace::Accel::movers; DOtLaunch::movers): null, with `n` 0, for a scene that holds still.
+const int* movers(unsigned& n);
+
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
-// `reach`). The device's twins are gpu::kOtReachSplit and kOtReachHair (render_cuda.cu asserts they agree).
+// `reach`). The device's twins are gpu::kOtReachSplit and kOtReachHair (render_cuda.cu asserts they agree);
+// kReachMotion is the host's alone (the movers' intersection program is reached only where there are movers).
 enum : unsigned {
-    kReachSplit = 1u,   // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
-    kReachHair = 2u,    // the hair code: a material is hair (on a curve or not)
+    kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
+    kReachHair = 2u,     // the hair code: a material is hair (on a curve or not)
+    kReachMotion = 4u,   // the movers' intersection program: something moves (Scene::hasMotion)
 };
 
-// The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`.
+// The reach of a render of `scene`: kReachHair where it holds a hair material, kReachMotion where something in
+// it moves, kReachSplit where `split`.
 unsigned reachOf(const Scene& scene, bool split);
 
 // Load the render build and make its pipeline for launch parameters of `paramsBytes` bytes (a

@@ -88,7 +88,7 @@ bool supports(const Scene& scene, std::string& why, bool renderBuild) {
     if (!renderBuild && !scene.spheres.empty()) addReason(why, "it holds spheres");
     if (!renderBuild && !scene.implicits.empty()) addReason(why, "it holds isosurfaces");
     if (!renderBuild && !scene.curveSegs.empty()) addReason(why, "it holds curves");
-    if (scene.hasMotion()) addReason(why, "something in it moves");
+    if (!renderBuild && scene.hasMotion()) addReason(why, "something in it moves");
     const bool custom = renderBuild && !(scene.spheres.empty() && scene.implicits.empty() && scene.curveSegs.empty());
     if (scene.tris.empty() && scene.instances.empty() && !custom) addReason(why, "it holds nothing to trace");
     return why.empty();
@@ -102,11 +102,18 @@ struct Accel::Impl {
     std::vector<DevBuf> gas;
     DevBuf ias, instances;
     OptixTraversableHandle top = 0;
+    DevBuf movers;          // the movers' global primitive numbers (Accel::movers)
+    unsigned nMovers = 0;
 };
 
 Accel::Accel() : impl_(new Impl) {}
 Accel::~Accel() { delete impl_; }
 OptixTraversableHandle Accel::handle() const { return impl_->top; }
+
+const int* Accel::movers(unsigned& n) const {
+    n = impl_->nMovers;
+    return n ? (const int*)impl_->movers.p : nullptr;
+}
 
 size_t Accel::bytes() const {
     size_t b = impl_->ias.bytes;
@@ -119,6 +126,8 @@ void Accel::release() {
     impl_->gas.clear();
     impl_->ias.release();
     impl_->instances.release();
+    impl_->movers.release();
+    impl_->nMovers = 0;
 }
 
 bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild) {
@@ -130,10 +139,10 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         return false;
     }
 
-    // One geometry AS per triangle set; its handle, or 0 for a set with no triangles. `hidden`, where given,
-    // a byte a triangle, says which take the camera-hidden record (kHitTriHidden, after kHitTri) -- whose
-    // any-hit program runs, where the rest keep it off.
-    auto buildTris = [&](const std::vector<Tri>& tris, const std::vector<unsigned char>* hidden,
+    // One geometry AS per triangle set; its handle, or 0 for a set with no triangles. `filtered`, where given,
+    // a byte a triangle, says which take the record of those a query may pass by (kHitTriFiltered, after
+    // kHitTri) -- whose any-hit program runs, where the rest keep it off.
+    auto buildTris = [&](const std::vector<Tri>& tris, const std::vector<unsigned char>* filtered,
                          OptixTraversableHandle& handle) -> bool {
         handle = 0;
         if (tris.empty()) return true;
@@ -142,7 +151,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         for (const Tri& t : tris) pushTri(v, t);
         DevBuf verts, sbtIndex;
         if (!verts.upload(v.data(), v.size() * sizeof(float3), err)) return false;
-        static_assert(kHitTriHidden == kHitTri + 1, "a triangle set's records are kHitTri's and the next");
+        static_assert(kHitTriFiltered == kHitTri + 1, "a triangle set's records are kHitTri's and the next");
         const unsigned flags[2] = {OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT, OPTIX_GEOMETRY_FLAG_NONE};
         OptixBuildInput in{};
         in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
@@ -152,8 +161,8 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         in.triangleArray.vertexBuffers = &verts.p;
         in.triangleArray.flags = flags;
         in.triangleArray.numSbtRecords = 1;
-        if (hidden) {
-            if (!sbtIndex.upload(hidden->data(), hidden->size(), err)) return false;
+        if (filtered) {
+            if (!sbtIndex.upload(filtered->data(), filtered->size(), err)) return false;
             in.triangleArray.numSbtRecords = 2;
             in.triangleArray.sbtIndexOffsetBuffer = sbtIndex.p;
             in.triangleArray.sbtIndexOffsetSizeInBytes = 1;
@@ -166,7 +175,9 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
     };
 
     std::vector<OptixInstance> inst;
-    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id, unsigned sbtOffset = 0) {
+    // `mask` the queries that see it (optix_trace_shared.h: kMaskStill unless it moves).
+    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id, unsigned sbtOffset,
+                     unsigned mask = kMaskStill) {
         OptixInstance oi{};
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) oi.transform[4 * r + c] = (float)toWorld.m[3 * r + c];
@@ -176,27 +187,30 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         oi.transform[11] = (float)toWorld.t.z;
         oi.instanceId = id;
         oi.sbtOffset = sbtOffset;
-        oi.visibilityMask = 255;
+        oi.visibilityMask = renderBuild ? mask : 255u;
         oi.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
         oi.traversableHandle = h;
         inst.push_back(oi);
     };
 
-    // The scene's own triangles whose material hides from the camera take the render build's camera-hidden
-    // record. An instance's are never hidden (the CUDA walk's closestHit leaves them out of that test too).
-    std::vector<unsigned char> hidden;
-    if (renderBuild && scene.camHiddenAny) {
-        hidden.resize(scene.tris.size(), 0);
+    // The scene's own triangles a query may pass by take the render build's filtered record: those whose
+    // material hides from the camera, and those that move (where they stand at the instant, which a query with
+    // a time leaves to the movers' geometry). An instance's are never hidden (the CUDA walk's closestHit leaves
+    // them out of that test too); a moving instance is left out by its mask.
+    std::vector<unsigned char> filtered;
+    if (renderBuild && (scene.camHiddenAny || scene.hasMotion())) {
+        filtered.resize(scene.tris.size(), 0);
         for (size_t i = 0; i < scene.tris.size(); ++i) {
             const int mat = scene.tris[i].matId;
-            hidden[i] = mat >= 0 && (size_t)mat < scene.mats.size() && scene.mats[(size_t)mat].hideCamera ? 1 : 0;
+            const bool hidden = mat >= 0 && (size_t)mat < scene.mats.size() && scene.mats[(size_t)mat].hideCamera;
+            filtered[i] = (hidden || scene.primMoves((int)i)) ? 1 : 0;
         }
     }
     OptixTraversableHandle world = 0;
-    if (!buildTris(scene.tris, hidden.empty() ? nullptr : &hidden, world)) return false;
+    if (!buildTris(scene.tris, filtered.empty() ? nullptr : &filtered, world)) return false;
     if (world) {
         place(world, Affine::identity(), 0, kHitTri);
-        if (!hidden.empty()) inst.back().flags = OPTIX_INSTANCE_FLAG_NONE;   // the geometry flags decide
+        if (!filtered.empty()) inst.back().flags = OPTIX_INSTANCE_FLAG_NONE;   // the geometry flags decide
     }
     std::vector<OptixTraversableHandle> blas(scene.blasList.size(), 0);
     for (size_t b = 0; b < scene.blasList.size(); ++b)
@@ -204,7 +218,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
     for (size_t k = 0; k < scene.instances.size(); ++k) {
         const MeshInstance& mi = scene.instances[k];
         if (mi.blasId < 0 || mi.blasId >= (int)blas.size() || !blas[(size_t)mi.blasId]) continue;
-        place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1, kHitTri);
+        place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1, kHitTri, mi.motion >= 0 ? kMaskInstant : kMaskStill);
     }
     // The custom primitives (`renderBuild`: the render build tests them in its intersection program): spheres,
     // isosurfaces, curve segments, a build input each in one geometry AS, in that order (the device's
@@ -262,6 +276,43 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
             static_assert(kHitCustomKinds == 3, "a record for each kind of custom primitive there may be");
             place(h, Affine::identity(), (unsigned)scene.instances.size() + 1, kHitCustom);
             inst.back().flags = OPTIX_INSTANCE_FLAG_NONE;   // the geometry flags above decide
+        }
+        // The movers -- every primitive that moves or deforms, of any kind -- each boxed over the whole
+        // interval (Scene::moverBoxes), in a geometry AS of their own that only a query with a time sees
+        // (kMaskTimed), tested where its time has them by the movers' intersection program (the CUDA walk's
+        // dIntersectTriNow and dIntersectOtherNow). Any-hit on, as for the curves: a moving soft fibre too.
+        if (scene.hasMotion()) {
+            std::vector<int> others, prims;
+            std::vector<Aabb> otherBox, sweep;
+            scene.movingOthers(others, otherBox);
+            scene.moverBoxes(0.0, 1.0, others, otherBox, sweep, prims);
+            if (!prims.empty()) {
+                std::vector<OptixAabb> moverBoxes;
+                moverBoxes.reserve(sweep.size());
+                for (const Aabb& b : sweep) {
+                    const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) +
+                                               std::fabs(b.hi.x) + std::fabs(b.hi.y) + std::fabs(b.hi.z)) + 1e-7;
+                    moverBoxes.push_back(OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
+                                              (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)});
+                }
+                DevBuf buf;
+                if (!buf.upload(moverBoxes.data(), moverBoxes.size() * sizeof(OptixAabb), err)) return false;
+                if (!m.movers.upload(prims.data(), prims.size() * sizeof(int), err)) return false;
+                m.nMovers = (unsigned)prims.size();
+                const unsigned moverFlags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
+                OptixBuildInput in{};
+                in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+                in.customPrimitiveArray.aabbBuffers = &buf.p;
+                in.customPrimitiveArray.numPrimitives = (unsigned)moverBoxes.size();
+                in.customPrimitiveArray.flags = &moverFlags;
+                in.customPrimitiveArray.numSbtRecords = 1;
+                OptixTraversableHandle h = 0;
+                DevBuf out;
+                if (!buildAccel(ctx, &in, 1, out, h, err)) return false;
+                m.gas.push_back(std::move(out));
+                place(h, Affine::identity(), (unsigned)scene.instances.size() + 2, kHitMover, kMaskTimed);
+                inst.back().flags = OPTIX_INSTANCE_FLAG_NONE;
+            }
         }
     }
     if (inst.empty()) {

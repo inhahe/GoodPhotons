@@ -637,6 +637,11 @@ needed nothing in mode R (only the forward modes' camera legs walk through them)
 the RT cores, 1.52x the CUDA walk (mode R, 640x360, 16 spp: 5.78 s against 8.79) -- less than a mesh scene
 gains, since its 16 M hair segments are custom primitives, whose test the RT cores do not run.
 
+**Motion (RT-SCENES, 0.457.0):** the movers in a geometry of their own, tested at the path's time by the CUDA
+walk's timed intersectors. The path's time became data where the walks keep functions out of line (OptiX
+inlines every caller of a function that reads a launch index's state), and the programs are built twice, so a
+still scene keeps 0.456.0's speed (within 0.6 %) and a moving one loads the programs for motion (design.md).
+
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
   CUDA kernel's time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One
@@ -652,9 +657,10 @@ gains, since its 16 M hair segments are custom primitives, whose test the RT cor
 * **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
   photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
   `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.
-* **More scenes (RT-SCENES):** motion as motion transforms, `cavity` and GRIN (compiled out for their
-  stack), mode W. Spheres, isosurfaces, curves, hair, camera-hidden and light-passing materials are done
-  (above).
+* **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
+  isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
+  movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
+  would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
 ## DONE (0.453.1): REVIEW-0453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
 

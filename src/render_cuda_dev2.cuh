@@ -2803,7 +2803,7 @@ __global__ void kVcmCameraT(const __grid_constant__ DScene sc, const __grid_cons
                         if (li >= 0 && sc.emitters[li].area > 0.0 && sc.totalPower > 0.0 && edges >= 2) {
                             const DEmitter& em = sc.emitters[li];
                             double pdfChoice = em.power / sc.totalPower;
-                            const double areaNow = em.area * dLightAreaScaleAt(sc, em, h.ng, h.deformTri);   // its area now
+                            const double areaNow = em.area * dLightAreaScaleAt(sc, em, h.ng, h.deformTri());   // its area now
                             double directPdfA = pdfChoice / areaNow;
                             double emissionPdfW = em.normalTilted       // joint density (see vcm.h)
                                 ? pdfChoice * dAimDirPdfNow(sc, em, wo) / areaNow

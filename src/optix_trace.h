@@ -8,8 +8,8 @@
 // times OptiX against the CUDA walk on the same rays.
 //
 // What the tracer traces is what OptiX meets without a program of ours: triangles, holding still. The
-// render build's programs add custom primitives and camera-hidden triangles. supports() says whether a
-// scene is what one or the other traces.
+// render build's programs add custom primitives, camera-hidden triangles and movers. supports() says
+// whether a scene is what one or the other traces.
 //
 // Built only with OptiX's headers (HAVE_OPTIX), as the denoiser is. OptiX itself is the display
 // driver's, R590 or later for OptiX 9.1's ABI.
@@ -24,17 +24,20 @@ struct Scene;
 
 namespace optixtrace {
 
-// Whether OptiX traces `scene` as it stands: its primitives triangles (its own and its instances') -- and,
-// for the render build (`renderBuild`: a pipeline with its programs, optix_render.cpp), spheres, isosurfaces
-// and curves -- none of them moving. False, with every reason it does not in `why`, otherwise.
+// Whether OptiX traces `scene` as it stands: its primitives triangles holding still (its own and its
+// instances') -- and, for the render build (`renderBuild`: a pipeline with its programs, optix_render.cpp),
+// spheres, isosurfaces and curves, moving or not. False, with every reason it does not in `why`, otherwise.
 bool supports(const Scene& scene, std::string& why, bool renderBuild = false);
 
 // The render build's hit records, as Accel::build places its geometry on them (`renderBuild`) and
-// optix_render.cpp lays them out: the triangles', the scene's own triangles' whose material hides from the
-// camera (their any-hit program passes a camera ray), then the custom primitives', one a kind there may be
-// (spheres, isosurfaces, curve segments: the custom geometry's build inputs, those the scene has, in order).
-// Any other pipeline has the triangles' record alone.
-constexpr unsigned kHitTri = 0, kHitTriHidden = 1, kHitCustom = 2, kHitCustomKinds = 3;
+// optix_render.cpp lays them out: the triangles'; the scene's own triangles' that a query may pass by (whose
+// material hides from the camera, or which move: their any-hit program passes a camera ray by the one, a
+// query with a time by the other, which meets it where the movers' record has it); the custom primitives',
+// one a kind there may be (spheres, isosurfaces, curve segments: the custom geometry's build inputs, those the
+// scene has, in order); the movers' (every moving primitive, tested where a query's time has it). Any other
+// pipeline has the triangles' record alone.
+constexpr unsigned kHitTri = 0, kHitTriFiltered = 1, kHitCustom = 2, kHitCustomKinds = 3,
+                   kHitMover = kHitCustom + kHitCustomKinds, kHitCount = kHitMover + 1;
 
 // `why` given another reason: appended, after a semicolon where it holds one already.
 void addReason(std::string& why, const char* reason);
@@ -56,6 +59,9 @@ public:
     bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild = false);
     // What the rays enter, or 0 before a build has succeeded.
     OptixTraversableHandle handle() const;
+    // The movers' global primitive numbers in device memory, a mover's index in the movers' geometry its
+    // place here (`renderBuild`; null, with `n` 0, for a scene that holds still).
+    const int* movers(unsigned& n) const;
     // Its device memory, compacted.
     size_t bytes() const;
     // The device memory freed, the handle 0.

@@ -33,6 +33,10 @@ And scenes with modes of their own (SCENE_MODES):
            camera's stream -- the case a single sample cannot show. On the GPU at 32 spp, a
            1000-beam map and the surface merges over 4 fixed epochs: the device's beam merge
            weights, which no media-free case reaches.
+  motion   under a shutter: a moving group (a glossy sphere, a quad under a pattern, an instance, an area
+           light) and a deforming mesh under a pattern, in MODES (mode R on the GPU by the CUDA walk,
+           -rtcores off: the RT cores' is check_rtcores'). Every motion path the renderer has: the
+           movers' trees, the hits' times the patterns read, the lights carried to the path's time.
 
 `compare` prints, per case, "identical", or how it differs: the pixels that changed, the
 largest change relative to the pixel, and the change of the image's mean. --tol <rel> passes
@@ -73,6 +77,8 @@ MODES = [  # (tag, ftrace arguments)
 ]
 # Scenes rendered in modes of their own rather than in MODES.
 SCENE_MODES = {
+    # Mode R on the GPU by the CUDA walk: whether the RT cores take a moving scene depends on the build.
+    "motion": [(t, a + ["-rtcores", "off"] if t == "R_gpu" else a) for t, a in MODES],
     "coated": MODES + [("W_cpu", ["-mode", "W", "-spp", "4", "-device", "cpu"]),
                        ("W_gpu", ["-mode", "W", "-spp", "4", "-device", "gpu"])],
     "fog": [("J_cpu", ["-mode", "J", "-spp", "256", "-device", "cpu", "-nojsurf",
@@ -215,6 +221,21 @@ def scenes(out):
             '  density "0.4 + 0.6*saturate(1.2 - 2.0*sqrt((x-0.5)^2 + (y-0.5)^2 + (z-0.5)^2))" }\n'
             'light area { origin 0.35 0.999 0.35  u 0.3 0 0  v 0 0 0.3  normal 0 -1 0  spd preset:bb6500 }\n'
             'camera "cam" { eye 0.5 0.5 2.7  look_at 0.5 0.5 0.5  up 0 1 0  fov_y 40  film { res 32 32 } }\n'),
+        "motion": "scene { units meters  motion_interval -0.5 0.5 }\n" + mats + (
+            'pattern "stripes" { expr "step(0.5, fract(6*x))" }\n'
+            'material "striped" { type mix  layer "white" 0.5  layer "red" 0.5  weight_map pattern:stripes }\n'
+            'material "gloss" { type glossy reflect 0.8  roughness 0.2 }\n'
+            'mesh_asset "ball" { file "%s/sphere.obj"  material gloss }\n'
+            'group { motion { key { translate -0.5 0 0 }  key { translate 0.5 0.2 0  rotate 0 40 0 } }\n'
+            '  sphere { center -0.8 0.4 -0.4  radius 0.35  material gloss }\n'
+            '  quad { origin -0.2 0.1 -0.6  u 0.7 0 0  v 0 0.7 0  material striped }\n'
+            '  mesh_instance { of "ball"  scale 0.3  translate 0.9 0.4 0.2 }\n'
+            '  light area { origin -0.3 2.4 -0.3  u 0.6 0 0  v 0 0 0.6  normal 0 -1 0  spd preset:bb6500'
+            '  power 30 } }\n'
+            'mesh "bend" { file "%s/sphere.obj"  translate 0 0.3 0.8  scale 0.25  material striped\n'
+            '  deform falloff { handle { at 1 0 0  radius 0.9'
+            '  motion { key { to 1 0 0 }  key { to 1 0.3 0 }  key { to 1 0.6 0 } } } } }\n'
+            % (p, p)) + room + lamp + cam.replace("fov_y 45", "fov_y 45  shutter_open -0.5  shutter_close 0.5"),
     }
     paths = {}
     for name, t in text.items():

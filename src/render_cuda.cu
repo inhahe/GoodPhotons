@@ -4851,7 +4851,8 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why
 }
 // A route's entry for the OptiX render build, which mostLocalOf weighs at its pipeline's stack a thread.
 static const char g_rtCoresRoute = 0;
-static_assert(optixrender::kReachSplit == gpu::kOtReachSplit && optixrender::kReachHair == gpu::kOtReachHair,
+static_assert((unsigned)optixrender::kReachSplit == (unsigned)gpu::kOtReachSplit &&
+                  (unsigned)optixrender::kReachHair == (unsigned)gpu::kOtReachHair,
               "the host's reach bits are not the device's (DOtLaunch::reach)");
 #endif
 
@@ -5159,16 +5160,18 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     constexpr unsigned kBlocks = 2048, kThreads = 128;
 #ifdef HAVE_OPTIX_RENDER
     // The OptiX render build's launch (optix_render.h): the same samples and arithmetic, the walks OptiX's. Its
-    // scene (with the traversable) and camera in device memory, a first-event slot and an isosurface hit record
-    // a launch index. A failure here, or of a launch below, renders with the CUDA kernel (a warning), unless
+    // scene (with the traversable) and camera in device memory, a first-event slot and a custom hit slot (an
+    // isosurface's or a mover's record, where the scene has either) a launch index, the movers' numbers. A failure here, or of a launch below, renders with the CUDA kernel (a warning), unless
     // -rtcores on asked for this.
     gpu::DOtThread* d_otThreads = nullptr;
-    gpu::DHit* d_otIso = nullptr;
+    gpu::DOtSlot* d_otSlots = nullptr;
+    unsigned nMovers = 0;
+    const int* d_movers = nullptr;
     gpu::DScene* d_otScene = nullptr;
     gpu::DCamera* d_otCam = nullptr;
     auto rtFallBack = [&](const std::string& why) {
         if (g_rtCores == 2) {
-            cudaFree(d_otThreads); cudaFree(d_otIso); cudaFree(d_otScene); cudaFree(d_otCam);
+            cudaFree(d_otThreads); cudaFree(d_otSlots); cudaFree(d_otScene); cudaFree(d_otCam);
             cudaFree(d_film); cudaFree(d_hits); cudaFree(d_filmSpec);
             freeUpload(up);
             throw std::runtime_error("-rtcores on: mode R on the RT cores failed: " + why);
@@ -5188,9 +5191,10 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     if (otHandle) {
         gpu::DScene sc = up.sc;
         sc.otHandle = otHandle;
+        d_movers = optixrender::movers(nMovers);
         if (cudaMalloc(&d_otThreads, (size_t)kBlocks * kThreads * sizeof(gpu::DOtThread)) != cudaSuccess ||
-            (up.sc.nImplicits > 0 &&
-             cudaMalloc(&d_otIso, (size_t)kBlocks * kThreads * sizeof(gpu::DHit)) != cudaSuccess) ||
+            ((up.sc.nImplicits > 0 || nMovers > 0) &&
+             cudaMalloc(&d_otSlots, (size_t)kBlocks * kThreads * sizeof(gpu::DOtSlot)) != cudaSuccess) ||
             cudaMalloc(&d_otScene, sizeof(gpu::DScene)) != cudaSuccess ||
             cudaMalloc(&d_otCam, sizeof(gpu::DCamera)) != cudaSuccess ||
             cudaMemcpy(d_otScene, &sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -5208,7 +5212,9 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.sc = d_otScene;
             p.cam = d_otCam;
             p.threads = d_otThreads;
-            p.isoHits = d_otIso;
+            p.slots = d_otSlots;
+            p.movers = d_movers;
+            p.nMovers = nMovers;
             p.film = d_film;
             p.hits = d_hits;
             p.filmSpec = d_filmSpec;
@@ -5247,7 +5253,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     cudaFree(d_film); cudaFree(d_hits);
 #ifdef HAVE_OPTIX_RENDER
     cudaFree(d_otThreads);
-    cudaFree(d_otIso);
+    cudaFree(d_otSlots);
     cudaFree(d_otScene);
     cudaFree(d_otCam);
 #endif

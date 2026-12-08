@@ -274,8 +274,41 @@ if(CMAKE_CUDA_COMPILER)
                         "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
                 COMMENT "The OptiX render programs' direct-call graph (tools/optix_dc_graph.py)"
                 VERBATIM)
+            # The same programs for a scene that moves (FT_OT_MOTION: the path's time a launch index's, where the
+            # others hold it at the instant and compile every branch on it out), loaded only for such a scene. Its
+            # direct calls must be the others' -- one graph sizes both stacks -- which the build checks.
+            set(FTRACE_OPTIX_RENDER_MOTION_IR "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev_motion.optixir")
+            set(FTRACE_OPTIX_RENDER_MOTION_IR_CPP "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev_motion_ir.cpp")
+            set(FTRACE_OPTIX_RENDER_MOTION_PTX "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dev_motion.ptx")
+            set(FTRACE_OPTIX_RENDER_MOTION_GRAPH "${CMAKE_CURRENT_BINARY_DIR}/optix_render_dc_graph_motion.h")
+            add_custom_command(OUTPUT "${FTRACE_OPTIX_RENDER_MOTION_IR}"
+                COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir ${FTRACE_OPTIX_RENDER_FLAGS} -DFT_OT_MOTION=1
+                        -o "${FTRACE_OPTIX_RENDER_MOTION_IR}" "${FTRACE_OPTIX_RENDER_SRC}"
+                DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
+                COMMENT "OptiX-IR of src/optix_render_dev.cu, for motion"
+                VERBATIM)
+            add_custom_command(OUTPUT "${FTRACE_OPTIX_RENDER_MOTION_IR_CPP}"
+                COMMAND "${CMAKE_COMMAND}" "-DIN=${FTRACE_OPTIX_RENDER_MOTION_IR}"
+                        "-DOUT=${FTRACE_OPTIX_RENDER_MOTION_IR_CPP}" -DSYM=ftraceOptixRenderMotionIr
+                        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                DEPENDS "${FTRACE_OPTIX_RENDER_MOTION_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                COMMENT "Embedding the OptiX render programs for motion"
+                VERBATIM)
+            add_custom_command(OUTPUT "${FTRACE_OPTIX_RENDER_MOTION_GRAPH}"
+                COMMAND "${CMAKE_CUDA_COMPILER}" -ptx ${FTRACE_OPTIX_RENDER_FLAGS} -DFT_OT_MOTION=1
+                        -o "${FTRACE_OPTIX_RENDER_MOTION_PTX}" "${FTRACE_OPTIX_RENDER_SRC}"
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
+                        "${FTRACE_OPTIX_RENDER_MOTION_PTX}" --header "${FTRACE_OPTIX_RENDER_MOTION_GRAPH}"
+                        --labels "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dc.h"
+                COMMAND "${CMAKE_COMMAND}" -E compare_files "${FTRACE_OPTIX_RENDER_GRAPH}"
+                        "${FTRACE_OPTIX_RENDER_MOTION_GRAPH}"
+                DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS} "${FTRACE_OPTIX_RENDER_GRAPH}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
+                COMMENT "The OptiX render programs for motion: their direct-call graph is the others'"
+                VERBATIM)
             target_sources(ftrace PRIVATE src/optix_render.cpp "${FTRACE_OPTIX_RENDER_IR_CPP}"
-                                          "${FTRACE_OPTIX_RENDER_GRAPH}")
+                                          "${FTRACE_OPTIX_RENDER_GRAPH}" "${FTRACE_OPTIX_RENDER_MOTION_IR_CPP}"
+                                          "${FTRACE_OPTIX_RENDER_MOTION_GRAPH}")
             target_include_directories(ftrace PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_definitions(ftrace PRIVATE HAVE_OPTIX_RENDER=1)
         elseif(NOT FTRACE_GPU_FP32)

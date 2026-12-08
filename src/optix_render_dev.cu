@@ -14,6 +14,7 @@
 #define FT_OPTIX 1
 #include <optix.h>
 
+#include "optix_trace_shared.h"
 #include "render_cuda_dev.cuh"
 
 extern "C" {
@@ -24,26 +25,35 @@ namespace gpu {
 
 __device__ static inline const DScene& otScene() { return *params.sc; }
 
-__device__ DOtThread& dOtThread() { return params.threads[optixGetLaunchIndex().x]; }
+// A launch index's slots by threadIdx, which OptiX makes the launch index (Programming Guide 6.2: %tid). Not by
+// optixGetLaunchIndex(): OptiX inlines every caller of an API function into its callers, and the path's time
+// (dMotionU) is read by the pattern evaluators and the motion helpers, which the walks keep out of line.
+__device__ DOtThread& dOtThread() { return params.threads[threadIdx.x]; }
 
 __device__ bool dOtReaches(unsigned bit) { return (params.reach & bit) != 0; }
 
 __device__ double dOtLenScale() { return otScene().lenScale; }
 
-__device__ DHit& dOtIsoSlot() { return params.isoHits[optixGetLaunchIndex().x]; }
+__device__ DOtSlot& dOtSlot() { return params.slots[threadIdx.x]; }
 
-// A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide),
-// whose any-hit program passes a camera-hidden triangle (__anyhit__camHidden). The geometry with an any-hit
-// program to run says so in its own flags (Accel::build); the rest keeps it off there.
+// A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide)
+// and a query at the path's time (kOtTimed), whose any-hit program passes a camera-hidden or a moving triangle
+// (__anyhit__triFilter). The geometry with an any-hit program to run says so in its own flags
+// (Accel::build); the rest keeps it off there.
 __device__ static inline unsigned dOtRayFlags(unsigned flags) {
-    return (flags & kOtCamHide) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
+    return (flags & (kOtCamHide | kOtTimed)) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
+}
+// A query's visibility mask: at the path's time, the movers' geometry for the moving instances where they stand
+// at the instant (optix_trace_shared.h).
+__device__ static inline OptixVisibilityMask dOtRayMask(unsigned flags) {
+    return OptixVisibilityMask((flags & kOtTimed) ? optixtrace::kRayMaskTimed : optixtrace::kRayMaskInstant);
 }
 
 __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                   unsigned flags, float curveTmin, int skipSph) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
-                  dOtRayFlags(flags), 0, 1, 0, p0, p1, p2);
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags), dOtRayFlags(flags), 0,
+                  1, 0, p0, p1, p2);
     DOtHit r;
     if (!optixHitObjectIsHit()) {
         r.t = -1.0f;
@@ -73,18 +83,18 @@ __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d,
 __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
                             float curveTmin, int skipSph) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
                   dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
     return optixHitObjectIsHit();
 }
 
 __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                 float curveTmin, double& T) {
-    unsigned p0 = kOtAnyHit | kOtSoftFibers, p1 = __float_as_uint(curveTmin), p2 = (unsigned)-1;
+                                 unsigned flags, float curveTmin, double& T) {
+    unsigned p0 = kOtAnyHit | kOtSoftFibers | flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)-1;
     unsigned p3 = (unsigned)__double2loint(T), p4 = (unsigned)__double2hiint(T);
-    // The one query with any-hit on (__anyhit__softFibre): only the curves' build input runs it, the rest
-    // disabling it in their geometry flags (optix_trace.cpp, Accel::build).
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
+    // Any-hit on (__anyhit__softFibre): only the curves' and the movers' build inputs run it, and the filtered
+    // triangles' (__anyhit__triFilter), the rest disabling it in their geometry flags (Accel::build).
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
                   OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2, p3, p4);
     T = __hiloint2double((int)p4, (int)p3);
     return optixHitObjectIsHit();
@@ -105,7 +115,9 @@ FT_OT_DC_LIST(FT_OT_DC_ENTRY)
 // Mode R (kBackward): the same samples as the CUDA kernel's thread g of G, the launch's index of its width.
 extern "C" __global__ void __raygen__backward() {
     const gpu::DOtLaunch& p = params;
-    gpu::bkSamples(gpu::otScene(), *p.cam, p.film, p.hits, p.totalSamples,
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
+    gpu::bkSamples(sc, *p.cam, p.film, p.hits, p.totalSamples,
                    p.chunkSpp, p.sppTotal, p.sampleBase, p.resX, p.diffraction, p.seedBase, p.heroC, p.filmSpec,
                    (long long)optixGetLaunchIndex().x, (long long)optixGetLaunchDimensions().x);
 }
@@ -116,11 +128,13 @@ extern "C" __global__ void __miss__none() {}
 // The custom primitives' test (spheres, isosurfaces, curves): the CUDA walk's own (dOtIntersectCustom), against the
 // closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's (with
 // kOtSoftHit for a soft fibre a transmittance query crossed); a closest query's isosurface record is kept for the
-// walk (dOtIsoSlot), which a closer hit replaces.
+// walk (dOtSlot), which a closer hit replaces. A mover is not here for a query at the path's time
+// (__intersection__mover meets it).
 extern "C" __global__ void __intersection__custom() {
     const gpu::DScene& sc = gpu::otScene();
     const unsigned kind = gpu::dOtKindOfInput(sc, optixGetSbtGASIndex());
     const unsigned flags = optixGetPayload_0();
+    if (!gpu::dOtStillHere(sc, kind, optixGetPrimitiveIndex(), flags)) return;
     const float curveTmin = __uint_as_float(optixGetPayload_1());
     const int skipSph = (int)optixGetPayload_2();
     const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
@@ -148,7 +162,46 @@ extern "C" __global__ void __intersection__custom() {
                                  skipSph, h))
         return;
     if (optixReportIntersection(h.t, kind) && kind == gpu::kOtImplicit && !(flags & gpu::kOtAnyHit))
-        gpu::dOtIsoSlot() = h;
+        gpu::dOtSlot().hit = h;
+}
+
+// The movers' test, for a query at the path's time (kOtTimed; the movers' geometry is that query's alone, by its
+// mask): the CUDA walk's timed tests (dOtIntersectMover), the query's state from the payload. The hit's kind is
+// kOtMover (with kOtSoftHit for a moving soft fibre a transmittance query crossed); a closest query's record is
+// kept for the walk (dOtSlot), with the solid its triangle bounds.
+extern "C" __global__ void __intersection__mover() {
+    const gpu::DScene& sc = gpu::otScene();
+    const unsigned flags = optixGetPayload_0();
+    if (!(flags & gpu::kOtTimed)) return;
+    const int g = params.movers[optixGetPrimitiveIndex()];
+    const float curveTmin = __uint_as_float(optixGetPayload_1());
+    const int skipSph = (int)optixGetPayload_2();
+    const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
+    const gpu::DVec3 ro{(gpu::Real)o.x, (gpu::Real)o.y, (gpu::Real)o.z};
+    const gpu::DVec3 rd{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z};
+    gpu::DHit h;
+    h.t = optixGetRayTmax();
+    h.valid = false;
+    h.matId = 0;
+    h.sensorId = -1;
+    h.emitter = -1;
+    if (flags & gpu::kOtSoftFibers) {
+        bool crossed;
+        double pass;
+        if (gpu::dOtSoftMover(sc, g, ro, rd, optixGetRayTmin(), curveTmin, h, crossed, pass)) {
+            if (crossed)
+                optixReportIntersection(h.t, gpu::kOtMover | gpu::kOtSoftHit, (unsigned)__double2loint(pass),
+                                        (unsigned)__double2hiint(pass));
+            return;
+        }
+    }
+    int bounds = -1;
+    if (!gpu::dOtIntersectMover(sc, g, ro, rd, optixGetRayTmin(), flags, curveTmin, skipSph, h, bounds)) return;
+    if (optixReportIntersection(h.t, gpu::kOtMover) && !(flags & gpu::kOtAnyHit)) {
+        gpu::DOtSlot& slot = gpu::dOtSlot();
+        slot.hit = h;
+        slot.bounds = bounds;
+    }
 }
 
 // A transmittance query's hit on a curve (dOtTraceTransmit). A soft fibre (kOtSoftHit) multiplies what it lets
@@ -166,11 +219,16 @@ extern "C" __global__ void __anyhit__softFibre() {
     if (T > 1e-4) optixIgnoreIntersection();
 }
 
-// A camera-hidden triangle's hit (the scene's own triangles whose material hides from the camera; Accel::build
-// gives them this record): not there for a camera ray (kOtCamHide), there for any other ray, which it shadows and
-// shows itself to. Instanced triangles are not hidden, as in the CUDA walk.
-extern "C" __global__ void __anyhit__camHidden() {
-    if (optixGetPayload_0() & gpu::kOtCamHide) optixIgnoreIntersection();
+// A filtered triangle's hit (the scene's own triangles a query may pass by; Accel::build gives them this record):
+// not there for a camera ray (kOtCamHide) if its material hides from the camera -- there for any other ray, which
+// it shadows and shows itself to -- nor, if it moves, for a query at the path's time (kOtTimed), which meets it
+// in the movers' geometry. Instanced triangles are not hidden, as in the CUDA walk.
+extern "C" __global__ void __anyhit__triFilter() {
+    const gpu::DScene& sc = gpu::otScene();
+    const unsigned flags = optixGetPayload_0();
+    const unsigned prim = optixGetPrimitiveIndex();   // the scene's own triangle (instance 0)
+    if ((flags & gpu::kOtTimed) && sc.mo.primMoves && sc.mo.primMoves[prim]) optixIgnoreIntersection();
+    if ((flags & gpu::kOtCamHide) && sc.mats[sc.tris[prim].matId].hideCamera != 0) optixIgnoreIntersection();
 }
 
 // With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),

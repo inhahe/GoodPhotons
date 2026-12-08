@@ -33,9 +33,13 @@
 #include <unistd.h>
 #endif
 
-// The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (cmake/embed_binary.cmake).
+// The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (cmake/embed_binary.cmake): for a
+// scene that holds still, whose path's time is the instant throughout (and every timed branch compiled out), and
+// for one that moves (FT_OT_MOTION: the path's time a launch index's).
 extern const unsigned char ftraceOptixRenderIr[];
 extern const size_t ftraceOptixRenderIrSize;
+extern const unsigned char ftraceOptixRenderMotionIr[];
+extern const size_t ftraceOptixRenderMotionIrSize;
 
 namespace optixrender {
 
@@ -92,7 +96,7 @@ constexpr ReachOnly kReachOnly[] = {
     {"__direct_callable__bkInteractHair", kReachHair},
     {"__direct_callable__bkHairHeroStep", kReachHair},
 };
-constexpr unsigned kReaches = kReachSplit | kReachHair;   // every mask is a subset: 4 stacks
+constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion;   // every mask is a subset of it
 // kCallables' index of `name`, or -1.
 constexpr int callableIndex(std::string_view name) {
     for (unsigned k = 0; k < sizeof(kCallables) / sizeof(kCallables[0]); ++k)
@@ -106,29 +110,28 @@ constexpr bool reachOnlyListed() {
 }
 static_assert(reachOnlyListed(), "a direct callable only some renders reach is not in FT_OT_DC_LIST");
 
-struct State {
-    OptixDeviceContext ctx = nullptr;
+// One variant of the programs (kStill, kMoving: optix_render_dev.cu with FT_OT_MOTION off or on) as loaded: its
+// module, program groups, pipeline and shader binding table.
+enum Variant { kStill = 0, kMoving = 1 };
+struct Programs {
     OptixModule module = nullptr;
-    // The raygens, the miss, the triangles' hit group, the exception, the callables, the custom primitives' and
-    // the camera-hidden triangles' hit groups.
+    // The raygens, the miss, the triangles' hit group, the exception, the callables, the custom primitives',
+    // the filtered triangles' and the movers' hit groups.
     std::vector<OptixProgramGroup> groups;
     OptixPipeline pipe = nullptr;
     size_t paramsBytes = 0;                  // the launch parameters' size the module was compiled for
-    // The pipeline's stack: the direct callables' from traversal and the continuation's (OptiX's own
-    // figures), and from the raygen the deepest chain of direct calls' for each reach (kReach mask); which
-    // reach is set (-1: none yet), and the whole a thread.
+    // The pipeline's stack: the direct callables' from traversal and the continuation's (OptiX's own figures;
+    // the movers' programs' in kMoving's alone, the one a scene with movers renders with), and from the raygen
+    // the deepest chain of direct calls' for each reach (kReach mask); which reach is set (-1: none yet), and
+    // the whole a thread.
     unsigned dcTrav = 0, cont = 0, dcState[kReaches + 1] = {};
     int reach = -1;
     size_t stackBytes = 0;
     DevBuf records, params;
     OptixShaderBindingTable sbt{};           // raygenRecord set by each launch
-    // The acceleration structures, and the scene they were built for (address, generation, build).
-    optixtrace::Accel accel;
-    const Scene* scene = nullptr;
-    uint64_t sceneGen = 0, sceneBuild = 0;
     std::string loadError;                   // a load that failed, kept: it is not tried again
 
-    void releasePipeline() {
+    void release() {
         if (pipe) optixPipelineDestroy(pipe);
         pipe = nullptr;
         for (OptixProgramGroup p : groups)
@@ -144,9 +147,19 @@ struct State {
         reach = -1;
         stackBytes = 0;
     }
+};
+struct State {
+    OptixDeviceContext ctx = nullptr;
+    Programs programs[2];                    // by Variant, each loaded when a render first wants it
+    int active = -1;                         // the variant prepare() last made ready (-1: none)
+    // The acceleration structures, and the scene they were built for (address, generation, build).
+    optixtrace::Accel accel;
+    const Scene* scene = nullptr;
+    uint64_t sceneGen = 0, sceneBuild = 0;
+
     ~State() {
         accel.release();
-        releasePipeline();
+        for (Programs& p : programs) p.release();
         if (ctx) optixDeviceContextDestroy(ctx);
     }
 };
@@ -158,6 +171,7 @@ State* g_state = nullptr;
 // cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
 // frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
 // FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters).
+// FTRACE_RTCORES_MOTION=1: every scene rendered with the programs for motion (prepare), to measure them.
 int debugLevel() {
     static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
@@ -226,15 +240,21 @@ bool context(std::string& err) {
     return true;
 }
 
-// Compile the module from the embedded OptiX-IR, its tasks run on `threads` threads (optixModuleCreateWithTasks).
-// The driver's cache answers at once; a compile says so if it runs past a few seconds (it takes minutes).
-bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPipelineCompileOptions& pco,
-                   unsigned threads, std::string& err) {
+// What a variant's programs are called in what ftrace says.
+const char* variantName(Variant v) { return v == kMoving ? "OptiX render programs for motion" : "OptiX render programs"; }
+
+// Compile variant `v`'s module from its embedded OptiX-IR into `s`, its tasks run on `threads` threads
+// (optixModuleCreateWithTasks). The driver's cache answers at once; a compile says so if it runs past a few
+// seconds (it takes minutes).
+bool compileModule(OptixDeviceContext ctx, Programs& s, Variant v, const OptixModuleCompileOptions& mco,
+                   const OptixPipelineCompileOptions& pco, unsigned threads, std::string& err) {
     char log[8192];
     size_t logSize = sizeof log;
     OptixTask first = nullptr;
-    if (!checkLog(optixModuleCreateWithTasks(s.ctx, &mco, &pco, reinterpret_cast<const char*>(ftraceOptixRenderIr),
-                                             ftraceOptixRenderIrSize, log, &logSize, &s.module, &first),
+    const unsigned char* ir = v == kMoving ? ftraceOptixRenderMotionIr : ftraceOptixRenderIr;
+    const size_t irSize = v == kMoving ? ftraceOptixRenderMotionIrSize : ftraceOptixRenderIrSize;
+    if (!checkLog(optixModuleCreateWithTasks(ctx, &mco, &pco, reinterpret_cast<const char*>(ir), irSize, log,
+                                             &logSize, &s.module, &first),
                   "optixModuleCreateWithTasks", log, logSize, err))
         return false;
     std::mutex mu;
@@ -271,8 +291,8 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
     std::thread watch([&] {
         std::unique_lock<std::mutex> lk(wmu);
         if (!wcv.wait_for(lk, std::chrono::seconds(3), [&] { return done; })) {
-            std::printf("[rtcores] compiling the OptiX render programs on %u threads (a few minutes at most, once a "
-                        "build: the driver caches them) ...\n", threads);
+            std::printf("[rtcores] compiling the %s on %u threads (a few minutes at most, once a build: the "
+                        "driver caches them) ...\n", variantName(v), threads);
             std::fflush(stdout);
         }
     });
@@ -288,14 +308,15 @@ bool compileModule(State& s, const OptixModuleCompileOptions& mco, const OptixPi
     OptixModuleCompileState state{};
     optixModuleGetCompilationState(s.module, &state);
     if (failed || state != OPTIX_MODULE_COMPILE_STATE_COMPLETED) {
-        err = "the OptiX render programs did not compile";
+        err = std::string("the ") + variantName(v) + " did not compile";
         return false;
     }
     return true;
 }
 
 // The module, its program groups and the pipeline, for launch parameters of `bytes` bytes.
-bool makePipeline(State& s, size_t bytes, std::string& err) {
+// Variant `v`'s module, program groups and pipeline in `s`, for launch parameters of `bytes` bytes.
+bool makePipeline(OptixDeviceContext ctx, Programs& s, Variant v, size_t bytes, std::string& err) {
     OptixModuleCompileOptions mco{};
     mco.maxRegisterCount = envUInt("FTRACE_RTCORES_MAXREG", kMaxRegisters, 0, 255);
     if (debugging()) std::printf("[rtcores] compiling to %u registers a thread (0: OptiX's own)\n", mco.maxRegisterCount);
@@ -315,17 +336,17 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
                                  (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
     const auto t0 = std::chrono::steady_clock::now();
     const unsigned threads = compileThreads();
-    if (!compileModule(s, mco, pco, threads, err)) {
+    if (!compileModule(ctx, s, v, mco, pco, threads, err)) {
         // A compile on many threads can run out of memory where one would not: once more on one.
         if (threads == 1) return false;
         std::fprintf(stderr, "[rtcores] warning: %s -- compiling again on one thread\n", err.c_str());
         if (s.module) optixModuleDestroy(s.module);
         s.module = nullptr;
-        if (!compileModule(s, mco, pco, 1, err)) return false;
+        if (!compileModule(ctx, s, v, mco, pco, 1, err)) return false;
     }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 2.0) {   // a compile, not the driver's cache: once a build
-        std::printf("[rtcores] compiled the OptiX render programs in %.0f s (the driver caches them)\n", sec);
+        std::printf("[rtcores] compiled the %s in %.0f s (the driver caches them)\n", variantName(v), sec);
         std::fflush(stdout);
     }
 
@@ -369,17 +390,24 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         c.hitgroup.moduleAH = s.module;
         c.hitgroup.entryFunctionNameAH = "__anyhit__softFibre";
         desc.push_back(c);
-        OptixProgramGroupDesc hid{};
-        hid.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the camera-hidden triangles: their any-hit program
-        hid.hitgroup.moduleAH = s.module;
-        hid.hitgroup.entryFunctionNameAH = "__anyhit__camHidden";
-        desc.push_back(hid);
+        OptixProgramGroupDesc f{};
+        f.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the filtered triangles: their any-hit program
+        f.hitgroup.moduleAH = s.module;
+        f.hitgroup.entryFunctionNameAH = "__anyhit__triFilter";
+        desc.push_back(f);
+        OptixProgramGroupDesc mv{};
+        mv.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the movers: theirs, and a soft fibre's any-hit program
+        mv.hitgroup.moduleIS = s.module;
+        mv.hitgroup.entryFunctionNameIS = "__intersection__mover";
+        mv.hitgroup.moduleAH = s.module;
+        mv.hitgroup.entryFunctionNameAH = "__anyhit__softFibre";
+        desc.push_back(mv);
     }
     s.groups.assign(desc.size(), nullptr);
     char log[8192];
     size_t logSize = sizeof log;
     OptixProgramGroupOptions pgo{};
-    if (!checkLog(optixProgramGroupCreate(s.ctx, desc.data(), (unsigned)desc.size(), &pgo, log, &logSize,
+    if (!checkLog(optixProgramGroupCreate(ctx, desc.data(), (unsigned)desc.size(), &pgo, log, &logSize,
                                           s.groups.data()),
                   "optixProgramGroupCreate", log, logSize, err))
         return false;
@@ -387,16 +415,24 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     plo.maxTraceDepth = 1;
     plo.maxDirectCallableDepthFromState = kMaxDcDepth;
     logSize = sizeof log;
-    if (!checkLog(optixPipelineCreate(s.ctx, &pco, &plo, s.groups.data(), (unsigned)s.groups.size(), log, &logSize,
+    if (!checkLog(optixPipelineCreate(ctx, &pco, &plo, s.groups.data(), (unsigned)s.groups.size(), log, &logSize,
                                       &s.pipe),
                   "optixPipelineCreate", log, logSize, err))
         return false;
+    // OptiX's figures for traversal and the continuation: the movers' programs' in kMoving alone (their
+    // intersection program walks an instance's asset in software), the variant a scene with movers renders with.
+    const OptixProgramGroup moverGroup = s.groups[kNumRaygens + 5 + kNumCallables];
     OptixStackSizes ss{};
     for (OptixProgramGroup p : s.groups)
-        if (!check(optixUtilAccumulateStackSizes(p, &ss, s.pipe), "optixUtilAccumulateStackSizes", err)) return false;
-    unsigned dcTrav = 0, dcState = 0, cont = 0;
-    if (!check(optixUtilComputeStackSizes(&ss, 1, 0, 0, &dcTrav, &dcState, &cont), "optixUtilComputeStackSizes", err))
-        return false;
+        if ((v == kMoving || p != moverGroup) &&
+            !check(optixUtilAccumulateStackSizes(p, &ss, s.pipe), "optixUtilAccumulateStackSizes", err))
+            return false;
+    {
+        unsigned dcState = 0;
+        if (!check(optixUtilComputeStackSizes(&ss, 1, 0, 0, &s.dcTrav, &dcState, &s.cont),
+                   "optixUtilComputeStackSizes", err))
+            return false;
+    }
     // The direct callables' stack from the raygen: the heaviest chain of frames the call graph allows
     // (optix_render_dc_graph.h). OptiX's own bound, the largest frame times the depth, reserves several times
     // that for every resident thread, which paged the local memory out of the card (a render 46x slower).
@@ -428,29 +464,31 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         for (const int id : kRaygenCalls)
             if (id >= 0) s.dcState[reach] = std::max(s.dcState[reach], deepest[(size_t)id]);
     }
-    s.dcTrav = dcTrav;
-    s.cont = cont;
     if (debugging()) {
-        std::printf("[rtcores] the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split loops "
-                    "%.1f KB, with both %.1f KB (largest frame %.1f KB); continuation %u B, from traversal %u B\n",
-                    s.dcState[0] / 1024.0, s.dcState[kReachHair] / 1024.0, s.dcState[kReachSplit] / 1024.0,
-                    s.dcState[kReaches] / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
+        std::printf("[rtcores] %s: the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split "
+                    "loops %.1f KB, with both %.1f KB (largest frame %.1f KB); continuation %u B, from traversal %u B\n",
+                    variantName(v), s.dcState[0] / 1024.0, s.dcState[kReachHair] / 1024.0,
+                    s.dcState[kReachSplit] / 1024.0, s.dcState[kReachHair | kReachSplit] / 1024.0, ss.dssDC / 1024.0,
+                    s.cont, s.dcTrav);
         std::fflush(stdout);
     }
 
     // The records: the raygens, the miss, the hit groups in optixtrace's layout (kHitTri: the triangles', the
-    // camera-hidden triangles', then the custom primitives' one for each custom build input there may be, where
-    // Accel::build places that geometry), the exception, the callables.
-    constexpr unsigned kHits = optixtrace::kHitCustom + optixtrace::kHitCustomKinds;
-    static_assert(optixtrace::kHitTri == 0 && optixtrace::kHitTriHidden == 1 && optixtrace::kHitCustom == 2,
+    // filtered triangles', the custom primitives' one for each custom build input there may be, the movers';
+    // Accel::build places the geometry on them), the exception, the callables.
+    constexpr unsigned kHits = optixtrace::kHitCount;
+    static_assert(optixtrace::kHitTri == 0 && optixtrace::kHitTriFiltered == 1 && optixtrace::kHitCustom == 2 &&
+                      optixtrace::kHitMover == optixtrace::kHitCustom + optixtrace::kHitCustomKinds &&
+                      kHits == optixtrace::kHitMover + 1,
                   "the hit groups below are laid out in optixtrace's order");
     const OptixProgramGroup tris = s.groups[kNumRaygens + 1], exception = s.groups[kNumRaygens + 2],
                             custom = s.groups[kNumRaygens + 3 + kNumCallables],
-                            hidden = s.groups[kNumRaygens + 4 + kNumCallables];
+                            filtered = s.groups[kNumRaygens + 4 + kNumCallables];
     std::vector<OptixProgramGroup> order(s.groups.begin(), s.groups.begin() + kNumRaygens + 1);   // raygens, miss
     order.push_back(tris);
-    order.push_back(hidden);
+    order.push_back(filtered);
     for (unsigned k = 0; k < optixtrace::kHitCustomKinds; ++k) order.push_back(custom);
+    order.push_back(moverGroup);
     order.push_back(exception);
     for (unsigned k = 0; k < kNumCallables; ++k) order.push_back(s.groups[kNumRaygens + 3 + k]);
     std::vector<SbtRecord> rec(order.size());
@@ -505,19 +543,29 @@ unsigned reachOf(const Scene& scene, bool split) {
             reach |= kReachHair;
             break;
         }
+    if (scene.hasMotion()) reach |= kReachMotion;
     return reach;
+}
+
+const int* movers(unsigned& n) {
+    n = 0;
+    return g_state ? g_state->accel.movers(n) : nullptr;
 }
 
 bool prepare(size_t paramsBytes, unsigned reach, std::string& err) {
     if (!context(err)) return false;
-    State& s = *g_state;
+    State& st = *g_state;
+    // A scene that moves renders with the programs for motion; any other with those that hold the time still
+    // (FTRACE_RTCORES_MOTION=1: every scene with the programs for motion, to measure what they cost one).
+    const Variant v = ((reach & kReachMotion) || envSet("FTRACE_RTCORES_MOTION")) ? kMoving : kStill;
+    Programs& s = st.programs[v];
     if (!s.loadError.empty()) {
         err = s.loadError;
         return false;
     }
     if (!s.pipe) {
-        if (!makePipeline(s, paramsBytes, err)) {
-            s.releasePipeline();
+        if (!makePipeline(st.ctx, s, v, paramsBytes, err)) {
+            s.release();
             s.loadError = err;
             return false;
         }
@@ -529,35 +577,48 @@ bool prepare(size_t paramsBytes, unsigned reach, std::string& err) {
         err = "a reach the stack is not sized for";
         return false;
     }
+    st.active = v;
     if (s.reach == (int)reach) return true;
     // Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they
     // are queued.
-    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[reach], s.cont, 2),
-               "optixPipelineSetStackSize", err)) {
+    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[reach], s.cont, 2), "optixPipelineSetStackSize",
+               err)) {
         s.reach = -1;
         s.stackBytes = 0;
+        st.active = -1;
         return false;
     }
     s.reach = (int)reach;
     s.stackBytes = (size_t)s.dcState[reach] + s.cont + s.dcTrav;
     if (debugging()) {
-        std::printf("[rtcores] stack a thread %.1f KB (%s the split loops, %s hair)\n", s.stackBytes / 1024.0,
-                    (reach & kReachSplit) ? "with" : "without", (reach & kReachHair) ? "with" : "without");
+        std::printf("[rtcores] stack a thread %.1f KB (%s the split loops, %s hair, %s movers)\n",
+                    s.stackBytes / 1024.0, (reach & kReachSplit) ? "with" : "without",
+                    (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without");
         std::fflush(stdout);
     }
     return true;
 }
 
-size_t stackBytesPerThread() { return g_state ? g_state->stackBytes : 0; }
+namespace {
+// The variant prepare() last made ready, or null.
+const Programs* activePrograms() {
+    return g_state && g_state->active >= 0 ? &g_state->programs[g_state->active] : nullptr;
+}
+}  // namespace
 
-unsigned sizedFor() { return g_state && g_state->reach >= 0 ? (unsigned)g_state->reach : 0u; }
+size_t stackBytesPerThread() { return activePrograms() ? activePrograms()->stackBytes : 0; }
+
+unsigned sizedFor() {
+    const Programs* p = activePrograms();
+    return p && p->reach >= 0 ? (unsigned)p->reach : 0u;
+}
 
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
-    if (!g_state || !g_state->pipe) {
+    if (!g_state || g_state->active < 0 || !g_state->programs[g_state->active].pipe) {
         err = "the OptiX render programs are not prepared";
         return false;
     }
-    State& s = *g_state;
+    Programs& s = g_state->programs[g_state->active];   // prepare()'s, for this render
     if (s.paramsBytes != bytes) {
         err = "launch parameters of another size than the programs were compiled for";
         return false;

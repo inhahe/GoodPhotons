@@ -4787,15 +4787,75 @@ struct Scene {
     // gathered once per (set, segment), not per primitive. The segment count follows how far
     // the movers travel: a sample of them, each one's sweep against its own size, up to
     // kMaxMotionSegments (a slow drift needs one, a spinning wheel all of them).
+    // The moving isosurfaces, curve segments and instances: their global numbers and their boxes at the
+    // instant, which moverBoxes carries by each transform (its eight corners: an affine image of the box
+    // holds the moved shape).
+    void movingOthers(std::vector<int>& others, std::vector<Aabb>& otherBox) const {
+        others.clear();
+        otherBox.clear();
+        const int nTS = (int)(tris.size() + spheres.size());
+        for (int g = nTS; g < (int)(tris.size() + spheres.size() + implicits.size() + curveSegs.size() +
+                                    instances.size()); ++g)
+            if (primMotion(g) >= 0) { others.push_back(g); otherBox.push_back(otherPrimBox(g)); }
+    }
+    // The movers' boxes over the stretch [ua, ub] of the interval -- each holding its primitive wherever it
+    // is in that stretch -- in `boxes`, their global numbers in `prims`: the moving and deforming triangles,
+    // the moving spheres, then `others` (movingOthers', with their instant boxes `otherBox`). Each set's
+    // transforms over the stretch -- the blends at its two ends and the keys inside it, which bound it there
+    // since it moves linearly between keys -- are gathered once, not per primitive. The segment trees'
+    // (buildMoveTrees, a stretch each), and the OptiX render build's (the whole interval).
+    void moverBoxes(double ua, double ub, const std::vector<int>& others, const std::vector<Aabb>& otherBox,
+                    std::vector<Aabb>& boxes, std::vector<int>& prims) const {
+        const int nT = (int)tris.size(), nS = (int)spheres.size();
+        const double pad = 1e-6;   // as collectPrimBoxes pads a triangle
+        std::vector<std::vector<Affine>> windows(motionSets.size());
+        for (size_t set = 0; set < motionSets.size(); ++set) {
+            std::vector<Affine>& w = windows[set];
+            w.push_back(motionAt((int)set, ua));
+            w.push_back(motionAt((int)set, ub));
+            const MotionKeys& mk = motionSets[set];
+            for (int j = 0; j < mk.keys; ++j) {
+                const double t = motionT[(size_t)(mk.first + j)];
+                if (t > ua && t < ub) w.push_back(motionXf[(size_t)(mk.first + j)]);
+            }
+        }
+        boxes.clear();
+        prims.clear();
+        for (int i = 0; i < nT; ++i) {
+            const Tri& t = tris[(size_t)i];
+            if (t.motion < 0 && t.vkeys < 0) continue;
+            Aabb b;
+            if (t.vkeys >= 0) b = deformBox(t, ua, ub, t.motion >= 0 ? &windows[(size_t)t.motion] : nullptr);
+            else
+                for (const Affine& D : windows[(size_t)t.motion]) {
+                    b.expand(D.apply(t.v0)); b.expand(D.apply(t.v1)); b.expand(D.apply(t.v2));
+                }
+            b.lo = b.lo - Vec3{pad, pad, pad}; b.hi = b.hi + Vec3{pad, pad, pad};
+            boxes.push_back(b); prims.push_back(i);
+        }
+        for (int i = 0; i < nS; ++i) {
+            const Sphere& sp = spheres[(size_t)i];
+            if (sp.motion < 0) continue;
+            Aabb b;
+            for (const Affine& D : windows[(size_t)sp.motion]) {
+                bool nonUniform = false;
+                const Vec3 c = D.apply(sp.c);
+                const double rr = sp.r * D.uniformScale(nonUniform);
+                b.expand(c - Vec3{rr, rr, rr}); b.expand(c + Vec3{rr, rr, rr});
+            }
+            boxes.push_back(b); prims.push_back(nT + i);
+        }
+        for (size_t j = 0; j < others.size(); ++j) {
+            Aabb b;
+            for (const Affine& D : windows[(size_t)primMotion(others[j])]) expandCarried(b, otherBox[j], D);
+            boxes.push_back(b); prims.push_back(others[j]);
+        }
+    }
     void buildMoveTrees() {
         const int nT = (int)tris.size(), nS = (int)spheres.size();
-        // Isosurfaces, curve segments and instances are boxed by their instant box carried by
-        // each transform (its eight corners): an affine image of the box holds the moved shape.
-        std::vector<int> others;   // their global numbers
-        std::vector<Aabb> otherBox;   // and their instant boxes
-        for (int g = nT + nS; g < (int)(tris.size() + spheres.size() + implicits.size() +
-                                        curveSegs.size() + instances.size()); ++g)
-            if (primMotion(g) >= 0) { others.push_back(g); otherBox.push_back(otherPrimBox(g)); }
+        std::vector<int> others;
+        std::vector<Aabb> otherBox;
+        movingOthers(others, otherBox);
         double ratio = 1.0;
         {
             int movT = 0, movS = 0;
@@ -4852,53 +4912,10 @@ struct Scene {
         if (useStillTree_) buildStillTree(false);
         bvhMove.assign((size_t)motionSegments_, Bvh{});
         movePrim.assign((size_t)motionSegments_, {});
-        const double pad = 1e-6;   // as collectPrimBoxes pads a triangle
-        std::vector<std::vector<Affine>> windows(motionSets.size());
         std::vector<Aabb> boxes;
         for (int k = 0; k < motionSegments_; ++k) {
             const double ua = (double)k / motionSegments_, ub = (double)(k + 1) / motionSegments_;
-            for (size_t set = 0; set < motionSets.size(); ++set) {
-                std::vector<Affine>& w = windows[set];
-                w.clear();
-                w.push_back(motionAt((int)set, ua));
-                w.push_back(motionAt((int)set, ub));
-                const MotionKeys& mk = motionSets[set];
-                for (int j = 0; j < mk.keys; ++j) {
-                    const double t = motionT[(size_t)(mk.first + j)];
-                    if (t > ua && t < ub) w.push_back(motionXf[(size_t)(mk.first + j)]);
-                }
-            }
-            boxes.clear();
-            std::vector<int>& mp = movePrim[(size_t)k];
-            for (int i = 0; i < nT; ++i) {
-                const Tri& t = tris[(size_t)i];
-                if (t.motion < 0 && t.vkeys < 0) continue;
-                Aabb b;
-                if (t.vkeys >= 0) b = deformBox(t, ua, ub, t.motion >= 0 ? &windows[(size_t)t.motion] : nullptr);
-                else
-                    for (const Affine& D : windows[(size_t)t.motion]) {
-                        b.expand(D.apply(t.v0)); b.expand(D.apply(t.v1)); b.expand(D.apply(t.v2));
-                    }
-                b.lo = b.lo - Vec3{pad, pad, pad}; b.hi = b.hi + Vec3{pad, pad, pad};
-                boxes.push_back(b); mp.push_back(i);
-            }
-            for (int i = 0; i < nS; ++i) {
-                const Sphere& sp = spheres[(size_t)i];
-                if (sp.motion < 0) continue;
-                Aabb b;
-                for (const Affine& D : windows[(size_t)sp.motion]) {
-                    bool nonUniform = false;
-                    const Vec3 c = D.apply(sp.c);
-                    const double rr = sp.r * D.uniformScale(nonUniform);
-                    b.expand(c - Vec3{rr, rr, rr}); b.expand(c + Vec3{rr, rr, rr});
-                }
-                boxes.push_back(b); mp.push_back(nT + i);
-            }
-            for (size_t j = 0; j < others.size(); ++j) {
-                Aabb b;
-                for (const Affine& D : windows[(size_t)primMotion(others[j])]) expandCarried(b, otherBox[j], D);
-                boxes.push_back(b); mp.push_back(others[j]);
-            }
+            moverBoxes(ua, ub, others, otherBox, boxes, movePrim[(size_t)k]);
             bvhMove[(size_t)k].build(boxes);
         }
     }
