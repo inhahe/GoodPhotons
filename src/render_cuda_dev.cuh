@@ -20423,7 +20423,7 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
 struct DOtCommon {
     const DScene* sc;
     DOtThread* threads;
-    unsigned reach;     // what the pipeline's stack holds (kOtReach bits; optixrender::sizedFor)
+    unsigned reach;     // what the pipeline's stack holds (kOtReach bits; optixrender::Prepared::reach)
     DOtSlot* slots;     // a launch index's custom hit slot (dOtSlot), where the scene has isosurfaces or movers
     const int* movers;  // the movers' global primitive numbers, by their index in the movers' geometry
                         // (optixtrace::Accel::movers)

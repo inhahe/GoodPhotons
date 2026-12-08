@@ -674,9 +674,15 @@ itself) is compiled out until the camera connections come over: 0.18 M lines, 27
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
-## DONE (0.458.1): REVIEW-0458 — the Opus (xhigh) review of 0.458.0 (RT-MODES stages 1-4)
+## DONE (0.458.2): REVIEW-0458 — the Opus (xhigh) reviews of 0.458.0 (RT-MODES stages 1-4) and 0.458.1
 
-Fourteen findings, each checked against the code; all addressed in 0.458.1 (its commit message has each):
+Fourteen findings on 0.458.0, each checked against the code; all addressed in 0.458.1 (its commit message has
+each). Ten more on 0.458.1's restructure, all addressed in 0.458.2: a pass that failed on the RT cores after
+others traced there still sent the rest to the CUDA kernel, a count and its fill on two routes (now it fails
+the render, whose buffers guards free -- under -rtcores on the first failure does too, at once, not after the
+render ran on); the render's own photon-buffer budget asked the route again rather than weighing the one it
+had decided; mode S decided after uploading the scene; OtCommon freed by hand; the failure paths untested
+(FTRACE_RTCORES_FAIL_PHOTON_LAUNCH now injects one, and check_rtcores takes each). 0.458.1's:
 * The photon passes decided their route, built the traversable and allocated their launch state at every
   launch, after the render had sized its photon buffers by the free memory: a count pass and its fill could
   take different routes (and deposit different photons), the traversable's memory was in no budget, and a

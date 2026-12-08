@@ -13927,16 +13927,20 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   for motion where a pass has a time (an epoch of a blurred moving scene, a mode S pass of one). Only a pass
   with no camera asks (the camera connections are not in the build yet), and on the megakernel (no photon
   pass runs on the wavefront backend, which stays CUDA's). A render decides its passes' route once
-  (`OtForward`, `otForwardBegin`): a mode-M deposit at its start, a failed `-loadmap` included, a mode-S
-  session at its start -- before their large buffers, readying the launch state then: the programs, the
-  traversable (whose memory the photon buffers' budget then sees) and what every OptiX launch carries
-  (`OtCommon`, mode R's too). Every pass keeps to it, so a count pass and its fill draw the same photons.
-  `launchForward` hands each pass with no camera to it (`otForwardLaunch`): `__raygen__forward` over as many
-  launch indices as kTrace's grid has threads, with kTrace's arguments (`DOtForwardLaunch`, the scene copied
-  in again for a pass's time), so the two draw the same photons. Under `-rtcores on` a scene the route cannot
-  take fails before the render allocates; a launch that fails leaves the render's later passes on the CUDA
-  kernel, said on stderr, and under `-rtcores on` fails the render once it holds nothing (`otForwardFinish`;
-  mode M's upload and mode S's session are freed on every way out). `prepare` returns the programs it readied
+  (`OtForward`): before it uploads anything (`otForwardDecide`: the programs, and the traversable, whose memory
+  its buffers' budget then sees) -- a mode-M deposit at its start, or once a `-loadmap` has failed, a mode-S
+  session at its start -- and readies it for the upload before its own buffers (`otForwardMake`: what every
+  OptiX launch carries, `OtCommon`, which mode R's launch uses too). Every pass keeps to it, so a count pass
+  and its fill draw the same photons, and the render's own budget weighs that route's memory
+  (`photonPassesLocalBytes`: the programs' stack, `Prepared::stackBytes`, or kTrace's). `launchForward` hands
+  each pass with no camera to it (`otForwardLaunch`): `__raygen__forward` over as many launch indices as
+  kTrace's grid has threads, with kTrace's arguments (`DOtForwardLaunch`, the scene copied in again for a
+  pass's time), so the two draw the same photons. Under `-rtcores on` a scene the route cannot take fails
+  before the render uploads. A launch that fails before any of the render's passes traced on the RT cores
+  sends them to the CUDA kernel, said on stderr (mode S's passes are independent, so each starts afresh); one
+  that fails after, or under `-rtcores on`, fails the render, whose buffers and upload guards free
+  (`DeviceFrees`, `UploadGuard`; mode S's session is held so too) -- a count on one route and its fill on
+  another would deposit different photons. `prepare` returns the programs it readied
   (`optixrender::Prepared`: the family, the variant, the stack's reach), which `launch` takes -- setting the
   pipeline's stack again where another prepare, a preflight's route or another render's, moved it -- so what a
   render prepared is what its launches run.
@@ -14045,7 +14049,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
-  one). The VRAM preflight weighs that
+  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>` fails the process's n-th photon launch as a failed launch does
+  (the photon passes' failure paths, which check_rtcores takes). The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
   route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts each
   family's graph's depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds

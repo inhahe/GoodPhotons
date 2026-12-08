@@ -66,6 +66,11 @@ path went on differently: a few pixels, never the image's level.
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
             passes, refused before the render allocates anything).
+  fail      a photon launch that fails (FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>, the process's n-th): in mode M,
+            the first under -rtcores auto sends the render's passes to the CUDA kernel, which finishes it,
+            saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
+            two routes); the first under -rtcores on fails it. In mode S, a later pass's failing on its first
+            launch sends the session's passes to the CUDA kernel (its passes are independent).
 
 Exits 1 on any failure; skips (and passes) without a CUDA device or a build without OptiX.
 """
@@ -336,7 +341,11 @@ def main():
     }
     # The photon programs compiled before anything is timed: the still ones and those for motion.
     for warm in (scenes["box"][0], scenes["motion"][0]):
-        run(exe, warm, os.path.join(a.out, "warm.png"), ["-n", "10000", "-spp", "1", "-rtcores", "on"], mode="M")
+        w = run(exe, warm, os.path.join(a.out, "warm.png"), ["-n", "10000", "-spp", "1", "-rtcores", "on"], mode="M")
+        if w.returncode != 0 or "[rtcores] photon passes trace on the RT cores" not in w.stdout + w.stderr:
+            print("  warm-up of %s did not trace on the RT cores (exit %d):%s%s"
+                  % (os.path.basename(warm), w.returncode, NL, (w.stdout + w.stderr)[-600:]))
+            ok = False
     print("photon:")
     for name, (scene, mode, extra) in photon.items():
         imgs, times = {}, {}
@@ -408,6 +417,31 @@ def main():
     print("         mode M: -rtcores on %s, -rtcores auto %s"
           % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
     ok &= refused and fell
+
+    box = scenes["box"][0]
+
+    def failing(tag, n, rt, mode, extra):
+        r = run(exe, box, os.path.join(a.out, "fail_%s.png" % tag), extra + ["-rtcores", rt],
+                {"FTRACE_RTCORES_FAIL_PHOTON_LAUNCH": str(n)}, mode=mode)
+        return r.returncode, r.stdout + r.stderr
+    m_args = ["-n", "200000", "-spp", "1"]
+    rc1, t1 = failing("M1", 1, "auto", "M", m_args)
+    fell1 = rc1 == 0 and "warning: a photon pass failed on the RT cores" in t1
+    rc2, t2 = failing("M2", 2, "auto", "M", m_args)
+    failed2 = rc2 != 0 and "cannot finish on one route" in t2
+    rc3, t3 = failing("Mon", 1, "on", "M", m_args)
+    failed3 = rc3 != 0 and "-rtcores on: a photon pass failed on the RT cores" in t3
+    # Few enough photons a pass that its first buffer holds them: one launch a pass, so the second is pass 2's.
+    rc4, t4 = failing("S2", 2, "auto", "S", ["-n", "200000", "-spp", "3"])
+    fell4 = rc4 == 0 and "warning: a photon pass failed on the RT cores" in t4
+    print("fail:    mode M: the first launch under auto %s; the second %s; the first under -rtcores on %s"
+          % ("fell back" if fell1 else "DID NOT FALL BACK", "failed the render" if failed2 else "DID NOT FAIL IT",
+             "failed it" if failed3 else "DID NOT FAIL IT"))
+    print("         mode S: a later pass's first launch %s" % ("fell back" if fell4 else "DID NOT FALL BACK"))
+    for good, rc, text in ((fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)):
+        if not good:
+            print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
+    ok &= fell1 and failed2 and failed3 and fell4
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
