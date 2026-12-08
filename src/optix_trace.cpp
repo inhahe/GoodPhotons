@@ -87,9 +87,9 @@ bool supports(const Scene& scene, std::string& why, bool customPrims) {
     why.clear();
     if (!customPrims && !scene.spheres.empty()) addReason(why, "it holds spheres");
     if (!customPrims && !scene.implicits.empty()) addReason(why, "it holds isosurfaces");
-    if (!scene.curveSegs.empty()) addReason(why, "it holds curves");
+    if (!customPrims && !scene.curveSegs.empty()) addReason(why, "it holds curves");
     if (scene.hasMotion()) addReason(why, "something in it moves");
-    const bool custom = customPrims && !(scene.spheres.empty() && scene.implicits.empty());
+    const bool custom = customPrims && !(scene.spheres.empty() && scene.implicits.empty() && scene.curveSegs.empty());
     if (scene.tris.empty() && scene.instances.empty() && !custom) addReason(why, "it holds nothing to trace");
     return why.empty();
 }
@@ -183,11 +183,12 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1);
     }
     // The custom primitives (`customPrims`: the render build tests them in its intersection program): spheres,
-    // isosurfaces, a build input each in one geometry AS, in that order (the device's dOtKindOfInput), each box
-    // the scene's tree boxes the primitive in (Scene::primBox), padded for the float it is stored in. Placed with
-    // the shader binding table's custom records (after the triangles' one).
+    // isosurfaces, curve segments, a build input each in one geometry AS, in that order (the device's
+    // dOtKindOfInput), each box the scene's tree boxes the primitive in (Scene::primBox), padded for the float
+    // it is stored in. Placed with the shader binding table's custom records (after the triangles' one).
     if (customPrims) {
-        const size_t nT = scene.tris.size(), nS = scene.spheres.size(), nI = scene.implicits.size();
+        const size_t nT = scene.tris.size(), nS = scene.spheres.size(), nI = scene.implicits.size(),
+                     nC = scene.curveSegs.size();
         auto aabb = [&](size_t g) {
             const Aabb b = scene.primBox(g);
             const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) + std::fabs(b.hi.x) +
@@ -195,20 +196,30 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
             return OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
                              (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)};
         };
+        // Any-hit off, but for the curves: a shadow ray's transmittance multiplies a soft fibre's in there
+        // (optix_render_dev.cu, __anyhit__softFibre), which must run once a segment the ray crosses.
         std::vector<std::vector<OptixAabb>> boxes;
+        std::vector<unsigned> flags;
         if (nS) {
             boxes.emplace_back();
             for (size_t i = 0; i < nS; ++i) boxes.back().push_back(aabb(nT + i));
+            flags.push_back(OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT);
         }
         if (nI) {
             boxes.emplace_back();
             for (size_t i = 0; i < nI; ++i) boxes.back().push_back(aabb(nT + nS + i));
+            flags.push_back(OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT);
+        }
+        if (nC) {
+            boxes.emplace_back();
+            boxes.back().reserve(nC);
+            for (size_t i = 0; i < nC; ++i) boxes.back().push_back(aabb(nT + nS + nI + i));
+            flags.push_back(OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL);
         }
         if (!boxes.empty()) {
             std::vector<DevBuf> bufs(boxes.size());
             std::vector<CUdeviceptr> ptrs(boxes.size());
             std::vector<OptixBuildInput> ins(boxes.size());
-            const unsigned flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
             for (size_t k = 0; k < boxes.size(); ++k) {
                 if (!bufs[k].upload(boxes[k].data(), boxes[k].size() * sizeof(OptixAabb), err)) return false;
                 ptrs[k] = bufs[k].p;
@@ -217,7 +228,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
                 in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
                 in.customPrimitiveArray.aabbBuffers = &ptrs[k];
                 in.customPrimitiveArray.numPrimitives = (unsigned)boxes[k].size();
-                in.customPrimitiveArray.flags = &flags;
+                in.customPrimitiveArray.flags = &flags[k];
                 in.customPrimitiveArray.numSbtRecords = 1;
             }
             OptixTraversableHandle h = 0;
@@ -225,6 +236,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
             if (!buildAccel(ctx, ins.data(), (unsigned)ins.size(), out, h, err)) return false;
             m.gas.push_back(std::move(out));
             place(h, Affine::identity(), (unsigned)scene.instances.size() + 1, 1);
+            inst.back().flags = OPTIX_INSTANCE_FLAG_NONE;   // the geometry flags above decide
         }
     }
     if (inst.empty()) {

@@ -79,22 +79,32 @@ static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward, "the direct-call graph is 
 // same mechanism holds (the smaller their L2, the more). The step is sharp, so a change to the programs can
 // move it: sweep FTRACE_RTCORES_MAXREG again.
 constexpr unsigned kMaxRegisters = 176;
-// The direct callables only a render that splits at dispersion reaches (-herosplit: bkRadianceHero's split
-// loop, which runs the single-wavelength loop inside its own frame). Without it the stack leaves their chains
-// out (prepare); their dispatcher traps if one is reached under that stack (DOtLaunch::splitSized).
-constexpr const char* kSplitOnly[] = {"__direct_callable__bkRadianceHeroLoopSplit"};
+// The direct callables only some renders reach (prepare's `reach`): the split loop of a render that splits at
+// dispersion (-herosplit: bkRadianceHero's, which runs the single-wavelength loop inside its own frame), and the
+// hair code of a scene with a hair material. A render that cannot reach one has a stack that leaves its chains
+// out (prepare); its dispatcher traps if it is reached under that stack (DOtLaunch::reach).
+struct ReachOnly {
+    const char* name;
+    unsigned reach;   // the kReach bit a render needs to reach it
+};
+constexpr ReachOnly kReachOnly[] = {
+    {"__direct_callable__bkRadianceHeroLoopSplit", kReachSplit},
+    {"__direct_callable__bkInteractHair", kReachHair},
+    {"__direct_callable__bkHairHeroStep", kReachHair},
+};
+constexpr unsigned kReaches = kReachSplit | kReachHair;   // every mask is a subset: 4 stacks
 // kCallables' index of `name`, or -1.
 constexpr int callableIndex(std::string_view name) {
     for (unsigned k = 0; k < sizeof(kCallables) / sizeof(kCallables[0]); ++k)
         if (name == kCallables[k]) return (int)k;
     return -1;
 }
-constexpr bool splitOnlyListed() {
-    for (const char* name : kSplitOnly)
-        if (callableIndex(name) < 0) return false;
+constexpr bool reachOnlyListed() {
+    for (const ReachOnly& r : kReachOnly)
+        if (callableIndex(r.name) < 0) return false;
     return true;
 }
-static_assert(splitOnlyListed(), "a split-only direct callable is not in FT_OT_DC_LIST");
+static_assert(reachOnlyListed(), "a direct callable only some renders reach is not in FT_OT_DC_LIST");
 
 struct State {
     OptixDeviceContext ctx = nullptr;
@@ -103,10 +113,10 @@ struct State {
     OptixPipeline pipe = nullptr;
     size_t paramsBytes = 0;                  // the launch parameters' size the module was compiled for
     // The pipeline's stack: the direct callables' from traversal and the continuation's (OptiX's own
-    // figures), and from the raygen the deepest chain of direct calls', without the split loops [0] and
-    // with them [1]; which of the two is set (-1: neither yet), and the whole a thread.
-    unsigned dcTrav = 0, cont = 0, dcState[2] = {0, 0};
-    int split = -1;
+    // figures), and from the raygen the deepest chain of direct calls' for each reach (kReach mask); which
+    // reach is set (-1: none yet), and the whole a thread.
+    unsigned dcTrav = 0, cont = 0, dcState[kReaches + 1] = {};
+    int reach = -1;
     size_t stackBytes = 0;
     DevBuf records, params;
     OptixShaderBindingTable sbt{};           // raygenRecord set by each launch
@@ -127,8 +137,9 @@ struct State {
         records.release();
         params.release();
         paramsBytes = 0;
-        dcTrav = cont = dcState[0] = dcState[1] = 0;
-        split = -1;
+        dcTrav = cont = 0;
+        for (unsigned& d : dcState) d = 0;
+        reach = -1;
         stackBytes = 0;
     }
     ~State() {
@@ -291,8 +302,9 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     OptixPipelineCompileOptions pco{};
     pco.usesMotionBlur = 0;
     pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-    pco.numPayloadValues = 3;   // the custom primitives' intersection program's query state (dOtTraceClosest)
-    pco.numAttributeValues = 2;   // a triangle's barycentrics
+    pco.numPayloadValues = 5;   // the custom primitives' intersection program's query state (dOtTraceClosest),
+                                // and a shadow ray's transmittance (dOtTraceTransmit)
+    pco.numAttributeValues = 2;   // a triangle's barycentrics; what a soft fibre lets through (__anyhit__softFibre)
     pco.exceptionFlags = debugLevel() >= 2 ? (OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH)
                                            : OPTIX_EXCEPTION_FLAG_NONE;
     pco.pipelineLaunchParamsVariableName = "params";
@@ -347,9 +359,13 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     }
     {
         OptixProgramGroupDesc c{};
-        c.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the custom primitives: their intersection program alone
+        // The custom primitives: their intersection program, and the any-hit program of the curves' input (the
+        // others disable it in their geometry flags, so one group serves every custom input's record).
+        c.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
         c.hitgroup.moduleIS = s.module;
         c.hitgroup.entryFunctionNameIS = "__intersection__custom";
+        c.hitgroup.moduleAH = s.module;
+        c.hitgroup.entryFunctionNameAH = "__anyhit__softFibre";
         desc.push_back(c);
     }
     s.groups.assign(desc.size(), nullptr);
@@ -386,31 +402,32 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         frame[k] = one.dssDC;
         if (debugging()) std::printf("[rtcores]   frame %6.1f KB  %s\n", one.dssDC / 1024.0, kCallables[k]);
     }
-    std::vector<char> splitOnly(kNumCallables, 0);
-    for (const char* name : kSplitOnly) splitOnly[(size_t)callableIndex(name)] = 1;
+    std::vector<unsigned> needs(kNumCallables, 0);   // the reach a callable needs (kReachOnly's; 0 for any)
+    for (const ReachOnly& r : kReachOnly) needs[(size_t)callableIndex(r.name)] = r.reach;
     // The graph is acyclic (tools/optix_dc_graph.py refuses a cycle), so a callee's chain is done first in an
-    // order of decreasing depth; a few passes over the list settle it. Without the split loops, a chain
-    // through one counts for nothing.
-    for (int split = 0; split <= 1; ++split) {
+    // order of decreasing depth; a few passes over the list settle it. A chain through a callable the reach
+    // leaves out counts for nothing.
+    for (unsigned reach = 0; reach <= kReaches; ++reach) {
         std::vector<unsigned> deepest(kNumCallables, 0);
         for (unsigned pass = 0; pass <= kNumCallables; ++pass)
             for (unsigned k = 0; k < kNumCallables; ++k) {
-                if (!split && splitOnly[k]) continue;
+                if ((needs[k] & reach) != needs[k]) continue;
                 unsigned below = 0;
                 for (size_t c = 0; c < kCalls[k].n; ++c)
                     if (kCalls[k].ids[c] >= 0) below = std::max(below, deepest[(size_t)kCalls[k].ids[c]]);
                 deepest[k] = frame[k] + below;
             }
-        s.dcState[split] = 0;
+        s.dcState[reach] = 0;
         for (const int id : kRaygenCalls)
-            if (id >= 0) s.dcState[split] = std::max(s.dcState[split], deepest[(size_t)id]);
+            if (id >= 0) s.dcState[reach] = std::max(s.dcState[reach], deepest[(size_t)id]);
     }
     s.dcTrav = dcTrav;
     s.cont = cont;
     if (debugging()) {
-        std::printf("[rtcores] the deepest chain of direct calls %.1f KB, %.1f KB with the split loops (largest "
-                    "frame %.1f KB); continuation %u B, from traversal %u B\n",
-                    s.dcState[0] / 1024.0, s.dcState[1] / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
+        std::printf("[rtcores] the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split loops "
+                    "%.1f KB, with both %.1f KB (largest frame %.1f KB); continuation %u B, from traversal %u B\n",
+                    s.dcState[0] / 1024.0, s.dcState[kReachHair] / 1024.0, s.dcState[kReachSplit] / 1024.0,
+                    s.dcState[kReaches] / 1024.0, ss.dssDC / 1024.0, cont, dcTrav);
         std::fflush(stdout);
     }
 
@@ -453,11 +470,6 @@ bool supports(const Scene& scene, std::string& why) {
     // What the build compiles out (render_cuda_dev.cuh, FT_OPTIX): OptiX copies a helper that reaches a trace into
     // every caller, each copy with stack of its own, so what these scenes need would swell every program's stack.
     if (grin::sceneHasGrin(scene)) addReason(why, "it bends rays (GRIN)");
-    for (const Material& m : scene.mats)
-        if (m.type == MatType::Hair) {
-            addReason(why, "a material is hair");
-            break;
-        }
     return why.empty();
 }
 
@@ -474,7 +486,17 @@ unsigned long long traversable(const Scene& scene, std::string& err) {
     return s.accel.handle();
 }
 
-bool prepare(size_t paramsBytes, bool heroSplit, std::string& err) {
+unsigned reachOf(const Scene& scene, bool split) {
+    unsigned reach = split ? kReachSplit : 0u;
+    for (const Material& m : scene.mats)
+        if (m.type == MatType::Hair) {
+            reach |= kReachHair;
+            break;
+        }
+    return reach;
+}
+
+bool prepare(size_t paramsBytes, unsigned reach, std::string& err) {
     if (!context(err)) return false;
     State& s = *g_state;
     if (!s.loadError.empty()) {
@@ -491,20 +513,24 @@ bool prepare(size_t paramsBytes, bool heroSplit, std::string& err) {
         err = "launch parameters of another size than the programs were compiled for";
         return false;
     }
-    if (s.split == (int)heroSplit) return true;
+    if (reach > kReaches) {
+        err = "a reach the stack is not sized for";
+        return false;
+    }
+    if (s.reach == (int)reach) return true;
     // Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they
     // are queued.
-    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[heroSplit], s.cont, 2),
+    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[reach], s.cont, 2),
                "optixPipelineSetStackSize", err)) {
-        s.split = -1;
+        s.reach = -1;
         s.stackBytes = 0;
         return false;
     }
-    s.split = heroSplit ? 1 : 0;
-    s.stackBytes = (size_t)s.dcState[heroSplit] + s.cont + s.dcTrav;
+    s.reach = (int)reach;
+    s.stackBytes = (size_t)s.dcState[reach] + s.cont + s.dcTrav;
     if (debugging()) {
-        std::printf("[rtcores] stack a thread %.1f KB (%s the split loops)\n", s.stackBytes / 1024.0,
-                    heroSplit ? "with" : "without");
+        std::printf("[rtcores] stack a thread %.1f KB (%s the split loops, %s hair)\n", s.stackBytes / 1024.0,
+                    (reach & kReachSplit) ? "with" : "without", (reach & kReachHair) ? "with" : "without");
         std::fflush(stdout);
     }
     return true;
@@ -512,7 +538,7 @@ bool prepare(size_t paramsBytes, bool heroSplit, std::string& err) {
 
 size_t stackBytesPerThread() { return g_state ? g_state->stackBytes : 0; }
 
-bool sizedForSplit() { return g_state && g_state->split == 1; }
+unsigned sizedFor() { return g_state && g_state->reach >= 0 ? (unsigned)g_state->reach : 0u; }
 
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
     if (!g_state || !g_state->pipe) {

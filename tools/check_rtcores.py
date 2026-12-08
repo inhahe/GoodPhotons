@@ -9,7 +9,8 @@ path went on differently: a few pixels, never the image's level.
 
   match     each scene below, mode R on the GPU with -rtcores on and with -rtcores off (same seed): the on
             run says it traced on the RT cores with the stack its case can reach (the split loops' for
-            split alone: FTRACE_RTCORES_DEBUG=1 prints it), and the two HDR images agree -- the whole image's light
+            split alone, the hair code's for the hair cases alone: FTRACE_RTCORES_DEBUG=1 prints it), and
+            the two HDR images agree -- the whole image's light
             within 0.2 %, and all but 0.5 % of the pixels within 1 % of the pixel -- at 64 spp. Times
             both (the render's own report), for the record.
               box    a quad cornell box, an area light, a glass torus mesh and instanced tori (an asset
@@ -25,8 +26,18 @@ path went on differently: a few pixels, never the image's level.
               iso    the box with an isosurface (a noisy blob) for the torus (its record kept from the
                      intersection program, not traced again)
               gallery scenes/gallery.ftsl at 320x180: spheres, isosurfaces, glass, a mirror
-  refuse    a scene with a curve: -rtcores on fails and names it; -rtcores auto renders it with the
-            CUDA walk and says so.
+              curve  the box with a diffuse curve for the torus
+  hair     hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
+            through a coat bounces off dozens. So the walks agree in law, not sample by sample: each case
+            renders over 8 seeds a walk, and the mean images agree -- the whole image's light within 4
+            standard errors (from the seeds' spread), and each 40x40 block's within 5.
+              solid  a fur ball, its fibres opaque
+              half   the same at `opacity 0.5`: a shadow ray's transmittance through the fibres
+                     multiplied up by the any-hit program
+              pat    the same, its opacity a pattern
+              null   at `opacity 0` the coat must vanish: on the RT cores, against the ball with no fur
+  refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
+            it; -rtcores auto renders it with the CUDA walk and says so.
 
 Exits 1 on any failure; skips (and passes) without a CUDA device or a build without OptiX.
 """
@@ -75,14 +86,96 @@ SPHERE = BOX.replace('mesh "glass_torus"', 'sphere {{ center 0.5 0.3 0.45  radiu
 ISO = BOX.replace('mesh "glass_torus"', 'isosurface {{ material steel  translate 0.5 0.3 0.45  scale 0.2\n'
                   '    function {{ expr "r - 0.8 - 0.15*noise(3*x, 3*y, 3*z)" }}\n'
                   '    contained_by {{ min -1.2 -1.2 -1.2  max 1.2 1.2 1.2 }}  max_gradient 3 }}\n# mesh "glass_torus"')
-CURVE = BOX.replace('mesh "glass_torus"', 'curve {{ material white  radius 0.01  point 0.3 0.1 0.4  point 0.5 0.4 0.5'
-                    '  point 0.7 0.2 0.6 }}\n# mesh "glass_torus"')
+CURVE = BOX.replace('mesh "glass_torus"', 'curve {{ material white  radius 0.02  segments 16  point 0.3 0.1 0.4'
+                    '  point 0.5 0.4 0.5  point 0.7 0.2 0.6  point 0.6 0.6 0.4 }}\n# mesh "glass_torus"')
+FUR ="""scene {{ units meters  spectral 360 830 1 }}
+material "white" {{ type diffuse  reflect whitewall 0.75 }}
+material "grey"  {{ type diffuse  reflect 0.30 }}
+material "skin"  {{ type diffuse  reflect rgb 0.35 0.26 0.22 }}
+pattern "op" {{ expr "0.2 + 0.6*clamp(y*4 - 0.6, 0, 1)" }}
+material "blonde" {{ type hair  reflect rgb 0.72 0.55 0.28  beta_m 0.30  beta_n 0.30  opacity {opacity} }}
+quad {{ origin 0 0 0   u 1 0 0   v 0 0 1   material white }}
+quad {{ origin 0 1 0   u 0 0 1   v 1 0 0   material white }}
+quad {{ origin 0 0 0   u 0 1 0   v 1 0 0   material grey  }}
+quad {{ origin 0 0 0   u 0 0 1   v 0 1 0   material white }}
+quad {{ origin 1 0 0   u 0 1 0   v 0 0 1   material white }}
+light area {{
+    origin 0.35 0.985 0.35   u 0.30 0 0   v 0 0 0.30   normal 0 -1 0
+    power 120   spd preset:d65
+}}
+sphere "b1" {{ center 0.5 0.22 0.5  radius 0.12  material skin }}
+{coat}
+camera "cam" {{
+    eye 0.50 0.50 1.9   look_at 0.50 0.22 0.5   up 0 1 0   fov_y 40
+    mode R
+    film {{ res 320 180 }}
+}}
+"""
+COAT = """fur "b1_coat" {
+    on "b1"   material blonde
+    count 40000   length 0.06  length_jitter 0.35   radius 0.0006
+    droop 0.55   jitter 0.25   seed 1
+}"""
+CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
+                     'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
+                     'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
 
 
-def run(exe, scene, png, extra, env=None):
-    cmd = [exe, "-in", scene, "-device", "gpu", "-mode", "R", "-hdr", "-no-meter", "-seed", "7", "-o", png] + extra
+def run(exe, scene, png, extra, env=None, seed=7):
+    cmd = [exe, "-in", scene, "-device", "gpu", "-mode", "R", "-hdr", "-no-meter", "-seed", str(seed), "-o", png] + extra
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
                           env=dict(os.environ, **(env or {})))
+
+
+def sized_for(name, out, split, hair):
+    """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
+    split loops and `hair` hair ("with" or "without"): the last one set (the decision sizes it for -herosplit,
+    the render then for what it can reach). Says so where not."""
+    sized = re.findall(r"\[rtcores\] stack a thread [\d.]+ KB \((with|without) the split loops, (with|without) "
+                       r"hair\)", out)
+    if sized and sized[-1] == (split, hair):
+        return True
+    print("%-7s rendered with the stack %s, not %s the split loops and %s hair"
+          % (name, "%s the split loops and %s hair" % sized[-1] if sized else "(none printed)", split, hair))
+    return False
+
+
+SEEDS, BLOCK = 8, 40   # the hair cases': renders a walk, and the side of a block compared
+
+
+def light_over_seeds(exe, out, tag, scene, rt):
+    """`scene` rendered with -rtcores `rt` over SEEDS seeds at 32 spp: each render's light, the whole image's
+    (the first column) and each BLOCK x BLOCK block's, a row a seed. A string (what went wrong) on failure."""
+    rows = []
+    for k in range(SEEDS):
+        png = os.path.join(out, "%s_%s.png" % (tag, rt))
+        r = run(exe, scene, png, ["-spp", "32", "-rtcores", rt], {"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else None,
+                seed=100 + k)
+        text = r.stdout + r.stderr
+        if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
+            return "-rtcores %s failed (exit %d)%s%s" % (rt, r.returncode, NL, text[-600:])
+        if rt == "on" and "[rtcores] mode R traces on the RT cores" not in text:
+            return "-rtcores on did not trace on the RT cores:%s%s" % (NL, text[-600:])
+        if rt == "on" and k == 0 and not sized_for(tag, text, "without", "with"):
+            return "its stack is not the one a hair scene needs"
+        lum = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64).sum(axis=-1)
+        h, w = lum.shape[0] - lum.shape[0] % BLOCK, lum.shape[1] - lum.shape[1] % BLOCK
+        blocks = lum[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).sum(axis=(1, 3)).ravel()
+        rows.append(np.concatenate(([lum.sum()], blocks)))
+    return np.array(rows)
+
+
+def agree_in_law(a, b):
+    """Whether the renders `a` and `b` (light_over_seeds') have one mean: the difference of their means in
+    standard errors of it (Welch's), the whole image's within 4 and every block's within 5 (blocks dark in both
+    left out). The verdict, and a line saying it."""
+    se = np.sqrt(a.var(axis=0, ddof=1) / len(a) + b.var(axis=0, ddof=1) / len(b))
+    z = (a.mean(axis=0) - b.mean(axis=0)) / np.maximum(se, 1e-30)
+    zb = z[1:][se[1:] > 0]
+    good = abs(z[0]) <= 4.0 and (zb.size == 0 or np.abs(zb).max() <= 5.0)
+    return good, ("light %+.3f%% = %+.2f standard errors; %d blocks, the worst %.2f"
+                  % (100.0 * (a[:, 0].mean() - b[:, 0].mean()) / max(abs(b[:, 0].mean()), 1e-30), z[0], zb.size,
+                     np.abs(zb).max() if zb.size else 0.0))
 
 
 def seconds(out):
@@ -112,7 +205,7 @@ def main():
             scenes["split1"] = (p, ["-spp", "64", "-heroc", "1", "-herosplit"])
     scenes["curv"] = (os.path.join(ROOT, "scenes", "pattern_curvature.ftsl"), ["-spp", "64", "-r", "360", "200"])
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
-    for name, text in (("sphere", SPHERE), ("iso", ISO)):
+    for name, text in (("sphere", SPHERE), ("iso", ISO), ("curve", CURVE)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
@@ -140,15 +233,8 @@ def main():
             if mode == "on" and "[rtcores] mode R traces on the RT cores" not in out:
                 print("%-7s -rtcores on did not trace on the RT cores:%s%s" % (name, NL, out[-600:]))
                 ok = False
-            if mode == "on":
-                # The stack it rendered with: the last one set (the decision sizes it for -herosplit, the render
-                # then for what it can reach).
-                sized = re.findall(r"\[rtcores\] stack a thread [\d.]+ KB \((with|without) the split loops\)", out)
-                want = "with" if name == "split" else "without"
-                if not sized or sized[-1] != want:
-                    print("%-7s rendered with the stack %s the split loops, not %s" % (
-                        name, sized[-1] if sized else "(none printed)", want))
-                    ok = False
+            if mode == "on" and not sized_for(name, out, "with" if name == "split" else "without", "without"):
+                ok = False
             imgs[mode] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[mode] = seconds(out)
         if len(imgs) < 2:
@@ -167,12 +253,32 @@ def main():
     for r in rows:
         print("  " + r)
 
-    crv = os.path.join(a.out, "curve.ftsl")
-    open(crv, "w", encoding="utf-8").write(CURVE.format(torus=torus, medium=""))
-    on = run(exe, crv, os.path.join(a.out, "curve_on.png"), ["-spp", "1", "-rtcores", "on"])
-    auto = run(exe, crv, os.path.join(a.out, "curve_auto.png"), ["-spp", "1", "-rtcores", "auto"])
-    refused = on.returncode != 0 and "curves" in (on.stdout + on.stderr)
-    fell = auto.returncode == 0 and "takes the CUDA walk: it holds curves" in (auto.stdout + auto.stderr)
+    fur = {}
+    for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
+                                ("zero", "0", COAT), ("bare", "1", "")):
+        fur[name] = os.path.join(a.out, "fur_%s.ftsl" % name)
+        open(fur[name], "w", encoding="utf-8").write(FUR.format(opacity=opacity, coat=coat))
+    print("hair:")
+    for name, (sa, ra), (sb, rb) in (("solid", ("solid", "on"), ("solid", "off")),
+                                     ("half", ("half", "on"), ("half", "off")),
+                                     ("pat", ("pat", "on"), ("pat", "off")),
+                                     ("null", ("zero", "on"), ("bare", "on"))):
+        la = light_over_seeds(exe, a.out, "fur_" + sa, fur[sa], ra)
+        lb = light_over_seeds(exe, a.out, "fur_" + sb, fur[sb], rb)
+        if isinstance(la, str) or isinstance(lb, str):
+            print("  %-6s %s" % (name, la if isinstance(la, str) else lb))
+            ok = False
+            continue
+        good, line = agree_in_law(la, lb)
+        ok &= good
+        print("  %-6s %s   %s" % (name, line, "ok" if good else "FAIL"))
+
+    cav = os.path.join(a.out, "cavity.ftsl")
+    open(cav, "w", encoding="utf-8").write(CAVITY.format(torus=torus, medium=""))
+    on = run(exe, cav, os.path.join(a.out, "cavity_on.png"), ["-spp", "1", "-rtcores", "on"])
+    auto = run(exe, cav, os.path.join(a.out, "cavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
+    refused = on.returncode != 0 and "cavity" in (on.stdout + on.stderr)
+    fell = auto.returncode == 0 and "takes the CUDA walk: a pattern reads `cavity`" in (auto.stdout + auto.stderr)
     print("refuse:  -rtcores on %s, -rtcores auto %s" % ("refused" if refused else "DID NOT REFUSE",
                                                          "took the CUDA walk" if fell else "DID NOT FALL BACK"))
     ok &= refused and fell

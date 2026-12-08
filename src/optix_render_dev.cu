@@ -26,7 +26,7 @@ __device__ static inline const DScene& otScene() { return *params.sc; }
 
 __device__ DOtThread& dOtThread() { return params.threads[optixGetLaunchIndex().x]; }
 
-__device__ bool dOtSplitSized() { return params.splitSized != 0; }
+__device__ bool dOtReaches(unsigned bit) { return (params.reach & bit) != 0; }
 
 __device__ double dOtLenScale() { return otScene().lenScale; }
 
@@ -71,6 +71,18 @@ __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float
     return optixHitObjectIsHit();
 }
 
+__device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                 float curveTmin, double& T) {
+    unsigned p0 = kOtAnyHit | kOtSoftFibers, p1 = __float_as_uint(curveTmin), p2 = (unsigned)-1;
+    unsigned p3 = (unsigned)__double2loint(T), p4 = (unsigned)__double2hiint(T);
+    // The one query with any-hit on (__anyhit__softFibre): only the curves' build input runs it, the rest
+    // disabling it in their geometry flags (optix_trace.cpp, Accel::build).
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
+                  OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2, p3, p4);
+    T = __hiloint2double((int)p4, (int)p3);
+    return optixHitObjectIsHit();
+}
+
 }  // namespace gpu
 
 // The direct callables, in FT_OT_DC_LIST's order (the shader binding table's).
@@ -94,13 +106,15 @@ extern "C" __global__ void __raygen__backward() {
 // Never invoked (optixTraverse does not), but a pipeline's shader binding table names one.
 extern "C" __global__ void __miss__none() {}
 
-// The custom primitives' test (spheres, isosurfaces): the CUDA walk's own (dOtIntersectCustom), against the
-// closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's; a
-// closest query's isosurface record is kept for the walk (dOtIsoSlot), which a closer hit replaces.
+// The custom primitives' test (spheres, isosurfaces, curves): the CUDA walk's own (dOtIntersectCustom), against the
+// closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's (with
+// kOtSoftHit for a soft fibre a transmittance query crossed); a closest query's isosurface record is kept for the
+// walk (dOtIsoSlot), which a closer hit replaces.
 extern "C" __global__ void __intersection__custom() {
     const gpu::DScene& sc = gpu::otScene();
     const unsigned kind = gpu::dOtKindOfInput(sc, optixGetSbtGASIndex());
     const unsigned flags = optixGetPayload_0();
+    const float curveTmin = __uint_as_float(optixGetPayload_1());
     const int skipSph = (int)optixGetPayload_2();
     const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
     const gpu::DVec3 ro{(gpu::Real)o.x, (gpu::Real)o.y, (gpu::Real)o.z};
@@ -111,10 +125,38 @@ extern "C" __global__ void __intersection__custom() {
     h.matId = 0;
     h.sensorId = -1;
     h.emitter = -1;
-    if (!gpu::dOtIntersectCustom(sc, kind, optixGetPrimitiveIndex(), ro, rd, optixGetRayTmin(), flags, skipSph, h))
+    if (kind == gpu::kOtCurve && (flags & gpu::kOtSoftFibers)) {
+        // A shadow ray's transmittance (dOtTraceTransmit): a soft fibre is reported with what it lets through,
+        // for the any-hit program to multiply in.
+        bool crossed;
+        double pass;
+        if (gpu::dOtSoftFibre(sc, optixGetPrimitiveIndex(), ro, rd, optixGetRayTmin(), curveTmin, h, crossed, pass)) {
+            if (crossed)
+                optixReportIntersection(h.t, kind | gpu::kOtSoftHit, (unsigned)__double2loint(pass),
+                                        (unsigned)__double2hiint(pass));
+            return;
+        }
+    }
+    if (!gpu::dOtIntersectCustom(sc, kind, optixGetPrimitiveIndex(), ro, rd, optixGetRayTmin(), flags, curveTmin,
+                                 skipSph, h))
         return;
     if (optixReportIntersection(h.t, kind) && kind == gpu::kOtImplicit && !(flags & gpu::kOtAnyHit))
         gpu::dOtIsoSlot() = h;
+}
+
+// A transmittance query's hit on a curve (dOtTraceTransmit). A soft fibre (kOtSoftHit) multiplies what it lets
+// through into the query's transmittance, and the query goes on past it unless that has fallen to nothing (the
+// CUDA walk's threshold); an opaque one ends it. The product is taken here, not in the intersection program,
+// because only the any-hit program is called once a primitive a ray crosses
+// (OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL on the curves' build input): a builder may split a primitive's
+// box, and the intersection program then runs once a piece.
+extern "C" __global__ void __anyhit__softFibre() {
+    if (!(optixGetHitKind() & gpu::kOtSoftHit)) return;
+    double T = __hiloint2double((int)optixGetPayload_4(), (int)optixGetPayload_3());
+    T *= __hiloint2double((int)optixGetAttribute_1(), (int)optixGetAttribute_0());
+    optixSetPayload_3((unsigned)__double2loint(T));
+    optixSetPayload_4((unsigned)__double2hiint(T));
+    if (T > 1e-4) optixIgnoreIntersection();
 }
 
 // With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),

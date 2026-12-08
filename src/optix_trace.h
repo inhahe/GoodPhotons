@@ -24,8 +24,8 @@ struct Scene;
 namespace optixtrace {
 
 // Whether OptiX traces `scene` as it stands: its primitives triangles (its own and its instances') -- and,
-// with `customPrims` (a pipeline with the render build's intersection program), spheres and isosurfaces --
-// none of them moving. False, with every reason it does not in `why`, otherwise.
+// with `customPrims` (a pipeline with the render build's intersection program), spheres, isosurfaces and
+// curves -- none of them moving. False, with every reason it does not in `why`, otherwise.
 bool supports(const Scene& scene, std::string& why, bool customPrims = false);
 
 // `why` given another reason: appended, after a semicolon where it holds one already.

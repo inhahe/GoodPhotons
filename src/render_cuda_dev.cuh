@@ -1798,10 +1798,14 @@ constexpr int kMotionSlots = 256;
 // nothing. Its first-event slots (dFirstEvSlot) are its launch index's record in an array the launch hands
 // (render_cuda.cu allocates it), which dOtThread (defined there) returns.
 struct DOtThread { signed char firstEv; signed char firstSec[hero::kHeroMax]; };
+// What the OptiX launch's stack holds that only some renders reach (DOtLaunch::reach, a mask; the host's twins
+// optixrender::kReachSplit and kReachHair): a direct callable outside it is never called under that stack.
+enum : unsigned { kOtReachSplit = 1u,   // the split loops (-herosplit)
+                  kOtReachHair = 2u };  // the hair code
 #ifdef FT_OPTIX
 __device__ DOtThread& dOtThread();
-// Whether the launch's stack holds the split loops (DOtLaunch::splitSized).
-__device__ bool dOtSplitSized();
+// Whether the launch's stack holds what reach bit `bit` stands for (DOtLaunch::reach).
+__device__ bool dOtReaches(unsigned bit);
 __device__ static inline float dMotionU() { return -1.0f; }
 __device__ static inline void dSetMotionU(float) {}
 #define D_MOTION_CLEAR() ((void)0)
@@ -5861,11 +5865,20 @@ struct DOtHit { float t; unsigned prim, inst, kind; float b1, b2; };
 // The per-ray state the intersection program reads from the payload: the query's flags, the curves' own tmin
 // (closestHit's curveTmin) and the sphere it does not see (skipSph).
 enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early outs, any hit ends it
-                  kOtCamHide = 2u };   // a camera ray's: camera-hidden materials are not there
+                  kOtCamHide = 2u,     // a camera ray's: camera-hidden materials are not there
+                  kOtSoftFibers = 4u };   // a shadow ray's transmittance: a hair fibre whose opacity is below
+                                          // 1 attenuates it rather than blocking (dOtSoftFibre)
+// The hit kind's bit that marks a soft fibre a transmittance query crossed (kOtSoftFibers): the any-hit program
+// multiplies what it lets through (the hit's two attributes, a double) into the query's transmittance.
+constexpr unsigned kOtSoftHit = 0x40u;
 __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                   unsigned flags, float curveTmin, int skipSph);
 __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
                             float curveTmin, int skipSph);
+// An occlusion query that multiplies `T` by what each soft fibre it crosses lets through (kOtSoftFibers); true if
+// something opaque blocks it, or T falls to nothing.
+__device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                 float curveTmin, double& T);
 // The hit record of the isosurface a closest query's intersection program last accepted (DOtLaunch::isoHits):
 // an isosurface is sphere-traced, so its record is kept, not found again.
 __device__ DHit& dOtIsoSlot();
@@ -5882,7 +5895,8 @@ __device__ static inline unsigned dOtKindOfInput(const DScene& sc, unsigned k) {
 // yet; its record in `h`. The CUDA walk's tests as it makes them (closestHit, occludedGeometry), for the
 // intersection program and for completing a closest hit after the traversal.
 __device__ static inline bool dOtIntersectCustom(const DScene& sc, unsigned kind, unsigned prim, const DVec3& ro,
-                                                 const DVec3& rd, Real tmin, unsigned flags, int skipSph, DHit& h) {
+                                                 const DVec3& rd, Real tmin, unsigned flags, Real curveTmin,
+                                                 int skipSph, DHit& h) {
     const bool anyHit = (flags & kOtAnyHit) != 0;
     const bool camHideOn = (flags & kOtCamHide) != 0 && sc.camHiddenAny;
     if (kind == kOtSphere) {
@@ -5895,7 +5909,28 @@ __device__ static inline bool dOtIntersectCustom(const DScene& sc, unsigned kind
         if (camHideOn && sc.mats[im.matId].hideCamera != 0) return false;
         return intersectImplicit(sc, im, ro, rd, tmin, h, anyHit);
     }
+    if (kind == kOtCurve) {
+        const DCurveSeg& cs = sc.curveSegs[prim];
+        if (camHideOn && sc.mats[cs.matId].hideCamera != 0) return false;
+        return intersectCurveSeg(makeCurveRay(rd), ro, rd, cs, fmaxf((float)tmin, (float)curveTmin), h, anyHit);
+    }
     return false;
+}
+
+// A shadow-transmittance query's test of curve segment `prim` (shadowTransmittance's own): false if its material
+// is not a hair fibre that lets light through (opacity below 1, or a pattern of it) -- the segment then blocks as
+// any primitive does. Otherwise true, with `crossed` whether the ray meets it with t in [tmin, h.t), `h` the hit
+// there, and `pass` the fraction of the ray it lets through.
+__device__ static double dHairOpacityAt(const DScene& sc, const DMaterial& m, const DHit& h);
+__device__ static inline bool dOtSoftFibre(const DScene& sc, unsigned prim, const DVec3& ro, const DVec3& rd,
+                                           Real tmin, Real curveTmin, DHit& h, bool& crossed, double& pass) {
+    const DCurveSeg& cs = sc.curveSegs[prim];
+    const DMaterial& cm = sc.mats[cs.matId];
+    if (!(cm.type == D_HAIR && (cm.hairOpacity < 1.0 || cm.hairOpacityPat >= 0))) return false;
+    // Resolved fully (the any-hit form skips the surface parameters a bound opacity pattern needs).
+    crossed = intersectCurveSeg(makeCurveRay(rd), ro, rd, cs, fmaxf((float)tmin, (float)curveTmin), h, false);
+    pass = crossed ? 1.0 - dHairOpacityAt(sc, cm, h) : 1.0;
+    return true;
 }
 
 // The nearest primitive the ray (ro, rd) meets with t in [tmin, tCap] -- a camera ray's (`flags`) without what
@@ -5914,7 +5949,7 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
             return;
         }
         // The test the intersection program made, made again: the nearest root past tmin, the hit's.
-        dOtIntersectCustom(sc, q.kind, q.prim, ro, rd, tmin, flags, skipSph, h);
+        dOtIntersectCustom(sc, q.kind, q.prim, ro, rd, tmin, flags, curveTmin, skipSph, h);
         if (q.kind == kOtSphere && sc.sphEmitter) h.emitter = sc.sphEmitter[q.prim];
         return;
     }
@@ -6470,13 +6505,18 @@ __device__ static bool occluded(const DScene& sc, const DVec3& o, const DVec3& d
 // fiber hit and nothing else. Deterministic (the coverages multiply) rather than a random
 // accept/reject, because hair shadows are exactly where stochastic noise shows most.
 #ifdef FT_OPTIX
-// The OptiX build's (dOtBlocked): its scene has no fibre to attenuate, so blocked or clear.
+// The OptiX build's (dOtTraceTransmit): the soft fibres' attenuation multiplied up by the any-hit program
+// (dOtSoftFibre), in another order than the CUDA walk's.
 __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, const DVec3& dir,
                                            Real maxDist, Real tmin = RAY_TMIN,
                                            Real curveTmin = (Real)0) {
     if (tmin < (Real)0) tmin = dEpsAt(o);
-    return (dOtBlocked(sc, o, dir, tmin, maxDist - tmin, false, curveTmin) || dCrossesGrin(sc, o, dir, maxDist))
-               ? (Real)0 : (Real)1;
+    double T = 1.0;
+    if (dOtTraceTransmit(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
+                         make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)(maxDist - tmin),
+                         (float)curveTmin, T))
+        return (Real)0;
+    return (T > 0.0 && dCrossesGrin(sc, o, dir, maxDist)) ? (Real)0 : (Real)T;   // after the geometry
 }
 #else
 __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, const DVec3& dir,
@@ -17519,18 +17559,10 @@ __device__ static bool bkHairResponse(const DHairShade& hsv, const DVec3& wi,
 // other strands of `opacity` below 1, as on the host (emitterGeom) and in bkEnvGeom's fiber case.
 __device__ static Real bkHairTransmittance(const DScene& sc, const DHit& h, const DHairShade& hsv,
                                            const DVec3& wi, Real d) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no hair (curves) (optixrender::supports): compiled out, since OptiX
-    // would copy it into every caller, each copy with stack of its own.
-    (void)sc; (void)h; (void)hsv; (void)wi; (void)d;
-    __trap();
-    return (Real)1;
-#else
     const Real off = dHairExitOffset(hsv, h.n, wi, h.p);
     const Real len = connMaxT((double)d - (double)off, 1e-6, dMaxAbs(h.p + wi * d));
     if (len <= (Real)0) return (Real)0;
     return shadowTransmittance(sc, h.p + wi * dEpsAt(h.p), wi, len, RAY_TMIN, off);
-#endif
 }
 // `hs` non-null = the shading vertex is a hair fiber: swap the cosine/terminator response
 // and the surface-offset shadow ray for the hair versions above (all remaining geometry —
@@ -18479,13 +18511,6 @@ __device__ __noinline__ static int FT_OT_DC(bkHairHeroStep)(const DScene& sc, co
         const DHit& h, DVec3& ro, DVec3& rd, double* L, double* thr, const Real* lam,
         const double* invPdf, int nUp, double* specR, const bool* specTech, double& specW,
         double& contBsdfPdf, bool& specularArrival, Real& curveTmin, DRng& rng) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no hair (optixrender::supports): compiled out, as bkInteractHair is.
-    (void)sc; (void)m; (void)h; (void)ro; (void)rd; (void)L; (void)thr; (void)lam; (void)invPdf; (void)nUp;
-    (void)specR; (void)specTech; (void)specW; (void)contBsdfPdf; (void)specularArrival; (void)curveTmin; (void)rng;
-    __trap();
-    return 0;
-#else
     // `wPrev` points back toward the eye: the model's reference direction, as in the scalar case.
     const double specPat = dHairSpecPatAt(sc, m, h);
     const DHairShade hs0 = dHairShadeAt(sc, m, h, lam[0], rd * (Real)(-1), specPat);
@@ -18545,13 +18570,13 @@ __device__ __noinline__ static int FT_OT_DC(bkHairHeroStep)(const DScene& sc, co
     contBsdfPdf = pdf0 * sumNew / sumOld;
     specularArrival = false;
     return 1;
-#endif
 }
 #ifdef FT_OPTIX
 // bkHairHeroStep's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
 __device__ static int bkHairHeroStep(const DScene& sc, const DMaterial& m, const DHit& h, DVec3& ro, DVec3& rd, double* L, double* thr, const Real* lam, const double* invPdf, int nUp, double* specR, const bool* specTech, double& specW, double& contBsdfPdf, bool& specularArrival, Real& curveTmin, DRng& rng) {
     static_assert(cuda::std::is_same<decltype(&bkHairHeroStep), decltype(&bkHairHeroStep_otdc)>::value,
                   "the dispatcher's signature is its body's");
+    if (!dOtReaches(kOtReachHair)) __trap();   // a scene with no hair material has a stack without this frame
     return dOtCall(kOtDc_bkHairHeroStep, &bkHairHeroStep_otdc, sc, m, h, ro, rd, L, thr, lam, invPdf, nUp, specR, specTech, specW, contBsdfPdf, specularArrival, curveTmin, rng);
 }
 #endif
@@ -18669,15 +18694,6 @@ __device__ __noinline__ static bool FT_OT_DC(bkInteractHair)(const DScene& sc, c
         double& thr, double& L, bool& specularArrival,
         double& contBsdfPdf, DRng& rng, int giDepth, double n2Local, bool* nullEvent = nullptr,
         Real* curveTminOut = nullptr) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no hair (curves) (optixrender::supports, renderBackwardCuda): compiled
-    // out, since its frames would join the deepest chain of direct calls every thread's stack holds.
-    (void)sc; (void)m; (void)h; (void)directOnly; (void)whitted; (void)ro; (void)rd; (void)lambda;
-    (void)invPdfLambda; (void)thr; (void)L; (void)specularArrival; (void)contBsdfPdf; (void)rng;
-    (void)giDepth; (void)n2Local; (void)nullEvent; (void)curveTminOut;
-    __trap();
-    return false;
-#else
     // `n2Local`: the square of the index of the medium the strand is in (dLocalN2), for mode W's
     // cutoff in air units.
     const DVec3 wPrev = rd * (Real)(-1);
@@ -18727,13 +18743,13 @@ __device__ __noinline__ static bool FT_OT_DC(bkInteractHair)(const DScene& sc, c
     rd = wOut;
     if (!passThru) specularArrival = false;   // NEE covered direct light here
     return true;
-#endif
 }
 #ifdef FT_OPTIX
 // bkInteractHair's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
 __device__ static bool bkInteractHair(const DScene& sc, const DMaterial& m, const DHit& h, bool directOnly, bool whitted, DVec3& ro, DVec3& rd, Real lambda, double invPdfLambda, double& thr, double& L, bool& specularArrival, double& contBsdfPdf, DRng& rng, int giDepth, double n2Local, bool* nullEvent = nullptr, Real* curveTminOut = nullptr) {
     static_assert(cuda::std::is_same<decltype(&bkInteractHair), decltype(&bkInteractHair_otdc)>::value,
                   "the dispatcher's signature is its body's");
+    if (!dOtReaches(kOtReachHair)) __trap();   // a scene with no hair material has a stack without this frame
     return dOtCall(kOtDc_bkInteractHair, &bkInteractHair_otdc, sc, m, h, directOnly, whitted, ro, rd, lambda, invPdfLambda, thr, L, specularArrival, contBsdfPdf, rng, giDepth, n2Local, nullEvent, curveTminOut);
 }
 #endif
@@ -18745,13 +18761,6 @@ __device__ static bool bkInteractHair(const DScene& sc, const DMaterial& m, cons
 __device__ __noinline__ static bool bkTailPassesStrand(const DScene& sc, const DMaterial& m, const DHit& h,
                                                        Real lambda, DVec3& ro, DVec3& rd, DRng& rng,
                                                        Real* curveTminOut) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no hair (curves) (optixrender::supports): compiled out, since OptiX
-    // would copy it into every caller, each copy with stack of its own.
-    (void)sc; (void)m; (void)h; (void)lambda; (void)ro; (void)rd; (void)rng; (void)curveTminOut;
-    __trap();
-    return false;
-#else
     const double op = dHairOpacityAt(sc, m, h);
     if (!(op < 1.0) || rng.uniform() >= 1.0 - op) return false;
     const DHairShade hs = dHairShadeAt(sc, m, h, lambda, rd * (Real)(-1));   // its exit offset
@@ -18759,7 +18768,6 @@ __device__ __noinline__ static bool bkTailPassesStrand(const DScene& sc, const D
     if (curveTminOut) *curveTminOut = exitOff;
     ro = curveTminOut ? dOffsetPoint(h.p, rd, h.pscale) : (h.p + rd * exitOff);
     return true;
-#endif
 }
 
 // Handle ONE surface material interaction on a single wavelength — the whole material
@@ -19942,7 +19950,7 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction, DVe
     static_assert(cuda::std::is_same<decltype(&bkRadianceHeroLoop<AllowSplit, GiDepth>), decltype(&bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>)>::value,
                   "the dispatcher's signature is its body's");
     // A split loop nests a whole loop in its frame; a launch whose stack leaves that out must never get here.
-    if (AllowSplit && !dOtSplitSized()) __trap();
+    if (AllowSplit && !dOtReaches(kOtReachSplit)) __trap();
     static_assert(GiDepth == 0, "a gather ray's loop: the OptiX build's gathers are compiled out");
     dOtCall(AllowSplit ? kOtDc_bkRadianceHeroLoopSplit : kOtDc_bkRadianceHeroLoop, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
 }
@@ -20146,7 +20154,7 @@ struct DOtLaunch {
     long long totalSamples, chunkSpp, sppTotal, sampleBase;
     unsigned long long seedBase;
     int resX, diffraction, heroC;
-    int splitSized;   // the pipeline's stack holds the split loops (optixrender::sizedForSplit)
+    unsigned reach;   // what the pipeline's stack holds (kOtReach bits; optixrender::sizedFor)
     DHit* isoHits;    // a launch index's isosurface hit record (dOtIsoSlot)
 };
 //

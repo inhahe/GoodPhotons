@@ -623,8 +623,13 @@ card's 24 GB filled and a render paged to the host, 3.7x slower, so at 70 KB any
 that edge.
 
 **Spheres and isosurfaces (RT-SCENES, 0.454.0):** custom primitives whose intersection program runs the CUDA
-walk's own tests, so they agree exactly; gallery.ftsl on the RT cores, 3.2x the CUDA walk. gallery_rain still
-needs curves, its camera-hidden material and hair.
+walk's own tests, so they agree exactly; gallery.ftsl on the RT cores, 3.2x the CUDA walk.
+
+**Curves and hair (RT-SCENES, 0.455.0):** curve segments the same way, and the hair code no longer compiled out;
+hair_basics 2.3x the CUDA walk. A shadow ray's transmittance through soft fibres (`opacity` below 1) is
+multiplied in an any-hit program, the only one OptiX calls once a primitive a ray crosses. Hair agrees with
+the CUDA walk in the mean, block by block over seeds, not sample by sample (its paths are chaotic), so
+check_rtcores tests it that way. gallery_rain still needs its camera-hidden material.
 
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
@@ -641,10 +646,9 @@ needs curves, its camera-hidden material and hair.
 * **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
   photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
   `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.
-* **More scenes:** spheres and curves as OptiX's built-in primitives (exact agreement with the CUDA
-  intersectors to be measured), isosurfaces as custom primitives running `intersectImplicit` (no RT-core gain
-  for them, but the scene's triangles keep theirs), camera-hidden and light-passing materials as any-hit
-  programs, motion as motion transforms. gallery.ftsl gains little until then (its time is isosurfaces).
+* **More scenes (RT-SCENES):** camera-hidden and light-passing materials as any-hit programs, motion as
+  motion transforms, `cavity` and GRIN (compiled out for their stack), mode W. Spheres, isosurfaces, curves
+  and hair are done (above).
 
 ## DONE (0.453.1): REVIEW-0453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
 

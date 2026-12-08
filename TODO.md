@@ -206,7 +206,8 @@ Each names the section its line is in.
     41 isosurfaces and 437,645 curves (16 M segments, hair), so for it RT-SCENES (31) comes first.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
     light-passing materials, `cavity`, motion, GRIN, hair, mode W. (2026-12-08: first, at the user's word.)
-    Spheres and isosurfaces done (0.454.0); gallery_rain needs curves, a camera-hidden material and hair.
+    Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0); gallery_rain needs a camera-hidden
+    material.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -919,10 +920,10 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   render build*): M first (its photon pass and its gather; gallery_rain's flyby is mode M), then D and J
   (BDPT's heavier call tree), U, S and B. Each needs its own direct-callable list and stack; the footprint
   walk (`dForEachCrossing`, modes M and S) an any-hit program enumerating faces.
-- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: spheres and curves (OptiX's
-  built-in primitives, agreement with the CUDA intersectors to measure), isosurfaces (custom primitives
-  running `intersectImplicit`), camera-hidden and light-passing materials (any-hit programs), `cavity`,
-  GRIN, hair and mode W (compiled out of the build for its stack), motion (motion transforms).
+- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: camera-hidden and light-passing
+  materials (any-hit programs), `cavity`, GRIN and mode W (compiled out of the build for its stack), motion
+  (motion transforms). Done: spheres and isosurfaces (0.454.0), curves and hair (0.455.0) -- custom
+  primitives running the CUDA walk's own intersectors.
 - [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
   it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per

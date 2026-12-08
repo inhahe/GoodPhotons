@@ -13971,16 +13971,18 @@ fails), once a build, since the driver caches it; that first launch's render tim
   the slots' offsets). Now the scene's own by reference (`DScene::patEnv`), with the record sampler's
   arrays (a window of four stops, `recSampleScalar`), it took mode R's chain from 70.0 to 20.5 KB a thread
   -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB; inlining the walks' callees (above) took
-  it to 12.8 KB. The split loop (`-herosplit`) runs the hero loop for each wavelength it splits off, inside
-  its own frame; a render that does not split never reaches it, so
-  `makePipeline` works out the chain without it and with it (29.5 KB) and `prepare(heroSplit)` sets the
-  pipeline's: the decision passes `-herosplit` (the most a render can need, which the VRAM preflight weighs),
-  and `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loop only
-  for a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
-  varies with the wavelength leaves one wavelength a path). The launch says which it was sized for
-  (`DOtLaunch::splitSized`), and the split loop's dispatcher traps if it is reached under the smaller --
-  never a silent overflow. `kSplitOnly` names it, every entry checked against `FT_OT_DC_LIST` as the build
-  compiles. Past the card's
+  it to 12.8 KB. Two things only some renders reach would set every render's stack: the split loop
+  (`-herosplit`), which runs the hero loop for each wavelength it splits off inside its own frame, and the
+  hair code (`bkInteractHair`, `bkHairHeroStep`: 12.8 KB became 19.4 with them). So `makePipeline` works out
+  the chain for each mask of the two (`optixrender::kReachSplit`, `kReachHair`; 0.455.0: 12.9, with hair
+  19.4, with the split loops 29.8, with both 36.2 KB) and `prepare(reach)` sets the pipeline's: the decision
+  passes `reachOf(scene, -herosplit)` (the most a render can need, which the VRAM preflight weighs), and
+  `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loop only for
+  a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
+  varies with the wavelength leaves one wavelength a path), the hair code where a material is hair. The
+  launch says what it was sized for (`DOtLaunch::reach`), and the dispatcher of each callable outside it
+  traps if it is reached -- never a silent overflow. `kReachOnly` names them, every entry checked against
+  `FT_OT_DC_LIST` as the build compiles. Past the card's
   memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
   3 %). `FTRACE_RTCORES_DEBUG=1` (or any word but a number) puts OptiX's log on stderr and prints each direct callable's frame and the
@@ -14003,20 +14005,33 @@ fails), once a build, since the driver caches it; that first launch's render tim
   128, 192 tied, 232 and 255 a little behind. `FTRACE_RTCORES_MAXREG` overrides it (validated, reported under
   `FTRACE_RTCORES_DEBUG`), to measure another card or the next change to the programs: the step is sharp.
   After both, a launch writes 1.7 GB to DRAM in 4.7 ms; ~10 of a warp's 32 lanes are active an instruction.
-- **Spheres and isosurfaces** are OptiX custom primitives: one geometry AS holds a build input of boxes for
-  each kind the scene has -- spheres, isosurfaces, in that order (`Accel::build`; the device finds a build
-  input's kind by the same order, `dOtKindOfInput`) -- each box the scene's own tree's (`Scene::primBox`),
-  padded for float, placed with the custom hit records after the triangles' (the shader binding table holds
-  one for each kind there may be). The RT cores walk the boxes; the intersection program
-  (`__intersection__custom`) runs the CUDA walk's own test (`dOtIntersectCustom`: `intersectSphere`,
-  `intersectImplicit`, their any-hit forms for an occlusion query), so the two agree exactly, and reports the
-  kind as the hit's. The query's state rides in three payload values (any-hit or closest, a camera ray's,
-  the curves' tmin, the sphere to skip). After the traversal a sphere's hit record is made again by the same
-  test (cheap); an isosurface's, which is sphere-traced, is kept from the intersection program that accepted
-  it (`DOtLaunch::isoHits`, a slot a launch index). gallery.ftsl renders 3.2x faster than with the CUDA walk
-  (320x180, 64 spp: 2.46 s against 7.90) though its time is the isosurfaces' marching, which the RT cores do
-  not do. gallery_rain still stays off for curves, a camera-hidden material and hair (`supports` names every
-  reason, `optixtrace::addReason`).
+- **Spheres, isosurfaces and curves** are OptiX custom primitives: one geometry AS holds a build input of
+  boxes for each kind the scene has -- spheres, isosurfaces, curve segments, in that order (`Accel::build`;
+  the device finds a build input's kind by the same order, `dOtKindOfInput`) -- each box the scene's own
+  tree's (`Scene::primBox`), padded for float, placed with the custom hit records after the triangles' (the
+  shader binding table holds one for each kind there may be). The RT cores walk the boxes; the intersection
+  program (`__intersection__custom`) runs the CUDA walk's own test (`dOtIntersectCustom`: `intersectSphere`,
+  `intersectImplicit`, `intersectCurveSeg`, their any-hit forms for an occlusion query), so the two agree,
+  and reports the kind as the hit's. The query's state rides in three payload values (any-hit or closest, a
+  camera ray's, the curves' tmin, the sphere to skip). After the traversal a sphere's or a curve's hit record
+  is made again by the same test (cheap); an isosurface's, which is sphere-traced, is kept from the
+  intersection program that accepted it (`DOtLaunch::isoHits`, a slot a launch index). gallery.ftsl renders
+  3.2x faster than with the CUDA walk (320x180, 64 spp: 2.46 s against 7.90) though its time is the
+  isosurfaces' marching, which the RT cores do not do; hair_basics 2.3x (1.95 s against 0.84).
+- **Hair** runs the CUDA walk's own fibre code (the build no longer compiles it out). A shadow ray's
+  transmittance through fibres whose `opacity` is below 1 (`shadowTransmittance`, `dOtTraceTransmit`) is the
+  one query with any-hit on: the intersection program reports a soft fibre with what it lets through (two
+  attribute values, a double; hit kind `kOtSoftHit`), and `__anyhit__softFibre` multiplies that into the
+  transmittance in two more payload values and lets the ray on, or ends it once the CUDA walk's threshold is
+  passed. The product is taken in the any-hit program because only it is promised one call a primitive a ray
+  crosses (`OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL` on the curves' input; the programming guide: a
+  builder may split a primitive, which runs its intersection program once a piece). Every other custom
+  input, and every triangle, keeps any-hit off in its geometry flags, and every other query in its ray
+  flags. Hair renders agree with the CUDA walk's in law but not sample by sample: a fibre's hit a last bit
+  apart samples another lobe, and a path through a coat bounces off dozens, so check_rtcores compares its
+  hair cases' mean images over seeds.
+- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): gallery_rain's
+  camera-hidden material; light-passing materials, `cavity`, GRIN, motion; mode W.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported

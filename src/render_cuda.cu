@@ -4844,12 +4844,15 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why
         return false;
     }
     // Its stack sized for the split loops if the render may split at dispersion (-herosplit: outside mode W,
-    // DScene::bkHeroSplit): the most it can need, which the VRAM preflight weighs. renderBackwardCuda sizes
-    // it for what the render can reach once its hero bundle is known.
-    return optixrender::supports(scene, why) && optixrender::prepare(sizeof(gpu::DOtLaunch), hero::gSplit, why);
+    // DScene::bkHeroSplit), and for the hair code if the scene has hair: the most it can need, which the VRAM
+    // preflight weighs. renderBackwardCuda sizes it for what the render can reach once its hero bundle is known.
+    return optixrender::supports(scene, why) &&
+           optixrender::prepare(sizeof(gpu::DOtLaunch), optixrender::reachOf(scene, hero::gSplit), why);
 }
 // A route's entry for the OptiX render build, which mostLocalOf weighs at its pipeline's stack a thread.
 static const char g_rtCoresRoute = 0;
+static_assert(optixrender::kReachSplit == gpu::kOtReachSplit && optixrender::kReachHair == gpu::kOtReachHair,
+              "the host's reach bits are not the device's (DOtLaunch::reach)");
 #endif
 
 static size_t mostLocalOf(const std::vector<const void*>& ks) {
@@ -5175,10 +5178,11 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     };
     // The stack for what this render can reach: the split loops only where it splits at dispersion and carries
     // a hero bundle (bkSamples takes bkRadianceHero for a bundle alone; a lens or a medium that varies with the
-    // wavelength leaves one wavelength a path).
+    // wavelength leaves one wavelength a path), the hair code where the scene has hair.
     if (otHandle) {
         std::string why;
-        if (!optixrender::prepare(sizeof(gpu::DOtLaunch), up.sc.bkHeroSplit != 0 && effHeroC > 1, why))
+        if (!optixrender::prepare(sizeof(gpu::DOtLaunch),
+                                  optixrender::reachOf(scene, up.sc.bkHeroSplit != 0 && effHeroC > 1), why))
             rtFallBack("its stack: " + why);
     }
     if (otHandle) {
@@ -5216,7 +5220,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.resX = resX;
             p.diffraction = diffraction ? 1 : 0;
             p.heroC = effHeroC;
-            p.splitSized = optixrender::sizedForSplit() ? 1 : 0;
+            p.reach = optixrender::sizedFor();
             std::string err;
             if (optixrender::launch("__raygen__backward", &p, sizeof p, kBlocks * kThreads, err)) {
                 cudaCheckKernel("backward (OptiX)");
