@@ -923,6 +923,21 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   render build*): M first (its photon pass and its gather; gallery_rain's flyby is mode M), then D and J
   (BDPT's heavier call tree), U, S and B. Each needs its own direct-callable list and stack; the footprint
   walk (`dForEachCrossing`, modes M and S) an any-hit program enumerating faces.
+  Measured 2026-12-08 (Nsight Compute, one kTrace launch of mode M on rtbench_meshes): the walks are most of
+  it -- the box test, closestHit's loop, the triangle test and the vector arithmetic inlined into them; the
+  aimed caustic cones ~6 %. The plan, stage by stage, each its own commit and check:
+  1. Program families: optix_render_dev.cu compiled per family (FT_OT_FAMILY: backward, forward) and
+     variant (still, motion), each family its own raygens, direct-callable list and call graph, its module
+     compiled only when a render first wants it -- mode R's compile stays what it is.
+  2. kTrace's body shared (as bkSamples is): the CUDA kernel's and `__raygen__forward`'s, thread g of G; the
+     photon walks (the scalar one, traceHeroPhoton) as direct callables, shadeStep inlined into them.
+  3. launchForward on the RT cores for the photon passes without cameras (modes M and S: nCam 0), one
+     decision as mode R's (forwardOnRtCores, the VRAM preflight's route asking it); the megakernel route
+     alone (the wavefront backend stays CUDA). Refused first: a moving camera (DCamSet's per-thread copies
+     read threadIdx, which OptiX inlines everywhere), pass-through surfaces (the camera legs' walk), GRIN,
+     `cavity`.
+  4. check_rtcores' forward cases (the photon map and the image, RT cores against CUDA), timings.
+  5. Then the camera connections (modes A, B, C: nCam > 0), kGather (mode M's camera side), S's passes.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
