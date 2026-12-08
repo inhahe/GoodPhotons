@@ -16,8 +16,8 @@ struct Scene;
 
 namespace optixrender {
 
-// Whether the OptiX render build renders `scene`: OptiX traces it whole (optixtrace::supports), and it has
-// nothing camera-hidden or light-passing, which only the CUDA walks tell apart. False, with why in `why`.
+// Whether the OptiX render build renders `scene`: OptiX traces it whole (optixtrace::supports), and it needs
+// nothing the build compiles out (`cavity`, GRIN). False, with every reason in `why`.
 bool supports(const Scene& scene, std::string& why);
 
 // The traversable of `scene` as it is now (its address, Scene::generation and Scene::buildCount), built on

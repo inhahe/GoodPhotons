@@ -7,8 +7,9 @@
 // Tracer traces rays through them with a program of its own, for `-rtbench` (optix_bench.cpp), which
 // times OptiX against the CUDA walk on the same rays.
 //
-// What they trace is what OptiX meets without a program of ours: triangles, holding still.
-// supports() says whether a scene is all that.
+// What the tracer traces is what OptiX meets without a program of ours: triangles, holding still. The
+// render build's programs add custom primitives and camera-hidden triangles. supports() says whether a
+// scene is what one or the other traces.
 //
 // Built only with OptiX's headers (HAVE_OPTIX), as the denoiser is. OptiX itself is the display
 // driver's, R590 or later for OptiX 9.1's ABI.
@@ -24,9 +25,16 @@ struct Scene;
 namespace optixtrace {
 
 // Whether OptiX traces `scene` as it stands: its primitives triangles (its own and its instances') -- and,
-// with `customPrims` (a pipeline with the render build's intersection program), spheres, isosurfaces and
-// curves -- none of them moving. False, with every reason it does not in `why`, otherwise.
-bool supports(const Scene& scene, std::string& why, bool customPrims = false);
+// for the render build (`renderBuild`: a pipeline with its programs, optix_render.cpp), spheres, isosurfaces
+// and curves -- none of them moving. False, with every reason it does not in `why`, otherwise.
+bool supports(const Scene& scene, std::string& why, bool renderBuild = false);
+
+// The render build's hit records, as Accel::build places its geometry on them (`renderBuild`) and
+// optix_render.cpp lays them out: the triangles', the scene's own triangles' whose material hides from the
+// camera (their any-hit program passes a camera ray), then the custom primitives', one a kind there may be
+// (spheres, isosurfaces, curve segments: the custom geometry's build inputs, those the scene has, in order).
+// Any other pipeline has the triangles' record alone.
+constexpr unsigned kHitTri = 0, kHitTriHidden = 1, kHitCustom = 2, kHitCustomKinds = 3;
 
 // `why` given another reason: appended, after a semicolon where it holds one already.
 void addReason(std::string& why, const char* reason);
@@ -42,9 +50,10 @@ public:
     Accel(const Accel&) = delete;
     Accel& operator=(const Accel&) = delete;
 
-    // Build `scene`'s, in place of any built before. False, with the reason in `err`, if it does not
-    // support() the scene or a build fails; the handle is then 0.
-    bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool customPrims = false);
+    // Build `scene`'s, in place of any built before -- for the render build's pipeline (`renderBuild`), its
+    // custom primitives too, and its geometry on that pipeline's hit records (kHitTri...). False, with the
+    // reason in `err`, if it does not support() the scene or a build fails; the handle is then 0.
+    bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild = false);
     // What the rays enter, or 0 before a build has succeeded.
     OptixTraversableHandle handle() const;
     // Its device memory, compacted.

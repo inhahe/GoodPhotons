@@ -5846,9 +5846,9 @@ __device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
 
 #ifdef FT_OPTIX
 // The OptiX build's walks (optix_render_dev.cu; GPU-RT-CORES): through the scene's traversable on the RT
-// cores. That build renders only a scene OptiX traces whole -- triangles and instances holding still,
-// nothing camera-hidden or light-passing (optixtrace::supports) -- so closestHit, occludedGeometry and
-// shadowTransmittance there are these alone, and the CUDA walks are not compiled into it.
+// cores. That build renders only a scene OptiX traces whole -- its primitives holding still
+// (optixrender::supports) -- so closestHit, occludedGeometry and shadowTransmittance there are these alone,
+// and the CUDA walks are not compiled into it.
 // The geometry is the CUDA walk's own (the same float vertices; each instance's toWorld narrowed to float,
 // which OptiX inverts itself), and the hit record is made as closestHit makes it, from the triangle
 // OptiX found: dTriFill at its t and barycentrics, in the instance's space for an instance's triangle.
@@ -5865,7 +5865,8 @@ struct DOtHit { float t; unsigned prim, inst, kind; float b1, b2; };
 // The per-ray state the intersection program reads from the payload: the query's flags, the curves' own tmin
 // (closestHit's curveTmin) and the sphere it does not see (skipSph).
 enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early outs, any hit ends it
-                  kOtCamHide = 2u,     // a camera ray's: camera-hidden materials are not there
+                  kOtCamHide = 2u,     // a camera ray's: camera-hidden materials are not there (any-hit on:
+                                       // __anyhit__camHidden passes a camera-hidden triangle)
                   kOtSoftFibers = 4u };   // a shadow ray's transmittance: a hair fibre whose opacity is below
                                           // 1 attenuates it rather than blocking (dOtSoftFibre)
 // The hit kind's bit that marks a soft fibre a transmittance query crossed (kOtSoftFibers): the any-hit program
@@ -5974,7 +5975,7 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
                                          bool camLeg = false, Real curveTmin = (Real)0, int skipSph = -1) {
     return dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
                        make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax,
-                       kOtAnyHit | (camLeg ? kOtCamHide : 0u), (float)curveTmin, skipSph);
+                       kOtAnyHit | ((camLeg && sc.camHiddenAny) ? kOtCamHide : 0u), (float)curveTmin, skipSph);
 }
 #endif
 
@@ -5993,8 +5994,9 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
 // `skipSph`: a sphere it does not see (a specular connection's legs end on theirs, which in float a grazing
 // leg's end rounds inside as often as out), or -1.
 #ifdef FT_OPTIX
-// The OptiX build's (dOtClosest): its triangles hold nothing camera-hidden (optixrender::supports), which the
-// custom primitives' intersection program honours as the CUDA walk does.
+// The OptiX build's (dOtClosest): what hides from a camera ray is passed by the camera-hidden triangles' any-hit
+// program and the custom primitives' intersection program, as the CUDA walk passes it (kOtCamHide, set only
+// where the scene has any: it turns any-hit on).
 template <bool kTri = false>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
@@ -6003,7 +6005,8 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
     if (tmin < (Real)0) tmin = dEpsAt(ro);
     DHit h; h.t = tCap; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
     int b = -1;
-    dOtClosest(sc, ro, rd, tmin, tCap, camHide ? kOtCamHide : 0u, curveTmin, skipSph, h, kTri ? &b : nullptr);
+    dOtClosest(sc, ro, rd, tmin, tCap, (camHide && sc.camHiddenAny) ? kOtCamHide : 0u, curveTmin, skipSph, h,
+               kTri ? &b : nullptr);
     if constexpr (kTri) { if (h.valid) *boundsOut = b; }   // the CUDA walk's: written by a hit alone
     dFinishHit(sc, h);
     return h;
@@ -6381,13 +6384,15 @@ __device__ static double dHairOpacityAt(const DScene& sc, const DMaterial& m, co
 // `skipPassThrough`: a gel or half mirror, or an instance that may hold one, does not block; one the
 // segment meets sets `*metPT` (where given), and dCamLegThrough then walks it (host twin).
 #ifdef FT_OPTIX
-// The OptiX build's (dOtBlocked): its scene has no light-passing surface (optixrender::supports), so
-// skipPassThrough and metPT ask nothing of it.
+// The OptiX build's (dOtBlocked), which a light-passing surface blocks as any does: skipPassThrough is the
+// forward modes' camera legs' (dLegThrough), which mode R never walks. One that did would need an any-hit
+// program noting such surfaces, so it traps.
 __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
                                          Real maxDist, Real tmin = RAY_TMIN, bool camLeg = false,
                                          Real curveTmin = (Real)0, int skipSph = -1,
                                          bool skipPassThrough = false, bool* metPT = nullptr) {
-    (void)skipPassThrough; (void)metPT;
+    (void)metPT;
+    if (skipPassThrough && sc.passThroughAny) __trap();
     if (tmin < (Real)0) tmin = dEpsAt(o);
     return dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph);
 }

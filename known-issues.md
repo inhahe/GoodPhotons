@@ -629,7 +629,13 @@ walk's own tests, so they agree exactly; gallery.ftsl on the RT cores, 3.2x the 
 hair_basics 2.3x the CUDA walk. A shadow ray's transmittance through soft fibres (`opacity` below 1) is
 multiplied in an any-hit program, the only one OptiX calls once a primitive a ray crosses. Hair agrees with
 the CUDA walk in the mean, block by block over seeds, not sample by sample (its paths are chaotic), so
-check_rtcores tests it that way. gallery_rain still needs its camera-hidden material.
+check_rtcores tests it that way.
+
+**Camera-hidden and light-passing materials (RT-SCENES, 0.456.0):** the scene's camera-hidden triangles take a
+hit record whose any-hit program passes a camera ray; a scene without pays nothing. Light-passing materials
+needed nothing in mode R (only the forward modes' camera legs walk through them). gallery_rain now renders on
+the RT cores, 1.52x the CUDA walk (mode R, 640x360, 16 spp: 5.78 s against 8.79) -- less than a mesh scene
+gains, since its 16 M hair segments are custom primitives, whose test the RT cores do not run.
 
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
@@ -646,9 +652,9 @@ check_rtcores tests it that way. gallery_rain still needs its camera-hidden mate
 * **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
   photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
   `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.
-* **More scenes (RT-SCENES):** camera-hidden and light-passing materials as any-hit programs, motion as
-  motion transforms, `cavity` and GRIN (compiled out for their stack), mode W. Spheres, isosurfaces, curves
-  and hair are done (above).
+* **More scenes (RT-SCENES):** motion as motion transforms, `cavity` and GRIN (compiled out for their
+  stack), mode W. Spheres, isosurfaces, curves, hair, camera-hidden and light-passing materials are done
+  (above).
 
 ## DONE (0.453.1): REVIEW-0453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
 

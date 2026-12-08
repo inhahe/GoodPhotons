@@ -109,7 +109,9 @@ static_assert(reachOnlyListed(), "a direct callable only some renders reach is n
 struct State {
     OptixDeviceContext ctx = nullptr;
     OptixModule module = nullptr;
-    std::vector<OptixProgramGroup> groups;   // the raygens, the miss, the hit group, the exception, the callables
+    // The raygens, the miss, the triangles' hit group, the exception, the callables, the custom primitives' and
+    // the camera-hidden triangles' hit groups.
+    std::vector<OptixProgramGroup> groups;
     OptixPipeline pipe = nullptr;
     size_t paramsBytes = 0;                  // the launch parameters' size the module was compiled for
     // The pipeline's stack: the direct callables' from traversal and the continuation's (OptiX's own
@@ -367,6 +369,11 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         c.hitgroup.moduleAH = s.module;
         c.hitgroup.entryFunctionNameAH = "__anyhit__softFibre";
         desc.push_back(c);
+        OptixProgramGroupDesc hid{};
+        hid.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the camera-hidden triangles: their any-hit program
+        hid.hitgroup.moduleAH = s.module;
+        hid.hitgroup.entryFunctionNameAH = "__anyhit__camHidden";
+        desc.push_back(hid);
     }
     s.groups.assign(desc.size(), nullptr);
     char log[8192];
@@ -431,13 +438,20 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         std::fflush(stdout);
     }
 
-    // The records: the raygens, the miss, the hit groups -- the triangles', then the custom primitives' one for
-    // each custom build input there may be (spheres, isosurfaces, curves: Accel::build places that geometry
-    // after the triangles' record) -- the exception, the callables.
-    constexpr unsigned kCustomInputs = 3;
-    std::vector<OptixProgramGroup> order(s.groups.begin(), s.groups.begin() + kNumRaygens + 2);   // raygens, miss, tris
-    for (unsigned k = 0; k < kCustomInputs; ++k) order.push_back(s.groups.back());
-    order.push_back(s.groups[kNumRaygens + 2]);                                                    // exception
+    // The records: the raygens, the miss, the hit groups in optixtrace's layout (kHitTri: the triangles', the
+    // camera-hidden triangles', then the custom primitives' one for each custom build input there may be, where
+    // Accel::build places that geometry), the exception, the callables.
+    constexpr unsigned kHits = optixtrace::kHitCustom + optixtrace::kHitCustomKinds;
+    static_assert(optixtrace::kHitTri == 0 && optixtrace::kHitTriHidden == 1 && optixtrace::kHitCustom == 2,
+                  "the hit groups below are laid out in optixtrace's order");
+    const OptixProgramGroup tris = s.groups[kNumRaygens + 1], exception = s.groups[kNumRaygens + 2],
+                            custom = s.groups[kNumRaygens + 3 + kNumCallables],
+                            hidden = s.groups[kNumRaygens + 4 + kNumCallables];
+    std::vector<OptixProgramGroup> order(s.groups.begin(), s.groups.begin() + kNumRaygens + 1);   // raygens, miss
+    order.push_back(tris);
+    order.push_back(hidden);
+    for (unsigned k = 0; k < optixtrace::kHitCustomKinds; ++k) order.push_back(custom);
+    order.push_back(exception);
     for (unsigned k = 0; k < kNumCallables; ++k) order.push_back(s.groups[kNumRaygens + 3 + k]);
     std::vector<SbtRecord> rec(order.size());
     for (size_t k = 0; k < order.size(); ++k)
@@ -449,9 +463,9 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     s.sbt.missRecordCount = 1;
     s.sbt.hitgroupRecordBase = s.records.p + (kNumRaygens + 1) * sizeof(SbtRecord);
     s.sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
-    s.sbt.hitgroupRecordCount = 1 + kCustomInputs;
-    s.sbt.exceptionRecord = s.records.p + (kNumRaygens + 2 + kCustomInputs) * sizeof(SbtRecord);
-    s.sbt.callablesRecordBase = s.records.p + (kNumRaygens + 3 + kCustomInputs) * sizeof(SbtRecord);
+    s.sbt.hitgroupRecordCount = kHits;
+    s.sbt.exceptionRecord = s.records.p + (kNumRaygens + 1 + kHits) * sizeof(SbtRecord);
+    s.sbt.callablesRecordBase = s.records.p + (kNumRaygens + 2 + kHits) * sizeof(SbtRecord);
     s.sbt.callablesRecordStrideInBytes = sizeof(SbtRecord);
     s.sbt.callablesRecordCount = kNumCallables;
     if (!s.params.alloc(bytes, err)) return false;
@@ -462,10 +476,8 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
 }  // namespace
 
 bool supports(const Scene& scene, std::string& why) {
-    optixtrace::supports(scene, why, /*customPrims=*/true);   // every reason, this build's added
+    optixtrace::supports(scene, why, /*renderBuild=*/true);   // every reason, this build's added
     using optixtrace::addReason;
-    if (scene.camHiddenAny) addReason(why, "a material hides from the camera");
-    if (scene.passThroughAny) addReason(why, "a material passes light straight on");
     if (scene.needsCavity) addReason(why, "a pattern reads `cavity`");
     // What the build compiles out (render_cuda_dev.cuh, FT_OPTIX): OptiX copies a helper that reaches a trace into
     // every caller, each copy with stack of its own, so what these scenes need would swell every program's stack.
@@ -479,7 +491,7 @@ unsigned long long traversable(const Scene& scene, std::string& err) {
     if (s.accel.handle() && s.scene == &scene && s.sceneGen == scene.generation && s.sceneBuild == scene.buildCount)
         return s.accel.handle();
     s.scene = nullptr;
-    if (!s.accel.build(s.ctx, scene, err, /*customPrims=*/true)) return 0;
+    if (!s.accel.build(s.ctx, scene, err, /*renderBuild=*/true)) return 0;
     s.scene = &scene;
     s.sceneGen = scene.generation;
     s.sceneBuild = scene.buildCount;

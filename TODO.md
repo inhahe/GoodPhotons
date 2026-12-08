@@ -202,12 +202,12 @@ Each names the section its line is in.
 30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
     Measured 2026-12-07: mode M on rtbench_meshes spends 2/3 of its GPU time in kTrace (the photon pass,
     which modes A, B, C and S share through launchForward) and 1/3 in kGather -- kTrace first serves five
-    modes. But the flyby's scene, gallery_rain, is off the RT cores whatever the mode: it holds 19 spheres,
-    41 isosurfaces and 437,645 curves (16 M segments, hair), so for it RT-SCENES (31) comes first.
-31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
-    light-passing materials, `cavity`, motion, GRIN, hair, mode W. (2026-12-08: first, at the user's word.)
-    Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0); gallery_rain needs a camera-hidden
-    material.
+    modes. The flyby's scene, gallery_rain (19 spheres, 41 isosurfaces, 16 M hair segments, a camera-hidden
+    light), renders on the RT cores in mode R since 0.456.0 (RT-SCENES).
+31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores. (2026-12-08: first, at the user's word.)
+    Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0), camera-hidden and light-passing
+    materials (0.456.0). Left: motion (next; the user's list), then `cavity` and GRIN (compiled out for their
+    stack) and mode W (its gathers), each rarer than what RT-MODES buys.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -920,10 +920,10 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   render build*): M first (its photon pass and its gather; gallery_rain's flyby is mode M), then D and J
   (BDPT's heavier call tree), U, S and B. Each needs its own direct-callable list and stack; the footprint
   walk (`dForEachCrossing`, modes M and S) an any-hit program enumerating faces.
-- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: camera-hidden and light-passing
-  materials (any-hit programs), `cavity`, GRIN and mode W (compiled out of the build for its stack), motion
-  (motion transforms). Done: spheres and isosurfaces (0.454.0), curves and hair (0.455.0) -- custom
-  primitives running the CUDA walk's own intersectors.
+- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: motion, `cavity`, GRIN and mode
+  W (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
+  (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- and camera-hidden and
+  light-passing materials (0.456.0: an any-hit program on the hidden triangles' own record).
 - [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
   it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per

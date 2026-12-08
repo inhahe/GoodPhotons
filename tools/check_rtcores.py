@@ -27,7 +27,11 @@ path went on differently: a few pixels, never the image's level.
                      intersection program, not traced again)
               gallery scenes/gallery.ftsl at 320x180: spheres, isosurfaces, glass, a mirror
               curve  the box with a diffuse curve for the torus
-  hair     hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
+              hidden the box with a second light in view, `hide_camera on`: camera rays pass it (a
+                     camera-hidden triangle's any-hit program), the rest meet it
+              gel    the box with a gel and a half mirror before the tori (light-passing materials,
+                     which only the forward modes' camera legs walk through)
+  hair    hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
             through a coat bounces off dozens. So the walks agree in law, not sample by sample: each case
             renders over 8 seeds a walk, and the mean images agree -- the whole image's light within 4
             standard errors (from the seeds' spread), and each 40x40 block's within 5.
@@ -88,7 +92,18 @@ ISO = BOX.replace('mesh "glass_torus"', 'isosurface {{ material steel  translate
                   '    contained_by {{ min -1.2 -1.2 -1.2  max 1.2 1.2 1.2 }}  max_gradient 3 }}\n# mesh "glass_torus"')
 CURVE = BOX.replace('mesh "glass_torus"', 'curve {{ material white  radius 0.02  segments 16  point 0.3 0.1 0.4'
                     '  point 0.5 0.4 0.5  point 0.7 0.2 0.6  point 0.6 0.6 0.4 }}\n# mesh "glass_torus"')
-FUR ="""scene {{ units meters  spectral 360 830 1 }}
+HIDDEN = BOX.replace("{medium}", """light area {{
+    origin 0.12 0.3 0.25   u 0.18 0 0   v 0 0.18 0   normal 0 0 1
+    spd preset:bb6500
+    hide_camera on
+}}
+{medium}""")
+GEL = BOX.replace('material "steel"', 'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                  'material "half" {{ type halfmirror  reflect 0.6 }}\n'
+                  'quad {{ origin 0.08 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material gel }}\n'
+                  'quad {{ origin 0.57 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material half }}\n'
+                  'material "steel"')
+FUR = """scene {{ units meters  spectral 360 830 1 }}
 material "white" {{ type diffuse  reflect whitewall 0.75 }}
 material "grey"  {{ type diffuse  reflect 0.30 }}
 material "skin"  {{ type diffuse  reflect rgb 0.35 0.26 0.22 }}
@@ -205,7 +220,7 @@ def main():
             scenes["split1"] = (p, ["-spp", "64", "-heroc", "1", "-herosplit"])
     scenes["curv"] = (os.path.join(ROOT, "scenes", "pattern_curvature.ftsl"), ["-spp", "64", "-r", "360", "200"])
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
-    for name, text in (("sphere", SPHERE), ("iso", ISO), ("curve", CURVE)):
+    for name, text in (("sphere", SPHERE), ("iso", ISO), ("curve", CURVE), ("hidden", HIDDEN), ("gel", GEL)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])

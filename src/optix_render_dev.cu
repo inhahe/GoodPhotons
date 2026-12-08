@@ -32,11 +32,18 @@ __device__ double dOtLenScale() { return otScene().lenScale; }
 
 __device__ DHit& dOtIsoSlot() { return params.isoHits[optixGetLaunchIndex().x]; }
 
+// A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide),
+// whose any-hit program passes a camera-hidden triangle (__anyhit__camHidden). The geometry with an any-hit
+// program to run says so in its own flags (Accel::build); the rest keeps it off there.
+__device__ static inline unsigned dOtRayFlags(unsigned flags) {
+    return (flags & kOtCamHide) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
+}
+
 __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                   unsigned flags, float curveTmin, int skipSph) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
-                  OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2);
+                  dOtRayFlags(flags), 0, 1, 0, p0, p1, p2);
     DOtHit r;
     if (!optixHitObjectIsHit()) {
         r.t = -1.0f;
@@ -67,7 +74,7 @@ __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float
                             float curveTmin, int skipSph) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
-                  OPTIX_RAY_FLAG_DISABLE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
+                  dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
     return optixHitObjectIsHit();
 }
 
@@ -157,6 +164,13 @@ extern "C" __global__ void __anyhit__softFibre() {
     optixSetPayload_3((unsigned)__double2loint(T));
     optixSetPayload_4((unsigned)__double2hiint(T));
     if (T > 1e-4) optixIgnoreIntersection();
+}
+
+// A camera-hidden triangle's hit (the scene's own triangles whose material hides from the camera; Accel::build
+// gives them this record): not there for a camera ray (kOtCamHide), there for any other ray, which it shadows and
+// shows itself to. Instanced triangles are not hidden, as in the CUDA walk.
+extern "C" __global__ void __anyhit__camHidden() {
+    if (optixGetPayload_0() & gpu::kOtCamHide) optixIgnoreIntersection();
 }
 
 // With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),

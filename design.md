@@ -14030,8 +14030,20 @@ fails), once a build, since the driver caches it; that first launch's render tim
   flags. Hair renders agree with the CUDA walk's in law but not sample by sample: a fibre's hit a last bit
   apart samples another lobe, and a path through a coat bounces off dozens, so check_rtcores compares its
   hair cases' mean images over seeds.
-- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): gallery_rain's
-  camera-hidden material; light-passing materials, `cavity`, GRIN, motion; mode W.
+- **Camera-hidden triangles** (a material with `hide_camera`, a `light area`'s): the scene's own triangles
+  take a second hit record of their own (`optixtrace::kHitTriHidden`, chosen a triangle by an SBT index
+  buffer), whose any-hit program (`__anyhit__camHidden`) ignores the hit for a camera ray's query
+  (`kOtCamHide`) and keeps it for any other, which it shadows and shows itself to. Every other triangle keeps
+  any-hit off in its geometry flags, and a query turns it on only as a camera ray's in a scene with something
+  hidden (`dOtRayFlags`), so a scene without pays nothing. An instance's triangles are never hidden, as in
+  the CUDA walk. The custom primitives honour `kOtCamHide` in their intersection program. The records'
+  layout is `optixtrace`'s (`kHitTri`, `kHitTriHidden`, `kHitCustom`), which `Accel::build` places the
+  geometry on and `makePipeline` lays out.
+- **Light-passing materials** (a gel, a half mirror) need nothing of their own in mode R: its walks meet
+  them as any material, and they block an occlusion query in both walks. Only the forward modes' camera legs
+  walk through them (`dLegThrough`, `skipPassThrough`), and the OptiX `occludedGeometry` traps if asked to.
+- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): `cavity`, GRIN,
+  motion; mode W.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported
