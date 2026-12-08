@@ -21301,7 +21301,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         GpuRoute route;
         const int depth = (g_maxBounceOverride >= 1) ? g_maxBounceOverride : 8;
         switch (m) {
-            case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene, m == 'W'); break;
+            case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene,
+                                                          m == 'W' || g_whitted); break;   // mode W runs as R
             case 'D': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC); break;
             case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
                                             g_jSurf); break;
