@@ -208,6 +208,9 @@ Each names the section its line is in.
     Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0), camera-hidden and light-passing
     materials (0.456.0), motion (0.457.0): the user's list. Left: `cavity` and GRIN (compiled out for their
     stack) and mode W (its gathers), each rarer than what RT-MODES buys.
+32. **RT-CURVES** (4.5) — hair through OptiX's built-in curves rather than our intersection program
+    (2026-12-08, at the user's word). After RT-MODES: on this card OptiX's curve test runs in software too
+    (NVIDIA's tuned one), so its gain is unmeasured, where kTrace's serves five modes for certain.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -925,6 +928,28 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
   light-passing materials (0.456.0: an any-hit program on the hidden triangles' own record), and motion
   (0.457.0: the movers in a geometry of their own, tested by the CUDA walk's timed intersectors).
+- [ ] **RT-CURVES** (order 32) — hair through OptiX's built-in curves (`OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR`)
+  instead of our intersection program. The same surface: our segment is a round cone, the convex hull of a
+  sphere at each end (curve.h), which is exactly OptiX's round linear curve, a sphere swept along the
+  segment with its radius changing linearly. So the image changes only as the RT cores' walk already
+  changes it against the CUDA walk -- a fibre's crossing a float step apart (~1e-4 of a 0.5 mm fibre's radius
+  at 1 m), which picks another lobe and, over dozens of bounces, another path: the noise at one seed moves
+  (hair_basics: 34 % of pixels off by >1 % between the walks at a seed, 63 % between two seeds of one walk),
+  the converged image does not (light within 0.07 %, every 40x40 block within ~2 standard errors). What
+  could change it is the plumbing, each checked by check_rtcores' hair cases:
+  * precision -- our test recentres the ray on the segment, without which float lost 12-36 % of hits and
+    misplaced the rest by up to 42 fibre radii (`-checkcurve` section 6); OptiX's must be shown as good, a
+    float test of its hits against the host's double ones;
+  * the hair model's inputs -- OptiX reports t and the curve parameter alone; the impact parameter (where
+    across the fibre), the tangent and the hit's frame are ours to make from them;
+  * leaving a fibre (`curveTmin`) and soft fibres (`opacity` below 1) -- now in our intersection program,
+    then in an any-hit program, with OptiX promising neither both crossings of one segment nor one call a
+    segment (it may split them: REQUIRE_SINGLE_ANYHIT_CALL, as now);
+  * motion -- moving hair stays the movers' (the timed test is ours), so only still hair moves over.
+  Measure first: a prototype on hair_basics and gallery_rain (mode R, paired against our program). On the
+  RTX 4090 OptiX's curve test runs in software (NVIDIA's own, tuned for hair); the RTX 50 series is
+  understood to test swept-sphere segments in hardware (unverified), where the gain would be larger. Keep
+  ours where it wins; the choice per card if the two part.
 - [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
   it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per
