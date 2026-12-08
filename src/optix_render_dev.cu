@@ -10,6 +10,10 @@
 // compiles out) are direct callables, with what they call at each vertex inlined into them (optix_render_dc.h
 // says why). This unit defines what the header leaves to it: the launch, the
 // slot and the traversal, the direct callables' programs and the raygen.
+//
+// It is compiled once a family of programs (FT_OT_FAMILY, optix_render_dc.h): the backward walk's (mode R's
+// raygen) and the forward trace's (the photon passes'), each its own module, with its own launch parameters,
+// raygen and direct callables -- and each in two variants, the time held at the instant or not (FT_OT_MOTION).
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
 #include <optix.h>
@@ -18,23 +22,27 @@
 #include "render_cuda_dev.cuh"
 
 extern "C" {
+#if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
+__constant__ gpu::DOtForwardLaunch params;
+#else
 __constant__ gpu::DOtLaunch params;
+#endif
 }
 
 namespace gpu {
 
-__device__ static inline const DScene& otScene() { return *params.sc; }
+__device__ static inline const DScene& otScene() { return *params.c.sc; }
 
 // A launch index's slots by threadIdx, which OptiX makes the launch index (Programming Guide 6.2: %tid). Not by
 // optixGetLaunchIndex(): OptiX inlines every caller of an API function into its callers, and the path's time
 // (dMotionU) is read by the pattern evaluators and the motion helpers, which the walks keep out of line.
-__device__ DOtThread& dOtThread() { return params.threads[threadIdx.x]; }
+__device__ DOtThread& dOtThread() { return params.c.threads[threadIdx.x]; }
 
-__device__ bool dOtReaches(unsigned bit) { return (params.reach & bit) != 0; }
+__device__ bool dOtReaches(unsigned bit) { return (params.c.reach & bit) != 0; }
 
 __device__ double dOtLenScale() { return otScene().lenScale; }
 
-__device__ DOtSlot& dOtSlot() { return params.slots[threadIdx.x]; }
+__device__ DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
 
 // A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide)
 // and a query at the path's time (kOtTimed), whose any-hit program passes a camera-hidden or a moving triangle
@@ -112,6 +120,18 @@ FT_OT_DC_LIST(FT_OT_DC_ENTRY)
 #undef FT_OT_DC_ENTRY
 #undef FT_OT_STRIP
 
+#if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
+// The photon trace (kTrace): the same photons as the CUDA kernel's thread g of G, the launch's index of its width.
+// No camera of its set moves (forwardOnRtCores), so there are no posed copies to seed.
+extern "C" __global__ void __raygen__forward() {
+    const gpu::DOtForwardLaunch& p = params;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a photon sets one
+    gpu::fwSamples(sc, *p.cs, p.energy, p.N, p.diffraction, p.seedBase, p.maxBounce, p.camMode, p.heroC,
+                   p.perPhotonSeed, p.photonBase, (long long)optixGetLaunchIndex().x,
+                   (long long)optixGetLaunchDimensions().x);
+}
+#else
 // Mode R (kBackward): the same samples as the CUDA kernel's thread g of G, the launch's index of its width.
 extern "C" __global__ void __raygen__backward() {
     const gpu::DOtLaunch& p = params;
@@ -121,6 +141,7 @@ extern "C" __global__ void __raygen__backward() {
                    p.chunkSpp, p.sppTotal, p.sampleBase, p.resX, p.diffraction, p.seedBase, p.heroC, p.filmSpec,
                    (long long)optixGetLaunchIndex().x, (long long)optixGetLaunchDimensions().x);
 }
+#endif
 
 // Never invoked (optixTraverse does not), but a pipeline's shader binding table names one.
 extern "C" __global__ void __miss__none() {}
@@ -191,7 +212,7 @@ extern "C" __global__ void __intersection__custom() {
 extern "C" __global__ void __intersection__mover() {
     if (!(optixGetPayload_0() & gpu::kOtTimed)) return;
     const gpu::DScene& sc = gpu::otScene();
-    const int g = params.movers[optixGetPrimitiveIndex()];
+    const int g = params.c.movers[optixGetPrimitiveIndex()];
     OtQuery q;
     if (q.flags & gpu::kOtSoftFibers) {
         bool crossed;

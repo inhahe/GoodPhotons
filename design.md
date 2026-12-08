@@ -13900,8 +13900,25 @@ second time, under `FT_OPTIX`, by nvcc to OptiX-IR (relocatable), embedded in th
 by the driver's OptiX the first time a render needs it -- about two minutes and a 9 GB peak over 32 threads
 (`optixModuleCreateWithTasks`, whose tasks `optix_render.cpp` runs on every core the free memory allows, at
 400 MB a thread, saying so once it runs past three seconds, and once more on one thread if a compile on many
-fails), once a build, since the driver caches it; that first launch's render time holds it. Mode R's `kBackward` and the raygen `__raygen__backward` run the same
-`bkSamples`, thread g of G over the chunk's samples, so the two draw the same random numbers.
+fails), once a build, since the driver caches it; that first launch's render time holds it. Mode R's
+`kBackward` and the raygen `__raygen__backward` run the same `bkSamples`, thread g of G over the chunk's
+samples, so the two draw the same random numbers; the photon trace's `kTrace` and `__raygen__forward` the same
+`fwSamples`.
+
+- **Families of programs.** Each kind of launch is a family of its own (`FT_OT_FAMILY`, `optix_render_dc.h`):
+  the backward walk's (mode R: `__raygen__backward`, launched with a `DOtLaunch`) and the forward trace's (a
+  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`). optix_render_dev.cu is compiled once a family,
+  with the family's launch parameters (each begins with a `DOtCommon`: the scene, the launch indices' slots,
+  the movers, the reach), raygen and direct callables (`FT_OT_DC_LIST_BACKWARD`, `FT_OT_DC_LIST_FORWARD`; the
+  other family's dispatchers are still declared, their ids a number no table holds, `kOtDcNone`), and in the
+  two variants below: four modules, each compiled by the driver only when a render first wants it, so mode
+  R's compile is what it was. The host's tables are a family's (`optixrender::FamilyDesc`: its raygens, its
+  callables and the graph of their calls, those only some renders reach, each variant's IR), and
+  `prepare(family, ...)` readies one family's programs for the launches that follow. Each family's graph is
+  read from its own PTX (`tools/optix_dc_graph.py --list FT_OT_DC_LIST_<FAMILY>`, into
+  `optix_render_<family>_graph.h`). The forward trace's walks -- the single-wavelength photon walk
+  (`fwPhoton`) and the hero bundle's (`traceHeroPhoton`) -- are its direct callables, each with `shadeStep`
+  inlined; `kTrace`'s body is `fwSamples`, the CUDA kernel's and the raygen's alike.
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
@@ -13925,9 +13942,9 @@ fails), once a build, since the driver caches it; that first launch's render tim
   hit record from the triangle found as `kTraceBenchFill` does: `dTriFill`, `instanceHitToWorld`,
   `dFinishHit`. The CUDA walks are not compiled into it. `dForEachCrossing` (every face in a stretch) has
   no OptiX twin and walks the CUDA tree, which the upload carries as ever; mode R does not call it.
-- **No shared memory.** OptiX programs may not use it. The path's time is the instant in this build (its
-  scenes hold still), so `dMotionU` is -1 and setting it nothing; the first-event slots of mode P's split
-  (`dFirstEvSlot`, `dFirstSecSlot`) are a `DOtThread` a launch index, which render_cuda.cu allocates.
+- **No shared memory.** OptiX programs may not use it. The path's time (in the programs for motion, below;
+  the constant instant in the others) and the first-event slots of mode P's split (`dFirstEvSlot`,
+  `dFirstSecSlot`) are a `DOtThread` a launch index, which render_cuda.cu allocates.
 - **Direct callables bound OptiX's inlining.** OptiX compiles any function holding an OptiX call (a trace,
   the launch index, a direct call) into each of its callers, recursively; `__noinline__` does not hold for
   them (it does for a function holding none, which stays a call). Everything on the way to a trace was
@@ -13960,7 +13977,7 @@ fails), once a build, since the driver caches it; that first launch's render tim
   memory over PCIe -- a render 6x slower than CUDA's, its warps waiting thousands of cycles on local memory.
   The pipeline takes the heaviest chain of frames the direct-call graph allows: the build reads the graph
   from the unit's PTX (`tools/optix_dc_graph.py`, a direct call being a constant program index; it refuses
-  a cycle) into `optix_render_dc_graph.h`, and `makePipeline` sums each chain's frames as OptiX reports
+  a cycle) into `optix_render_<family>_graph.h`, and `makePipeline` sums each chain's frames as OptiX reports
   them. What is compiled out (above) and the inlining (above) leave a chain of three programs: the raygen,
   the split loop, the hero loop (tools/optix_dc_graph.py prints the graph). A program's frame
   (`optixProgramGroupGetStackSize`) holds its own and the deepest chain of the plain functions it calls out
@@ -13980,9 +13997,9 @@ fails), once a build, since the driver caches it; that first launch's render tim
   `renderBackwardCuda`, once it knows the render's hero bundle, what it can reach -- the split loop only for
   a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
   varies with the wavelength leaves one wavelength a path), the hair code where a material is hair. The
-  launch says what it was sized for (`DOtLaunch::reach`), and the dispatcher of each callable outside it
-  traps if it is reached -- never a silent overflow. `kReachOnly` names them, every entry checked against
-  `FT_OT_DC_LIST` as the build compiles. A third bit, `kReachMotion`, picks the programs for motion (below),
+  launch says what it was sized for (`DOtCommon::reach`), and the dispatcher of each callable outside it
+  traps if it is reached -- never a silent overflow. `kBackwardReachOnly` names them, every entry checked
+  against `FT_OT_DC_LIST_BACKWARD` as the build compiles (the forward trace's programs have none). A third bit, `kReachMotion`, picks the programs for motion (below),
   whose continuation stack alone holds the movers' intersection program (OptiX's own figure). Past the card's
   memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
@@ -13993,8 +14010,8 @@ fails), once a build, since the driver caches it; that first launch's render tim
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
   one). The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
-  route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts the graph's
-  depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
+  route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts each
+  family's graph's depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
   references to the dispatcher's own parameters, so a by-value argument is copied once, not also into it.
 - **The register budget.** The shading's time is local memory, not arithmetic: under OptiX's default of 128
   registers a thread, Nsight counts ~16 warps an SM active, and their frames and spills outgrow the L2 -- one
@@ -14017,7 +14034,7 @@ fails), once a build, since the driver caches it; that first launch's render tim
   and reports the kind as the hit's. The query's state rides in three payload values (any-hit or closest, a
   camera ray's, the curves' tmin, the sphere to skip). After the traversal a sphere's or a curve's hit record
   is made again by the same test (cheap); an isosurface's, which is sphere-traced, is kept from the
-  intersection program that accepted it (`DOtLaunch::slots`, a `DOtSlot` a launch index). gallery.ftsl renders
+  intersection program that accepted it (`DOtCommon::slots`, a `DOtSlot` a launch index). gallery.ftsl renders
   3.2x faster than with the CUDA walk (320x180, 64 spp: 2.46 s against 7.90) though its time is the
   isosurfaces' marching, which the RT cores do not do; hair_basics 2.3x (1.95 s against 0.84).
 - **Hair** runs the CUDA walk's own fibre code (the build no longer compiles it out). A shadow ray's
@@ -14063,14 +14080,15 @@ fails), once a build, since the driver caches it; that first launch's render tim
   16 GB, a still scene 2-8 % slower.
 - **Two variants of the programs.** With the time live, every branch on it stays in the walks: a still scene
   renders up to 2.5 % slower (rtbench_meshes 2.5 %, gallery 0, hair_basics 1.8 %; `FTRACE_RTCORES_MOTION=1`
-  renders any scene with the programs for motion, to measure it). So optix_render_dev.cu is compiled twice:
+  renders any scene with the programs for motion, to measure it). So each family is compiled twice:
   as before, its time the constant instant (`kMotionLive` false: every timed branch compiled out, the time
   carried as data too), within 0.6 % of 0.456.0, and for motion (`FT_OT_MOTION`), both embedded; `prepare`
   loads the one a render's reach wants (`kReachMotion`: the scene moves and the render's paths carry a time --
   a camera that sees motion, a pass at a time: `cudaBackwardTimed`; an animation's frame rendered at its
-  instant takes the others), each on first use (`optixrender::Programs`, `Variant`; 139 and 129 s to compile,
-  12.7 and 12.6 KB a thread). One direct-call graph sizes both stacks, read from the programs for motion's
-  PTX: the others are the same code less the timed branches, so their calls are among these.
+  instant takes the others), each on first use (`optixrender::Programs`, `Variant`; mode R's 139 and 129 s to
+  compile, 12.7 and 12.6 KB a thread). One direct-call graph a family sizes both its stacks, read from its
+  programs for motion's PTX: the others are the same code less the timed branches, so their calls are among
+  these.
 - **Motion** (moving and deforming geometry under a shutter) keeps the CUDA walk's own design: the scene's
   tree holds every primitive where it stands at the frame's instant, and a query with a time
   (`kOtTimed`: `dTimed`, the path's time a launch index's slot, `DOtThread::motionU`, read by `threadIdx`

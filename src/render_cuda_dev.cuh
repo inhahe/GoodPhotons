@@ -245,9 +245,13 @@ namespace gpu {
 // optix_render_dev.cu) unpacks them with dOtInvoke and writes the result back.
 #ifdef FT_OPTIX
 #define FT_OT_DC(name) name##_otdc
+// The family's own callables numbered as its shader binding table holds them; the other family's (whose
+// dispatchers the device code declares all the same) a number no table holds -- never called in this one.
 #define FT_OT_DC_ID(label, fn) kOtDc_##label,
-enum DOtDc { FT_OT_DC_LIST(FT_OT_DC_ID) kOtDcCount };
+#define FT_OT_DC_ID_OTHER(label, fn) kOtDc_##label = kOtDcNone,
+enum DOtDc { FT_OT_DC_LIST(FT_OT_DC_ID) kOtDcCount, kOtDcNone = 0x7fff, FT_OT_DC_LIST_OTHER(FT_OT_DC_ID_OTHER) };
 #undef FT_OT_DC_ID
+#undef FT_OT_DC_ID_OTHER
 // A parameter as the pack holds it: a reference, to a dispatcher's own parameter, so a by-value one is copied
 // once (into the body's) rather than also into the pack, on stacks every resident thread reserves.
 template <class T>
@@ -1798,13 +1802,13 @@ constexpr int kMotionSlots = 256;
 // hands (render_cuda.cu allocates it), which dOtThread (defined there) returns. Its raygen sets the time as a
 // kernel does (D_MOTION_CLEAR).
 struct DOtThread { float motionU; signed char firstEv; signed char firstSec[hero::kHeroMax]; };
-// What the OptiX launch's stack holds that only some renders reach (DOtLaunch::reach, a mask; the host's twins
+// What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; the host's twins
 // optixrender::kReachSplit and kReachHair): a direct callable outside it is never called under that stack.
 enum : unsigned { kOtReachSplit = 1u,   // the split loops (-herosplit)
                   kOtReachHair = 2u };  // the hair code
 #ifdef FT_OPTIX
 __device__ DOtThread& dOtThread();
-// Whether the launch's stack holds what reach bit `bit` stands for (DOtLaunch::reach).
+// Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
 __device__ bool dOtReaches(unsigned bit);
 #if FT_OT_MOTION
 // The programs for a scene that moves (optix_render.cpp, kMoving): the path's time its launch index's.
@@ -4115,7 +4119,7 @@ struct DHit {
     __device__ int motionSet() const { return motionRef >= 0 ? motionRef : -1; }
     __device__ int deformTri() const { return motionRef <= -2 ? -2 - motionRef : -1; }
 };
-// The OptiX render build's custom hit slot, a launch index's (DOtLaunch::slots, dOtSlot): the record of the
+// The OptiX render build's custom hit slot, a launch index's (DOtCommon::slots, dOtSlot): the record of the
 // isosurface or mover a closest query's intersection program last accepted -- an isosurface is sphere-traced and
 // a mover tested at the path's time, so its record is kept, not found again -- and a mover's `bounds`
 // (closestHit<true>'s: the solid its triangle bounds, -1 for none).
@@ -6285,7 +6289,7 @@ __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
                                   DGrinMedia* med = nullptr, int maxSteps = 200000,
                                   bool camHide = false) {
 #ifdef FT_OPTIX
-    // The OptiX build renders no a scene that bends rays (GRIN) (optixrender::supports): compiled out, since OptiX
+    // The OptiX build renders no scene that bends rays (GRIN) (optixrender::supports): compiled out, since OptiX
     // would copy it into every caller, each copy with stack of its own.
     (void)ro; (void)rd; (void)med; (void)maxSteps; (void)camHide;
     if (sc.hasGrin) __trap();
@@ -8922,7 +8926,14 @@ struct DCamSet {
     // Renderer::maxBounce); launchForward sets it.
     int maxBounce = 32;
     __device__ const DCamera& cam(int c) const {
+#ifdef FT_OPTIX
+        // The OptiX build's photon passes have no posed copies (camStride 0: a moving camera keeps the forward
+        // trace on the CUDA kernel, forwardOnRtCores): a thread's index read out of line would inline its
+        // every caller (dOtThread).
+        return cams[c];
+#else
         return cams[(size_t)camStride * (blockIdx.x * blockDim.x + threadIdx.x) + c];
+#endif
     }
     // Photon-map deposit (mode M forward pass). When depCount != nullptr the forward
     // tracer appends a photon record at every diffuse / diffuse-transmit vertex (device
@@ -8998,11 +9009,19 @@ __device__ static inline float dPhotonTimeX(const DCamSet& cs, unsigned long lon
 // This thread's copies of the set's cameras, seeded from the baked ones once a launch
 // (dSeedPhotonCameras); a photon then rewrites only a moving camera's pose (dPosePhotonCameras).
 __device__ static void dSeedPhotonCameras(const DCamSet& cs) {
+#ifdef FT_OPTIX
+    (void)cs;   // no posed copies in the OptiX build (DCamSet::cam)
+    return;
+#endif
     if (cs.camStride <= 0) return;
     DCamera* mine = cs.poseOut + (size_t)cs.camStride * (blockIdx.x * blockDim.x + threadIdx.x);
     for (int c = 0; c < cs.nCam; ++c) mine[c] = cs.baseCams[c];
 }
 __device__ __noinline__ static void dPosePhotonCameras(const DCamSet& cs, double frames) {
+#ifdef FT_OPTIX
+    (void)cs; (void)frames;   // no posed copies in the OptiX build (DCamSet::cam)
+    return;
+#endif
     DCamera* mine = cs.poseOut + (size_t)cs.camStride * (blockIdx.x * blockDim.x + threadIdx.x);
     for (int c = 0; c < cs.nCam; ++c) {
         const DCamera& b = cs.baseCams[c];
@@ -16040,7 +16059,7 @@ __device__ static int shadeStepHero(const DScene& sc, const DCamSet& cs, int cam
 // Full hero photon: emit, then bounce until termination. While the secondaries are alive
 // each bounce runs shadeStepHero; once a dispersive interface de-heros the path, it falls
 // through to the ordinary single-λ shadeStep on beta[0]/lam[0].
-__device__ static void traceHeroPhoton(const DScene& sc, const DCamSet& cs, int camMode,
+__device__ static void FT_OT_DC(traceHeroPhoton)(const DScene& sc, const DCamSet& cs, int camMode,
         int diffraction, int maxBounce, int C, DRng& rng,
         double& eEmitted, double& eAbsorbed, double& eSensor, double& eEscaped, double& eResidual) {
     Real lam[hero::kHeroMax], beta[hero::kHeroMax];
@@ -16082,14 +16101,91 @@ __device__ static void traceHeroPhoton(const DScene& sc, const DCamSet& cs, int 
     }
 }
 
-#ifndef FT_FAMILY_TU
-__global__ void kTrace(const __grid_constant__ DScene sc, DCamSet cs, double* energy,
-                       long long N, int diffraction, unsigned long long seedBase, int maxBounce,
-                       int camMode, int heroC, int perPhotonSeed, long long photonBase) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    dSeedPhotonCameras(cs);   // a moving camera: this thread's own copies, posed per photon
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
+// A photon's walk at a single wavelength: emitted, then shaded at each bounce until it ends (traceHeroPhoton is the
+// hero bundle's). Its energies added to the caller's. A direct callable in the OptiX build (optix_render_dc.h).
+__device__ static void FT_OT_DC(fwPhoton)(const DScene& sc, const DCamSet& cs, int camMode, int diffraction,
+        int maxBounce, DRng& rng, double& eEmitted, double& eAbsorbed, double& eSensor, double& eEscaped,
+        double& eResidual) {
+    DVec3 ro, rd; Real beta, lambda;
+    // The photon's spectral bundle (`-beamspec`): filled at birth, deposited with the
+    // first chord, retired by shadeStep. Empty for every scene that does not qualify, in
+    // which case every beam is the classic monochromatic record.
+    DBeamSpec spec;
+    // The aimed caustic pass's per-photon MIS weight, fixed at birth and spent at the ONE
+    // caustic deposit a path can make (causticaim.h). Exactly 1 without `-causticn`.
+    Real bornCausticW = (Real)1;
+    int srcEm = -1;   // chord provenance (-sunnee): the emitter this photon is born on
+    int srcFire = -1; // the emissive volume it is born in
+    if (!genPhoton(sc, cs, camMode, rng, ro, rd, beta, lambda, eEmitted, &spec,
+                   &bornCausticW, &srcEm, &srcFire)) return;
+    bool done = false;
+    // nested-dielectric medium stack, born inside its birth's enclosing solids (BIRTH-EMPTY-STACK)
+    DMediumStack stk; dBirthStack(sc, srcEm, srcFire, ro, stk);
+    // PHOTON-BEAMS: an INDEPENDENT per-photon stream used ONLY by the beam branch —
+    // to resample each camera's in-scatter point (splat) or to roll the deposit's
+    // Russian roulette and its beam-side transmittance (mode M). Seeded from the main
+    // stream so it is unique per photon/thread, and drawn from nowhere else, so non-beam
+    // renders are unchanged and the surface photon map is independent of the beam rate.
+    DRng crng;
+    if (cs.beamsOn()) {
+        const unsigned long long seq = rng.next64();   // sequenced: DRng::next64
+        crng.seed(seq, rng.next64());
+    }
+    // How many times this photon has scattered inside a beam-carried medium, so the
+    // -beams-order cap can retire multiple scattering mid-path (host twin: `beamScatters`
+    // in Renderer::tracePhoton).
+    int beamScat = 0;
+    int nSurf = 0;      // surface interactions so far (chord provenance for -sunnee)
+    // Caustic state of the path so far — see dPhotonVertexBit / dPathIsCaustic, plus the
+    // aimed pass's MIS weight fixed at birth (causticaim.h).
+    DPathCaustic pathC{(srcEm >= 0 && srcEm == sc.envIndex && sc.env.scale != nullptr) ? PV_BIT_ENVFIRST : 0,
+                       bornCausticW};
+    Real curveTmin = (Real)0;   // a fiber's exit clearance for the next hop, curve prims only
+    for (int bounce = 0; bounce < maxBounce && !done; ++bounce) {
+        // Bend through any GRIN region first, INTEGRATING THE MEDIA ALONG THE CURVE
+        // (see dGrinMarch): every medium is transported analog on the curved span,
+        // `-beams` or not, because a bending path has no straight chord to store as a
+        // beam and analog sampling gives the same answer a beam would have paid back.
+        DGrinMedia gm; gm.rng = &rng; gm.lambda = lambda;
+        if (sc.hasGrin) dGrinMarch(sc, ro, rd, &gm);
+        if (gm.bent) pathC.bits |= PV_BIT_FOCUS;   // a bend focuses, as a refraction does (host twin)
+        DHit h = closestHitIn(stk, sc, ro, rd, curveTmin > (Real)0 ? (Real)0 : RAY_TMIN, BIG, false,
+                                   curveTmin);
+        curveTmin = (Real)0;
+        if (shadeStep(sc, cs, camMode, diffraction, bounce + 1, h, ro, rd, beta, lambda, rng,
+                      eAbsorbed, eSensor, eEscaped, stk, cs.beamsOn() ? &crng : nullptr,
+                      gm.hit ? gm.which : -1, gm.arc, &beamScat,
+                      &pathC, &spec, srcEm, &nSurf, &curveTmin, bounce == 0) == WF_TERMINATE) done = true;
+    }
+    if (!done) eResidual += beta;
+}
+#ifdef FT_OPTIX
+// The photon walks' dispatchers in the OptiX build: their bodies above as direct callables (optix_render_dc.h).
+__device__ static void fwPhoton(const DScene& sc, const DCamSet& cs, int camMode, int diffraction, int maxBounce,
+                                DRng& rng, double& eEmitted, double& eAbsorbed, double& eSensor, double& eEscaped,
+                                double& eResidual) {
+    static_assert(cuda::std::is_same<decltype(&fwPhoton), decltype(&fwPhoton_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_fwPhoton, &fwPhoton_otdc, sc, cs, camMode, diffraction, maxBounce, rng, eEmitted, eAbsorbed,
+            eSensor, eEscaped, eResidual);
+}
+__device__ static void traceHeroPhoton(const DScene& sc, const DCamSet& cs, int camMode, int diffraction,
+                                       int maxBounce, int C, DRng& rng, double& eEmitted, double& eAbsorbed,
+                                       double& eSensor, double& eEscaped, double& eResidual) {
+    static_assert(cuda::std::is_same<decltype(&traceHeroPhoton), decltype(&traceHeroPhoton_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_fwPhotonHero, &traceHeroPhoton_otdc, sc, cs, camMode, diffraction, maxBounce, C, rng, eEmitted,
+            eAbsorbed, eSensor, eEscaped, eResidual);
+}
+#endif
+
+// The photon trace's work for thread `g` of `G`: a grid-stride walk over the N photons -- kTrace's, and the OptiX
+// build's raygen's (optix_render_dev.cu, __raygen__forward), which traces on the RT cores, so the two draw the
+// same random numbers. Each thread's energies are added to `energy` at its end. The caller has set the thread's
+// time (D_MOTION_CLEAR) and seeded its cameras (dSeedPhotonCameras).
+__device__ static void fwSamples(const DScene& sc, const DCamSet& cs, double* energy, long long N, int diffraction,
+                                 unsigned long long seedBase, int maxBounce, int camMode, int heroC,
+                                 int perPhotonSeed, long long photonBase, long long g, long long G) {
     DRng rng; rng.seedUnit((unsigned long long)g, seedBase);
 
     double eEmitted = 0, eAbsorbed = 0, eSensor = 0, eEscaped = 0, eResidual = 0;
@@ -16112,58 +16208,7 @@ __global__ void kTrace(const __grid_constant__ DScene sc, DCamSet cs, double* en
                             eEmitted, eAbsorbed, eSensor, eEscaped, eResidual);
             continue;
         }
-        DVec3 ro, rd; Real beta, lambda;
-        // The photon's spectral bundle (`-beamspec`): filled at birth, deposited with the
-        // first chord, retired by shadeStep. Empty for every scene that does not qualify, in
-        // which case every beam is the classic monochromatic record.
-        DBeamSpec spec;
-        // The aimed caustic pass's per-photon MIS weight, fixed at birth and spent at the ONE
-        // caustic deposit a path can make (causticaim.h). Exactly 1 without `-causticn`.
-        Real bornCausticW = (Real)1;
-        int srcEm = -1;   // chord provenance (-sunnee): the emitter this photon is born on
-        int srcFire = -1; // the emissive volume it is born in
-        if (!genPhoton(sc, cs, camMode, rng, ro, rd, beta, lambda, eEmitted, &spec,
-                       &bornCausticW, &srcEm, &srcFire)) continue;
-        bool done = false;
-        // nested-dielectric medium stack, born inside its birth's enclosing solids (BIRTH-EMPTY-STACK)
-        DMediumStack stk; dBirthStack(sc, srcEm, srcFire, ro, stk);
-        // PHOTON-BEAMS: an INDEPENDENT per-photon stream used ONLY by the beam branch —
-        // to resample each camera's in-scatter point (splat) or to roll the deposit's
-        // Russian roulette and its beam-side transmittance (mode M). Seeded from the main
-        // stream so it is unique per photon/thread, and drawn from nowhere else, so non-beam
-        // renders are unchanged and the surface photon map is independent of the beam rate.
-        DRng crng;
-        if (cs.beamsOn()) {
-            const unsigned long long seq = rng.next64();   // sequenced: DRng::next64
-            crng.seed(seq, rng.next64());
-        }
-        // How many times this photon has scattered inside a beam-carried medium, so the
-        // -beams-order cap can retire multiple scattering mid-path (host twin: `beamScatters`
-        // in Renderer::tracePhoton).
-        int beamScat = 0;
-        int nSurf = 0;      // surface interactions so far (chord provenance for -sunnee)
-        // Caustic state of the path so far — see dPhotonVertexBit / dPathIsCaustic, plus the
-        // aimed pass's MIS weight fixed at birth (causticaim.h).
-        DPathCaustic pathC{(srcEm >= 0 && srcEm == sc.envIndex && sc.env.scale != nullptr) ? PV_BIT_ENVFIRST : 0,
-                           bornCausticW};
-        Real curveTmin = (Real)0;   // a fiber's exit clearance for the next hop, curve prims only
-        for (int bounce = 0; bounce < maxBounce && !done; ++bounce) {
-            // Bend through any GRIN region first, INTEGRATING THE MEDIA ALONG THE CURVE
-            // (see dGrinMarch): every medium is transported analog on the curved span,
-            // `-beams` or not, because a bending path has no straight chord to store as a
-            // beam and analog sampling gives the same answer a beam would have paid back.
-            DGrinMedia gm; gm.rng = &rng; gm.lambda = lambda;
-            if (sc.hasGrin) dGrinMarch(sc, ro, rd, &gm);
-            if (gm.bent) pathC.bits |= PV_BIT_FOCUS;   // a bend focuses, as a refraction does (host twin)
-            DHit h = closestHitIn(stk, sc, ro, rd, curveTmin > (Real)0 ? (Real)0 : RAY_TMIN, BIG, false,
-                                       curveTmin);
-            curveTmin = (Real)0;
-            if (shadeStep(sc, cs, camMode, diffraction, bounce + 1, h, ro, rd, beta, lambda, rng,
-                          eAbsorbed, eSensor, eEscaped, stk, cs.beamsOn() ? &crng : nullptr,
-                          gm.hit ? gm.which : -1, gm.arc, &beamScat,
-                          &pathC, &spec, srcEm, &nSurf, &curveTmin, bounce == 0) == WF_TERMINATE) done = true;
-        }
-        if (!done) eResidual += beta;
+        fwPhoton(sc, cs, camMode, diffraction, maxBounce, rng, eEmitted, eAbsorbed, eSensor, eEscaped, eResidual);
     }
 
     atomicAdd(&energy[0], eEmitted);
@@ -16171,6 +16216,16 @@ __global__ void kTrace(const __grid_constant__ DScene sc, DCamSet cs, double* en
     atomicAdd(&energy[2], eSensor);
     atomicAdd(&energy[3], eEscaped);
     atomicAdd(&energy[4], eResidual);
+}
+
+#ifndef FT_FAMILY_TU
+__global__ void kTrace(const __grid_constant__ DScene sc, DCamSet cs, double* energy,
+                       long long N, int diffraction, unsigned long long seedBase, int maxBounce,
+                       int camMode, int heroC, int perPhotonSeed, long long photonBase) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    dSeedPhotonCameras(cs);   // a moving camera: this thread's own copies, posed per photon
+    fwSamples(sc, cs, energy, N, diffraction, seedBase, maxBounce, camMode, heroC, perPhotonSeed, photonBase,
+              (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
 }
 #endif
 
@@ -20272,26 +20327,41 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
 // specular-side surface or the sky (an env scene's), `film` the rest (host twin renderRows'
 // filmFor); `hits` counts every sample.
 //
-// Both below are render_cuda.cu's and the OptiX unit's alone: the register-capped units never launch mode R.
+// The launch structs and bkSamples below are render_cuda.cu's and the OptiX unit's alone: the register-capped
+// units launch neither mode R nor the OptiX build.
 #if !defined(FT_FAMILY_TU) || defined(FT_OPTIX)
-// DOtLaunch is the OptiX render build's launch (optix_render_dev.cu, __raygen__backward), which
-// renderBackwardCuda fills: the scene, with the traversable its walks trace (DScene::otHandle), and the
-// camera, both in device memory (a reference into OptiX's launch parameters is no address to hand on), a
-// first-event slot a launch index, and kBackward's arguments.
-struct DOtLaunch {
+// What every OptiX render launch carries, whichever family's (optix_render_dev.cu reads it the same in each): the
+// scene, with the traversable its walks trace (DScene::otHandle), in device memory (a reference into OptiX's launch
+// parameters is no address to hand on); a launch index's slots; the movers; what the pipeline's stack holds.
+struct DOtCommon {
     const DScene* sc;
-    const DCamera* cam;
     DOtThread* threads;
+    unsigned reach;     // what the pipeline's stack holds (kOtReach bits; optixrender::sizedFor)
+    DOtSlot* slots;     // a launch index's custom hit slot (dOtSlot), where the scene has isosurfaces or movers
+    const int* movers;  // the movers' global primitive numbers, by their index in the movers' geometry
+                        // (optixtrace::Accel::movers)
+};
+// DOtLaunch is the backward family's launch (optix_render_dev.cu, __raygen__backward), which renderBackwardCuda
+// fills: the common part, the camera in device memory, and kBackward's arguments.
+struct DOtLaunch {
+    DOtCommon c;
+    const DCamera* cam;
     double* film;
     double* hits;
     double* filmSpec;
     long long totalSamples, chunkSpp, sppTotal, sampleBase;
     unsigned long long seedBase;
     int resX, diffraction, heroC;
-    unsigned reach;   // what the pipeline's stack holds (kOtReach bits; optixrender::sizedFor)
-    DOtSlot* slots;     // a launch index's custom hit slot (dOtSlot), where the scene has isosurfaces or movers
-    const int* movers;  // the movers' global primitive numbers, by their index in the movers' geometry
-                        // (optixtrace::Accel::movers)
+};
+// DOtForwardLaunch is the forward family's (__raygen__forward), which launchForward fills: the common part, the
+// camera set in device memory, and kTrace's arguments (fwSamples).
+struct DOtForwardLaunch {
+    DOtCommon c;
+    const DCamSet* cs;
+    double* energy;
+    long long N, photonBase;
+    unsigned long long seedBase;
+    int diffraction, maxBounce, camMode, heroC, perPhotonSeed;
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the

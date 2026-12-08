@@ -21,9 +21,20 @@
 //
 // X(label, function): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code.
+//
+// A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
+// loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward) and the
+// forward trace's (the photon passes', __raygen__forward). FT_OT_DC_LIST is the family's being compiled;
+// FT_OT_DC_LIST_OTHER the other's, whose dispatchers the device code still declares (never called there).
 #pragma once
 
-#define FT_OT_DC_LIST(X)                                                                  \
+#define FT_OT_FAMILY_BACKWARD 0
+#define FT_OT_FAMILY_FORWARD 1
+#ifndef FT_OT_FAMILY
+#define FT_OT_FAMILY FT_OT_FAMILY_BACKWARD
+#endif
+
+#define FT_OT_DC_LIST_BACKWARD(X)                                                         \
     X(bkRadianceHeroLoop, (bkRadianceHeroLoop_otdc<false, 0>))                           \
     X(bkRadianceHeroLoopSplit, (bkRadianceHeroLoop_otdc<true, 0>))                       \
     X(bkRadiance, (bkRadiance_otdc<0>))                                                  \
@@ -31,3 +42,17 @@
     X(bkGiGather, (bkGiGather_otdc))                                                     \
     X(bkGiGatherHero, (bkGiGatherHero_otdc))                                             \
     X(bkHairHeroStep, (bkHairHeroStep_otdc))
+
+// The forward trace's: a photon's walk, the single-wavelength one and the hero bundle's, each a program as the
+// backward walks are (shadeStep, which each calls at every bounce, inlined into it).
+#define FT_OT_DC_LIST_FORWARD(X)                                                          \
+    X(fwPhoton, (fwPhoton_otdc))                                                         \
+    X(fwPhotonHero, (traceHeroPhoton_otdc))
+
+#if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
+#define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD
+#define FT_OT_DC_LIST_OTHER FT_OT_DC_LIST_BACKWARD
+#else
+#define FT_OT_DC_LIST FT_OT_DC_LIST_BACKWARD
+#define FT_OT_DC_LIST_OTHER FT_OT_DC_LIST_FORWARD
+#endif

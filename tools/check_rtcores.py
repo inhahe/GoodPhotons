@@ -163,12 +163,13 @@ def run(exe, scene, png, extra, env=None, seed=7):
                           env=dict(os.environ, **(env or {})))
 
 
-def sized_for(name, out, split, hair, movers="without"):
+def sized_for(name, out, split, hair, movers="without", family="render"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
     split loops, `hair` hair and `movers` the movers' program ("with" or "without"): the last one set (the
-    decision sizes it for -herosplit, the render then for what it can reach). Says so where not."""
-    sized = re.findall(r"\[rtcores\] stack a thread [\d.]+ KB \((with|without) the split loops, (with|without) "
-                       r"hair, (with|without) movers\)", out)
+    decision sizes it for -herosplit, the render then for what it can reach) of the `family` programs ("render",
+    mode R's; "photon", a photon pass's). Says so where not."""
+    sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB "
+                       r"\((with|without) the split loops, (with|without) hair, (with|without) movers\)", out)
     if sized and sized[-1] == (split, hair, movers):
         return True
     print("%-7s rendered with the stack %s, not %s the split loops, %s hair and %s movers"

@@ -1,10 +1,12 @@
-// The OptiX render build's host side (GPU-RT-CORES in known-issues.md): mode R on the RT cores.
+// The OptiX render build's host side (GPU-RT-CORES in known-issues.md): mode R and the photon passes on the RT
+// cores.
 //
 // optix_render_dev.cu is the renderer's device code compiled a second time, as OptiX programs whose walks
-// trace through a scene's acceleration structures (optixtrace::Accel) on the RT cores. This loads it (once
-// a process: the driver compiles the embedded OptiX-IR, which its disk cache keeps across runs), keeps the
-// acceleration structures of the scene last rendered, and launches its raygens with the launch parameters
-// render_cuda.cu fills (a gpu::DOtLaunch, opaque here). No OptiX header reaches the including file.
+// trace through a scene's acceleration structures (optixtrace::Accel) on the RT cores -- a module a family of
+// programs (Family). This loads them (each once a process, when a render first wants it: the driver compiles
+// the embedded OptiX-IR, which its disk cache keeps across runs), keeps the acceleration structures of the
+// scene last rendered, and launches their raygens with the launch parameters render_cuda.cu fills (a
+// gpu::DOtLaunch or gpu::DOtForwardLaunch, opaque here). No OptiX header reaches the including file.
 //
 // Built only with OptiX's headers (HAVE_OPTIX).
 #pragma once
@@ -26,8 +28,13 @@ bool supports(const Scene& scene, std::string& why);
 unsigned long long traversable(const Scene& scene, std::string& err);
 
 // The movers' global primitive numbers in device memory, as the traversable last built places them
-// (optixtrace::Accel::movers; DOtLaunch::movers): null, with `n` 0, for a scene that holds still.
+// (optixtrace::Accel::movers; DOtCommon::movers): null, with `n` 0, for a scene that holds still.
 const int* movers(unsigned& n);
+
+// The families of programs (optix_render_dc.h's FT_OT_FAMILY_*, which optix_render.cpp asserts they are): the
+// backward walk's (mode R: __raygen__backward, launched with a gpu::DOtLaunch) and the forward trace's (a photon
+// pass: __raygen__forward, with a gpu::DOtForwardLaunch).
+enum Family : int { kBackward = 0, kForward = 1 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
 // `reach`). The device's twins are gpu::kOtReachSplit and kOtReachHair (render_cuda.cu asserts they agree);
@@ -43,25 +50,26 @@ enum : unsigned {
 // at a time) -- a moving scene rendered at its instant needs nothing of the programs for motion.
 unsigned reachOf(const Scene& scene, bool split, bool timed);
 
-// Load the render build and make its pipeline for launch parameters of `paramsBytes` bytes (a
-// gpu::DOtLaunch), once a process: the driver compiles the programs the first time a build is used (seconds;
-// it caches them) -- those for motion where `reach` holds kReachMotion, the others otherwise, each set loaded
-// on first use. Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a render
-// cannot make are left out of its deepest chain. False, with why in `err`, if it cannot -- a failed load
-// kept, and returned again -- and then no programs are prepared (stackBytesPerThread 0, launch refused).
-bool prepare(size_t paramsBytes, unsigned reach, std::string& err);
+// Load family `family`'s programs and make their pipeline for launch parameters of `paramsBytes` bytes (its
+// launch struct's), once a process: the driver compiles them the first time a build uses them (minutes; it
+// caches them) -- those for motion where `reach` holds kReachMotion, the others otherwise, each set loaded on
+// first use. Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a render
+// cannot make are left out of its deepest chain. These are the programs launch() runs until the next prepare.
+// False, with why in `err`, if it cannot -- a failed load kept, and returned again -- and then no programs are
+// prepared (stackBytesPerThread 0, launch refused).
+bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err);
 
 // The stack the pipeline reserves a thread (its deepest chain of direct calls' frames, as prepare() last
 // sized it), which OptiX reserves for every thread the card holds: what the VRAM preflight weighs. 0 before
 // prepare() succeeded.
 size_t stackBytesPerThread();
 
-// The reach prepare() last sized the stack for (DOtLaunch::reach).
+// The reach prepare() last sized the stack for (DOtCommon::reach).
 unsigned sizedFor();
 
-// Queue raygen `raygen` (its name, e.g. "__raygen__backward") over `width` launch indices on the default
-// stream, with launch parameters `params` (`bytes` of them, a gpu::DOtLaunch). Needs prepare() first.
-// False, with why in `err`.
+// Queue raygen `raygen` (its name, e.g. "__raygen__backward", one of the prepared family's) over `width` launch
+// indices on the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct).
+// Needs prepare() first. False, with why in `err`.
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the
