@@ -125,6 +125,37 @@ extern "C" __global__ void __raygen__backward() {
 // Never invoked (optixTraverse does not), but a pipeline's shader binding table names one.
 extern "C" __global__ void __miss__none() {}
 
+namespace {
+// What an intersection program reads of its query (dOtTraceClosest's payload, its ray) and starts from: the
+// query's flags, the curves' own tmin, the sphere it does not see, the object-space ray, a hit record no
+// nearer than the closest yet.
+struct OtQuery {
+    unsigned flags;
+    float curveTmin;
+    int skipSph;
+    gpu::DVec3 ro, rd;
+    gpu::DHit h;
+    __device__ OtQuery() {
+        flags = optixGetPayload_0();
+        curveTmin = __uint_as_float(optixGetPayload_1());
+        skipSph = (int)optixGetPayload_2();
+        const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
+        ro = gpu::DVec3{(gpu::Real)o.x, (gpu::Real)o.y, (gpu::Real)o.z};
+        rd = gpu::DVec3{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z};
+        h.t = optixGetRayTmax();
+        h.valid = false;
+        h.matId = 0;
+        h.sensorId = -1;
+        h.emitter = -1;
+    }
+};
+// A soft fibre a transmittance query crossed at `t`, of kind `kind`, letting `pass` through: the report the
+// any-hit program multiplies in (__anyhit__softFibre reads the double from the two attributes).
+__device__ __forceinline__ void otReportSoftFibre(float t, unsigned kind, double pass) {
+    optixReportIntersection(t, kind | gpu::kOtSoftHit, (unsigned)__double2loint(pass), (unsigned)__double2hiint(pass));
+}
+}  // namespace
+
 // The custom primitives' test (spheres, isosurfaces, curves): the CUDA walk's own (dOtIntersectCustom), against the
 // closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's (with
 // kOtSoftHit for a soft fibre a transmittance query crossed); a closest query's isosurface record is kept for the
@@ -133,36 +164,24 @@ extern "C" __global__ void __miss__none() {}
 extern "C" __global__ void __intersection__custom() {
     const gpu::DScene& sc = gpu::otScene();
     const unsigned kind = gpu::dOtKindOfInput(sc, optixGetSbtGASIndex());
-    const unsigned flags = optixGetPayload_0();
-    if (!gpu::dOtStillHere(sc, kind, optixGetPrimitiveIndex(), flags)) return;
-    const float curveTmin = __uint_as_float(optixGetPayload_1());
-    const int skipSph = (int)optixGetPayload_2();
-    const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
-    const gpu::DVec3 ro{(gpu::Real)o.x, (gpu::Real)o.y, (gpu::Real)o.z};
-    const gpu::DVec3 rd{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z};
-    gpu::DHit h;
-    h.t = optixGetRayTmax();
-    h.valid = false;
-    h.matId = 0;
-    h.sensorId = -1;
-    h.emitter = -1;
-    if (kind == gpu::kOtCurve && (flags & gpu::kOtSoftFibers)) {
+    if (!gpu::dOtStillHere(sc, kind, optixGetPrimitiveIndex(), optixGetPayload_0())) return;
+    OtQuery q;
+    if (kind == gpu::kOtCurve && (q.flags & gpu::kOtSoftFibers)) {
         // A shadow ray's transmittance (dOtTraceTransmit): a soft fibre is reported with what it lets through,
         // for the any-hit program to multiply in.
         bool crossed;
         double pass;
-        if (gpu::dOtSoftFibre(sc, optixGetPrimitiveIndex(), ro, rd, optixGetRayTmin(), curveTmin, h, crossed, pass)) {
-            if (crossed)
-                optixReportIntersection(h.t, kind | gpu::kOtSoftHit, (unsigned)__double2loint(pass),
-                                        (unsigned)__double2hiint(pass));
+        if (gpu::dOtSoftFibre(sc, optixGetPrimitiveIndex(), q.ro, q.rd, optixGetRayTmin(), q.curveTmin, q.h, crossed,
+                              pass)) {
+            if (crossed) otReportSoftFibre(q.h.t, kind, pass);
             return;
         }
     }
-    if (!gpu::dOtIntersectCustom(sc, kind, optixGetPrimitiveIndex(), ro, rd, optixGetRayTmin(), flags, curveTmin,
-                                 skipSph, h))
+    if (!gpu::dOtIntersectCustom(sc, kind, optixGetPrimitiveIndex(), q.ro, q.rd, optixGetRayTmin(), q.flags,
+                                 q.curveTmin, q.skipSph, q.h))
         return;
-    if (optixReportIntersection(h.t, kind) && kind == gpu::kOtImplicit && !(flags & gpu::kOtAnyHit))
-        gpu::dOtSlot().hit = h;
+    if (optixReportIntersection(q.h.t, kind) && kind == gpu::kOtImplicit && !(q.flags & gpu::kOtAnyHit))
+        gpu::dOtSlot().hit = q.h;
 }
 
 // The movers' test, for a query at the path's time (kOtTimed; the movers' geometry is that query's alone, by its
@@ -170,36 +189,24 @@ extern "C" __global__ void __intersection__custom() {
 // kOtMover (with kOtSoftHit for a moving soft fibre a transmittance query crossed); a closest query's record is
 // kept for the walk (dOtSlot), with the solid its triangle bounds.
 extern "C" __global__ void __intersection__mover() {
+    if (!(optixGetPayload_0() & gpu::kOtTimed)) return;
     const gpu::DScene& sc = gpu::otScene();
-    const unsigned flags = optixGetPayload_0();
-    if (!(flags & gpu::kOtTimed)) return;
     const int g = params.movers[optixGetPrimitiveIndex()];
-    const float curveTmin = __uint_as_float(optixGetPayload_1());
-    const int skipSph = (int)optixGetPayload_2();
-    const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
-    const gpu::DVec3 ro{(gpu::Real)o.x, (gpu::Real)o.y, (gpu::Real)o.z};
-    const gpu::DVec3 rd{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z};
-    gpu::DHit h;
-    h.t = optixGetRayTmax();
-    h.valid = false;
-    h.matId = 0;
-    h.sensorId = -1;
-    h.emitter = -1;
-    if (flags & gpu::kOtSoftFibers) {
+    OtQuery q;
+    if (q.flags & gpu::kOtSoftFibers) {
         bool crossed;
         double pass;
-        if (gpu::dOtSoftMover(sc, g, ro, rd, optixGetRayTmin(), curveTmin, h, crossed, pass)) {
-            if (crossed)
-                optixReportIntersection(h.t, gpu::kOtMover | gpu::kOtSoftHit, (unsigned)__double2loint(pass),
-                                        (unsigned)__double2hiint(pass));
+        if (gpu::dOtSoftMover(sc, g, q.ro, q.rd, optixGetRayTmin(), q.curveTmin, q.h, crossed, pass)) {
+            if (crossed) otReportSoftFibre(q.h.t, gpu::kOtMover, pass);
             return;
         }
     }
     int bounds = -1;
-    if (!gpu::dOtIntersectMover(sc, g, ro, rd, optixGetRayTmin(), flags, curveTmin, skipSph, h, bounds)) return;
-    if (optixReportIntersection(h.t, gpu::kOtMover) && !(flags & gpu::kOtAnyHit)) {
+    if (!gpu::dOtIntersectMover(sc, g, q.ro, q.rd, optixGetRayTmin(), q.flags, q.curveTmin, q.skipSph, q.h, bounds))
+        return;
+    if (optixReportIntersection(q.h.t, gpu::kOtMover) && !(q.flags & gpu::kOtAnyHit)) {
         gpu::DOtSlot& slot = gpu::dOtSlot();
-        slot.hit = h;
+        slot.hit = q.h;
         slot.bounds = bounds;
     }
 }

@@ -97,6 +97,9 @@ constexpr ReachOnly kReachOnly[] = {
     {"__direct_callable__bkHairHeroStep", kReachHair},
 };
 constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion;   // every mask is a subset of it
+// The reaches a direct callable may need (kReachOnly's): the deepest chain is worked out for each subset of these,
+// kReachMotion choosing the variant (prepare), not a chain.
+constexpr unsigned kChainReaches = kReachSplit | kReachHair;
 // kCallables' index of `name`, or -1.
 constexpr int callableIndex(std::string_view name) {
     for (unsigned k = 0; k < sizeof(kCallables) / sizeof(kCallables[0]); ++k)
@@ -124,7 +127,7 @@ struct Programs {
     // the movers' programs' in kMoving's alone, the one a scene with movers renders with), and from the raygen
     // the deepest chain of direct calls' for each reach (kReach mask); which reach is set (-1: none yet), and
     // the whole a thread.
-    unsigned dcTrav = 0, cont = 0, dcState[kReaches + 1] = {};
+    unsigned dcTrav = 0, cont = 0, dcState[kChainReaches + 1] = {};
     int reach = -1;
     size_t stackBytes = 0;
     DevBuf records, params;
@@ -450,7 +453,7 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Variant v, size_t bytes, 
     // The graph is acyclic (tools/optix_dc_graph.py refuses a cycle), so a callee's chain is done first in an
     // order of decreasing depth; a few passes over the list settle it. A chain through a callable the reach
     // leaves out counts for nothing.
-    for (unsigned reach = 0; reach <= kReaches; ++reach) {
+    for (unsigned reach = 0; reach <= kChainReaches; ++reach) {
         std::vector<unsigned> deepest(kNumCallables, 0);
         for (unsigned pass = 0; pass <= kNumCallables; ++pass)
             for (unsigned k = 0; k < kNumCallables; ++k) {
@@ -536,14 +539,14 @@ unsigned long long traversable(const Scene& scene, std::string& err) {
     return s.accel.handle();
 }
 
-unsigned reachOf(const Scene& scene, bool split) {
+unsigned reachOf(const Scene& scene, bool split, bool timed) {
     unsigned reach = split ? kReachSplit : 0u;
     for (const Material& m : scene.mats)
         if (m.type == MatType::Hair) {
             reach |= kReachHair;
             break;
         }
-    if (scene.hasMotion()) reach |= kReachMotion;
+    if (timed && scene.hasMotion()) reach |= kReachMotion;
     return reach;
 }
 
@@ -555,6 +558,7 @@ const int* movers(unsigned& n) {
 bool prepare(size_t paramsBytes, unsigned reach, std::string& err) {
     if (!context(err)) return false;
     State& st = *g_state;
+    st.active = -1;   // until this reach's are ready: a failure leaves none to read (stackBytesPerThread, launch)
     // A scene that moves renders with the programs for motion; any other with those that hold the time still
     // (FTRACE_RTCORES_MOTION=1: every scene with the programs for motion, to measure what they cost one).
     const Variant v = ((reach & kReachMotion) || envSet("FTRACE_RTCORES_MOTION")) ? kMoving : kStill;
@@ -577,19 +581,22 @@ bool prepare(size_t paramsBytes, unsigned reach, std::string& err) {
         err = "a reach the stack is not sized for";
         return false;
     }
-    st.active = v;
-    if (s.reach == (int)reach) return true;
+    if (s.reach == (int)reach) {
+        st.active = v;
+        return true;
+    }
     // Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they
     // are queued.
-    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[reach], s.cont, 2), "optixPipelineSetStackSize",
+    const unsigned chain = reach & kChainReaches;
+    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[chain], s.cont, 2), "optixPipelineSetStackSize",
                err)) {
         s.reach = -1;
         s.stackBytes = 0;
-        st.active = -1;
         return false;
     }
     s.reach = (int)reach;
-    s.stackBytes = (size_t)s.dcState[reach] + s.cont + s.dcTrav;
+    s.stackBytes = (size_t)s.dcState[chain] + s.cont + s.dcTrav;
+    st.active = v;
     if (debugging()) {
         std::printf("[rtcores] stack a thread %.1f KB (%s the split loops, %s hair, %s movers)\n",
                     s.stackBytes / 1024.0, (reach & kReachSplit) ? "with" : "without",

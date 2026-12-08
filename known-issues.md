@@ -662,6 +662,20 @@ still scene keeps 0.456.0's speed (within 0.6 %) and a moving one loads the prog
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
+## DONE (0.457.1): REVIEW-0457 — the Opus (xhigh) review of 0.454.0-0.457.0 (RT-SCENES)
+
+Fourteen findings, each checked against the code; all addressed in 0.457.1 (its commit message has each):
+* Two bugs from 0.457.0's time-as-data: the glossy MIS record's time was left unset by mode R's
+  single-wavelength walk and mode M's gather (a moving scene's MIS weight at an arbitrary time) -- one setter
+  that takes the time now (DGlossyMis::arm), proven by check_bitid's sharpened motion case, which 0.457.0
+  fails; and dPatIn carried a rebuilt hit without a time by the motion's first key -- guarded by the hit's
+  own time.
+* prepare() left a stale variant active after a failure; a moving scene rendered at its instant loaded the
+  programs for motion (reachOf now takes whether the paths carry a time); a moving instance's bounds walk ran
+  for every closest query; the cores' `__noinline__` reached the CUDA kernels too.
+* Cleanups: design.md's stale names, the float-padded box, a dead launch field, the stack table, the two
+  intersection programs' common part, a stranded comment, a second PTX compile.
+
 ## DONE (0.453.1): REVIEW-0453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
 
 Fifteen findings, each checked against the code; fixed in 0.453.1:

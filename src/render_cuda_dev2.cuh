@@ -1017,11 +1017,8 @@ __device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
                     thr *= Rh;
                     sthr.mul([&](double Lw) { return (double)gd.R((Real)Lw); }, Rh);
                 }
-                if (sc.bkGlossyNee) {                       // the lobe's own density, for the weight above
-                    gmis.pdf  = dGlossyPdfHit(sc, m, h, rd * (Real)(-1), o);
-                    gmis.from = h.p;
-                    gmis.n    = h.n;
-                }
+                if (sc.bkGlossyNee)                         // the lobe's own density, for the weight above
+                    gmis.arm(dGlossyPdfHit(sc, m, h, rd * (Real)(-1), o), h.p, h.n, (double)dMotionU());
                 if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return;
                 contSoft = dContSoftening(m, h, rd); break;
             }

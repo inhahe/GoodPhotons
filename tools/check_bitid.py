@@ -33,10 +33,12 @@ And scenes with modes of their own (SCENE_MODES):
            camera's stream -- the case a single sample cannot show. On the GPU at 32 spp, a
            1000-beam map and the surface merges over 4 fixed epochs: the device's beam merge
            weights, which no media-free case reaches.
-  motion   under a shutter: a moving group (a glossy sphere, a quad under a pattern, an instance, an area
-           light) and a deforming mesh under a pattern, in MODES (mode R on the GPU by the CUDA walk,
-           -rtcores off: the RT cores' is check_rtcores'). Every motion path the renderer has: the
-           movers' trees, the hits' times the patterns read, the lights carried to the path's time.
+  motion   under a shutter: a moving group that grows as it goes (a glossy sphere, a quad under a pattern,
+           an instance, an area light, whose area -- and so its light density -- changes with the time) and
+           a deforming mesh under a pattern, in MODES and in mode R's single-wavelength walk (R1, -heroc 1),
+           mode R on the GPU by the CUDA walk (-rtcores off: the RT cores' is check_rtcores'). Every motion
+           path the renderer has: the movers' trees, the hits' times the patterns read, the lights carried
+           to the path's time, the glossy MIS weight's light density at the bounce's time.
 
 `compare` prints, per case, "identical", or how it differs: the pixels that changed, the
 largest change relative to the pixel, and the change of the image's mean. --tol <rel> passes
@@ -78,7 +80,8 @@ MODES = [  # (tag, ftrace arguments)
 # Scenes rendered in modes of their own rather than in MODES.
 SCENE_MODES = {
     # Mode R on the GPU by the CUDA walk: whether the RT cores take a moving scene depends on the build.
-    "motion": [(t, a + ["-rtcores", "off"] if t == "R_gpu" else a) for t, a in MODES],
+    "motion": [(t, a + ["-rtcores", "off"] if t == "R_gpu" else a) for t, a in MODES] +
+              [("R1_gpu", ["-mode", "R", "-spp", "16", "-device", "gpu", "-heroc", "1", "-rtcores", "off"])],
     "coated": MODES + [("W_cpu", ["-mode", "W", "-spp", "4", "-device", "cpu"]),
                        ("W_gpu", ["-mode", "W", "-spp", "4", "-device", "gpu"])],
     "fog": [("J_cpu", ["-mode", "J", "-spp", "256", "-device", "cpu", "-nojsurf",
@@ -226,7 +229,7 @@ def scenes(out):
             'material "striped" { type mix  layer "white" 0.5  layer "red" 0.5  weight_map pattern:stripes }\n'
             'material "gloss" { type glossy reflect 0.8  roughness 0.2 }\n'
             'mesh_asset "ball" { file "%s/sphere.obj"  material gloss }\n'
-            'group { motion { key { translate -0.5 0 0 }  key { translate 0.5 0.2 0  rotate 0 40 0 } }\n'
+            'group { motion { key { translate -0.5 0 0 }  key { translate 0.5 0.2 0  rotate 0 40 0  scale 1.25 } }\n'
             '  sphere { center -0.8 0.4 -0.4  radius 0.35  material gloss }\n'
             '  quad { origin -0.2 0.1 -0.6  u 0.7 0 0  v 0 0.7 0  material striped }\n'
             '  mesh_instance { of "ball"  scale 0.3  translate 0.9 0.4 0.2 }\n'

@@ -14017,7 +14017,7 @@ fails), once a build, since the driver caches it; that first launch's render tim
   and reports the kind as the hit's. The query's state rides in three payload values (any-hit or closest, a
   camera ray's, the curves' tmin, the sphere to skip). After the traversal a sphere's or a curve's hit record
   is made again by the same test (cheap); an isosurface's, which is sphere-traced, is kept from the
-  intersection program that accepted it (`DOtLaunch::isoHits`, a slot a launch index). gallery.ftsl renders
+  intersection program that accepted it (`DOtLaunch::slots`, a `DOtSlot` a launch index). gallery.ftsl renders
   3.2x faster than with the CUDA walk (320x180, 64 spp: 2.46 s against 7.90) though its time is the
   isosurfaces' marching, which the RT cores do not do; hair_basics 2.3x (1.95 s against 0.84).
 - **Hair** runs the CUDA walk's own fibre code (the build no longer compiles it out). A shadow ray's
@@ -14033,14 +14033,15 @@ fails), once a build, since the driver caches it; that first launch's render tim
   apart samples another lobe, and a path through a coat bounces off dozens, so check_rtcores compares its
   hair cases' mean images over seeds.
 - **Camera-hidden triangles** (a material with `hide_camera`, a `light area`'s): the scene's own triangles
-  take a second hit record of their own (`optixtrace::kHitTriHidden`, chosen a triangle by an SBT index
-  buffer), whose any-hit program (`__anyhit__camHidden`) ignores the hit for a camera ray's query
+  take a second hit record of their own (`optixtrace::kHitTriFiltered`, chosen a triangle by an SBT index
+  buffer; the moving ones take it too, below), whose any-hit program (`__anyhit__triFilter`) ignores the hit
+  for a camera ray's query
   (`kOtCamHide`) and keeps it for any other, which it shadows and shows itself to. Every other triangle keeps
   any-hit off in its geometry flags, and a query turns it on only as a camera ray's in a scene with something
   hidden (`dOtRayFlags`), so a scene without pays nothing. An instance's triangles are never hidden, as in
   the CUDA walk. The custom primitives honour `kOtCamHide` in their intersection program. The records'
-  layout is `optixtrace`'s (`kHitTri`, `kHitTriHidden`, `kHitCustom`), which `Accel::build` places the
-  geometry on and `makePipeline` lays out.
+  layout is `optixtrace`'s (`kHitTri`, `kHitTriFiltered`, `kHitCustom`, `kHitMover`), which `Accel::build`
+  places the geometry on and `makePipeline` lays out.
 - **Light-passing materials** (a gel, a half mirror) need nothing of their own in mode R: its walks meet
   them as any material, and they block an occlusion query in both walks. Only the forward modes' camera legs
   walk through them (`dLegThrough`, `skipPassThrough`), and the OptiX `occludedGeometry` traps if asked to.
@@ -14065,9 +14066,11 @@ fails), once a build, since the driver caches it; that first launch's render tim
   renders any scene with the programs for motion, to measure it). So optix_render_dev.cu is compiled twice:
   as before, its time the constant instant (`kMotionLive` false: every timed branch compiled out, the time
   carried as data too), within 0.6 % of 0.456.0, and for motion (`FT_OT_MOTION`), both embedded; `prepare`
-  loads the one a render's reach wants (`kReachMotion`: the scene moves), each on first use
-  (`optixrender::Programs`, `Variant`; 139 and 129 s to compile, 12.7 and 12.6 KB a thread). The build checks
-  the two have one direct-call graph, which sizes both stacks.
+  loads the one a render's reach wants (`kReachMotion`: the scene moves and the render's paths carry a time --
+  a camera that sees motion, a pass at a time: `cudaBackwardTimed`; an animation's frame rendered at its
+  instant takes the others), each on first use (`optixrender::Programs`, `Variant`; 139 and 129 s to compile,
+  12.7 and 12.6 KB a thread). One direct-call graph sizes both stacks, read from the programs for motion's
+  PTX: the others are the same code less the timed branches, so their calls are among these.
 - **Motion** (moving and deforming geometry under a shutter) keeps the CUDA walk's own design: the scene's
   tree holds every primitive where it stands at the frame's instant, and a query with a time
   (`kOtTimed`: `dTimed`, the path's time a launch index's slot, `DOtThread::motionU`, read by `threadIdx`
@@ -14075,7 +14078,8 @@ fails), once a build, since the driver caches it; that first launch's render tim
   -- are boxes over the whole interval (`Scene::moverBoxes`, which the CPU's segment trees build from too) in
   a geometry AS of their own, whose intersection program (`__intersection__mover`) runs the CUDA walk's timed
   tests (`dIntersectTriNow`, `dIntersectOtherNow`; a moving instance's asset by the CUDA BLAS walk), its record
-  kept in the launch index's slot (`DOtSlot`) with the solid its triangle bounds. What a timed query passes
+  kept in the launch index's slot (`DOtSlot`) with the solid its triangle bounds where the query reads them
+  (`kOtBounds`, closestHit<true>: a moving instance's bounds walk is its alone). What a timed query passes
   by: a moving triangle of the scene's own by the filtered triangles' any-hit program (`__anyhit__triFilter`,
   the camera-hidden ones' too), a moving custom primitive in its intersection program (`dOtStillHere`), a
   moving instance by visibility mask (`optixtrace::kMaskInstant` against `kRayMaskTimed`; the movers'

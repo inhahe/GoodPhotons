@@ -1839,6 +1839,15 @@ constexpr bool kMotionLive = false;
 #else
 constexpr bool kMotionLive = true;
 #endif
+// A function the OptiX build keeps out of line, where the CUDA kernels leave the choice to the compiler
+// (dEmitterSamplePointAt), or inline it (..._ELSE_INLINE).
+#ifdef FT_OPTIX
+#define FT_OT_NOINLINE __noinline__
+#define FT_OT_NOINLINE_ELSE_INLINE __noinline__
+#else
+#define FT_OT_NOINLINE
+#define FT_OT_NOINLINE_ELSE_INLINE inline
+#endif
 // dTimed at the time `tu` a caller read (dMotionU): what a function takes that the OptiX build keeps out of line,
 // which reads no per-thread state -- OptiX inlines every caller of a function that does (optix_render_dev.cu,
 // dOtThread), so the time is read where a walk is and handed down.
@@ -5908,6 +5917,8 @@ enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early o
                                        // __anyhit__triFilter passes a camera-hidden triangle)
                   kOtSoftFibers = 4u,  // a shadow ray's transmittance: a hair fibre whose opacity is below
                                        // 1 attenuates it rather than blocking (dOtSoftFibre)
+                  kOtBounds = 16u,     // a closest query that reads the solid its hit bounds (closestHit<true>):
+                                       // a moving instance's bounds walk (blasClosest<true>) is its alone
                   kOtTimed = 8u };     // a query at the path's time (dTimed): the movers are where it has them
                                        // (the movers' geometry), not where they stand at the instant (any-hit
                                        // on: __anyhit__triFilter passes a moving triangle; the ray's mask a
@@ -6006,7 +6017,8 @@ __device__ static inline bool dOtIntersectMover(const DScene& sc, int g, const D
         bounds = sc.tris[g].bounds;
         return true;
     }
-    return dIntersectOtherNow(sc, ro, rd, g, tmin, curveTmin, h, mc, anyHit, anyHit ? nullptr : &bounds);
+    return dIntersectOtherNow(sc, ro, rd, g, tmin, curveTmin, h, mc, anyHit,
+                              (!anyHit && (flags & kOtBounds)) ? &bounds : nullptr);
 }
 // dOtSoftFibre for mover `g` (the timed shadowTransmittance's): false unless it is a curve segment of a fibre
 // that lets light through, met where the path's time has it.
@@ -6097,7 +6109,8 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
     if (tmin < (Real)0) tmin = dEpsAt(ro);
     DHit h; h.t = tCap; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
     int b = -1;
-    dOtClosest(sc, ro, rd, tmin, tCap, ((camHide && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc),
+    dOtClosest(sc, ro, rd, tmin, tCap,
+               ((camHide && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc) | (kTri ? kOtBounds : 0u),
                curveTmin, skipSph, h, kTri ? &b : nullptr);
     if constexpr (kTri) { if (h.valid) *boundsOut = b; }   // the CUDA walk's: written by a hit alone
     dFinishHit(sc, h);
@@ -13263,8 +13276,11 @@ __device__ __forceinline__ static DPatIn dPatIn(const DScene& sc, const DHit& h)
     in.nx = s * (double)h.n.x; in.ny = s * (double)h.n.y; in.nz = s * (double)h.n.z;
     in.curv = s * (double)h.curv;
     in.fw = (double)h.fw;
-    // A hit on a mover carries the time it was met at (DHit::motionU), which a timed query alone writes.
-    const int deformTri = kMotionLive ? h.deformTri() : -1;
+    // A hit on a mover carries the time it was met at (DHit::motionU), which a timed query alone writes -- or a
+    // vertex's rebuilt hit the time it is rebuilt at (dRestoreHitState), which may be none: then the hit is read
+    // where it is, as it was when the path's time was read here.
+    const bool timed = dTimedAt(sc, (double)h.motionU);
+    const int deformTri = timed ? h.deformTri() : -1;
     if (deformTri >= 0) {
         const DTri& t = sc.tris[deformTri];
         DVec3 c[3];
@@ -13290,7 +13306,7 @@ __device__ __forceinline__ static DPatIn dPatIn(const DScene& sc, const DHit& h)
     } else {
         patNudgedPoint((double)h.p.x, (double)h.p.y, (double)h.p.z, (double)h.ng.x, (double)h.ng.y,
                        (double)h.ng.z, (double)h.pscale, in.x, in.y, in.z);
-        if (kMotionLive && h.motionRef >= 0) {
+        if (timed && h.motionRef >= 0) {
             DAff D, Di;
             dMotionAt(sc.mo, h.motionRef, (double)h.motionU, D);
             dAffInverse(D, Di);
@@ -13998,9 +14014,10 @@ __device__ static bool dGlowSamplePoint(const DScene& sc, const DEmitter& em, DR
     return true;
 }
 
-// At the path's time `tu` (dEmitterSamplePoint reads it). Out of line, as the walks have always called it: inlined,
-// it grew every NEE function's frame (bkEmitterGeom's 80 bytes to 448), and the walks' with them.
-__device__ __noinline__ static double dEmitterSamplePointAt(const DScene& sc, double tu, const DEmitter& em,
+// At the path's time `tu` (dEmitterSamplePoint reads it). Out of line in the OptiX build, as the walks there have
+// always called it: inlined, it grew every NEE function's frame (bkEmitterGeom's 80 bytes to 448), and the walks'
+// with them (FT_OT_NOINLINE).
+__device__ FT_OT_NOINLINE static double dEmitterSamplePointAt(const DScene& sc, double tu, const DEmitter& em,
                                                double u1, double u2,
                                                DVec3& y, DVec3& nOut, double* areaScaleOut,
                                                DRng* rng) {
@@ -17313,6 +17330,10 @@ struct DGlossyMis {
     DVec3  n;        // the glossy vertex's shading normal -- dLightSelPdf re-walks from there
     double tu;       // the path's time there (dMotionU), which the light densities are taken at (dTimedAt)
     __device__ void clear() { pdf = 0.0; }
+    // The record of a glossy bounce at `p`, normal `nn`, its lobe's density `lobePdf`, at the path's time `t`.
+    __device__ void arm(double lobePdf, const DVec3& p, const DVec3& nn, double t) {
+        pdf = lobePdf; from = p; n = nn; tu = t;
+    }
 };
 }  // namespace
 
@@ -17530,8 +17551,9 @@ __device__ static inline DLightTreeRef dLightTreeOf(const DScene& sc, double tu)
 // at vertex (p, n). Both halves of the glossy MIS weight call this, so they cannot disagree; the
 // ESTIMATOR keeps ltSample's own exact pdf. See the host comment for why leaving the factor out
 // is unbiased and measurably noisier.
-// At the path's time `tu` (dLightSelPdf reads it). Out of line, as dEmitterSamplePointAt is.
-__device__ __noinline__ static double dLightSelPdfAt(const DScene& sc, double tu, int e, const DVec3& p,
+// At the path's time `tu` (dLightSelPdf reads it). Out of line in the OptiX build, as dEmitterSamplePointAt is
+// (the CUDA kernels' inline, as before).
+__device__ FT_OT_NOINLINE_ELSE_INLINE static double dLightSelPdfAt(const DScene& sc, double tu, int e, const DVec3& p,
                                                const DVec3& nrm) {
     const DLightTreeRef lt = dLightTreeOf(sc, tu);
     if (!sc.bkLightTree || sc.bkWhitted || lt.root < 0 || !lt.nodes) return 1.0;
@@ -17838,8 +17860,8 @@ struct DEmitterDraw {
 
 // `nrm` is the receiver normal, or null at a volume vertex (which has none to bound with).
 // Mode W keeps the exact path: its deterministic G x G lattice has no variance to trade.
-// At the path's time `tu` (dPickEmitters reads it). Out of line, as dEmitterSamplePointAt is.
-__device__ __noinline__ static void dPickEmittersAt(const DScene& sc, double tu, const DVec3& p, const DVec3* nrm,
+// At the path's time `tu` (dPickEmitters reads it). Out of line in the OptiX build, as dEmitterSamplePointAt is.
+__device__ FT_OT_NOINLINE static void dPickEmittersAt(const DScene& sc, double tu, const DVec3& p, const DVec3* nrm,
                                        DRng& rng, DEmitterDraw& d) {
     d.n = 0; d.all = false; d.selExact = true;
     const DLightTreeRef lt = dLightTreeOf(sc, tu);
@@ -19019,11 +19041,7 @@ __device__ static bool bkInteract(const DScene& sc, const DMaterial* mp, const D
                 if (!dWhittedAttenuate(thr, (double)gd.w, dLocalN2(sc, stk, lambda))) return false;
                 if (gd.irid && !dWhittedAttenuate(thr, (double)gd.R(lambda), dLocalN2(sc, stk, lambda)))
                     return false;
-                if (gm) {
-                    gm->pdf = dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o);
-                    gm->from = h.p;
-                    gm->n = h.n;
-                }
+                if (gm) gm->arm(dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o), h.p, h.n, (double)dMotionU());
                 if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return false; specularArrival = true; return true;
             }
             if (rng.uniform() >= r) return false;
@@ -19033,11 +19051,8 @@ __device__ static bool bkInteract(const DScene& sc, const DMaterial* mp, const D
             // The draw's weight, and an iridescent lobe's interference reflectance at the pair's
             // half-vector (the NEE above carries both inside dGlossyFHit).
             thr *= gd.w * gd.R(lambda);
-            if (gm) {                    // the other half of the weight, for whatever `o` hits
-                gm->pdf = dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o);
-                gm->from = h.p;
-                gm->n = h.n;
-            }
+            if (gm)                      // the other half of the weight, for whatever `o` hits
+                gm->arm(dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o), h.p, h.n, (double)dMotionU());
             if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return false; specularArrival = true; return true;
         }
         case D_DIFFUSETRANSMIT: {
@@ -19881,8 +19896,7 @@ __device__ static void FT_OT_DC(bkRadianceHeroLoop)(const DScene& sc, int diffra
                         if (thrMax * dLocalN2(sc, stk, lam[0]) <= kWhittedCutoff) return;
                     }
                     if (sc.bkGlossyNee)   // the other half of the weight -- see the scalar twin
-                        { gmis.pdf = dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o);
-                          gmis.from = h.p; gmis.n = h.n; gmis.tu = (double)dMotionU(); }
+                        gmis.arm(dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o), h.p, h.n, (double)dMotionU());
                     if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return;
                 } else {
                     const DGlossyDraw gd = dDrawGlossy(sc, *mp, h, h.n, rd * (Real)(-1), rng);
@@ -19892,8 +19906,7 @@ __device__ static void FT_OT_DC(bkRadianceHeroLoop)(const DScene& sc, int diffra
                     for (int i = 0; i < nUp; ++i)
                         thr[i] *= (double)gd.w * (gd.irid ? (double)gd.R(lam[i]) : 1.0);
                     if (sc.bkGlossyNee)      // the other half of the weight, for what `o` hits
-                        { gmis.pdf = dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o);
-                          gmis.from = h.p; gmis.n = h.n; gmis.tu = (double)dMotionU(); }
+                        gmis.arm(dGlossyPdfHit(sc, *mp, h, rd * (Real)(-1), o), h.p, h.n, (double)dMotionU());
                     if (!dContinueAlong(h, o, DL_REFLECT, ro, rd)) return;
                 }
                 specularArrival = true;
@@ -20278,7 +20291,7 @@ struct DOtLaunch {
     unsigned reach;   // what the pipeline's stack holds (kOtReach bits; optixrender::sizedFor)
     DOtSlot* slots;     // a launch index's custom hit slot (dOtSlot), where the scene has isosurfaces or movers
     const int* movers;  // the movers' global primitive numbers, by their index in the movers' geometry
-    unsigned nMovers;   // (optixtrace::Accel::movers)
+                        // (optixtrace::Accel::movers)
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the

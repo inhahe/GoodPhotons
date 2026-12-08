@@ -21302,7 +21302,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         const int depth = (g_maxBounceOverride >= 1) ? g_maxBounceOverride : 8;
         switch (m) {
             case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene,
-                                                          m == 'W' || g_whitted); break;   // mode W runs as R
+                                                          m == 'W' || g_whitted,   // mode W runs as R
+                                                          cudaBackwardTimed(scene, cam)); break;
             case 'D': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC); break;
             case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
                                             g_jSurf); break;
@@ -21310,7 +21311,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             case 'U': route = cudaVcmRoute(g_heroC); break;
             case 'P':
                 route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, /*stableSeed*/true);
-                if (pBackwardOnGpu(scene, cam)) route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene));
+                if (pBackwardOnGpu(scene, cam))
+                    route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, cudaBackwardTimed(scene, cam)));
                 break;
             default: route = cudaForwardRoute(scene, wavefront, g_heroC); break;   // A, B, C, V
         }
@@ -30223,9 +30225,9 @@ static int run(int argc, char** argv) {
         auto it = meterRoom.find({k, W, H, extra});
         if (it == meterRoom.end()) {
             GpuRoute route = (k == 'D') ? cudaBdptRoute(scene, false, kMeterBdptDepth, kMeterBdptHeroC)
-                           : (k == 'R') ? cudaBackwardRoute(false, &scene)
+                           : (k == 'R') ? cudaBackwardRoute(false, &scene, false, scene.hasMotion())
                            :              cudaForwardRoute(scene, false, g_heroC);
-            if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene));
+            if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, scene.hasMotion()));
             it = meterRoom.emplace(std::make_tuple(k, W, H, extra),
                                    vramPreflight(k, route, (size_t)W * H * 3 * sizeof(double) * 2 + extra, 0,
                                                  !std::strcmp(device, "gpu"))).first;

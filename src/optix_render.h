@@ -31,22 +31,24 @@ const int* movers(unsigned& n);
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
 // `reach`). The device's twins are gpu::kOtReachSplit and kOtReachHair (render_cuda.cu asserts they agree);
-// kReachMotion is the host's alone (the movers' intersection program is reached only where there are movers).
+// kReachMotion is the host's alone: it picks the programs for motion (prepare), whose time is live.
 enum : unsigned {
     kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
     kReachHair = 2u,     // the hair code: a material is hair (on a curve or not)
-    kReachMotion = 4u,   // the movers' intersection program: something moves (Scene::hasMotion)
+    kReachMotion = 4u,   // the programs for motion: something moves, at its paths' times (reachOf)
 };
 
-// The reach of a render of `scene`: kReachHair where it holds a hair material, kReachMotion where something in
-// it moves, kReachSplit where `split`.
-unsigned reachOf(const Scene& scene, bool split);
+// The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and
+// kReachMotion where something in it moves and its paths carry a time (`timed`: a camera that sees motion, a pass
+// at a time) -- a moving scene rendered at its instant needs nothing of the programs for motion.
+unsigned reachOf(const Scene& scene, bool split, bool timed);
 
 // Load the render build and make its pipeline for launch parameters of `paramsBytes` bytes (a
 // gpu::DOtLaunch), once a process: the driver compiles the programs the first time a build is used (seconds;
-// it caches them). Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a
-// render cannot make are left out of its deepest chain. False, with why in `err`, if it cannot -- a failed
-// load kept, and returned again.
+// it caches them) -- those for motion where `reach` holds kReachMotion, the others otherwise, each set loaded
+// on first use. Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a render
+// cannot make are left out of its deepest chain. False, with why in `err`, if it cannot -- a failed load
+// kept, and returned again -- and then no programs are prepared (stackBytesPerThread 0, launch refused).
 bool prepare(size_t paramsBytes, unsigned reach, std::string& err);
 
 // The stack the pipeline reserves a thread (its deepest chain of direct calls' frames, as prepare() last

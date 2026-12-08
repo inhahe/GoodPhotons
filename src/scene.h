@@ -4782,11 +4782,6 @@ struct Scene {
             return bvhNoHair.traverseAny(r, tmin, tMax, [&](int lp) { return leaf(noHairPrim[lp]); });
         return bvh.traverseAny(r, tmin, tMax, leaf);
     }
-    // The moving trees. Each set's transforms over a segment -- the blends at its two ends and
-    // the keys inside it, which bound it there since it moves linearly between keys -- are
-    // gathered once per (set, segment), not per primitive. The segment count follows how far
-    // the movers travel: a sample of them, each one's sweep against its own size, up to
-    // kMaxMotionSegments (a slow drift needs one, a spinning wheel all of them).
     // The moving isosurfaces, curve segments and instances: their global numbers and their boxes at the
     // instant, which moverBoxes carries by each transform (its eight corners: an affine image of the box
     // holds the moved shape).
@@ -4851,6 +4846,9 @@ struct Scene {
             boxes.push_back(b); prims.push_back(others[j]);
         }
     }
+    // The moving trees, a segment of the interval each, its movers boxed over it (moverBoxes). The segment count
+    // follows how far the movers travel: a sample of them, each one's sweep against its own size, up to
+    // kMaxMotionSegments (a slow drift needs one, a spinning wheel all of them).
     void buildMoveTrees() {
         const int nT = (int)tris.size(), nS = (int)spheres.size();
         std::vector<int> others;

@@ -227,13 +227,15 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
     if (renderBuild) {
         const size_t nT = scene.tris.size(), nS = scene.spheres.size(), nI = scene.implicits.size(),
                      nC = scene.curveSegs.size();
-        auto aabb = [&](size_t g) {
-            const Aabb b = scene.primBox(g);
+        // A box as OptiX takes it: in float, padded by a rounding of its coordinates' size so it still holds
+        // its primitive.
+        auto toOptix = [](const Aabb& b) {
             const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) + std::fabs(b.hi.x) +
                                        std::fabs(b.hi.y) + std::fabs(b.hi.z)) + 1e-7;
             return OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
                              (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)};
         };
+        auto aabb = [&](size_t g) { return toOptix(scene.primBox(g)); };
         // Any-hit off, but for the curves: a shadow ray's transmittance multiplies a soft fibre's in there
         // (optix_render_dev.cu, __anyhit__softFibre), which must run once a segment the ray crosses.
         std::vector<std::vector<OptixAabb>> boxes;
@@ -289,12 +291,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
             if (!prims.empty()) {
                 std::vector<OptixAabb> moverBoxes;
                 moverBoxes.reserve(sweep.size());
-                for (const Aabb& b : sweep) {
-                    const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) +
-                                               std::fabs(b.hi.x) + std::fabs(b.hi.y) + std::fabs(b.hi.z)) + 1e-7;
-                    moverBoxes.push_back(OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
-                                              (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)});
-                }
+                for (const Aabb& b : sweep) moverBoxes.push_back(toOptix(b));
                 DevBuf buf;
                 if (!buf.upload(moverBoxes.data(), moverBoxes.size() * sizeof(OptixAabb), err)) return false;
                 if (!m.movers.upload(prims.data(), prims.size() * sizeof(int), err)) return false;

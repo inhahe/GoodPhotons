@@ -4832,9 +4832,10 @@ void cudaSetRtCores(int mode) { g_rtCores = mode; }
 #ifdef HAVE_OPTIX_RENDER
 // Whether mode R's walk takes the OptiX render build for `scene` (-rtcores; GPU-RT-CORES): not off, not mode W
 // (`whitted`: its gathers are compiled out of that build), a scene it renders, and its programs prepared --
-// the driver's compile, before any chunk is timed, and a failure the CUDA kernel takes over from. False with
-// why. renderBackwardCuda and the VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part.
-static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why) {
+// the driver's compile, before any chunk is timed, and a failure the CUDA kernel takes over from -- those for
+// motion where its paths carry a time (`timed`, cudaBackwardTimed). False with why. renderBackwardCuda and the
+// VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part.
+static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std::string& why) {
     if (g_rtCores == 0) {
         why = "-rtcores off";
         return false;
@@ -4847,7 +4848,7 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, std::string& why
     // DScene::bkHeroSplit), and for the hair code if the scene has hair: the most it can need, which the VRAM
     // preflight weighs. renderBackwardCuda sizes it for what the render can reach once its hero bundle is known.
     return optixrender::supports(scene, why) &&
-           optixrender::prepare(sizeof(gpu::DOtLaunch), optixrender::reachOf(scene, hero::gSplit), why);
+           optixrender::prepare(sizeof(gpu::DOtLaunch), optixrender::reachOf(scene, hero::gSplit, timed), why);
 }
 // A route's entry for the OptiX render build, which mostLocalOf weighs at its pipeline's stack a thread.
 static const char g_rtCoresRoute = 0;
@@ -4924,15 +4925,20 @@ GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool be
     return GpuRoute{(const void*)kTrace};
 }
 
-GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene, bool whitted) {
+bool cudaBackwardTimed(const Scene& scene, const Camera& cam) {
+    return cam.seesMotion(scene) || hostPassU(scene) >= 0.0f;
+}
+
+GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene, bool whitted, bool timed) {
     using namespace gpu;
     if (rgb) return GpuRoute{(const void*)kBackwardRGB};
 #ifdef HAVE_OPTIX_RENDER
     std::string why;
-    if (scene && backwardOnRtCores(*scene, whitted, why)) return GpuRoute{(const void*)&g_rtCoresRoute};
+    if (scene && backwardOnRtCores(*scene, whitted, timed, why)) return GpuRoute{(const void*)&g_rtCoresRoute};
 #else
     (void)scene;
     (void)whitted;
+    (void)timed;
 #endif
     return GpuRoute{(const void*)kBackward};
 }
@@ -5082,7 +5088,8 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     unsigned long long otHandle = 0;
     {
         std::string why;
-        if (backwardOnRtCores(scene, whitted != nullptr, why)) otHandle = optixrender::traversable(scene, why);
+        if (backwardOnRtCores(scene, whitted != nullptr, cudaBackwardTimed(scene, cam), why))
+            otHandle = optixrender::traversable(scene, why);
         if (!otHandle && g_rtCores == 2)
             throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
         static std::string told;
@@ -5185,7 +5192,9 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     if (otHandle) {
         std::string why;
         if (!optixrender::prepare(sizeof(gpu::DOtLaunch),
-                                  optixrender::reachOf(scene, up.sc.bkHeroSplit != 0 && effHeroC > 1), why))
+                                  optixrender::reachOf(scene, up.sc.bkHeroSplit != 0 && effHeroC > 1,
+                                                       cudaBackwardTimed(scene, cam)),
+                                  why))
             rtFallBack("its stack: " + why);
     }
     if (otHandle) {
@@ -5214,7 +5223,6 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.threads = d_otThreads;
             p.slots = d_otSlots;
             p.movers = d_movers;
-            p.nMovers = nMovers;
             p.film = d_film;
             p.hits = d_hits;
             p.filmSpec = d_filmSpec;
