@@ -1803,9 +1803,11 @@ constexpr int kMotionSlots = 256;
 // kernel does (D_MOTION_CLEAR).
 struct DOtThread { float motionU; signed char firstEv; signed char firstSec[hero::kHeroMax]; };
 // What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; the host's twins
-// optixrender::kReachSplit and kReachHair): a direct callable outside it is never called under that stack.
-enum : unsigned { kOtReachSplit = 1u,   // the split loops (-herosplit)
-                  kOtReachHair = 2u };  // the hair code
+// optixrender::kReachSplit, kReachHair and kReachCameras): a direct callable outside it is never called under
+// that stack.
+enum : unsigned { kOtReachSplit = 1u,     // the split loops (-herosplit)
+                  kOtReachHair = 2u,      // the hair code
+                  kOtReachCameras = 8u }; // the forward trace's camera splats
 #ifdef FT_OPTIX
 __device__ DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
@@ -1860,9 +1862,10 @@ __device__ static inline bool dTimedAt(const DScene& sc, double tu) { return kMo
 // current path (host twin Scene::lightRadius): the scene's own, or for a path with a time the one
 // that holds the movers' sweep; and that over the scene's own (Scene::lightScale), which a quantity
 // sized by the scene's sphere -- the sun's disc -- scales by.
-__device__ static inline double dLightRadius(const DScene& sc) {
-    return dTimed(sc) ? sc.mo.sweptReach : sc.sceneRadius;
+__device__ static inline double dLightRadiusAt(const DScene& sc, double tu) {
+    return dTimedAt(sc, tu) ? sc.mo.sweptReach : sc.sceneRadius;
 }
+__device__ static inline double dLightRadius(const DScene& sc) { return dLightRadiusAt(sc, (double)dMotionU()); }
 __device__ static inline double dLightScale(const DScene& sc) {
     return (dTimed(sc) && sc.sceneRadius > 0.0) ? sc.mo.sweptReach / sc.sceneRadius : 1.0;
 }
@@ -5411,8 +5414,12 @@ __device__ __noinline__ static DVec3 dLightDirOut(const DScene& sc, int set, dou
 __device__ static inline DVec3 dLightDirNow(const DScene& sc, const DEmitter& em, const DVec3& d) {
     return (em.motion >= 0 && dTimed(sc)) ? dLightDirOut(sc, em.motion, (double)dMotionU(), d, true) : d;
 }
+// dLightDirThen at the time `tu` a caller read (dTimedAt).
+__device__ static inline DVec3 dLightDirThenAt(const DScene& sc, const DEmitter& em, const DVec3& d, double tu) {
+    return (em.motion >= 0 && dTimedAt(sc, tu)) ? dLightDirOut(sc, em.motion, tu, d, false) : d;
+}
 __device__ static inline DVec3 dLightDirThen(const DScene& sc, const DEmitter& em, const DVec3& d) {
-    return (em.motion >= 0 && dTimed(sc)) ? dLightDirOut(sc, em.motion, (double)dMotionU(), d, false) : d;
+    return dLightDirThenAt(sc, em, d, (double)dMotionU());
 }
 // An AIMED quad as the current path sees it (host twins Scene::aimFaceNow, aimCosNow,
 // aimRadianceNow, aimDirPdfNow, sampleAimDirNow): its face and lean turn with it, so a reading
@@ -5420,14 +5427,20 @@ __device__ static inline DVec3 dLightDirThen(const DScene& sc, const DEmitter& e
 __device__ static inline DVec3 dAimFaceNow(const DScene& sc, const DEmitter& em) {
     return dLightDirNow(sc, em, em.nGeom);
 }
+__device__ static inline Real dAimCosAt(const DScene& sc, const DEmitter& em, const DVec3& w, double tu) {
+    return dAimCos(em, dLightDirThenAt(sc, em, w, tu));
+}
 __device__ static inline Real dAimCosNow(const DScene& sc, const DEmitter& em, const DVec3& w) {
-    return dAimCos(em, dLightDirThen(sc, em, w));
+    return dAimCosAt(sc, em, w, (double)dMotionU());
 }
 __device__ static inline Real dAimRadianceNow(const DScene& sc, const DEmitter& em, const DVec3& w) {
     return dAimRadiance(em, dLightDirThen(sc, em, w));
 }
+__device__ static inline double dAimDirPdfAt(const DScene& sc, const DEmitter& em, const DVec3& w, double tu) {
+    return dAimDirPdf(em, dLightDirThenAt(sc, em, w, tu));
+}
 __device__ static inline double dAimDirPdfNow(const DScene& sc, const DEmitter& em, const DVec3& w) {
-    return dAimDirPdf(em, dLightDirThen(sc, em, w));
+    return dAimDirPdfAt(sc, em, w, (double)dMotionU());
 }
 __device__ static inline DVec3 dSampleAimDirNow(const DScene& sc, const DEmitter& em, DRng& rng, double& pdfW) {
     return dLightDirNow(sc, em, dSampleAimDir(em, rng, pdfW));
@@ -11250,7 +11263,7 @@ __global__ void kWfBeamEval(const __grid_constant__ DScene sc, DBeamMap bm, DWfQ
 __device__ static inline LegRule dLegRoom(const DCamSet& cs, int depth) {
     return LegRule{cs.maxBounce - depth, cs.pSplit != 0};
 }
-__device__ static void splatSurfaceAll(const DScene& sc, const DCamSet& cs, int camMode, int depth,
+__device__ static void FT_OT_DC(splatSurfaceAll)(const DScene& sc, const DCamSet& cs, int camMode, int depth,
                                         const DVec3& p, const DVec3& n, const DVec3& ng, Real reach,
                                         const DVec3& wi, Real lambda,
                                         Real beta, Real rho, DRng& rng,
@@ -11269,10 +11282,24 @@ __device__ static void splatSurfaceAll(const DScene& sc, const DCamSet& cs, int 
         }
     }
 }
+#ifdef FT_OPTIX
+// splatSurfaceAll's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void splatSurfaceAll(const DScene& sc, const DCamSet& cs, int camMode, int depth, const DVec3& p,
+                                       const DVec3& n, const DVec3& ng, Real reach, const DVec3& wi, Real lambda,
+                                       Real beta, Real rho, DRng& rng, const DVec3* plane = nullptr,
+                                       const DGlossySplat* gs = nullptr, const DCoatSplat* coat = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&splatSurfaceAll), decltype(&splatSurfaceAll_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
+    if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
+    dOtCall(kOtDc_fwSplatSurface, &splatSurfaceAll_otdc, sc, cs, camMode, depth, p, n, ng, reach, wi, lambda, beta,
+            rho, rng, plane, gs, coat);
+}
+#endif
 // Fiber (D_HAIR) analogue of splatSurfaceAll — device twin of Renderer::camSplatAllHair.
 // The BCSDF and its projection arrive together in `hs`, so there is no rho/wi/ng: the
 // fiber takes neither the Lambertian rho nor the Veach shading-normal correction.
-__device__ static void splatSurfaceAllHair(const DScene& sc, const DCamSet& cs, int camMode, int depth,
+__device__ static void FT_OT_DC(splatSurfaceAllHair)(const DScene& sc, const DCamSet& cs, int camMode, int depth,
                                            const DVec3& p, const DVec3& n, const DHairShade& hs,
                                            Real lambda, Real beta, DRng& rng) {
     const LegRule leg = dLegRoom(cs, depth);
@@ -11282,6 +11309,17 @@ __device__ static void splatSurfaceAllHair(const DScene& sc, const DCamSet& cs, 
         else if (dLensCam(camMode, cc)) connectLensHair(sc, cc, cs.films[c], cs.hits[c], leg, p, n, hs, lambda, beta, rng);
     }
 }
+#ifdef FT_OPTIX
+// splatSurfaceAllHair's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void splatSurfaceAllHair(const DScene& sc, const DCamSet& cs, int camMode, int depth, const DVec3& p,
+                                           const DVec3& n, const DHairShade& hs, Real lambda, Real beta, DRng& rng) {
+    static_assert(cuda::std::is_same<decltype(&splatSurfaceAllHair), decltype(&splatSurfaceAllHair_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
+    if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
+    dOtCall(kOtDc_fwSplatSurfaceHair, &splatSurfaceAllHair_otdc, sc, cs, camMode, depth, p, n, hs, lambda, beta, rng);
+}
+#endif
 // Append a photon record at a diffuse / translucent vertex (device twin of
 // Renderer::depositPhoton). No-op unless the camera set carries a deposit buffer
 // (normal renders leave cs.depCount == nullptr, so this compiles away to nothing).
@@ -11420,7 +11458,7 @@ __device__ static void dEmitBeams(const DScene& sc, const DCamSet& cs, const DVe
     }
 }
 // Volume (fog) analogue of splatSurfaceAll.
-__device__ static void splatVolumeAll(const DScene& sc, const DMedium& med, const DCamSet& cs,
+__device__ static void FT_OT_DC(splatVolumeAll)(const DScene& sc, const DMedium& med, const DCamSet& cs,
                                        int camMode, int depth, const DVec3& p, const DVec3& wIn, Real lambda,
                                        Real beta, DRng& rng) {
     const LegRule leg = dLegRoom(cs, depth);
@@ -11430,6 +11468,17 @@ __device__ static void splatVolumeAll(const DScene& sc, const DMedium& med, cons
         else if (dLensCam(camMode, cc)) connectLensVolume(sc, med, cc, cs.films[c], cs.hits[c], leg, p, wIn, lambda, beta, rng);
     }
 }
+#ifdef FT_OPTIX
+// splatVolumeAll's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void splatVolumeAll(const DScene& sc, const DMedium& med, const DCamSet& cs, int camMode, int depth,
+                                      const DVec3& p, const DVec3& wIn, Real lambda, Real beta, DRng& rng) {
+    static_assert(cuda::std::is_same<decltype(&splatVolumeAll), decltype(&splatVolumeAll_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
+    if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
+    dOtCall(kOtDc_fwSplatVolume, &splatVolumeAll_otdc, sc, med, cs, camMode, depth, p, wIn, lambda, beta, rng);
+}
+#endif
 
 // Isotropic volumetric-EMISSION splat (fire) — device twin of Renderer::connectEmission-
 // Volume (render.h). Like connectVolume but the albedo*phase is replaced by the isotropic
@@ -12753,9 +12802,16 @@ __global__ void kSphConnect(const __grid_constant__ DScene sc, DCamSet cs, int n
 //
 // `w[i]` is the vertex's per-λ weight (Lambertian rho / single-scatter albedo); vt.weight
 // is ignored, and vt is copied per λ for the dielectric path.
-__device__ static void camSpecularSplatAllVtxN(const DScene& sc, const DCamSet& cs, int camMode,
+__device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const DCamSet& cs, int camMode,
         const D3& pd, const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w,
         int nUp, DRng& rng) {
+#ifdef FT_OPTIX
+    // The OptiX build's photon passes have no camera (forwardOnRtCores), and the dispatcher returns before a
+    // call without one: compiled out, as its sphere connections' chain scans, inlined, are a program of 0.7 M
+    // PTX lines whose compile every photon pass would wait for.
+    (void)sc; (void)cs; (void)camMode; (void)pd; (void)vt; (void)lam; (void)beta; (void)w; (void)nUp; (void)rng;
+    __trap();
+#else
     if (camMode != CAM_B) return;
     if (cs.pSplit) return;                          // mode P's blurred split: the camera side's
     const int room = cs.maxBounce - vt.depth;       // the vertices a connection may add (host twin)
@@ -12817,7 +12873,22 @@ __device__ static void camSpecularSplatAllVtxN(const DScene& sc, const DCamSet& 
                                           *mp, pd, vt, lam, beta, w, nUp, room, rng);
         }
     }
+#endif
 }
+#ifdef FT_OPTIX
+// camSpecularSplatAllVtxN's dispatcher in the OptiX build: its stub above as a direct callable
+// (optix_render_dc.h).
+__device__ static void camSpecularSplatAllVtxN(const DScene& sc, const DCamSet& cs, int camMode, const D3& pd,
+                                               const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w,
+                                               int nUp, DRng& rng) {
+    static_assert(cuda::std::is_same<decltype(&camSpecularSplatAllVtxN),
+                                     decltype(&camSpecularSplatAllVtxN_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
+    if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
+    dOtCall(kOtDc_fwCamSpecular, &camSpecularSplatAllVtxN_otdc, sc, cs, camMode, pd, vt, lam, beta, w, nUp, rng);
+}
+#endif
 __device__ static void camSpecularSplatAllVtx(const DScene& sc, const DCamSet& cs, int camMode,
                                               const D3& pd, const DSpecVtx& vt, Real lambda,
                                               Real beta, DRng& rng) {
@@ -14333,7 +14404,8 @@ __device__ static bool dAimDiscSample(const DAimMap& am, const DVec3& sceneCente
 // additionally RESAMPLES whichever half of the emission the targets actually constrain.
 //
 // `em == nullptr` is a volumetric blackbody birth: isotropic from a point inside the fire,
-// which is the cone case with p_u = 1/(4*pi).
+// which is the cone case with p_u = 1/(4*pi). `tu` is the path's time (dMotionU), which the caller reads: the
+// OptiX build may keep this out of line, where it may read no per-thread state (dTimedAt).
 //
 // Returns false when the sample carries no light (an aimed direction outside a spot's outer
 // cone, below an area emitter's horizon, or outside the upstream disc that IS a distant
@@ -14342,7 +14414,7 @@ __device__ static bool dAimDiscSample(const DAimMap& am, const DVec3& sceneCente
 __device__ static bool dApplyCausticAim(const DScene& sc, const DCamSet& cs,
                                         const DEmitter* em, DVec3& origin, DVec3& dir,
                                         const DVec3& emitN, Real& spotW, DRng& rng,
-                                        Real& wOut) {
+                                        Real& wOut, double tu) {
     wOut = (Real)1;
     const DAimMap& am = cs.aim;
     if (!am.on()) return true;
@@ -14359,7 +14431,7 @@ __device__ static bool dApplyCausticAim(const DScene& sc, const DCamSet& cs,
         DVec3 t, b; onb(dir, t, b);
         // The photon's disc: the scene's sphere, or for a path with a time the one that holds the
         // movers' sweep (dLightRadius; host twin Scene::lightRadius), as genPhoton drew it on.
-        const double Rl = dLightRadius(sc);
+        const double Rl = dLightRadiusAt(sc, tu);
         const DVec3 base = sc.sceneCenter - dir * (Real)Rl;
         if (!(am.sumR2 > 0.0)) return true;
         double x, y;
@@ -14396,7 +14468,7 @@ __device__ static bool dApplyCausticAim(const DScene& sc, const DCamSet& cs,
                 const double omegaOuter = 2.0 * DPI * (1.0 - em->spotCosOuter);
                 spotW = (Real)(spotFalloff(ct, em->spotCosInner, em->spotCosOuter)
                                * omegaOuter / em->spotOmega);
-            } else if (em && (em->normalTilted ? dAimCosNow(sc, *em, dir) <= (Real)0
+            } else if (em && (em->normalTilted ? dAimCosAt(sc, *em, dir, tu) <= (Real)0
                                                : (double)dot(dir, emitN) <= 0.0)) {
                 return false;                                  // below the horizon: p_u = 0
             }
@@ -14406,7 +14478,7 @@ __device__ static bool dApplyCausticAim(const DScene& sc, const DCamSet& cs,
             const double ct = (double)dot(dir, emitN);
             pu = (ct > em->spotCosOuter) ? 1.0 / (2.0 * DPI * (1.0 - em->spotCosOuter)) : 0.0;
         } else if (em && em->normalTilted) {
-            pu = dAimDirPdfNow(sc, *em, dir);                  // an aimed quad (DEmitter::nGeom)
+            pu = dAimDirPdfAt(sc, *em, dir, tu);               // an aimed quad (DEmitter::nGeom)
         } else if (em) {
             const double c = (double)dot(dir, emitN);
             pu = (c > 0.0) ? c / DPI : 0.0;                    // cosine hemisphere
@@ -14562,7 +14634,7 @@ __device__ static bool genPhoton(const DScene& sc, const DCamSet& cs,
         {
             DVec3 emitNv = dir; Real spotWv = (Real)1;   // unread when em == nullptr
             Real wv = (Real)1;
-            if (!dApplyCausticAim(sc, cs, nullptr, origin, dir, emitNv, spotWv, rng, wv))
+            if (!dApplyCausticAim(sc, cs, nullptr, origin, dir, emitNv, spotWv, rng, wv, (double)dMotionU()))
                 return false;
             if (causticW) *causticW = wv;
         }
@@ -14669,7 +14741,7 @@ __device__ static bool genPhoton(const DScene& sc, const DCamSet& cs,
     // caustic MIS weight. Host twin: the same call in Renderer::tracePhoton.
     {
         Real wv = (Real)1;
-        if (!dApplyCausticAim(sc, cs, &em, origin, dir, emitN, spotW, rng, wv)) return false;
+        if (!dApplyCausticAim(sc, cs, &em, origin, dir, emitN, spotW, rng, wv, (double)dMotionU())) return false;
         if (causticW) *causticW = wv;
     }
     if ((em.shape == 3 || em.shape == 6) && !dSkyEntryPastHaze(sc, origin, dir, true))
@@ -15534,7 +15606,7 @@ __device__ static void connectLensHero(const DScene& sc, const DCamera& cam, dou
 }
 // Splat a surface vertex to every camera, all `nUp` live wavelengths (mode A/B). No-op for
 // mode C (which consumes the photon) and for the mode-M deposit pass (nCam == 0).
-__device__ static void splatSurfaceAllHero(const DScene& sc, const DCamSet& cs, int camMode, int depth,
+__device__ static void FT_OT_DC(splatSurfaceAllHero)(const DScene& sc, const DCamSet& cs, int camMode, int depth,
         const DVec3& p, const DVec3& n, const DVec3& ng, Real reach, const DVec3& wi,
         const Real* lam, const Real* beta, const Real* rho, int nUp, DRng& rng,
         const DVec3* plane = nullptr,
@@ -15552,6 +15624,21 @@ __device__ static void splatSurfaceAllHero(const DScene& sc, const DCamSet& cs, 
         }
     }
 }
+#ifdef FT_OPTIX
+// splatSurfaceAllHero's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void splatSurfaceAllHero(const DScene& sc, const DCamSet& cs, int camMode, int depth, const DVec3& p,
+                                           const DVec3& n, const DVec3& ng, Real reach, const DVec3& wi,
+                                           const Real* lam, const Real* beta, const Real* rho, int nUp, DRng& rng,
+                                           const DVec3* plane = nullptr, const DGlossySplat* gs = nullptr,
+                                           const DCoatSplat* coat = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&splatSurfaceAllHero), decltype(&splatSurfaceAllHero_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
+    if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
+    dOtCall(kOtDc_fwSplatSurfaceHero, &splatSurfaceAllHero_otdc, sc, cs, camMode, depth, p, n, ng, reach, wi, lam,
+            beta, rho, nUp, rng, plane, gs, coat);
+}
+#endif
 // Refract each live wavelength's Lambertian reflection through every glass sphere, and
 // reflect the bundle in every mirror. The sphere REFRACTION cannot share geometry: the
 // glass IOR is dispersive (per-λ), so each wavelength traces its own refracted image —
@@ -15650,7 +15737,7 @@ __device__ static bool genPhotonHero(const DScene& sc, const DCamSet& cs, int ca
     // reason (the aimed pass recomputes spotW).
     {
         Real wv = (Real)1;
-        if (!dApplyCausticAim(sc, cs, &em, origin, dir, emitN, spotW, rng, wv)) return false;
+        if (!dApplyCausticAim(sc, cs, &em, origin, dir, emitN, spotW, rng, wv, (double)dMotionU())) return false;
         if (causticW) *causticW = wv;
     }
     if ((em.shape == 3 || em.shape == 6) && !dSkyEntryPastHaze(sc, origin, dir, true))

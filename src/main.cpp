@@ -21307,7 +21307,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             case 'D': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC); break;
             case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
                                             g_jSurf); break;
-            case 'S': route = cudaSppmRoute(); break;
+            case 'S': route = cudaSppmRoute(scene, cam.timed() && scene.hasMotion()); break;   // sppmSessionPass
             case 'U': route = cudaVcmRoute(g_heroC); break;
             case 'P':
                 route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, /*stableSeed*/true);
@@ -30200,9 +30200,14 @@ static int run(int argc, char** argv) {
 #ifdef HAVE_CUDA
     if (meterGpu && cudaPhotonMapSupported(scene)) {
         size_t mFilm = 0;
+        bool mTimed = false;   // a mode-M camera blurs a moving scene: its epochs' passes each at a time
         for (const RenderCam& rc : toRender)
-            if (rc.mode == 'M') mFilm = std::max(mFilm, (size_t)rc.res * rc.resY * 64);
-        mGpuOk = mFilm > 0 && vramPreflight('M', cudaPhotonMapRoute(), mFilm, 0, !std::strcmp(device, "gpu"));
+            if (rc.mode == 'M') {
+                mFilm = std::max(mFilm, (size_t)rc.res * rc.resY * 64);
+                if (rc.cam.seesMotion(scene) && scene.hasMotion()) mTimed = true;
+            }
+        mGpuOk = mFilm > 0 && vramPreflight('M', cudaPhotonMapRoute(scene, mTimed), mFilm, 0,
+                                            !std::strcmp(device, "gpu"));
     }
 #endif
     (void)mGpuOk;   // read only by the device routes (HAVE_CUDA): keep CPU-only builds warning-clean

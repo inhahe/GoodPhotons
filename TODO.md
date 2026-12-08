@@ -203,7 +203,8 @@ Each names the section its line is in.
     Measured 2026-12-07: mode M on rtbench_meshes spends 2/3 of its GPU time in kTrace (the photon pass,
     which modes A, B, C and S share through launchForward) and 1/3 in kGather -- kTrace first serves five
     modes. The flyby's scene, gallery_rain (19 spheres, 41 isosurfaces, 16 M hair segments, a camera-hidden
-    light), renders on the RT cores in mode R since 0.456.0 (RT-SCENES).
+    light), renders on the RT cores in mode R since 0.456.0 (RT-SCENES). The photon passes without a camera
+    (modes M and S) done, 0.458.0: 5.7x on rtbench_meshes, 1.6x on gallery_rain; kGather next.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores. (2026-12-08: first, at the user's word.)
     Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0), camera-hidden and light-passing
     materials (0.456.0), motion (0.457.0): the user's list. Left: `cavity` and GRIN (compiled out for their
@@ -937,7 +938,15 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      read threadIdx, which OptiX inlines everywhere), pass-through surfaces (the camera legs' walk), GRIN,
      `cavity`.
   4. check_rtcores' forward cases (the photon map and the image, RT cores against CUDA), timings.
-  5. Then the camera connections (modes A, B, C: nCam > 0), kGather (mode M's camera side), S's passes.
+  Stages 1-4 done (0.458.0; design.md, *The photon passes*): the photon pass 5.7x the CUDA kernel's speed on
+  rtbench_meshes, mode S's 4.6x, gallery_rain's 1.6x. The camera splats became direct callables (inlined at
+  a dozen sites they made the walks 15.8 M PTX lines), the specular splat compiled out.
+  5. kGather on the RT cores (mode M's camera side: 469 ms of a gallery_rain frame at 1 spp, to the photon
+     pass's 276), with the footprint walk (`dForEachCrossing`) as an any-hit program enumerating faces; mode
+     S's visible points and gathers.
+  6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
+     (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's
+     queue for every connection, say -- and a moving camera's posed copies read threadIdx.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and

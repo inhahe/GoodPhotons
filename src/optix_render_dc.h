@@ -44,10 +44,18 @@
     X(bkHairHeroStep, (bkHairHeroStep_otdc))
 
 // The forward trace's: a photon's walk, the single-wavelength one and the hero bundle's, each a program as the
-// backward walks are (shadeStep, which each calls at every bounce, inlined into it).
+// backward walks are (shadeStep, which each calls at every bounce, inlined into it); and the splats to the
+// cameras, which a walk calls from a dozen sites: inlined, each site's copy of the camera connections made the
+// walks 16 M PTX lines. A splat's dispatcher makes no call where there is no camera (a photon pass). The
+// specular splat (fwCamSpecular) is a trapping stub: its sphere connections alone are 0.7 M lines.
 #define FT_OT_DC_LIST_FORWARD(X)                                                          \
     X(fwPhoton, (fwPhoton_otdc))                                                         \
-    X(fwPhotonHero, (traceHeroPhoton_otdc))
+    X(fwPhotonHero, (traceHeroPhoton_otdc))                                              \
+    X(fwSplatSurface, (splatSurfaceAll_otdc))                                            \
+    X(fwSplatSurfaceHero, (splatSurfaceAllHero_otdc))                                    \
+    X(fwSplatSurfaceHair, (splatSurfaceAllHair_otdc))                                    \
+    X(fwSplatVolume, (splatVolumeAll_otdc))                                              \
+    X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc))
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD

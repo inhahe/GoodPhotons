@@ -37,12 +37,13 @@ const int* movers(unsigned& n);
 enum Family : int { kBackward = 0, kForward = 1 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
-// `reach`). The device's twins are gpu::kOtReachSplit and kOtReachHair (render_cuda.cu asserts they agree);
-// kReachMotion is the host's alone: it picks the programs for motion (prepare), whose time is live.
+// `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair and kOtReachCameras (render_cuda.cu asserts
+// they agree); kReachMotion is the host's alone: it picks the programs for motion (prepare), whose time is live.
 enum : unsigned {
     kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
     kReachHair = 2u,     // the hair code: a material is hair (on a curve or not)
     kReachMotion = 4u,   // the programs for motion: something moves, at its paths' times (reachOf)
+    kReachCameras = 8u,  // the camera splats: a forward pass with a camera (none takes the RT cores yet)
 };
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and
@@ -54,22 +55,22 @@ unsigned reachOf(const Scene& scene, bool split, bool timed);
 // launch struct's), once a process: the driver compiles them the first time a build uses them (minutes; it
 // caches them) -- those for motion where `reach` holds kReachMotion, the others otherwise, each set loaded on
 // first use. Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a render
-// cannot make are left out of its deepest chain. These are the programs launch() runs until the next prepare.
-// False, with why in `err`, if it cannot -- a failed load kept, and returned again -- and then no programs are
-// prepared (stackBytesPerThread 0, launch refused).
+// cannot make are left out of its deepest chain. These are the family's programs launch() runs, until the
+// family is prepared again. False, with why in `err`, if it cannot -- a failed load kept, and returned again --
+// and then the family has none prepared (stackBytesPerThread 0, launch refused).
 bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err);
 
-// The stack the pipeline reserves a thread (its deepest chain of direct calls' frames, as prepare() last
-// sized it), which OptiX reserves for every thread the card holds: what the VRAM preflight weighs. 0 before
-// prepare() succeeded.
-size_t stackBytesPerThread();
+// The stack family `family`'s pipeline reserves a thread (its deepest chain of direct calls' frames, as
+// prepare() last sized it), which OptiX reserves for every thread the card holds: what the VRAM preflight
+// weighs. 0 where the family has no programs prepared.
+size_t stackBytesPerThread(Family family);
 
-// The reach prepare() last sized the stack for (DOtCommon::reach).
-unsigned sizedFor();
+// The reach prepare() last sized family `family`'s stack for (DOtCommon::reach).
+unsigned sizedFor(Family family);
 
-// Queue raygen `raygen` (its name, e.g. "__raygen__backward", one of the prepared family's) over `width` launch
+// Queue raygen `raygen` (its name, e.g. "__raygen__backward") of the family that holds it over `width` launch
 // indices on the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct).
-// Needs prepare() first. False, with why in `err`.
+// Needs that family prepared. False, with why in `err`.
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the

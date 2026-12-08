@@ -4,7 +4,7 @@ output byte for byte -- the proof that a change meant to alter nothing alters no
     python tools/check_bitid.py run --before <old ftrace.exe> [--after ftrace.exe] [--tol <rel>]
     python tools/check_bitid.py render <label> [--exe ftrace.exe]
     python tools/check_bitid.py compare <labelA> <labelB> [--tol <rel>]
-    (all take [--out png/check_bitid])
+    (all take [--out png/check_bitid]; run and render [--rtcores auto|on|off])
 
 `run` renders every case with both executables and compares them; build.bat replaces
 ftrace.exe, so copy the old binary aside before rebuilding (e.g. to scraps/ftrace_before.exe).
@@ -39,6 +39,10 @@ And scenes with modes of their own (SCENE_MODES):
            mode R on the GPU by the CUDA walk (-rtcores off: the RT cores' is check_rtcores'). Every motion
            path the renderer has: the movers' trees, the hits' times the patterns read, the lights carried
            to the path's time, the glossy MIS weight's light density at the bounce's time.
+
+--rtcores pins every GPU case to that route (`-rtcores`, replacing a case's own): `off` compares the CUDA
+kernels across a change that moves a mode onto the RT cores, which the old build renders with the CUDA ones
+(check_rtcores compares the two routes).
 
 `compare` prints, per case, "identical", or how it differs: the pixels that changed, the
 largest change relative to the pixel, and the change of the image's mean. --tol <rel> passes
@@ -247,12 +251,28 @@ def scenes(out):
     return paths
 
 
-def render_all(exe, out, label, paths, log):
+def with_rtcores(args, rt):
+    """A case's arguments `args`, a GPU case's -rtcores set to `rt` (None: the case's own)."""
+    if rt is None or "-device" not in args or args[args.index("-device") + 1] != "gpu":
+        return args
+    out, skip = [], False
+    for x in args:
+        if skip:
+            skip = False
+        elif x == "-rtcores":
+            skip = True
+        else:
+            out.append(x)
+    return out + ["-rtcores", rt]
+
+
+def render_all(exe, out, label, paths, log, rtcores=None):
     dest = os.path.join(out, label)
     os.makedirs(dest, exist_ok=True)
     ok = True
     for name, scene in paths.items():
-        for tag, args in SCENE_MODES.get(name, MODES):
+        for tag, case in SCENE_MODES.get(name, MODES):
+            args = with_rtcores(case, rtcores)
             png = os.path.join(dest, "%s_%s.png" % (name, tag))
             for stale in (png, png[:-4] + ".pfm"):
                 if os.path.exists(stale):
@@ -317,6 +337,7 @@ def main():
     ap.add_argument("--after", default=os.path.join(ROOT, "ftrace.exe"))
     ap.add_argument("--tol", type=float, default=0.0)
     ap.add_argument("--scenes", default="", help="comma-separated scene names: only these")
+    ap.add_argument("--rtcores", choices=["auto", "on", "off"], help="every GPU case's -rtcores")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -333,7 +354,7 @@ def main():
     if a.what == "render":
         if len(a.labels) != 1:
             ap.error("render takes one label")
-        ok = render_all(os.path.abspath(a.exe), out, a.labels[0], paths, log)
+        ok = render_all(os.path.abspath(a.exe), out, a.labels[0], paths, log, a.rtcores)
     elif a.what == "compare":
         if len(a.labels) != 2:
             ap.error("compare takes two labels")
@@ -341,13 +362,13 @@ def main():
     else:
         if not a.before:
             ap.error("run needs --before <the old ftrace.exe>")
-        ok = render_all(os.path.abspath(a.before), out, "before", paths, log)
-        ok &= render_all(os.path.abspath(a.before), out, "before_again", paths, log)
+        ok = render_all(os.path.abspath(a.before), out, "before", paths, log, a.rtcores)
+        ok &= render_all(os.path.abspath(a.before), out, "before_again", paths, log, a.rtcores)
         log("determinism (the old build against itself):")
         det = compare(out, "before", "before_again", 0.0, log, paths)
         if not det:
             log("  a case above is not deterministic: its comparison below proves nothing")
-        ok &= render_all(os.path.abspath(a.after), out, "after", paths, log)
+        ok &= render_all(os.path.abspath(a.after), out, "after", paths, log, a.rtcores)
         log("the new build against the old:")
         ok &= compare(out, "before", "after", a.tol, log, paths) and det
     print("PASS" if ok else "FAIL")

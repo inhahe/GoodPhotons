@@ -642,6 +642,15 @@ walk's timed intersectors. The path's time became data where the walks keep func
 inlines every caller of a function that reads a launch index's state), and the programs are built twice, so a
 still scene keeps 0.456.0's speed (within 0.6 %) and a moving one loads the programs for motion (design.md).
 
+**The photon passes (RT-MODES, 0.458.0):** the program families (the backward walk's, the forward trace's), each
+its own module; a photon pass with no camera -- mode M's deposits, mode S's -- runs kTrace's body as
+`__raygen__forward`, the same photons. The photon pass is 5.7x the CUDA kernel's speed on rtbench_meshes (8 M
+photons: 318 ms of GPU time against 1800), mode S's 4.6x, gallery_rain's 1.6x (its hair is tested in software).
+The forward walks first came to 15.8 M PTX lines, a compile OptiX ran single-threaded for over an hour: each
+of a dozen camera-splat sites inlined the camera connections. The splats are direct callables now, skipped
+where there is no camera, and the specular one (the glass spheres' and mirrors' images, 0.7 M lines by
+itself) is compiled out until the camera connections come over: 0.18 M lines, 27 s.
+
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
   CUDA kernel's time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One
@@ -654,9 +663,12 @@ still scene keeps 0.456.0's speed (within 0.6 %) and a moving one loads the prog
   module compiles in ~130 s (the driver caches it). Left: the walks' own frames still write 1.7 GB to DRAM a
   4.7 ms launch, and ~10 of a warp's 32 lanes are active an instruction -- paths diverge (a wavefront that
   sorts them by what they do next would be the lever, a larger change).
-* **The other modes** (D, J, U, M, S, B, A/C): each kernel's body becomes a raygen the same way; the BDPT and
-  photon kernels have heavier call trees, so their direct-callable lists and stacks are their own work.
-  `dForEachCrossing` (the footprint walk, modes M and S) needs an any-hit program that enumerates faces.
+* **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
+  a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
+  are their own work. Next: mode M's gather (kGather, now the larger part of a gallery_rain frame: 469 ms to
+  the photon pass's 276 at 1 spp) and mode S's visible points and gathers -- `dForEachCrossing` (the footprint
+  walk) needs an any-hit program that enumerates faces -- then the camera connections (modes A, B and C, and
+  the specular splat the photon passes compile out).
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers

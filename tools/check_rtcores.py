@@ -1,4 +1,4 @@
-"""Regression check: mode R on the RT cores (-rtcores; GPU-RT-CORES) renders what the CUDA walk renders.
+"""Regression check: the RT cores (-rtcores; GPU-RT-CORES) render what the CUDA walks render.
 
     D:/python314/python.exe -u tools/check_rtcores.py [--out png/check_rtcores] [--exe ftrace.exe]
 
@@ -43,8 +43,23 @@ path went on differently: a few pixels, never the image's level.
                      multiplied up by the any-hit program
               pat    the same, its opacity a pattern
               null   at `opacity 0` the coat must vanish: on the RT cores, against the ball with no fur
+  photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), their
+            gathers on the CUDA kernels: each case below with -rtcores on and off (same seed). The on run
+            says its photons traced on the RT cores with the stack its case can reach (the movers' program
+            for a moving scene's passes), and the images agree -- the whole image's light within 0.5 %, and
+            all but 2 % of the pixels within 5 % of the pixel (a photon whose path a rounding turned lands
+            elsewhere, and moves the estimate of every pixel that gathers it). Times both runs whole.
+              M_box     the box in mode M, 2 M photons
+              M_meshes  scenes/rtbench_meshes.ftsl in mode M at 320x180, 4 M photons: the timing
+              M_sphere  the sphere box in mode M (custom primitives)
+              M_iso     the isosurface box in mode M (the custom hit slot)
+              M_motion  the moving box in mode M under its shutter: each epoch's pass at a time (the
+                        programs for motion)
+              S_box     the box in mode S, 8 passes
+              S_sphere  the sphere box in mode S
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
-            it; -rtcores auto renders it with the CUDA walk and says so.
+            it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
+            passes, refused before the render allocates anything).
 
 Exits 1 on any failure; skips (and passes) without a CUDA device or a build without OptiX.
 """
@@ -53,6 +68,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import numpy as np
 
@@ -157,8 +173,9 @@ CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
 
 
-def run(exe, scene, png, extra, env=None, seed=7):
-    cmd = [exe, "-in", scene, "-device", "gpu", "-mode", "R", "-hdr", "-no-meter", "-seed", str(seed), "-o", png] + extra
+def run(exe, scene, png, extra, env=None, seed=7, mode="R"):
+    cmd = ([exe, "-in", scene, "-device", "gpu", "-mode", mode, "-hdr", "-no-meter", "-seed", str(seed), "-o", png]
+           + extra)
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
                           env=dict(os.environ, **(env or {})))
 
@@ -169,7 +186,8 @@ def sized_for(name, out, split, hair, movers="without", family="render"):
     decision sizes it for -herosplit, the render then for what it can reach) of the `family` programs ("render",
     mode R's; "photon", a photon pass's). Says so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB "
-                       r"\((with|without) the split loops, (with|without) hair, (with|without) movers\)", out)
+                       r"\((with|without) the split loops, (with|without) hair, (with|without) movers"
+                       r"(?:, (?:with|without) cameras)?\)", out)
     if sized and sized[-1] == (split, hair, movers):
         return True
     print("%-7s rendered with the stack %s, not %s the split loops, %s hair and %s movers"
@@ -214,6 +232,16 @@ def agree_in_law(a, b):
     return good, ("light %+.3f%% = %+.2f standard errors; %d blocks, the worst %.2f"
                   % (100.0 * (a[:, 0].mean() - b[:, 0].mean()) / max(abs(b[:, 0].mean()), 1e-30), z[0], zb.size,
                      np.abs(zb).max() if zb.size else 0.0))
+
+
+def compare(x, y):
+    """Images `x` (-rtcores off) and `y` (on): the whole image's light's change, as a fraction, and the fraction
+    of pixels more than 1 % and more than 5 % off (of the pixel, or of a thousandth of the brightest)."""
+    lum = lambda im: im.sum(axis=-1)   # a pixel's light, its channels together
+    total = (lum(y).sum() - lum(x).sum()) / max(abs(lum(x).sum()), 1e-30)
+    ref = np.maximum(np.abs(lum(x)), 1e-3 * max(float(np.abs(lum(x)).max()), 1e-30))
+    rel = np.abs(lum(y) - lum(x)) / ref
+    return total, float((rel > 0.01).mean()), float((rel > 0.05).mean())
 
 
 def seconds(out):
@@ -279,19 +307,55 @@ def main():
             times[mode] = seconds(out)
         if len(imgs) < 2:
             continue
-        x, y = imgs["off"], imgs["on"]
-        lum = lambda im: im.sum(axis=-1)   # a pixel's light, its channels together
-        total = abs(lum(y).sum() - lum(x).sum()) / max(abs(lum(x).sum()), 1e-30)
-        ref = np.maximum(np.abs(lum(x)), 1e-3 * max(float(np.abs(lum(x)).max()), 1e-30))
-        frac = float((np.abs(lum(y) - lum(x)) / ref > 0.01).mean())
-        good = total <= 0.002 and frac <= 0.005
+        total, frac, _ = compare(imgs["off"], imgs["on"])
+        good = abs(total) <= 0.002 and frac <= 0.005
         ok &= good
         rows.append("%-7s light %+.4f%%, pixels off by >1%% %.3f%%   CUDA %.2f s, RT cores %.2f s   %s"
-                    % (name, 100.0 * (lum(y).sum() - lum(x).sum()) / max(abs(lum(x).sum()), 1e-30),
-                       100.0 * frac, times["off"], times["on"], "ok" if good else "FAIL"))
+                    % (name, 100.0 * total, 100.0 * frac, times["off"], times["on"], "ok" if good else "FAIL"))
     print("match:")
     for r in rows:
         print("  " + r)
+
+    # The photon passes: modes M and S, -rtcores on against off.
+    photon = {
+        "M_box": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_meshes": (scenes["meshes"][0], "M", ["-n", "4000000", "-spp", "8", "-r", "320", "180"]),
+        "M_sphere": (scenes["sphere"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_iso": (scenes["iso"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
+        "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
+    }
+    print("photon:")
+    for name, (scene, mode, extra) in photon.items():
+        imgs, times = {}, {}
+        for rt in ("on", "off"):
+            png = os.path.join(a.out, "%s_%s.png" % (name, rt))
+            t0 = time.perf_counter()
+            r = run(exe, scene, png, extra + ["-rtcores", rt], {"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else None,
+                    mode=mode)
+            elapsed = time.perf_counter() - t0
+            out = r.stdout + r.stderr
+            if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
+                print("  %-9s -rtcores %s failed (exit %d)%s%s" % (name, rt, r.returncode, NL, out[-600:]))
+                ok = False
+                break
+            if rt == "on" and "[rtcores] photon passes trace on the RT cores" not in out:
+                print("  %-9s -rtcores on did not trace its photons on the RT cores:%s%s" % (name, NL, out[-600:]))
+                ok = False
+            if rt == "on" and not sized_for(name, out, "without", "without",
+                                            "with" if name == "M_motion" else "without", family="photon"):
+                ok = False
+            imgs[rt] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
+            times[rt] = elapsed   # the whole run's: the scene's load and the gathers too
+        if len(imgs) < 2:
+            continue
+        total, frac1, frac5 = compare(imgs["off"], imgs["on"])
+        good = abs(total) <= 0.005 and frac5 <= 0.02
+        ok &= good
+        print("  %-9s light %+.4f%%, pixels off by >1%% %.2f%%, by >5%% %.3f%%   CUDA %.2f s, RT cores %.2f s   %s"
+              % (name, 100.0 * total, 100.0 * frac1, 100.0 * frac5, times["off"], times["on"],
+                 "ok" if good else "FAIL"))
 
     fur = {}
     for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
@@ -319,8 +383,19 @@ def main():
     auto = run(exe, cav, os.path.join(a.out, "cavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
     refused = on.returncode != 0 and "cavity" in (on.stdout + on.stderr)
     fell = auto.returncode == 0 and "takes the CUDA walk: a pattern reads `cavity`" in (auto.stdout + auto.stderr)
-    print("refuse:  -rtcores on %s, -rtcores auto %s" % ("refused" if refused else "DID NOT REFUSE",
-                                                         "took the CUDA walk" if fell else "DID NOT FALL BACK"))
+    print("refuse:  mode R: -rtcores on %s, -rtcores auto %s" % ("refused" if refused else "DID NOT REFUSE",
+                                                                 "took the CUDA walk" if fell else "DID NOT FALL BACK"))
+    ok &= refused and fell
+    m_on = run(exe, cav, os.path.join(a.out, "cavity_M_on.png"), ["-n", "100000", "-spp", "1", "-rtcores", "on"],
+               mode="M")
+    m_auto = run(exe, cav, os.path.join(a.out, "cavity_M_auto.png"), ["-n", "100000", "-spp", "1", "-rtcores", "auto"],
+                 mode="M")
+    m_text = m_on.stdout + m_on.stderr
+    refused = m_on.returncode != 0 and "photon passes cannot trace this scene" in m_text and "cavity" in m_text
+    fell = (m_auto.returncode == 0 and
+            "photon passes take the CUDA kernel: a pattern reads `cavity`" in (m_auto.stdout + m_auto.stderr))
+    print("         mode M: -rtcores on %s, -rtcores auto %s"
+          % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
     ok &= refused and fell
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1

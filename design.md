@@ -13842,8 +13842,8 @@ runs its own cases first (exit 2 where the scanner itself is wrong), and runs af
 ## OptiX ray traversal on the RT cores (`optix_trace.cpp`, `optix_render.cpp`; GPU-RT-CORES)
 
 The CUDA kernels walk their own BVH (`closestHit`, `occludedGeometry`, `dForEachCrossing`, the movers'
-trees), so an RTX card's RT cores sit idle. `optixtrace::Accel` builds a scene for OptiX. Mode R renders
-through it (`-rtcores`, *The OptiX render build* below); `-rtbench` (`optix_bench.cpp`, with
+trees), so an RTX card's RT cores sit idle. `optixtrace::Accel` builds a scene for OptiX. Mode R and the
+photon passes of modes M and S render through it (`-rtcores`, *The OptiX render build* below); `-rtbench` (`optix_bench.cpp`, with
 `optixtrace::Tracer`) times OptiX's traversal against the CUDA walk on the same rays (known-issues.md,
 GPU-RT-CORES).
 
@@ -13919,6 +13919,35 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `optix_render_<family>_graph.h`). The forward trace's walks -- the single-wavelength photon walk
   (`fwPhoton`) and the hero bundle's (`traceHeroPhoton`) -- are its direct callables, each with `shadeStep`
   inlined; `kTrace`'s body is `fwSamples`, the CUDA kernel's and the raygen's alike.
+- **The photon passes** (RT-MODES, 0.458.0). A photon pass with no camera -- mode M's deposits (the main pass
+  and the aimed caustic pass) and mode S's -- traces on the RT cores through the forward family.
+  `forwardOnRtCores` (render_cuda.cu) decides, as `backwardOnRtCores` does for mode R, and `launchForward` and
+  the VRAM preflight's routes (`cudaPhotonMapRoute`, `cudaSppmRoute`, given the scene and whether the passes
+  have a time) both ask it: not `-rtcores off`, no camera (`nCam` 0: the camera connections are not in the
+  build yet), a scene `supports` takes, and its programs prepared -- those for motion where a pass has a time
+  (an epoch of a blurred moving scene, a mode S pass of one). `launchForward`, given the scene (mode M's and
+  mode S's deposits hand it), passes such a pass to `launchForwardOnRtCores`: `__raygen__forward` over as many
+  launch indices as kTrace's grid has threads, with kTrace's arguments (`DOtForwardLaunch`, its camera set in
+  device memory), so the two draw the same photons; a failure runs the CUDA kernel and says so (under
+  `-rtcores on`, fails). The wavefront backend stays CUDA's; a photon pass runs on the megakernel. A family's
+  programs are its own (`optixrender::prepare(family)`, and `launch`, `sizedFor` and `stackBytesPerThread`
+  by family), so a mode R render and a mode M one in one run do not swap each other's.
+  The walks' camera splats (`splatSurfaceAll`, its hero and hair forms, `splatVolumeAll`) are direct
+  callables, which their dispatchers do not call where there is no camera (each is a loop over the
+  cameras, so this is an exact no-op): inlined, every one of a dozen call sites carried a copy of the camera
+  connections, and the family came to 15.8 M PTX lines (`tools/optix_inline_size.py`), the hero walk 10 M,
+  which OptiX compiled on one thread for over an hour; as programs, 0.18 M, compiled in 27 s. The specular
+  splat (`camSpecularSplatAllVtxN`: the glass spheres' and mirrors' images of a vertex) is compiled out, a
+  trapping stub, since its sphere connections' chain scans alone come to 0.7 M lines; the camera connections
+  (RT-MODES stage 5) need it some other way (kSphConnect's queue, say). A pass with no camera has a stack
+  without the splats' frames (`kReachCameras`, which a pass with a camera would set): 19.7 KB a thread, 3.7
+  GB over the 4090's threads against kTrace's 4.0. The photon pass on rtbench_meshes (mode M, 8 M photons)
+  takes 318 ms against kTrace's 1800 (5.7x; Nsight Systems, the kernels' own time), mode S's eight passes
+  there 305 against 1390 (4.6x), gallery_rain's (4 M photons) 276 against 436 (1.6x: its 16 M hair segments
+  are custom primitives, whose test the RT cores do not run). The images agree as mode R's do
+  (check_rtcores' photon cases): a photon whose hit a rounding moves lands elsewhere, and moves the
+  estimate of the few pixels that gather it. What is left is the camera side: kGather (mode M's, now the
+  larger part of a gallery_rain frame) and mode S's visible points and gathers, then modes A, B and C.
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
@@ -14073,7 +14102,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `motionSet` and `deformTri` so DHit keeps its 124 bytes) for the patterns read there (`dPatIn`), and the
   light family takes it from its caller (`dTimedAt`, the "Out" helpers' `tu`, `dEmitterSamplePointAt`,
   `dPickEmittersAt`, `dLightSelPdfAt`, with wrappers of the old signatures that read it where the walks
-  are). The CUDA kernels compute the same (check_bitid's `motion` case).
+  are), and the caustic aim at a photon's birth (`dApplyCausticAim`) from genPhoton. The CUDA kernels compute
+  the same (check_bitid's `motion` case).
   The cores stay out of line (`__noinline__`), as the functions they were cut from were: the wrappers
   inlined, nvcc took to inlining the cores too, into every NEE function (bkEmitterGeom's frame 80 bytes to
   448), and the walks' stack went from 12.9 KB to 18.6, the module's compile from 137 s and 7 GB to 218 s and

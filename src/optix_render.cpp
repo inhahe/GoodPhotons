@@ -106,10 +106,18 @@ constexpr ReachOnly kBackwardReachOnly[] = {
     {"__direct_callable__bkInteractHair", kReachHair},
     {"__direct_callable__bkHairHeroStep", kReachHair},
 };
-constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion;   // every mask is a subset of it
-// The reaches a direct callable may need (ReachOnly's): the deepest chain is worked out for each subset of these,
+// The forward trace's camera splats: a photon pass has no camera, and its stack leaves their frames out.
+constexpr ReachOnly kForwardReachOnly[] = {
+    {"__direct_callable__fwSplatSurface", kReachCameras},
+    {"__direct_callable__fwSplatSurfaceHero", kReachCameras},
+    {"__direct_callable__fwSplatSurfaceHair", kReachCameras},
+    {"__direct_callable__fwSplatVolume", kReachCameras},
+    {"__direct_callable__fwCamSpecular", kReachCameras},
+};
+constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion | kReachCameras;   // every mask is a subset
+// The reaches a direct callable may need (ReachOnly's): the deepest chain is worked out for each mask up to these,
 // kReachMotion choosing the variant (prepare), not a chain.
-constexpr unsigned kChainReaches = kReachSplit | kReachHair;
+constexpr unsigned kChainReaches = kReachSplit | kReachHair | kReachCameras;
 // The index of `name` among the `n` callables at `list`, or -1.
 constexpr int callableIndex(const char* const* list, size_t n, std::string_view name) {
     for (size_t k = 0; k < n; ++k)
@@ -122,6 +130,12 @@ constexpr bool backwardReachOnlyListed() {
     return true;
 }
 static_assert(backwardReachOnlyListed(), "a direct callable only some renders reach is not in FT_OT_DC_LIST_BACKWARD");
+constexpr bool forwardReachOnlyListed() {
+    for (const ReachOnly& r : kForwardReachOnly)
+        if (callableIndex(kForwardCallables, std::size(kForwardCallables), r.name) < 0) return false;
+    return true;
+}
+static_assert(forwardReachOnlyListed(), "a direct callable only some renders reach is not in FT_OT_DC_LIST_FORWARD");
 
 enum Variant { kStill = 0, kMoving = 1 };
 // A raygen: its program, and the direct callables it calls (the family's list's indices).
@@ -152,7 +166,8 @@ const FamilyDesc kFamilies[2] = {
      (unsigned)std::size(kBackwardReachOnly), {ftraceOptixBackwardIr, ftraceOptixBackwardMotionIr},
      {&ftraceOptixBackwardIrSize, &ftraceOptixBackwardMotionIrSize}},
     {"OptiX photon programs", kForwardRaygens, (unsigned)std::size(kForwardRaygens), kForwardCallables,
-     kForwardCalls, (unsigned)std::size(kForwardCallables), nullptr, 0,
+     kForwardCalls, (unsigned)std::size(kForwardCallables), kForwardReachOnly,
+     (unsigned)std::size(kForwardReachOnly),
      {ftraceOptixForwardIr, ftraceOptixForwardMotionIr}, {&ftraceOptixForwardIrSize, &ftraceOptixForwardMotionIrSize}},
 };
 static_assert(kBackward == FT_OT_FAMILY_BACKWARD && kForward == FT_OT_FAMILY_FORWARD,
@@ -201,8 +216,7 @@ struct Programs {
 struct State {
     OptixDeviceContext ctx = nullptr;
     Programs programs[2][2];                 // by Family and Variant, each loaded when a render first wants it
-    Programs* active = nullptr;              // the programs prepare() last made ready (null: none), of family
-    Family activeFamily = kBackward;
+    Programs* prepared[2] = {};              // by Family, the programs prepare() last made ready (null: none)
     // The acceleration structures, and the scene they were built for (address, generation, build).
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
@@ -527,10 +541,11 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     }
     if (debugging()) {
         std::printf("[rtcores] %s: the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split "
-                    "loops %.1f KB, with both %.1f KB (largest frame %.1f KB); continuation %u B, from traversal %u B\n",
+                    "loops %.1f KB, with both %.1f KB, with the cameras %.1f KB (largest frame %.1f KB); continuation "
+                    "%u B, from traversal %u B\n",
                     programsName(family, v).c_str(), s.dcState[0] / 1024.0, s.dcState[kReachHair] / 1024.0,
-                    s.dcState[kReachSplit] / 1024.0, s.dcState[kReachHair | kReachSplit] / 1024.0, ss.dssDC / 1024.0,
-                    s.cont, s.dcTrav);
+                    s.dcState[kReachSplit] / 1024.0, s.dcState[kReachHair | kReachSplit] / 1024.0,
+                    s.dcState[kReachCameras] / 1024.0, ss.dssDC / 1024.0, s.cont, s.dcTrav);
         std::fflush(stdout);
     }
 
@@ -616,11 +631,12 @@ const int* movers(unsigned& n) {
 bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err) {
     if (!context(err)) return false;
     State& st = *g_state;
-    st.active = nullptr;   // until this reach's are ready: a failure leaves none to read (stackBytesPerThread, launch)
     if (family != kBackward && family != kForward) {
         err = "no such family of programs";
         return false;
     }
+    // Until this reach's are ready: a failure leaves the family none to read (stackBytesPerThread, launch).
+    st.prepared[family] = nullptr;
     // A scene that moves renders with the programs for motion; any other with those that hold the time still
     // (FTRACE_RTCORES_MOTION=1: every scene with the programs for motion, to measure what they cost one).
     const Variant v = ((reach & kReachMotion) || envSet("FTRACE_RTCORES_MOTION")) ? kMoving : kStill;
@@ -644,8 +660,7 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err
         return false;
     }
     if (s.reach == (int)reach) {
-        st.active = &s;
-        st.activeFamily = family;
+        st.prepared[family] = &s;
         return true;
     }
     // Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they
@@ -659,44 +674,57 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err
     }
     s.reach = (int)reach;
     s.stackBytes = (size_t)s.dcState[chain] + s.cont + s.dcTrav;
-    st.active = &s;
-    st.activeFamily = family;
+    st.prepared[family] = &s;
     if (debugging()) {
-        std::printf("[rtcores] %s: stack a thread %.1f KB (%s the split loops, %s hair, %s movers)\n",
+        std::printf("[rtcores] %s: stack a thread %.1f KB (%s the split loops, %s hair, %s movers, %s cameras)\n",
                     programsName(family, v).c_str(), s.stackBytes / 1024.0, (reach & kReachSplit) ? "with" : "without",
-                    (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without");
+                    (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
+                    (reach & kReachCameras) ? "with" : "without");
         std::fflush(stdout);
     }
     return true;
 }
 
 namespace {
-// The programs prepare() last made ready, or null.
-const Programs* activePrograms() { return g_state ? g_state->active : nullptr; }
+// The programs prepare() last made ready for family `family`, or null.
+const Programs* preparedOf(Family family) {
+    return g_state && (family == kBackward || family == kForward) ? g_state->prepared[family] : nullptr;
+}
 }  // namespace
 
-size_t stackBytesPerThread() { return activePrograms() ? activePrograms()->stackBytes : 0; }
+size_t stackBytesPerThread(Family family) {
+    const Programs* p = preparedOf(family);
+    return p ? p->stackBytes : 0;
+}
 
-unsigned sizedFor() {
-    const Programs* p = activePrograms();
+unsigned sizedFor(Family family) {
+    const Programs* p = preparedOf(family);
     return p && p->reach >= 0 ? (unsigned)p->reach : 0u;
 }
 
 bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
-    if (!g_state || !g_state->active || !g_state->active->pipe) {
-        err = "the OptiX render programs are not prepared";
+    // The family whose raygen it is, and that raygen's index among its records.
+    int family = -1;
+    unsigned rg = 0;
+    for (int f = 0; f < 2 && family < 0; ++f)
+        for (unsigned k = 0; k < kFamilies[f].numRaygens; ++k)
+            if (std::strcmp(kFamilies[f].raygens[k].name, raygen) == 0) {
+                family = f;
+                rg = k;
+                break;
+            }
+    if (family < 0) {
+        err = std::string("no raygen ") + raygen;
         return false;
     }
-    Programs& s = *g_state->active;   // prepare()'s, for this render
-    const FamilyDesc& fd = kFamilies[g_state->activeFamily];
+    Programs* const ps = g_state ? g_state->prepared[family] : nullptr;   // prepare()'s, for this render
+    if (!ps || !ps->pipe) {
+        err = std::string("the ") + kFamilies[family].name + " are not prepared";
+        return false;
+    }
+    Programs& s = *ps;
     if (s.paramsBytes != bytes) {
         err = "launch parameters of another size than the programs were compiled for";
-        return false;
-    }
-    unsigned rg = 0;
-    while (rg < fd.numRaygens && std::strcmp(fd.raygens[rg].name, raygen) != 0) ++rg;
-    if (rg == fd.numRaygens) {
-        err = std::string("no raygen ") + raygen + " among the " + fd.name;
         return false;
     }
     s.sbt.raygenRecord = s.records.p + rg * sizeof(SbtRecord);

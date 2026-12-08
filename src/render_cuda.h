@@ -80,8 +80,8 @@ bool cudaBackwardTimed(const Scene& scene, const Camera& cam);
 GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool merging = false,
                        bool beamQueue = false, bool surfMerge = false);
 // Mode M: the photon walk and the gather. Mode S: the walk, the visible points and the gather.
-GpuRoute cudaPhotonMapRoute();
-GpuRoute cudaSppmRoute();
+GpuRoute cudaPhotonMapRoute(const Scene& scene, bool timed);
+GpuRoute cudaSppmRoute(const Scene& scene, bool timed);
 // Mode U: the session's light, camera and merge kernels, at the bundle it carries for `heroC`.
 GpuRoute cudaVcmRoute(int heroC);
 
