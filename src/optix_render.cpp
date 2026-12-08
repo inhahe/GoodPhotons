@@ -291,13 +291,14 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     OptixPipelineCompileOptions pco{};
     pco.usesMotionBlur = 0;
     pco.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-    pco.numPayloadValues = 0;
+    pco.numPayloadValues = 3;   // the custom primitives' intersection program's query state (dOtTraceClosest)
     pco.numAttributeValues = 2;   // a triangle's barycentrics
     pco.exceptionFlags = debugLevel() >= 2 ? (OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH)
                                            : OPTIX_EXCEPTION_FLAG_NONE;
     pco.pipelineLaunchParamsVariableName = "params";
     pco.pipelineLaunchParamsSizeInBytes = bytes;
-    pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;   // 1 << 31, a negative enum
+    pco.usesPrimitiveTypeFlags = (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |   // 1 << 31, a negative enum
+                                 (unsigned)OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
     const auto t0 = std::chrono::steady_clock::now();
     const unsigned threads = compileThreads();
     if (!compileModule(s, mco, pco, threads, err)) {
@@ -343,6 +344,13 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         d.callables.moduleDC = s.module;
         d.callables.entryFunctionNameDC = dc;
         desc.push_back(d);
+    }
+    {
+        OptixProgramGroupDesc c{};
+        c.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the custom primitives: their intersection program alone
+        c.hitgroup.moduleIS = s.module;
+        c.hitgroup.entryFunctionNameIS = "__intersection__custom";
+        desc.push_back(c);
     }
     s.groups.assign(desc.size(), nullptr);
     char log[8192];
@@ -406,9 +414,17 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
         std::fflush(stdout);
     }
 
-    std::vector<SbtRecord> rec(s.groups.size());
-    for (size_t k = 0; k < s.groups.size(); ++k)
-        if (!check(optixSbtRecordPackHeader(s.groups[k], &rec[k]), "optixSbtRecordPackHeader", err)) return false;
+    // The records: the raygens, the miss, the hit groups -- the triangles', then the custom primitives' one for
+    // each custom build input there may be (spheres, isosurfaces, curves: Accel::build places that geometry
+    // after the triangles' record) -- the exception, the callables.
+    constexpr unsigned kCustomInputs = 3;
+    std::vector<OptixProgramGroup> order(s.groups.begin(), s.groups.begin() + kNumRaygens + 2);   // raygens, miss, tris
+    for (unsigned k = 0; k < kCustomInputs; ++k) order.push_back(s.groups.back());
+    order.push_back(s.groups[kNumRaygens + 2]);                                                    // exception
+    for (unsigned k = 0; k < kNumCallables; ++k) order.push_back(s.groups[kNumRaygens + 3 + k]);
+    std::vector<SbtRecord> rec(order.size());
+    for (size_t k = 0; k < order.size(); ++k)
+        if (!check(optixSbtRecordPackHeader(order[k], &rec[k]), "optixSbtRecordPackHeader", err)) return false;
     if (!s.records.upload(rec.data(), rec.size() * sizeof(SbtRecord), err)) return false;
     s.sbt = OptixShaderBindingTable{};
     s.sbt.missRecordBase = s.records.p + kNumRaygens * sizeof(SbtRecord);
@@ -416,9 +432,9 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
     s.sbt.missRecordCount = 1;
     s.sbt.hitgroupRecordBase = s.records.p + (kNumRaygens + 1) * sizeof(SbtRecord);
     s.sbt.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
-    s.sbt.hitgroupRecordCount = 1;
-    s.sbt.exceptionRecord = s.records.p + (kNumRaygens + 2) * sizeof(SbtRecord);
-    s.sbt.callablesRecordBase = s.records.p + (kNumRaygens + 3) * sizeof(SbtRecord);
+    s.sbt.hitgroupRecordCount = 1 + kCustomInputs;
+    s.sbt.exceptionRecord = s.records.p + (kNumRaygens + 2 + kCustomInputs) * sizeof(SbtRecord);
+    s.sbt.callablesRecordBase = s.records.p + (kNumRaygens + 3 + kCustomInputs) * sizeof(SbtRecord);
     s.sbt.callablesRecordStrideInBytes = sizeof(SbtRecord);
     s.sbt.callablesRecordCount = kNumCallables;
     if (!s.params.alloc(bytes, err)) return false;
@@ -429,16 +445,20 @@ bool makePipeline(State& s, size_t bytes, std::string& err) {
 }  // namespace
 
 bool supports(const Scene& scene, std::string& why) {
-    if (!optixtrace::supports(scene, why)) return false;
-    if (scene.camHiddenAny) { why = "a material hides from the camera"; return false; }
-    if (scene.passThroughAny) { why = "a material passes light straight on"; return false; }
-    if (scene.needsCavity) { why = "a pattern reads `cavity`"; return false; }
+    optixtrace::supports(scene, why, /*customPrims=*/true);   // every reason, this build's added
+    using optixtrace::addReason;
+    if (scene.camHiddenAny) addReason(why, "a material hides from the camera");
+    if (scene.passThroughAny) addReason(why, "a material passes light straight on");
+    if (scene.needsCavity) addReason(why, "a pattern reads `cavity`");
     // What the build compiles out (render_cuda_dev.cuh, FT_OPTIX): OptiX copies a helper that reaches a trace into
     // every caller, each copy with stack of its own, so what these scenes need would swell every program's stack.
-    if (grin::sceneHasGrin(scene)) { why = "it bends rays (GRIN)"; return false; }
+    if (grin::sceneHasGrin(scene)) addReason(why, "it bends rays (GRIN)");
     for (const Material& m : scene.mats)
-        if (m.type == MatType::Hair) { why = "a material is hair"; return false; }
-    return true;
+        if (m.type == MatType::Hair) {
+            addReason(why, "a material is hair");
+            break;
+        }
+    return why.empty();
 }
 
 unsigned long long traversable(const Scene& scene, std::string& err) {
@@ -447,7 +467,7 @@ unsigned long long traversable(const Scene& scene, std::string& err) {
     if (s.accel.handle() && s.scene == &scene && s.sceneGen == scene.generation && s.sceneBuild == scene.buildCount)
         return s.accel.handle();
     s.scene = nullptr;
-    if (!s.accel.build(s.ctx, scene, err)) return 0;
+    if (!s.accel.build(s.ctx, scene, err, /*customPrims=*/true)) return 0;
     s.scene = &scene;
     s.sceneGen = scene.generation;
     s.sceneBuild = scene.buildCount;

@@ -5156,14 +5156,16 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     constexpr unsigned kBlocks = 2048, kThreads = 128;
 #ifdef HAVE_OPTIX_RENDER
     // The OptiX render build's launch (optix_render.h): the same samples and arithmetic, the walks OptiX's. Its
-    // scene (with the traversable) and camera in device memory, a first-event slot a launch index. A failure
-    // here, or of a launch below, renders with the CUDA kernel (a warning), unless -rtcores on asked for this.
+    // scene (with the traversable) and camera in device memory, a first-event slot and an isosurface hit record
+    // a launch index. A failure here, or of a launch below, renders with the CUDA kernel (a warning), unless
+    // -rtcores on asked for this.
     gpu::DOtThread* d_otThreads = nullptr;
+    gpu::DHit* d_otIso = nullptr;
     gpu::DScene* d_otScene = nullptr;
     gpu::DCamera* d_otCam = nullptr;
     auto rtFallBack = [&](const std::string& why) {
         if (g_rtCores == 2) {
-            cudaFree(d_otThreads); cudaFree(d_otScene); cudaFree(d_otCam);
+            cudaFree(d_otThreads); cudaFree(d_otIso); cudaFree(d_otScene); cudaFree(d_otCam);
             cudaFree(d_film); cudaFree(d_hits); cudaFree(d_filmSpec);
             freeUpload(up);
             throw std::runtime_error("-rtcores on: mode R on the RT cores failed: " + why);
@@ -5183,6 +5185,8 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         gpu::DScene sc = up.sc;
         sc.otHandle = otHandle;
         if (cudaMalloc(&d_otThreads, (size_t)kBlocks * kThreads * sizeof(gpu::DOtThread)) != cudaSuccess ||
+            (up.sc.nImplicits > 0 &&
+             cudaMalloc(&d_otIso, (size_t)kBlocks * kThreads * sizeof(gpu::DHit)) != cudaSuccess) ||
             cudaMalloc(&d_otScene, sizeof(gpu::DScene)) != cudaSuccess ||
             cudaMalloc(&d_otCam, sizeof(gpu::DCamera)) != cudaSuccess ||
             cudaMemcpy(d_otScene, &sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -5200,6 +5204,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.sc = d_otScene;
             p.cam = d_otCam;
             p.threads = d_otThreads;
+            p.isoHits = d_otIso;
             p.film = d_film;
             p.hits = d_hits;
             p.filmSpec = d_filmSpec;
@@ -5238,6 +5243,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     cudaFree(d_film); cudaFree(d_hits);
 #ifdef HAVE_OPTIX_RENDER
     cudaFree(d_otThreads);
+    cudaFree(d_otIso);
     cudaFree(d_otScene);
     cudaFree(d_otCam);
 #endif

@@ -5854,17 +5854,70 @@ __device__ static inline void dFinishHit(const DScene& sc, DHit& h) {
 // triangle `prim`, k + 1 for instance k's asset's; (b1, b2) the barycentrics of its second and third
 // vertices -- and whether it meets any. OptiX compiles a function holding a trace into each caller, so
 // this one boundary is the only place the rest of the device code meets one.
-struct DOtHit { float t; unsigned prim, inst; float b1, b2; };
-__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax);
-__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax);
+// What a hit is: a triangle, or the kind of custom primitive the intersection program reported as the hit's kind
+// (optix_render_dev.cu, __intersection__custom).
+enum DOtKind : unsigned { kOtSphere = 0, kOtImplicit = 1, kOtCurve = 2, kOtTriangle = 0xFFu };
+struct DOtHit { float t; unsigned prim, inst, kind; float b1, b2; };
+// The per-ray state the intersection program reads from the payload: the query's flags, the curves' own tmin
+// (closestHit's curveTmin) and the sphere it does not see (skipSph).
+enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early outs, any hit ends it
+                  kOtCamHide = 2u };   // a camera ray's: camera-hidden materials are not there
+__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                  unsigned flags, float curveTmin, int skipSph);
+__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
+                            float curveTmin, int skipSph);
+// The hit record of the isosurface a closest query's intersection program last accepted (DOtLaunch::isoHits):
+// an isosurface is sphere-traced, so its record is kept, not found again.
+__device__ DHit& dOtIsoSlot();
 
-// The nearest triangle the ray (ro, rd) meets with t in [tmin, tCap]: its hit record in `h` (closestHit's,
-// before dFinishHit), and in `*boundsOut`, where given, the solid it bounds (closestHit<true>'s).
+// The kind of custom build input `k` of the custom geometry: spheres, isosurfaces and curves, those the scene
+// holds, in that order (optix_trace.cpp, Accel::build).
+__device__ static inline unsigned dOtKindOfInput(const DScene& sc, unsigned k) {
+    const bool present[3] = {sc.nSph > 0, sc.nImplicits > 0, sc.nCurveSegs > 0};
+    for (unsigned kind = 0; kind < 3; ++kind)
+        if (present[kind] && k-- == 0) return kind;
+    return kOtTriangle;
+}
+// Whether the ray (ro, rd) meets custom primitive `prim` of kind `kind` with t in [tmin, h.t), h.t the closest
+// yet; its record in `h`. The CUDA walk's tests as it makes them (closestHit, occludedGeometry), for the
+// intersection program and for completing a closest hit after the traversal.
+__device__ static inline bool dOtIntersectCustom(const DScene& sc, unsigned kind, unsigned prim, const DVec3& ro,
+                                                 const DVec3& rd, Real tmin, unsigned flags, int skipSph, DHit& h) {
+    const bool anyHit = (flags & kOtAnyHit) != 0;
+    const bool camHideOn = (flags & kOtCamHide) != 0 && sc.camHiddenAny;
+    if (kind == kOtSphere) {
+        const DSphere& s = sc.sph[prim];
+        if ((int)prim == skipSph || (camHideOn && sc.mats[s.matId].hideCamera != 0)) return false;
+        return intersectSphere(ro, rd, s, tmin, h, (!anyHit && s.frame >= 0) ? sc.sphAxes + 3 * s.frame : nullptr);
+    }
+    if (kind == kOtImplicit) {
+        const DImplicit& im = sc.implicits[prim];
+        if (camHideOn && sc.mats[im.matId].hideCamera != 0) return false;
+        return intersectImplicit(sc, im, ro, rd, tmin, h, anyHit);
+    }
+    return false;
+}
+
+// The nearest primitive the ray (ro, rd) meets with t in [tmin, tCap] -- a camera ray's (`flags`) without what
+// hides from it, curves past `curveTmin`, sphere `skipSph` unseen: its hit record in `h` (closestHit's, before
+// dFinishHit), and in `*boundsOut`, where given, the solid it bounds (closestHit<true>'s; -1 off a triangle).
 __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, const DVec3& rd, Real tmin, Real tCap,
-                                         DHit& h, int* boundsOut) {
+                                         unsigned flags, Real curveTmin, int skipSph, DHit& h, int* boundsOut) {
     const DOtHit q = dOtTraceClosest(sc.otHandle, make_float3((float)ro.x, (float)ro.y, (float)ro.z),
-                                     make_float3((float)rd.x, (float)rd.y, (float)rd.z), (float)tmin, (float)tCap);
+                                     make_float3((float)rd.x, (float)rd.y, (float)rd.z), (float)tmin, (float)tCap,
+                                     flags, (float)curveTmin, skipSph);
     if (q.t < 0.0f) return;
+    if (q.kind != kOtTriangle) {
+        if (boundsOut) *boundsOut = -1;
+        if (q.kind == kOtImplicit) {
+            h = dOtIsoSlot();
+            return;
+        }
+        // The test the intersection program made, made again: the nearest root past tmin, the hit's.
+        dOtIntersectCustom(sc, q.kind, q.prim, ro, rd, tmin, flags, skipSph, h);
+        if (q.kind == kOtSphere && sc.sphEmitter) h.emitter = sc.sphEmitter[q.prim];
+        return;
+    }
     const Real b1 = (Real)q.b1, b2 = (Real)q.b2, b0 = (Real)1 - b1 - b2;
     const Real t = (Real)q.t;
     const unsigned prim = q.prim, inst = q.inst;
@@ -5880,10 +5933,13 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
     instanceHitToWorld(sc, in, h);
     if (boundsOut) *boundsOut = in.matOverride >= 0 ? -1 : tri.bounds;
 }
-// Whether the ray (o, dir) meets any triangle with t in [tmin, tMax].
-__device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const DVec3& dir, Real tmin, Real tMax) {
+// Whether the ray (o, dir) meets any primitive with t in [tmin, tMax] -- a camera leg's (`camLeg`) not what hides
+// from the camera, curves past `curveTmin`, sphere `skipSph` unseen.
+__device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const DVec3& dir, Real tmin, Real tMax,
+                                         bool camLeg = false, Real curveTmin = (Real)0, int skipSph = -1) {
     return dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
-                       make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax);
+                       make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax,
+                       kOtAnyHit | (camLeg ? kOtCamHide : 0u), (float)curveTmin, skipSph);
 }
 #endif
 
@@ -5902,18 +5958,17 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
 // `skipSph`: a sphere it does not see (a specular connection's legs end on theirs, which in float a grazing
 // leg's end rounds inside as often as out), or -1.
 #ifdef FT_OPTIX
-// The OptiX build's (dOtClosest): its scene has nothing camera-hidden, no sphere and no curve, so the query's
-// camHide, curveTmin and skipSph ask nothing of it.
+// The OptiX build's (dOtClosest): its triangles hold nothing camera-hidden (optixrender::supports), which the
+// custom primitives' intersection program honours as the CUDA walk does.
 template <bool kTri = false>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
                                    bool camHide = false, Real curveTmin = (Real)0, int* boundsOut = nullptr,
                                    int skipSph = -1) {
-    (void)camHide; (void)curveTmin; (void)skipSph;
     if (tmin < (Real)0) tmin = dEpsAt(ro);
     DHit h; h.t = tCap; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
     int b = -1;
-    dOtClosest(sc, ro, rd, tmin, tCap, h, kTri ? &b : nullptr);
+    dOtClosest(sc, ro, rd, tmin, tCap, camHide ? kOtCamHide : 0u, curveTmin, skipSph, h, kTri ? &b : nullptr);
     if constexpr (kTri) { if (h.valid) *boundsOut = b; }   // the CUDA walk's: written by a hit alone
     dFinishHit(sc, h);
     return h;
@@ -6291,15 +6346,15 @@ __device__ static double dHairOpacityAt(const DScene& sc, const DMaterial& m, co
 // `skipPassThrough`: a gel or half mirror, or an instance that may hold one, does not block; one the
 // segment meets sets `*metPT` (where given), and dCamLegThrough then walks it (host twin).
 #ifdef FT_OPTIX
-// The OptiX build's (dOtBlocked): its scene has nothing camera-hidden, no light-passing surface and no sphere,
-// so camLeg, skipPassThrough, metPT, curveTmin and skipSph ask nothing of it.
+// The OptiX build's (dOtBlocked): its scene has no light-passing surface (optixrender::supports), so
+// skipPassThrough and metPT ask nothing of it.
 __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
                                          Real maxDist, Real tmin = RAY_TMIN, bool camLeg = false,
                                          Real curveTmin = (Real)0, int skipSph = -1,
                                          bool skipPassThrough = false, bool* metPT = nullptr) {
-    (void)camLeg; (void)curveTmin; (void)skipSph; (void)skipPassThrough; (void)metPT;
+    (void)skipPassThrough; (void)metPT;
     if (tmin < (Real)0) tmin = dEpsAt(o);
-    return dOtBlocked(sc, o, dir, tmin, maxDist - tmin);
+    return dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph);
 }
 #else
 __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
@@ -6419,9 +6474,9 @@ __device__ static bool occluded(const DScene& sc, const DVec3& o, const DVec3& d
 __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, const DVec3& dir,
                                            Real maxDist, Real tmin = RAY_TMIN,
                                            Real curveTmin = (Real)0) {
-    (void)curveTmin;
     if (tmin < (Real)0) tmin = dEpsAt(o);
-    return (dOtBlocked(sc, o, dir, tmin, maxDist - tmin) || dCrossesGrin(sc, o, dir, maxDist)) ? (Real)0 : (Real)1;
+    return (dOtBlocked(sc, o, dir, tmin, maxDist - tmin, false, curveTmin) || dCrossesGrin(sc, o, dir, maxDist))
+               ? (Real)0 : (Real)1;
 }
 #else
 __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, const DVec3& dir,
@@ -20092,6 +20147,7 @@ struct DOtLaunch {
     unsigned long long seedBase;
     int resX, diffraction, heroC;
     int splitSized;   // the pipeline's stack holds the split loops (optixrender::sizedForSplit)
+    DHit* isoHits;    // a launch index's isosurface hit record (dOtIsoSlot)
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the

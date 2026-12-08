@@ -622,6 +622,10 @@ expected -- 50 KB against 70 ran 3 % faster -- but it is what decides whether a 
 card's 24 GB filled and a render paged to the host, 3.7x slower, so at 70 KB any scene of a few GB was past
 that edge.
 
+**Spheres and isosurfaces (RT-SCENES, 0.454.0):** custom primitives whose intersection program runs the CUDA
+walk's own tests, so they agree exactly; gallery.ftsl on the RT cores, 3.2x the CUDA walk. gallery_rain still
+needs curves, its camera-hidden material and hair.
+
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
   CUDA kernel's time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One

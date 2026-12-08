@@ -30,28 +30,44 @@ __device__ bool dOtSplitSized() { return params.splitSized != 0; }
 
 __device__ double dOtLenScale() { return otScene().lenScale; }
 
-__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax) {
+__device__ DHit& dOtIsoSlot() { return params.isoHits[optixGetLaunchIndex().x]; }
+
+__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                  unsigned flags, float curveTmin, int skipSph) {
+    unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
-                  OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0);
+                  OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2);
     DOtHit r;
     if (!optixHitObjectIsHit()) {
         r.t = -1.0f;
         r.prim = r.inst = 0;
+        r.kind = kOtTriangle;
         r.b1 = r.b2 = 0.0f;
         return r;
     }
     r.t = optixHitObjectGetRayTmax();
     r.prim = optixHitObjectGetPrimitiveIndex();
     r.inst = optixHitObjectGetInstanceId();
+    // A custom primitive's hit kind is the kind its intersection program reported (0..127); a triangle's is
+    // OPTIX_HIT_KIND_TRIANGLE_FRONT_FACE or _BACK_FACE.
+    const unsigned hk = optixHitObjectGetHitKind();
+    if (hk < 0x80u) {
+        r.kind = hk;
+        r.b1 = r.b2 = 0.0f;
+        return r;
+    }
+    r.kind = kOtTriangle;
     const float2 bc = optixHitObjectGetTriangleBarycentrics();
     r.b1 = bc.x;
     r.b2 = bc.y;
     return r;
 }
 
-__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax) {
+__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
+                            float curveTmin, int skipSph) {
+    unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask(255),
-                  OPTIX_RAY_FLAG_DISABLE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0);
+                  OPTIX_RAY_FLAG_DISABLE_ANYHIT | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
     return optixHitObjectIsHit();
 }
 
@@ -77,6 +93,29 @@ extern "C" __global__ void __raygen__backward() {
 
 // Never invoked (optixTraverse does not), but a pipeline's shader binding table names one.
 extern "C" __global__ void __miss__none() {}
+
+// The custom primitives' test (spheres, isosurfaces): the CUDA walk's own (dOtIntersectCustom), against the
+// closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's; a
+// closest query's isosurface record is kept for the walk (dOtIsoSlot), which a closer hit replaces.
+extern "C" __global__ void __intersection__custom() {
+    const gpu::DScene& sc = gpu::otScene();
+    const unsigned kind = gpu::dOtKindOfInput(sc, optixGetSbtGASIndex());
+    const unsigned flags = optixGetPayload_0();
+    const int skipSph = (int)optixGetPayload_2();
+    const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
+    const gpu::DVec3 ro{(gpu::Real)o.x, (gpu::Real)o.y, (gpu::Real)o.z};
+    const gpu::DVec3 rd{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z};
+    gpu::DHit h;
+    h.t = optixGetRayTmax();
+    h.valid = false;
+    h.matId = 0;
+    h.sensorId = -1;
+    h.emitter = -1;
+    if (!gpu::dOtIntersectCustom(sc, kind, optixGetPrimitiveIndex(), ro, rd, optixGetRayTmin(), flags, skipSph, h))
+        return;
+    if (optixReportIntersection(h.t, kind) && kind == gpu::kOtImplicit && !(flags & gpu::kOtAnyHit))
+        gpu::dOtIsoSlot() = h;
+}
 
 // With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),
 // and this reports them; otherwise none is raised and this never runs.

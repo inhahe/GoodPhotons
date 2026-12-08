@@ -205,7 +205,8 @@ Each names the section its line is in.
     modes. But the flyby's scene, gallery_rain, is off the RT cores whatever the mode: it holds 19 spheres,
     41 isosurfaces and 437,645 curves (16 M segments, hair), so for it RT-SCENES (31) comes first.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores: spheres, curves, isosurfaces, hidden and
-    light-passing materials, `cavity`, motion, GRIN, hair, mode W.
+    light-passing materials, `cavity`, motion, GRIN, hair, mode W. (2026-12-08: first, at the user's word.)
+    Spheres and isosurfaces done (0.454.0); gallery_rain needs curves, a camera-hidden material and hair.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 

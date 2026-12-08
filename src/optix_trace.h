@@ -23,9 +23,13 @@ struct Scene;
 
 namespace optixtrace {
 
-// Whether OptiX traces `scene` as it stands: its primitives all triangles (its own and its
-// instances'), none of them moving. False, with the reason in `why`, otherwise.
-bool supports(const Scene& scene, std::string& why);
+// Whether OptiX traces `scene` as it stands: its primitives triangles (its own and its instances') -- and,
+// with `customPrims` (a pipeline with the render build's intersection program), spheres and isosurfaces --
+// none of them moving. False, with every reason it does not in `why`, otherwise.
+bool supports(const Scene& scene, std::string& why, bool customPrims = false);
+
+// `why` given another reason: appended, after a semicolon where it holds one already.
+void addReason(std::string& why, const char* reason);
 
 // A scene's acceleration structures, built on the current CUDA device with context `ctx` (the one whose
 // pipelines will trace them). A hit names its triangle by its index in its set: instance id 0 for
@@ -40,7 +44,7 @@ public:
 
     // Build `scene`'s, in place of any built before. False, with the reason in `err`, if it does not
     // support() the scene or a build fails; the handle is then 0.
-    bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err);
+    bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool customPrims = false);
     // What the rays enter, or 0 before a build has succeeded.
     OptixTraversableHandle handle() const;
     // Its device memory, compacted.

@@ -20,7 +20,12 @@ path went on differently: a few pixels, never the image's level.
               fog    the same box filled with a homogeneous scattering medium
               curv   scenes/pattern_curvature.ftsl: patterns of curvature on instanced tori
               meshes scenes/rtbench_meshes.ftsl at 320x180: 2.4 M triangles, glass, a textured glTF asset
-  refuse    a scene with a sphere: -rtcores on fails and names it; -rtcores auto renders it with the
+              sphere the box with a glass sphere for the torus, and a turned diffuse one (custom primitives:
+                     the CUDA walk's own sphere test in the intersection program)
+              iso    the box with an isosurface (a noisy blob) for the torus (its record kept from the
+                     intersection program, not traced again)
+              gallery scenes/gallery.ftsl at 320x180: spheres, isosurfaces, glass, a mirror
+  refuse    a scene with a curve: -rtcores on fails and names it; -rtcores auto renders it with the
             CUDA walk and says so.
 
 Exits 1 on any failure; skips (and passes) without a CUDA device or a build without OptiX.
@@ -65,7 +70,13 @@ camera "cam" {{
     film {{ res 192 192 }}
 }}
 """
-SPHERE = BOX.replace('mesh "glass_torus"', 'sphere {{ center 0.5 0.3 0.45  radius 0.2  material glass }}\n# mesh "glass_torus"')
+SPHERE = BOX.replace('mesh "glass_torus"', 'sphere {{ center 0.5 0.3 0.45  radius 0.2  material glass }}\n'
+                     'sphere {{ center 0.2 0.5 0.3  radius 0.12  rotate 30 40 0  material white }}\n# mesh "glass_torus"')
+ISO = BOX.replace('mesh "glass_torus"', 'isosurface {{ material steel  translate 0.5 0.3 0.45  scale 0.2\n'
+                  '    function {{ expr "r - 0.8 - 0.15*noise(3*x, 3*y, 3*z)" }}\n'
+                  '    contained_by {{ min -1.2 -1.2 -1.2  max 1.2 1.2 1.2 }}  max_gradient 3 }}\n# mesh "glass_torus"')
+CURVE = BOX.replace('mesh "glass_torus"', 'curve {{ material white  radius 0.01  point 0.3 0.1 0.4  point 0.5 0.4 0.5'
+                    '  point 0.7 0.2 0.6 }}\n# mesh "glass_torus"')
 
 
 def run(exe, scene, png, extra, env=None):
@@ -101,6 +112,11 @@ def main():
             scenes["split1"] = (p, ["-spp", "64", "-heroc", "1", "-herosplit"])
     scenes["curv"] = (os.path.join(ROOT, "scenes", "pattern_curvature.ftsl"), ["-spp", "64", "-r", "360", "200"])
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
+    for name, text in (("sphere", SPHERE), ("iso", ISO)):
+        p = os.path.join(a.out, name + ".ftsl")
+        open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
+        scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
+    scenes["gallery"] = (os.path.join(ROOT, "scenes", "gallery.ftsl"), ["-spp", "64", "-r", "320", "180"])
 
     probe = run(exe, scenes["box"][0], os.path.join(a.out, "probe.png"), ["-spp", "1", "-rtcores", "on"])
     text = probe.stdout + probe.stderr
@@ -151,12 +167,12 @@ def main():
     for r in rows:
         print("  " + r)
 
-    sph = os.path.join(a.out, "sphere.ftsl")
-    open(sph, "w", encoding="utf-8").write(SPHERE.format(torus=torus, medium=""))
-    on = run(exe, sph, os.path.join(a.out, "sphere_on.png"), ["-spp", "1", "-rtcores", "on"])
-    auto = run(exe, sph, os.path.join(a.out, "sphere_auto.png"), ["-spp", "1", "-rtcores", "auto"])
-    refused = on.returncode != 0 and "spheres" in (on.stdout + on.stderr)
-    fell = auto.returncode == 0 and "takes the CUDA walk: it holds spheres" in (auto.stdout + auto.stderr)
+    crv = os.path.join(a.out, "curve.ftsl")
+    open(crv, "w", encoding="utf-8").write(CURVE.format(torus=torus, medium=""))
+    on = run(exe, crv, os.path.join(a.out, "curve_on.png"), ["-spp", "1", "-rtcores", "on"])
+    auto = run(exe, crv, os.path.join(a.out, "curve_auto.png"), ["-spp", "1", "-rtcores", "auto"])
+    refused = on.returncode != 0 and "curves" in (on.stdout + on.stderr)
+    fell = auto.returncode == 0 and "takes the CUDA walk: it holds curves" in (auto.stdout + auto.stderr)
     print("refuse:  -rtcores on %s, -rtcores auto %s" % ("refused" if refused else "DID NOT REFUSE",
                                                          "took the CUDA walk" if fell else "DID NOT FALL BACK"))
     ok &= refused and fell

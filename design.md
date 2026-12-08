@@ -14003,6 +14003,20 @@ fails), once a build, since the driver caches it; that first launch's render tim
   128, 192 tied, 232 and 255 a little behind. `FTRACE_RTCORES_MAXREG` overrides it (validated, reported under
   `FTRACE_RTCORES_DEBUG`), to measure another card or the next change to the programs: the step is sharp.
   After both, a launch writes 1.7 GB to DRAM in 4.7 ms; ~10 of a warp's 32 lanes are active an instruction.
+- **Spheres and isosurfaces** are OptiX custom primitives: one geometry AS holds a build input of boxes for
+  each kind the scene has -- spheres, isosurfaces, in that order (`Accel::build`; the device finds a build
+  input's kind by the same order, `dOtKindOfInput`) -- each box the scene's own tree's (`Scene::primBox`),
+  padded for float, placed with the custom hit records after the triangles' (the shader binding table holds
+  one for each kind there may be). The RT cores walk the boxes; the intersection program
+  (`__intersection__custom`) runs the CUDA walk's own test (`dOtIntersectCustom`: `intersectSphere`,
+  `intersectImplicit`, their any-hit forms for an occlusion query), so the two agree exactly, and reports the
+  kind as the hit's. The query's state rides in three payload values (any-hit or closest, a camera ray's,
+  the curves' tmin, the sphere to skip). After the traversal a sphere's hit record is made again by the same
+  test (cheap); an isosurface's, which is sphere-traced, is kept from the intersection program that accepted
+  it (`DOtLaunch::isoHits`, a slot a launch index). gallery.ftsl renders 3.2x faster than with the CUDA walk
+  (320x180, 64 spp: 2.46 s against 7.90) though its time is the isosurfaces' marching, which the RT cores do
+  not do. gallery_rain still stays off for curves, a camera-hidden material and hair (`supports` names every
+  reason, `optixtrace::addReason`).
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported

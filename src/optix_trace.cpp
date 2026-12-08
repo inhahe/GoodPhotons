@@ -10,6 +10,7 @@
 
 #include <optix_stack_size.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -37,13 +38,13 @@ void pushTri(std::vector<float3>& v, const Tri& t) {
 
 // Build a compacted acceleration structure from `input` into `out`; its handle in `handle`, which is
 // meaningful only when it returns true.
-bool buildAccel(OptixDeviceContext ctx, const OptixBuildInput& input, DevBuf& out, OptixTraversableHandle& handle,
-                std::string& err) {
+bool buildAccel(OptixDeviceContext ctx, const OptixBuildInput* inputs, unsigned nInputs, DevBuf& out,
+                OptixTraversableHandle& handle, std::string& err) {
     OptixAccelBuildOptions ao{};
     ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
     ao.operation = OPTIX_BUILD_OPERATION_BUILD;
     OptixAccelBufferSizes sizes{};
-    if (!check(optixAccelComputeMemoryUsage(ctx, &ao, &input, 1, &sizes), "optixAccelComputeMemoryUsage", err))
+    if (!check(optixAccelComputeMemoryUsage(ctx, &ao, inputs, nInputs, &sizes), "optixAccelComputeMemoryUsage", err))
         return false;
     DevBuf temp, full, compactedSize;
     if (!temp.alloc(sizes.tempSizeInBytes, err) || !full.alloc(sizes.outputSizeInBytes, err) ||
@@ -53,7 +54,7 @@ bool buildAccel(OptixDeviceContext ctx, const OptixBuildInput& input, DevBuf& ou
     emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
     emit.result = compactedSize.p;
     OptixTraversableHandle h = 0;
-    if (!check(optixAccelBuild(ctx, nullptr, &ao, &input, 1, temp.p, temp.bytes, full.p, full.bytes, &h, &emit, 1),
+    if (!check(optixAccelBuild(ctx, nullptr, &ao, inputs, nInputs, temp.p, temp.bytes, full.p, full.bytes, &h, &emit, 1),
                "optixAccelBuild", err))
         return false;
     uint64_t compact = 0;
@@ -77,13 +78,20 @@ bool buildAccel(OptixDeviceContext ctx, const OptixBuildInput& input, DevBuf& ou
 
 }  // namespace
 
-bool supports(const Scene& scene, std::string& why) {
-    if (!scene.spheres.empty()) { why = "it holds spheres"; return false; }
-    if (!scene.implicits.empty()) { why = "it holds isosurfaces"; return false; }
-    if (!scene.curveSegs.empty()) { why = "it holds curves"; return false; }
-    if (scene.hasMotion()) { why = "something in it moves"; return false; }
-    if (scene.tris.empty() && scene.instances.empty()) { why = "it holds no triangles"; return false; }
-    return true;
+void addReason(std::string& why, const char* reason) {
+    if (!why.empty()) why += "; ";
+    why += reason;
+}
+
+bool supports(const Scene& scene, std::string& why, bool customPrims) {
+    why.clear();
+    if (!customPrims && !scene.spheres.empty()) addReason(why, "it holds spheres");
+    if (!customPrims && !scene.implicits.empty()) addReason(why, "it holds isosurfaces");
+    if (!scene.curveSegs.empty()) addReason(why, "it holds curves");
+    if (scene.hasMotion()) addReason(why, "something in it moves");
+    const bool custom = customPrims && !(scene.spheres.empty() && scene.implicits.empty());
+    if (scene.tris.empty() && scene.instances.empty() && !custom) addReason(why, "it holds nothing to trace");
+    return why.empty();
 }
 
 // ---- Accel -------------------------------------------------------------------------------------------
@@ -113,11 +121,11 @@ void Accel::release() {
     impl_->instances.release();
 }
 
-bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err) {
+bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool customPrims) {
     release();
     Impl& m = *impl_;
     std::string why;
-    if (!supports(scene, why)) {
+    if (!supports(scene, why, customPrims)) {
         err = "OptiX does not trace this scene: " + why;
         return false;
     }
@@ -141,13 +149,13 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err) 
         in.triangleArray.flags = &flags;
         in.triangleArray.numSbtRecords = 1;
         DevBuf out;
-        if (!buildAccel(ctx, in, out, handle, err)) return false;
+        if (!buildAccel(ctx, &in, 1, out, handle, err)) return false;
         m.gas.push_back(std::move(out));
         return true;
     };
 
     std::vector<OptixInstance> inst;
-    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id) {
+    auto place = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id, unsigned sbtOffset = 0) {
         OptixInstance oi{};
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) oi.transform[4 * r + c] = (float)toWorld.m[3 * r + c];
@@ -156,7 +164,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err) 
         oi.transform[7] = (float)toWorld.t.y;
         oi.transform[11] = (float)toWorld.t.z;
         oi.instanceId = id;
-        oi.sbtOffset = 0;
+        oi.sbtOffset = sbtOffset;
         oi.visibilityMask = 255;
         oi.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
         oi.traversableHandle = h;
@@ -174,8 +182,53 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err) 
         if (mi.blasId < 0 || mi.blasId >= (int)blas.size() || !blas[(size_t)mi.blasId]) continue;
         place(blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1);
     }
+    // The custom primitives (`customPrims`: the render build tests them in its intersection program): spheres,
+    // isosurfaces, a build input each in one geometry AS, in that order (the device's dOtKindOfInput), each box
+    // the scene's tree boxes the primitive in (Scene::primBox), padded for the float it is stored in. Placed with
+    // the shader binding table's custom records (after the triangles' one).
+    if (customPrims) {
+        const size_t nT = scene.tris.size(), nS = scene.spheres.size(), nI = scene.implicits.size();
+        auto aabb = [&](size_t g) {
+            const Aabb b = scene.primBox(g);
+            const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) + std::fabs(b.hi.x) +
+                                       std::fabs(b.hi.y) + std::fabs(b.hi.z)) + 1e-7;
+            return OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
+                             (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)};
+        };
+        std::vector<std::vector<OptixAabb>> boxes;
+        if (nS) {
+            boxes.emplace_back();
+            for (size_t i = 0; i < nS; ++i) boxes.back().push_back(aabb(nT + i));
+        }
+        if (nI) {
+            boxes.emplace_back();
+            for (size_t i = 0; i < nI; ++i) boxes.back().push_back(aabb(nT + nS + i));
+        }
+        if (!boxes.empty()) {
+            std::vector<DevBuf> bufs(boxes.size());
+            std::vector<CUdeviceptr> ptrs(boxes.size());
+            std::vector<OptixBuildInput> ins(boxes.size());
+            const unsigned flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+            for (size_t k = 0; k < boxes.size(); ++k) {
+                if (!bufs[k].upload(boxes[k].data(), boxes[k].size() * sizeof(OptixAabb), err)) return false;
+                ptrs[k] = bufs[k].p;
+                OptixBuildInput& in = ins[k];
+                in = OptixBuildInput{};
+                in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+                in.customPrimitiveArray.aabbBuffers = &ptrs[k];
+                in.customPrimitiveArray.numPrimitives = (unsigned)boxes[k].size();
+                in.customPrimitiveArray.flags = &flags;
+                in.customPrimitiveArray.numSbtRecords = 1;
+            }
+            OptixTraversableHandle h = 0;
+            DevBuf out;
+            if (!buildAccel(ctx, ins.data(), (unsigned)ins.size(), out, h, err)) return false;
+            m.gas.push_back(std::move(out));
+            place(h, Affine::identity(), (unsigned)scene.instances.size() + 1, 1);
+        }
+    }
     if (inst.empty()) {
-        err = "the scene has no triangles to trace";
+        err = "the scene has nothing to trace";
         return false;
     }
     if (!m.instances.upload(inst.data(), inst.size() * sizeof(OptixInstance), err)) return false;
@@ -184,7 +237,7 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err) 
     in.instanceArray.instances = m.instances.p;
     in.instanceArray.numInstances = (unsigned)inst.size();
     OptixTraversableHandle top = 0;
-    if (!buildAccel(ctx, in, m.ias, top, err)) return false;
+    if (!buildAccel(ctx, &in, 1, m.ias, top, err)) return false;
     m.top = top;
     return true;
 }
