@@ -46,10 +46,16 @@ path went on differently: a few pixels, never the image's level.
   photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), their
             gathers on the CUDA kernels: each case below with -rtcores on and off (same seed). The on run
             says its photons traced on the RT cores with the stack its case can reach (the movers' program
-            for a moving scene's passes), and the images agree -- the whole image's light within 0.5 %, and
-            all but 2 % of the pixels within 5 % of the pixel (a photon whose path a rounding turned lands
-            elsewhere, and moves the estimate of every pixel that gathers it). Times both runs whole.
-              M_box     the box in mode M, 2 M photons
+            for a moving scene's passes), and the images agree -- the whole image's light within 0.01 %, all
+            but 1 % of the pixels within 1 % of the pixel and all but 0.05 % within 5 % (a photon whose path a
+            rounding turned lands elsewhere, and moves the estimate of the pixels that gather it; measured
+            2026-12-08, at most 0.001 %, 0.31 % and 0.003 %). Times both runs whole, after a
+            warm-up run of each variant of the photon programs (the driver's compile is not in the times).
+              M_box     the box in mode M, 2 M photons (the hero bundle's walk)
+              M_box1    the same at -heroc 1 (the single-wavelength walk)
+              M_fog     the fog box in mode M with -beams (a medium: one wavelength a photon, and its beams),
+                        every beam kept (-beamcount 0: the ceiling's trim draws by the deposits' order, which
+                        the atomics make the run's own -- a route against itself differs as much)
               M_meshes  scenes/rtbench_meshes.ftsl in mode M at 320x180, 4 M photons: the timing
               M_sphere  the sphere box in mode M (custom primitives)
               M_iso     the isosurface box in mode M (the custom hit slot)
@@ -319,6 +325,8 @@ def main():
     # The photon passes: modes M and S, -rtcores on against off.
     photon = {
         "M_box": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_box1": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8", "-heroc", "1"]),
+        "M_fog": (scenes["fog"][0], "M", ["-n", "200000", "-spp", "2", "-beams", "-beamcount", "0"]),
         "M_meshes": (scenes["meshes"][0], "M", ["-n", "4000000", "-spp", "8", "-r", "320", "180"]),
         "M_sphere": (scenes["sphere"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_iso": (scenes["iso"][0], "M", ["-n", "2000000", "-spp", "8"]),
@@ -326,6 +334,9 @@ def main():
         "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
         "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
     }
+    # The photon programs compiled before anything is timed: the still ones and those for motion.
+    for warm in (scenes["box"][0], scenes["motion"][0]):
+        run(exe, warm, os.path.join(a.out, "warm.png"), ["-n", "10000", "-spp", "1", "-rtcores", "on"], mode="M")
     print("photon:")
     for name, (scene, mode, extra) in photon.items():
         imgs, times = {}, {}
@@ -351,7 +362,7 @@ def main():
         if len(imgs) < 2:
             continue
         total, frac1, frac5 = compare(imgs["off"], imgs["on"])
-        good = abs(total) <= 0.005 and frac5 <= 0.02
+        good = abs(total) <= 1e-4 and frac1 <= 0.01 and frac5 <= 5e-4
         ok &= good
         print("  %-9s light %+.4f%%, pixels off by >1%% %.2f%%, by >5%% %.3f%%   CUDA %.2f s, RT cores %.2f s   %s"
               % (name, 100.0 * total, 100.0 * frac1, 100.0 * frac5, times["off"], times["on"],

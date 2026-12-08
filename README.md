@@ -348,7 +348,7 @@ The binary lands at `build/bin/ftrace` (`.exe` on Windows).
 > happened with VS 2026's `copysign`, fixed in 0.385.0. The probe has the GPU report its struct
 > layouts and math results next to the CPU's; `build.bat` runs it after every build.
 
-**OptiX (optional).** With NVIDIA's OptiX headers in `external/optix-dev` (`git clone https://github.com/NVIDIA/optix-dev external/optix-dev`; OptiX itself is in the display driver, R590 or later) the build adds OptiX's temporal denoiser (`-denoise-shot optix`) and, with Python 3 at build time too, mode `R` and the photon passes of modes `M` and `S` tracing on an RTX card's **RT cores** (`-rtcores`, on by default where the scene allows: mode `R` 3.2 times as fast on a mesh-heavy scene, its photon passes 5.7 times). Without them the build says so and leaves both out.
+**OptiX (optional).** With NVIDIA's OptiX headers in `external/optix-dev` (`git clone https://github.com/NVIDIA/optix-dev external/optix-dev`; OptiX itself is in the display driver, R590 or later) the build adds OptiX's temporal denoiser (`-denoise-shot optix`) and, with Python 3 at build time too, mode `R` and the photon passes of modes `M` and `S` tracing on an RTX card's **RT cores** (`-rtcores`, on by default where the scene allows: mode `R` 3.2 times as fast on a mesh-heavy scene, the photon passes 5.7 times). Without them the build says so and leaves both out.
 
 Useful CMake options:
 

@@ -231,7 +231,8 @@ if(CMAKE_CUDA_COMPILER)
             set(FTRACE_OPTIX_FP32 -DFTRACE_GPU_FP32=0)
         endif()
         # Its pipeline's stack is sized by the deepest chain of direct calls (optix_render.cpp), whose graph
-        # tools/optix_dc_graph.py reads from the same unit's PTX into optix_render_dc_graph.h: so it needs Python.
+        # tools/optix_dc_graph.py reads from the same unit's PTX into optix_render_<family>_graph.h: so it needs
+        # Python.
         # It is built in the float configuration alone: OptiX traces in float, where the FP64 one is the host's
         # exact twin.
         find_package(Python3 COMPONENTS Interpreter QUIET)

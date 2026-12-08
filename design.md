@@ -13921,17 +13921,25 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   inlined; `kTrace`'s body is `fwSamples`, the CUDA kernel's and the raygen's alike.
 - **The photon passes** (RT-MODES, 0.458.0). A photon pass with no camera -- mode M's deposits (the main pass
   and the aimed caustic pass) and mode S's -- traces on the RT cores through the forward family.
-  `forwardOnRtCores` (render_cuda.cu) decides, as `backwardOnRtCores` does for mode R, and `launchForward` and
+  `forwardOnRtCores` (render_cuda.cu) decides, as `backwardOnRtCores` does for mode R, and a render's route and
   the VRAM preflight's routes (`cudaPhotonMapRoute`, `cudaSppmRoute`, given the scene and whether the passes
-  have a time) both ask it: not `-rtcores off`, no camera (`nCam` 0: the camera connections are not in the
-  build yet), a scene `supports` takes, and its programs prepared -- those for motion where a pass has a time
-  (an epoch of a blurred moving scene, a mode S pass of one). `launchForward`, given the scene (mode M's and
-  mode S's deposits hand it), passes such a pass to `launchForwardOnRtCores`: `__raygen__forward` over as many
-  launch indices as kTrace's grid has threads, with kTrace's arguments (`DOtForwardLaunch`, its camera set in
-  device memory), so the two draw the same photons; a failure runs the CUDA kernel and says so (under
-  `-rtcores on`, fails). The wavefront backend stays CUDA's; a photon pass runs on the megakernel. A family's
-  programs are its own (`optixrender::prepare(family)`, and `launch`, `sizedFor` and `stackBytesPerThread`
-  by family), so a mode R render and a mode M one in one run do not swap each other's.
+  have a time) both ask it: not `-rtcores off`, a scene `supports` takes, and its programs prepared -- those
+  for motion where a pass has a time (an epoch of a blurred moving scene, a mode S pass of one). Only a pass
+  with no camera asks (the camera connections are not in the build yet), and on the megakernel (no photon
+  pass runs on the wavefront backend, which stays CUDA's). A render decides its passes' route once
+  (`OtForward`, `otForwardBegin`): a mode-M deposit at its start, a failed `-loadmap` included, a mode-S
+  session at its start -- before their large buffers, readying the launch state then: the programs, the
+  traversable (whose memory the photon buffers' budget then sees) and what every OptiX launch carries
+  (`OtCommon`, mode R's too). Every pass keeps to it, so a count pass and its fill draw the same photons.
+  `launchForward` hands each pass with no camera to it (`otForwardLaunch`): `__raygen__forward` over as many
+  launch indices as kTrace's grid has threads, with kTrace's arguments (`DOtForwardLaunch`, the scene copied
+  in again for a pass's time), so the two draw the same photons. Under `-rtcores on` a scene the route cannot
+  take fails before the render allocates; a launch that fails leaves the render's later passes on the CUDA
+  kernel, said on stderr, and under `-rtcores on` fails the render once it holds nothing (`otForwardFinish`;
+  mode M's upload and mode S's session are freed on every way out). `prepare` returns the programs it readied
+  (`optixrender::Prepared`: the family, the variant, the stack's reach), which `launch` takes -- setting the
+  pipeline's stack again where another prepare, a preflight's route or another render's, moved it -- so what a
+  render prepared is what its launches run.
   The walks' camera splats (`splatSurfaceAll`, its hero and hair forms, `splatVolumeAll`) are direct
   callables, which their dispatchers do not call where there is no camera (each is a loop over the
   cameras, so this is an exact no-op): inlined, every one of a dozen call sites carried a copy of the camera

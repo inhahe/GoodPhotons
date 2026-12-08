@@ -216,7 +216,7 @@ struct Programs {
 struct State {
     OptixDeviceContext ctx = nullptr;
     Programs programs[2][2];                 // by Family and Variant, each loaded when a render first wants it
-    Programs* prepared[2] = {};              // by Family, the programs prepare() last made ready (null: none)
+    size_t lastStack[2] = {};                // by Family, the stack prepare() last readied (stackBytesPerThread)
     // The acceleration structures, and the scene they were built for (address, generation, build).
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
@@ -506,7 +506,7 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
             return false;
     }
     // The direct callables' stack from the raygen: the heaviest chain of frames the call graph allows
-    // (optix_render_dc_graph.h). OptiX's own bound, the largest frame times the depth, reserves several times
+    // (optix_render_<family>_graph.h). OptiX's own bound, the largest frame times the depth, reserves several times
     // that for every resident thread, which paged the local memory out of the card (a render 46x slower).
     std::vector<unsigned> frame(numCallables);
     for (unsigned k = 0; k < numCallables; ++k) {
@@ -628,15 +628,41 @@ const int* movers(unsigned& n) {
     return g_state ? g_state->accel.movers(n) : nullptr;
 }
 
-bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err) {
+namespace {
+// Programs `s` (family `family`, variant `v`) with their stack set for `reach`: a no-op where it already is.
+// Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they are
+// queued.
+bool sizeStack(Programs& s, Family family, Variant v, unsigned reach, std::string& err) {
+    if (s.reach == (int)reach) return true;
+    const unsigned chain = reach & kChainReaches;
+    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[chain], s.cont, 2), "optixPipelineSetStackSize",
+               err)) {
+        s.reach = -1;
+        s.stackBytes = 0;
+        return false;
+    }
+    s.reach = (int)reach;
+    s.stackBytes = (size_t)s.dcState[chain] + s.cont + s.dcTrav;
+    if (debugging()) {
+        std::printf("[rtcores] %s: stack a thread %.1f KB (%s the split loops, %s hair, %s movers, %s cameras)\n",
+                    programsName(family, v).c_str(), s.stackBytes / 1024.0, (reach & kReachSplit) ? "with" : "without",
+                    (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
+                    (reach & kReachCameras) ? "with" : "without");
+        std::fflush(stdout);
+    }
+    return true;
+}
+}  // namespace
+
+bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, std::string& err) {
+    out = Prepared{};
     if (!context(err)) return false;
     State& st = *g_state;
     if (family != kBackward && family != kForward) {
         err = "no such family of programs";
         return false;
     }
-    // Until this reach's are ready: a failure leaves the family none to read (stackBytesPerThread, launch).
-    st.prepared[family] = nullptr;
+    st.lastStack[family] = 0;   // until this reach's are ready (stackBytesPerThread)
     // A scene that moves renders with the programs for motion; any other with those that hold the time still
     // (FTRACE_RTCORES_MOTION=1: every scene with the programs for motion, to measure what they cost one).
     const Variant v = ((reach & kReachMotion) || envSet("FTRACE_RTCORES_MOTION")) ? kMoving : kStill;
@@ -659,74 +685,43 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err
         err = "a reach the stack is not sized for";
         return false;
     }
-    if (s.reach == (int)reach) {
-        st.prepared[family] = &s;
-        return true;
-    }
-    // Depth 2: the instance AS, then a geometry AS. Set before a render's launches, which take it as they
-    // are queued.
-    const unsigned chain = reach & kChainReaches;
-    if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[chain], s.cont, 2), "optixPipelineSetStackSize",
-               err)) {
-        s.reach = -1;
-        s.stackBytes = 0;
-        return false;
-    }
-    s.reach = (int)reach;
-    s.stackBytes = (size_t)s.dcState[chain] + s.cont + s.dcTrav;
-    st.prepared[family] = &s;
-    if (debugging()) {
-        std::printf("[rtcores] %s: stack a thread %.1f KB (%s the split loops, %s hair, %s movers, %s cameras)\n",
-                    programsName(family, v).c_str(), s.stackBytes / 1024.0, (reach & kReachSplit) ? "with" : "without",
-                    (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
-                    (reach & kReachCameras) ? "with" : "without");
-        std::fflush(stdout);
-    }
+    if (!sizeStack(s, family, v, reach, err)) return false;
+    out.family = family;
+    out.variant = v;
+    out.reach = reach;
+    out.stackBytes = s.stackBytes;
+    st.lastStack[family] = s.stackBytes;
     return true;
 }
 
-namespace {
-// The programs prepare() last made ready for family `family`, or null.
-const Programs* preparedOf(Family family) {
-    return g_state && (family == kBackward || family == kForward) ? g_state->prepared[family] : nullptr;
-}
-}  // namespace
-
 size_t stackBytesPerThread(Family family) {
-    const Programs* p = preparedOf(family);
-    return p ? p->stackBytes : 0;
+    return g_state && (family == kBackward || family == kForward) ? g_state->lastStack[family] : 0;
 }
 
-unsigned sizedFor(Family family) {
-    const Programs* p = preparedOf(family);
-    return p && p->reach >= 0 ? (unsigned)p->reach : 0u;
-}
-
-bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err) {
-    // The family whose raygen it is, and that raygen's index among its records.
-    int family = -1;
-    unsigned rg = 0;
-    for (int f = 0; f < 2 && family < 0; ++f)
-        for (unsigned k = 0; k < kFamilies[f].numRaygens; ++k)
-            if (std::strcmp(kFamilies[f].raygens[k].name, raygen) == 0) {
-                family = f;
-                rg = k;
-                break;
-            }
-    if (family < 0) {
-        err = std::string("no raygen ") + raygen;
+bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
+            std::string& err) {
+    if (!g_state || (p.family != kBackward && p.family != kForward) || (p.variant != kStill && p.variant != kMoving)) {
+        err = "the OptiX render programs are not prepared";
         return false;
     }
-    Programs* const ps = g_state ? g_state->prepared[family] : nullptr;   // prepare()'s, for this render
-    if (!ps || !ps->pipe) {
-        err = std::string("the ") + kFamilies[family].name + " are not prepared";
+    const Family family = (Family)p.family;
+    const FamilyDesc& fd = kFamilies[family];
+    Programs& s = g_state->programs[family][p.variant];
+    if (!s.pipe) {
+        err = std::string("the ") + programsName(family, (Variant)p.variant) + " are not loaded";
         return false;
     }
-    Programs& s = *ps;
     if (s.paramsBytes != bytes) {
         err = "launch parameters of another size than the programs were compiled for";
         return false;
     }
+    unsigned rg = 0;
+    while (rg < fd.numRaygens && std::strcmp(fd.raygens[rg].name, raygen) != 0) ++rg;
+    if (rg == fd.numRaygens) {
+        err = std::string("no raygen ") + raygen + " among the " + fd.name;
+        return false;
+    }
+    if (!sizeStack(s, family, (Variant)p.variant, p.reach, err)) return false;   // another prepare() may have moved it
     s.sbt.raygenRecord = s.records.p + rg * sizeof(SbtRecord);
     // A synchronous copy: the default stream's earlier launch has read the last parameters by then.
     return check(cudaMemcpy(s.params.as<void>(), params, bytes, cudaMemcpyHostToDevice), "cudaMemcpy", err) &&

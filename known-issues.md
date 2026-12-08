@@ -674,6 +674,24 @@ itself) is compiled out until the camera connections come over: 0.18 M lines, 27
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
+## DONE (0.458.1): REVIEW-0458 — the Opus (xhigh) review of 0.458.0 (RT-MODES stages 1-4)
+
+Fourteen findings, each checked against the code; all addressed in 0.458.1 (its commit message has each):
+* The photon passes decided their route, built the traversable and allocated their launch state at every
+  launch, after the render had sized its photon buffers by the free memory: a count pass and its fill could
+  take different routes (and deposit different photons), the traversable's memory was in no budget, and a
+  mode S render re-prepared and reallocated at every pass. Now once a render or session (`OtForward`), before
+  its large buffers.
+* `-rtcores on` refused late (after a failed `-loadmap`, or where the traversable failed) and then leaked the
+  render's device memory, which a `-serve` session would carry frame after frame: refused before the deposit
+  allocates, mode M's upload and mode S's session freed on every way out.
+* A route's query (the VRAM preflight's) re-prepared the programs a render then launched: `prepare` returns
+  the programs it readied (`optixrender::Prepared`), which `launch` takes.
+* check_rtcores ran neither the single-wavelength photon walk nor a medium and its beams, at thresholds a
+  thousand times the measured differences, its timings holding the driver's compile.
+* Cleanups: the launch state mode R and the photon passes share (`OtCommon`), dead parameters, a warning on
+  stdout where mode R's is on stderr, stale names, a README sentence.
+
 ## DONE (0.457.1): REVIEW-0457 — the Opus (xhigh) review of 0.454.0-0.457.0 (RT-SCENES)
 
 Fourteen findings, each checked against the code; all addressed in 0.457.1 (its commit message has each):

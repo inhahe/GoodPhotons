@@ -23127,8 +23127,10 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             if ((wantGpu || wantAuto) && !cam.hasLens() &&
                 (!cam.seesMotion(scene) || !cudaBlurUnsupported(scene, cam, 'S')) &&
                 cudaAvailable() && cudaSppmSupported(scene) && vramAffords('S')) {
-                SppmSession* sess = sppmSessionBegin(scene, cam, res, resY, R0, diffraction,
-                                                     effMaxBounce(), g_heroC);
+                // Ended on every way out, a thrown one too (-rtcores on's failure of a pass).
+                std::unique_ptr<SppmSession, void (*)(SppmSession*)> sessHold(
+                    sppmSessionBegin(scene, cam, res, resY, R0, diffraction, effMaxBounce(), g_heroC), sppmSessionEnd);
+                SppmSession* sess = sessHold.get();
                 if (sess) {
                     // The device line every other mode prints (runRender leaves S's to it).
                     printDeviceGpu(wantAuto);
@@ -23150,8 +23152,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                                                scene.absolute, timeBudgetSec, noiseTarget,
                                                runForever, intervalSec, preview,
                                                renderChunked, res, resY);
-                    sppmSessionEnd(sess);
-                    return rc;
+                    return rc;   // sessHold ends the session
                 }
                 std::fprintf(stderr, "[device] SPPM GPU session failed to start; using CPU\n");
             } else if (wantGpu) {

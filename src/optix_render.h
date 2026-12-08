@@ -51,27 +51,33 @@ enum : unsigned {
 // at a time) -- a moving scene rendered at its instant needs nothing of the programs for motion.
 unsigned reachOf(const Scene& scene, bool split, bool timed);
 
+// A family's programs as prepare() readied them for a render: which programs (the family, and the variant:
+// those for motion or not) and what their stack holds. launch() takes it, so a render's launches run what it
+// prepared, whatever another prepare() (another render's, a VRAM preflight's route) did since.
+struct Prepared {
+    int family = -1;        // optixrender::Family; -1: none prepared
+    int variant = -1;       // 1: the programs for motion; 0: those that hold the time still
+    unsigned reach = 0;     // what the stack holds (DOtCommon::reach)
+    size_t stackBytes = 0;  // the stack it reserves a thread, which OptiX reserves for every thread the card holds
+};
+
 // Load family `family`'s programs and make their pipeline for launch parameters of `paramsBytes` bytes (its
 // launch struct's), once a process: the driver compiles them the first time a build uses them (minutes; it
 // caches them) -- those for motion where `reach` holds kReachMotion, the others otherwise, each set loaded on
 // first use. Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a render
-// cannot make are left out of its deepest chain. These are the family's programs launch() runs, until the
-// family is prepared again. False, with why in `err`, if it cannot -- a failed load kept, and returned again --
-// and then the family has none prepared (stackBytesPerThread 0, launch refused).
-bool prepare(Family family, size_t paramsBytes, unsigned reach, std::string& err);
+// cannot make are left out of its deepest chain. The programs in `out`. False, with why in `err` and `out`
+// none, if it cannot -- a failed load kept, and returned again.
+bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, std::string& err);
 
-// The stack family `family`'s pipeline reserves a thread (its deepest chain of direct calls' frames, as
-// prepare() last sized it), which OptiX reserves for every thread the card holds: what the VRAM preflight
-// weighs. 0 where the family has no programs prepared.
+// The stack family `family`'s programs reserve a thread as prepare() last readied them (Prepared::stackBytes;
+// 0 where that failed or none was): what the VRAM preflight weighs for a route that asked just before.
 size_t stackBytesPerThread(Family family);
 
-// The reach prepare() last sized family `family`'s stack for (DOtCommon::reach).
-unsigned sizedFor(Family family);
-
-// Queue raygen `raygen` (its name, e.g. "__raygen__backward") of the family that holds it over `width` launch
-// indices on the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct).
-// Needs that family prepared. False, with why in `err`.
-bool launch(const char* raygen, const void* params, size_t bytes, unsigned width, std::string& err);
+// Queue raygen `raygen` (its name, e.g. "__raygen__backward") of programs `p` over `width` launch indices on
+// the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct), their
+// stack set to `p`'s first where another prepare() moved it. False, with why in `err`.
+bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
+            std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the
 // CUDA context is torn down (cudaGracefulShutdown); a no-op when nothing was loaded.
