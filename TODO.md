@@ -943,7 +943,12 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   a dozen sites they made the walks 15.8 M PTX lines), the specular splat compiled out.
   5. kGather on the RT cores (mode M's camera side: 469 ms of a gallery_rain frame at 1 spp, to the photon
      pass's 276), with the footprint walk (`dForEachCrossing`) as an any-hit program enumerating faces; mode
-     S's visible points and gathers.
+     S's visible points and gathers. Measured 2026-12-08 (Nsight Compute, one kGather launch on gallery_rain,
+     by compiled function): traversal ~14 % (closestHit, shadowTransmittance), the footprint walk ~17 %
+     (dForEachCrossing under dWalkSegment, dFaceKindsAt, dCoverageProbe), pattern and isosurface-field
+     evaluation ~25 % (which stays on the shader cores) -- so ~1.3-1.5x there, more on a mesh scene. The
+     gather reads two device globals the OptiX unit must provide or take through its launch (g_dGatherStop,
+     the retire counter).
   6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
      (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's
      queue for every connection, say -- and a moving camera's posed copies read threadIdx.
