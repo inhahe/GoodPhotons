@@ -12,9 +12,9 @@
 // slot and the traversal, the direct callables' programs and the raygen.
 //
 // It is compiled once a family of programs (FT_OT_FAMILY, optix_render_dc.h): the backward walk's (mode R's
-// raygen), the forward trace's (the photon passes') and the photon map's gather (mode M's camera side), each its
-// own module, with its own launch parameters, raygen and direct callables -- and each in two variants, the time
-// held at the instant or not (FT_OT_MOTION).
+// raygen), the forward trace's (the photon passes') and the gathers' (mode M's camera side, and mode S's visible
+// points and gathers), each its own module, with its own launch parameters, raygens and direct callables -- and
+// each in two variants, the time held at the instant or not (FT_OT_MOTION).
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
 #include <optix.h>
@@ -22,7 +22,7 @@
 #include "optix_trace_shared.h"
 #include "render_cuda_dev.cuh"
 #if FT_OT_FAMILY == FT_OT_FAMILY_GATHER
-#include "render_cuda_dev2.cuh"   // the gather (kGather's body, dPhotonGather)
+#include "render_cuda_dev2.cuh"   // the gathers (gaSamples, dPhotonGather; mode S's sppmVisibleSamples, ...)
 #endif
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
 // face, dFaceKindsAt's count): the gather's, whose footprint walk they are. The others' programs are as before.
@@ -184,7 +184,7 @@ extern "C" __global__ void __raygen__sppmGather() {
 }
 #elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 // The photon trace (kTrace): the same photons as the CUDA kernel's thread g of G, the launch's index of its width.
-// No camera of its set moves (familyOnRtCores), so there are no posed copies to seed.
+// A pass on the RT cores has no camera (launchForward routes only those), so there are no posed copies to seed.
 extern "C" __global__ void __raygen__forward() {
     const gpu::DOtForwardLaunch& p = params;
     const gpu::DScene& sc = gpu::otScene();

@@ -706,6 +706,22 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
+## DONE (0.461.1): REVIEW-0461 — the Opus (xhigh) review of 0.460.1-0.461.0 (the coverage callable, REVIEW-0460's fixes, mode S on the RT cores)
+
+Twelve findings, each checked against the code (0.461.1's commit message has each). Fixed: check_rtcores' mode-S
+fail row could make `ok &= None` raise rather than fail; mode S's moving scene, moving camera, failing visible
+points and `-rtcores on` failure were never run (S_motion, S_cammove and the new `cammove` scene, SG1, Son); a
+session held two copies of the same launch state (shared now); one mode-S launcher chose its raygen by whether a
+map pointer was null and copied the camera at every gather (two launchers over one skeleton); the fault knobs read
+the environment at every launch; the preflight made whole route objects to read two constants (route traits);
+the dispersive window's trap in the OptiX build (the window rides in the scene now, `DScene::jDispWin`, and
+neither build needs a constant or a trap); comments crediting familyOnRtCores with keeping moving cameras off the
+RT cores (launchForward's camera-less rule does); the family docs that named mode M's gather alone; REFERENCE.md's
+compile wait for a mode-S render (both sets, ~40 s). Left as decided, each documented: the gathers' launch state
+made after the deposit, whose buffer takes at most half the free memory, so the room is there (under -rtcores on a
+card that has none fails after the deposit); mode S's raygens in the gather family, its stack its own chain's and
+its continuation empty -- what they add, mode M's gather carries, so growth is measured on both.
+
 ## DONE (0.460.2): REVIEW-0460 — the Opus (xhigh) review of 0.459.0 and 0.460.0 (RT-MODES stages 5a and 5b)
 
 Fifteen findings, each checked against the code (0.460.2's commit message has each). Fixed: under -rtcores on a
@@ -713,7 +729,7 @@ gather that failed threw past the camera's four film buffers, which leaked (guar
 paths were untested (FTRACE_RTCORES_FAIL_GATHER_LAUNCH, and check_rtcores' fail cases: a fallback's image is the
 clean render's); `--only` with a misspelt case ran nothing and passed; the gather's launch state was allocated
 before the deposit, whose photon buffer takes what the card has free (made after it now); `c_jDispWin` was a
-macro pinning the window to 10 nm in the OptiX build, silently (the carrier's one reader traps there now); which
+macro pinning the window to 10 nm in the OptiX build, silently (0.461.1: the scene carries it, DScene::jDispWin); which
 families answer crossing queries was said twice, host and device (`FT_OT_FAMILY_CROSSINGS`); an order between
 pointers to unrelated objects; the routes' duplicated code (one preflight template, one failure tail, the launch
 count OtForward's alone); design.md's families paragraph and REFERENCE.md's compile times; stale names. Already

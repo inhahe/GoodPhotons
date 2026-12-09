@@ -2568,7 +2568,7 @@ __device__ __forceinline__ static bool dVcmMergeSum(const DScene& sc, const DVcm
         // around lambda coloured there (host twin).
         const bool win = js && js->disp;
         double wgt = misW * fCam * lv.beta;
-        if (js) wgt *= win ? js->winW((double)lam) : js->at(sc.specCells, (double)lam);
+        if (js) wgt *= win ? js->winW((double)lam, sc.jDispWin) : js->at(sc.specCells, (double)lam);
         double ax = lv.cx * wgt, ay = lv.cy * wgt, az = lv.cz * wgt;
         if (win) ax = ay = az = 0.0;
         double wWin = win ? wgt : 0.0;
@@ -2577,7 +2577,7 @@ __device__ __forceinline__ static bool dVcmMergeSum(const DScene& sc, const DVcm
             if (q + 1 >= lvUp) break;
             double wq = misW * fSec[q] * gcorr * row[q].beta;
             const Real lq = (Real)row[q].lam;
-            if (js) wq *= win ? js->winW((double)lq) : js->at(sc.specCells, (double)lq);
+            if (js) wq *= win ? js->winW((double)lq, sc.jDispWin) : js->at(sc.specCells, (double)lq);
             if (win) { wWin += wq; continue; }
             ax += (double)cieX(lq) * wq;
             ay += (double)cieY(lq) * wq;

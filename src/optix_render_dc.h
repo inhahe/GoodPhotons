@@ -24,8 +24,8 @@
 //
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
 // loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward), the forward
-// trace's (the photon passes', __raygen__forward) and the photon map's gather (mode M's camera side,
-// __raygen__gather). FT_OT_DC_LIST is the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose
+// trace's (the photon passes', __raygen__forward) and the gathers' (mode M's camera side, __raygen__gather, and
+// mode S's, __raygen__sppmVisible and __raygen__sppmGather). FT_OT_DC_LIST is the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose
 // dispatchers the device code still declares (never called there).
 #pragma once
 

@@ -1662,6 +1662,8 @@ struct DScene {
     int              bkFireNee;      // 0 = FTRACE_FIRE_NEE=0: no fire light sampling, every
                                      // segment takes its whole emission (paired A/B checks)
     int              specNee;        // FTRACE_SPECNEE=0: the pre-0.342.0 single-wavelength NEE term
+    double           jDispWin;       // -jdispwin, nm: the dispersive window's width (DJSpec::winW; host
+                                     // g_jDispWinHost), a constant of the scene so the OptiX build reads it too
     int              gatherArea;     // -gatherarea <M>: probe samples for the M-GATHERAREA
                                      // footprint (0 = off, the default)
     int              gatherRejPct;   // FTRACE_GAREJECT <pct>: the tangle gate. Suppress the
@@ -8963,9 +8965,8 @@ struct DCamSet {
     int maxBounce = 32;
     __device__ const DCamera& cam(int c) const {
 #ifdef FT_OPTIX
-        // The OptiX build's photon passes have no posed copies (camStride 0: a moving camera keeps the forward
-        // trace on the CUDA kernel, familyOnRtCores): a thread's index read out of line would inline its
-        // every caller (dOtThread).
+        // The OptiX build's photon passes have no posed copies (camStride 0: launchForward routes only a pass
+        // with no camera there): a thread's index read out of line would inline its every caller (dOtThread).
         return cams[c];
 #else
         return cams[(size_t)camStride * (blockIdx.x * blockDim.x + threadIdx.x) + c];
@@ -9939,12 +9940,6 @@ __device__ static inline float dMisRevDensity(float f, bool fromDelta) {
 FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
 FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
 FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
-#ifndef FT_OPTIX
-// The dispersive window's width, nm (host g_jDispWinNm). Not in the OptiX build, whose modules cannot have a
-// constant the host sets by symbol: its one reader, a carrier's DJSpec::winW, traps there (mode J's walks hand the
-// beam gathers a carrier, and the OptiX build has no mode J; mode M's gather hands none).
-FT_DEVGLOBAL(__constant__ double c_jDispWin, = 10.0);
-#endif
 FT_DEVGLOBAL(__constant__ int    c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
 // Merges after a specular bounce read the light-side density's 0 as 1 (host bdpt::g_jDeltaMerge,
 // MODE-J-SDS, 0.387.0). 0 = the pre-0.387.0 reading, for A/B runs (FTRACE_JDELTA=0).
@@ -10144,16 +10139,11 @@ struct DJSpec {   // 104 B, unpadded: one rides on every recorded segment and ey
     }
     __device__ bool on() const { return any || disp; }
     __device__ double atC() const { return (logS == 0.0) ? 1.0 : exp(-logS); }
-    // The window's weight for a monochromatic member at `lam` (host twin jDispWeight).
-    __device__ double winW(double lam) const {
-#ifdef FT_OPTIX
-        (void)lam;
-        __trap();   // no OptiX family hands on a carrier (c_jDispWin)
-        return 0.0;
-#else
-        if (!(fabs(lam - (double)lamC) <= 0.5 * c_jDispWin)) return 0.0;
-        return (double)invPdfC / c_jDispWin;
-#endif
+    // The window's weight for a monochromatic member at `lam`, the window `win` nm wide (DScene::jDispWin; host
+    // twin jDispWeight).
+    __device__ double winW(double lam, double win) const {
+        if (!(fabs(lam - (double)lamC) <= 0.5 * win)) return 0.0;
+        return (double)invPdfC / win;
     }
     // Read at `lam` on the cells `c` the walk folded over (DScene::specCells; host twin JSpec::at and
     // specCellsAt, where the why is): the cell `lam` falls in, carried toward its neighbour across a
@@ -10819,7 +10809,7 @@ __device__ static void dBeamHitEval(const DScene& sc, const DBeamMap& bm, const 
                     oX += (double)cieX(lc) * pwf; oY += (double)cieY(lc) * pwf; oZ += (double)cieZ(lc) * pwf;
                 }
             } else {
-                const double ww = js->winW((double)lam);
+                const double ww = js->winW((double)lam, sc.jDispWin);
                 if (ww > 0.0) {
                     const double pwf = (double)b.pw * w * ww * js->atC();
                     oX += (double)cieX(lc) * pwf; oY += (double)cieY(lc) * pwf; oZ += (double)cieZ(lc) * pwf;
@@ -10854,7 +10844,7 @@ __device__ static void dBeamHitEval(const DScene& sc, const DBeamMap& bm, const 
                 const double phi = (double)dMedPhase(md, -cosT, li);
                 if (!(phi > 0.0)) continue;
                 if (dispOn) {
-                    const double ww = js->winW((double)li);
+                    const double ww = js->winW((double)li, sc.jDispWin);
                     if (!(ww > 0.0)) continue;
                     const Real lc = (Real)js->lamC;
                     const double wiw = wShared * (double)b.pwSec[k] * ssi * phi * ww * js->atC();
@@ -12892,7 +12882,7 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
         const D3& pd, const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w,
         int nUp, DRng& rng) {
 #ifdef FT_OPTIX
-    // The OptiX build's photon passes have no camera (familyOnRtCores), and the dispatcher returns before a
+    // The OptiX build's photon passes have no camera (launchForward), and the dispatcher returns before a
     // call without one: compiled out, as its sphere connections' chain scans, inlined, are a program of 0.7 M
     // PTX lines whose compile every photon pass would wait for.
     (void)sc; (void)cs; (void)camMode; (void)pd; (void)vt; (void)lam; (void)beta; (void)w; (void)nUp; (void)rng;
@@ -23049,7 +23039,7 @@ __device__ static inline void dSurfMergeWeigh(const DScene& sc, const DSurfMap& 
     const double w = sw(lm, pdfDirRev, pdfDirFwd, (double)lam);
     if (!(w > 0.0)) return;
     if (js && js->disp) {   // windowed (DJSpec::disp): light at lambda_c only, coloured there
-        const double ww = js->winW((double)lam);
+        const double ww = js->winW((double)lam, sc.jDispWin);
         if (!(ww > 0.0)) return;
         const double lc = (double)js->lamC;
         const double cfw = w * fCam * (double)ph.beta * ww * js->atC();

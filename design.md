@@ -3305,7 +3305,7 @@ their host twins do (mode J's device walk read the bare spectrum there until 0.4
 where it is tossed. Each merge reads the carrier snapshotted at its camera vertex, at the light
 vertex's hero and secondary wavelengths, or through the dispersive window once a grating's order
 (or, under `-jdispall`, a dispersive refraction) opened it. Mode U's device session uploads mode
-J's switches itself (`c_jSpecOn`, `c_jDispWin`, `c_jDispAll`), and `FTRACE_JSPEC=0` turns both
+J's switches itself (`c_jSpecOn`, `c_jDispAll`; the window rides in the scene, `DScene::jDispWin`), and `FTRACE_JSPEC=0` turns both
 modes' carriers off. `tools/check_rough_irid.py` holds mode U to mode R per channel on both
 backends.
 
@@ -13908,8 +13908,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
 
 - **Families of programs.** Each kind of launch is a family of its own (`FT_OT_FAMILY`, `optix_render_dc.h`):
   the backward walk's (mode R: `__raygen__backward`, launched with a `DOtLaunch`), the forward trace's (a
-  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`) and the photon map's gather (mode M's camera
-  side: `__raygen__gather`, with a `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for it).
+  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`) and the gathers' (mode M's camera side,
+  `__raygen__gather`, and mode S's, `__raygen__sppmVisible` and `__raygen__sppmGather`, with a
+  `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for them).
   optix_render_dev.cu is compiled once a family, with the family's launch parameters (each begins with a
   `DOtCommon`: the scene, the launch indices' threads and slots, the movers, the reach, and the gather's view
   of `-stop` and its progress counter, `stopFlag`, `stopSeen`, `gatherDone`, null in the others), raygen and
@@ -13978,8 +13979,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   kGather (under `-rtcores on`, fails it). The device's view of `-stop` and the gather's progress counter,
   device globals the host sets by symbol in the CUDA build (`g_dGatherStop`, `g_dStopSeen`, `g_dGatherDone`),
   come through the launch in this build (`DOtCommon::stopFlag`, `stopSeen`, `gatherDone`, read by
-  `dGatherStopped`, `dGatherRetire`): an OptiX module's globals are its own. `c_jDispWin`, which mode J's
-  spectral carrier alone reads, is its default constant here (no OptiX walk is handed a carrier). The
+  `dGatherStopped`, `dGatherRetire`): an OptiX module's globals are its own. The dispersive window, which mode J's
+  spectral carrier alone reads, is the scene's (`DScene::jDispWin`, 0.461.1), so it needs no constant. The
   footprint walk under the gather (`dWalkSegment`, `dFaceKindsAt`, `dCoverageProbe`, `dGatherCoverage`)
   takes the path's time from its caller (it was kept out of line, and read through the launch index the
   time left the programs for motion unlinkable).
@@ -14017,7 +14018,11 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   one struct holding a union of its raygens' arguments (`DOtGatherLaunch::m`, mode M's gather; `::s`, mode
   S's pass). The visible points' walk is a direct callable (`gaSppmVisible`): left in its raygen, its ~2 KB
   frame was the continuation's, which every launch of the family reserves on top of the deepest chain (the
-  stack 21.0 KB against 19.0). A launch that fails sends the session's later ones to the CUDA kernels (a
+  stack 21.0 KB against 19.0). The two modes share the module, its stack and its code: what mode S's raygens
+  add, mode M's gather loads and reserves too (190 k instructions against 170 k; the stack its own chain's, the
+  continuation empty), so a change that grows them is measured on mode M as well. The session's two routes share
+  one launch state (`otRouteMake`'s `share`: the photon passes' `OtCommon`, one scene and one width), held while
+  either is. A launch that fails sends the session's later ones to the CUDA kernels (a
   launch's pixels are its own; `FTRACE_RTCORES_FAIL_GATHER_LAUNCH` counts the family's launches, mode M's and
   mode S's). Measured on rtbench_meshes (320x180, 8 passes; Nsight Systems, the kernels' own time): the
   visible points 7 ms against the CUDA kernel's 27, the gathers 767 against 1021 (1.33x: the early passes'
