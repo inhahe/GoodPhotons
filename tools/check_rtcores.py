@@ -93,11 +93,14 @@ path went on differently: a few pixels, never the image's level.
               B_gel, A_gel  modes B and A behind a gel (B: GEL_ONLY; A: the gel box, its half mirror too):
                         camera legs through what light passes straight on (an any-hit query that passes it
                         and notes it, kOtPassStraight)
+              B_gelshapes  a gel isosurface, sphere and instance (the custom primitives' and the instances')
+              B_motiongel  a gel before the moving box, and its moving instance in gel (the movers' program:
+                        a moving instance's crossings each its own)
+              B_motiondecl the moving box declaring a gel it places nowhere (no query to pass it)
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
-            passes, refused before the render allocates anything). And mode B through a gel in a scene that
-            moves (its camera legs at a photon's time, which the movers' program cannot pass) and through a
-            glass sphere (its specular splat, compiled out of the build): the same, and the reason named.
+            passes, refused before the render allocates anything). And mode B through a glass sphere (its
+            specular splat, compiled out of the build): the same, and the reason named.
   fail      a photon launch that fails (FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>, the process's n-th): in mode M,
             the first under -rtcores auto sends the render's passes to the CUDA kernel, which finishes it,
             saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
@@ -224,11 +227,26 @@ GEL_ONLY = BOX.replace('material "steel"',
                        'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
                        'quad {{ origin 0.08 0.05 0.95  u 0.84 0 0  v 0 0.45 0  material gel }}\n'
                        'material "steel"', 1)
-# A gel before the moving box (MOTION's), for the refusal of a camera leg past it at a photon's time.
-MOTION_GEL = MOTION.replace('material "steel"',
-                            'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
-                            'quad {{ origin 0.08 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material gel }}\n'
-                            'material "steel"', 1)
+# A gel before the moving box (MOTION's), and its moving instance in gel: camera legs past a gel at a photon's
+# time, a moving instance's crossings each its own (the movers' program).
+MOTION_GEL = (MOTION.replace('material "steel"',
+                             'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                             'quad {{ origin 0.08 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material gel }}\n'
+                             'material "steel"', 1)
+              .replace('rotate 30 0 0  scale 0.14 }}', 'rotate 30 0 0  scale 0.14  material gel }}', 1))
+# The moving box declaring a gel it puts on no surface: its legs need ask nothing of the gel.
+MOTION_DECL = MOTION.replace('material "steel"',
+                             'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                             'material "steel"', 1)
+# Gel shapes: an isosurface, a sphere and an instance in gel (the custom primitives' and the instances' paths).
+GEL_SHAPES = BOX.replace("{medium}",
+                         'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                         'isosurface {{ material gel  translate 0.25 0.25 0.75  scale 0.12\n'
+                         '    function {{ expr "r - 0.8" }}\n'
+                         '    contained_by {{ min -1.2 -1.2 -1.2  max 1.2 1.2 1.2 }}  max_gradient 3 }}\n'
+                         'sphere {{ center 0.75 0.6 0.75  radius 0.1  material gel }}\n'
+                         'mesh_instance {{ of "torus"  translate 0.5 0.15 0.8  rotate -80 0 0  scale 0.2  material gel }}\n'
+                         '{medium}')
 # A second camera, for a shared flight (appended to a formatted scene).
 CAM2 = """camera "cam2" {
     eye 0.3 0.6 2.5   look_at 0.5 0.4 0.5   up 0 1 0   fov_y 45
@@ -420,7 +438,8 @@ def main():
                                             + CAM2)
     foot = {}
     for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS), ("gelonly", GEL_ONLY),
-                       ("motioncam", MOTIONCAM), ("lenscam", LENSCAM)):
+                       ("motioncam", MOTIONCAM), ("lenscam", LENSCAM), ("motiongel", MOTION_GEL),
+                       ("motiondecl", MOTION_DECL), ("gelshapes", GEL_SHAPES)):
         foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
         open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
@@ -453,6 +472,9 @@ def main():
         "B_beams2": (fog2, "B", ["-n", "2000000", "-beams"], ("_cam", "_cam2")),
         "B_gel": (foot["gelonly"], "B", ["-n", "2000000"]),
         "A_gel": (scenes["gel"][0], "A", ["-n", "2000000"]),
+        "B_gelshapes": (foot["gelshapes"], "B", ["-n", "2000000"]),
+        "B_motiongel": (foot["motiongel"], "B", ["-n", "2000000"]),
+        "B_motiondecl": (foot["motiondecl"], "B", ["-n", "2000000"]),
     }
     unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
     if unknown:
@@ -543,8 +565,8 @@ def main():
                       % (name, NL, out[-600:]))
                 ok = False
             if rt == "on" and not sized_for(name, out, "without", "without",
-                                            "with" if name in ("M_motion", "S_motion", "B_motion", "B_motioncam")
-                                            else "without",
+                                            "with" if name in ("M_motion", "S_motion", "B_motion", "B_motioncam",
+                                                               "B_motiongel", "B_motiondecl") else "without",
                                             family="photon", cameras="with" if mode in "ABC" else "without"):
                 ok = False
             imgs[rt] = [read_pfm(png[:-4] + x + ".pfm", top_down=False).astype(np.float64) for x in sfx]
@@ -605,23 +627,6 @@ def main():
                 "photon passes take the CUDA kernel: a pattern reads `cavity`" in (m_auto.stdout + m_auto.stderr))
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
-        ok &= refused and fell
-        # Mode B through a gel in a scene that moves, under its shutter: a camera leg past the gel at a photon's
-        # time would ask the movers' program, which finds only a mover's nearest crossing.
-        mgel = os.path.join(a.out, "motion_gel.ftsl")
-        open(mgel, "w", encoding="utf-8").write(MOTION_GEL.format(torus=torus, medium=""))
-        g_on = run(exe, mgel, os.path.join(a.out, "mgel_B_on.png"), ["-n", "100000", "-rtcores", "on"], mode="B")
-        g_auto = run(exe, mgel, os.path.join(a.out, "mgel_B_auto.png"), ["-n", "100000", "-rtcores", "auto"],
-                     mode="B")
-        g_text = g_on.stdout + g_on.stderr
-        reason = "its camera legs cross a face light passes (a gel, a half mirror) in a scene that moves"
-        refused = g_on.returncode != 0 and reason in g_text
-        fell = g_auto.returncode == 0 and "photon passes take the CUDA kernel: " + reason in g_auto.stdout + g_auto.stderr
-        print("         mode B through a gel in a scene that moves: -rtcores on %s, -rtcores auto %s"
-              % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
-        if not (refused and fell):
-            print("  (exit %d / %d)%s%s%s%s" % (g_on.returncode, g_auto.returncode, NL, g_text[-400:], NL,
-                                               (g_auto.stdout + g_auto.stderr)[-400:]))
         ok &= refused and fell
         # Mode B through a glass sphere: its specular splat is compiled out of the OptiX build.
         sph = scenes["sphere"][0]

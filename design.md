@@ -14038,23 +14038,27 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   render owns its route for its length (`CudaForwardRoute`, which only the A/B/C render path hands
   renderForwardCuda: decided at its first batch, its launch state made once, a failed launch's later batches on
   the CUDA kernel; decided again where optixrender's one traversable was rebuilt for another scene between two
-  batches, `otCameraStale`; a moving camera's posed copies kept with it); mode V's and P's forward layers and the
+  batches -- by its build's serial, `traversable(..., &serial)`, since a rebuild may reuse the address --
+  `otCameraStale`, which a flight's session asks at each batch too; a moving camera's posed copies kept with
+  it); mode V's and P's forward layers and the
   exposure meter hand none and keep to the CUDA kernel. A refusal names every reason, the scene's own
   (`optixrender::supports`) too.
-  What keeps a pass there (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`): the wavefront
-  backend; in modes A and B a face light passes straight on (a gel, a half mirror) in a scene that moves under
-  the shutter -- their camera legs pass such faces by an any-hit query (`kOtPassStraight`, 0.464.0:
-  `occludedGeometry`'s skipPassThrough, the walk then `dWalkStraight`'s closest queries), whose programs pass
-  the face and note it in the payload (`kOtMetStraight`; `__anyhit__filter` on the forward family's triangles,
-  `FT_OT_FAMILY_PASS_STRAIGHT`), but the movers' program finds only a mover's nearest crossing and traps on
-  one; and in mode B a glass sphere, a mirror sphere or a mirror plane (a half mirror is one), which its
-  specular splat connects through -- compiled out of the build
-  (`camSpecularSplatAllVtxN` traps; its dispatcher makes the body's early outs first, so modes A and C and a
+  What keeps a pass there (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`, every reason
+  named): the wavefront backend, and in mode B a glass sphere, a mirror sphere or a mirror plane (a half mirror
+  is one), which its specular splat connects through -- compiled out of the build (`camSpecularSplatAllVtxN` traps; its dispatcher makes the body's early outs first, so modes A and C and a
   mode-B scene with nothing to connect through never call it). A camera that moves under its shutter poses its
   copies per launch index: the raygen hands `fwSamples` its own copy of the set (a still set's is read where it
   is), offset to the index's slot, so
   `DCamSet::cam` and the posing read slot 0 (`dCamSetSlot`) -- an index read out of line would make OptiX inline
-  every caller. The cameras' photon-beam gather (a shared flight in a medium, `-beams`) runs there as it is. A
+  every caller. Camera legs through a face light passes straight on (a gel, a half mirror) take an any-hit query
+  (`kOtPassStraight`, 0.464.0-0.464.2: `occludedGeometry`'s skipPassThrough, the walk then `dWalkStraight`'s
+  closest queries), whose programs pass the face and note it in the payload (`kOtMetStraight`;
+  `__anyhit__filter` on the forward family's triangles, `FT_OT_FAMILY_PASS_STRAIGHT`; the custom primitives' by
+  their own material, `otCustomMat`, which an any-hit query's record leaves unset; the movers' by a mover's own
+  test where it is one material, by each crossing of a moving instance, `dInstanceCrossings`, where it is
+  many), asked only where a surface shows such a material (`DScene::passThroughAny` is `scenePlacesStraight`'s
+  at upload, not the scene's declared flag). The cameras' photon-beam gather (a shared flight in a medium,
+  `-beams`) runs there as it is. A
   camera pass's launches are each their own: one that fails sends the render's later ones to the CUDA kernel,
   which only a deposit's (a count and its fill) may not (`OtForward::launched`, read on a route without
   cameras). The VRAM preflight weighs the route at that stack (`cudaForwardRoute`, told the cameras' mode and

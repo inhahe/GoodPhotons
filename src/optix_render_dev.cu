@@ -309,6 +309,13 @@ __device__ __forceinline__ void otTrianglePassStraight(const gpu::DScene& sc) {
     }
     if (otPassedStraight(sc, matId)) optixIgnoreIntersection();
 }
+// The material of custom primitive `prim` of kind `kind` (its build input's numbering): an any-hit query's record
+// does not hold it (an isosurface's and a curve's tests leave it unset for one).
+__device__ __forceinline__ int otCustomMat(const gpu::DScene& sc, unsigned kind, unsigned prim) {
+    return kind == gpu::kOtSphere     ? sc.sph[prim].matId
+           : kind == gpu::kOtImplicit ? sc.implicits[prim].matId
+                                      : sc.curveSegs[prim].matId;
+}
 }  // namespace
 #endif
 
@@ -350,7 +357,8 @@ extern "C" __global__ void __intersection__custom() {
     }
 #endif
 #if FT_OT_PASS_STRAIGHT
-    if ((q.flags & gpu::kOtPassStraight) && otPassedStraight(sc, q.h.matId)) return;   // a camera leg passes it
+    if ((q.flags & gpu::kOtPassStraight) && otPassedStraight(sc, otCustomMat(sc, kind, optixGetPrimitiveIndex())))
+        return;   // a camera leg passes it
 #endif
     if (optixReportIntersection(q.h.t, kind) && kind == gpu::kOtImplicit && !(q.flags & gpu::kOtAnyHit))
         gpu::dOtSlot().hit = q.h;
@@ -418,9 +426,37 @@ extern "C" __global__ void __intersection__mover() {
         }
     }
 #if FT_OT_PASS_STRAIGHT
-    // A camera leg through the faces light passes straight on, at the path's time: the mover's nearest crossing
-    // alone would hide what stands behind a gel of its own, so no such pass takes the RT cores (cameraPassMay).
-    if (q.flags & gpu::kOtPassStraight) __trap();
+    if (q.flags & gpu::kOtPassStraight) {
+        // A camera leg through the faces light passes straight on, at the path's time. A mover of one material is
+        // its own test's: passed and noted where light passes it straight on, a block otherwise. A moving
+        // instance holds many: each crossing of its own (dInstanceCrossings), a block at the nearest that does not
+        // pass light so, the rest noted.
+        const int iBase = sc.nTris + sc.nSph + sc.nImplicits + sc.nCurveSegs;
+        if (g >= iBase) {
+            gpu::DMotionNow mc((double)gpu::dMotionU());
+            const int set = sc.mo.instMotion[g - iBase];
+            const gpu::DInstance& inst = sc.instances[g - iBase];
+            gpu::DVec3 lro, lrd;
+            gpu::dInstanceLocalRay(sc, inst, set, mc, q.ro, q.rd, lro, lrd);
+            gpu::Real tm = q.h.t;
+            bool block = false;
+            auto take = [&](const gpu::DHit& h, gpu::Real& t) {
+                if (otPassedStraight(sc, h.matId)) return;
+                block = true;
+                t = h.t;   // the nearest that blocks
+            };
+            gpu::dInstanceCrossings(sc, inst, lro, lrd, optixGetRayTmin(), tm, set, mc, take);
+            if (block) optixReportIntersection(tm, gpu::kOtMover);
+            return;
+        }
+        int bounds = -1;
+        if (!gpu::dOtIntersectMover(sc, g, q.ro, q.rd, optixGetRayTmin(), q.flags, q.curveTmin, q.skipSph, q.h,
+                                    bounds))
+            return;
+        if (otPassedStraight(sc, gpu::dPrimMat(sc, g))) return;
+        optixReportIntersection(q.h.t, gpu::kOtMover);
+        return;
+    }
 #endif
     int bounds = -1;
     if (!gpu::dOtIntersectMover(sc, g, q.ro, q.rd, optixGetRayTmin(), q.flags, q.curveTmin, q.skipSph, q.h, bounds))

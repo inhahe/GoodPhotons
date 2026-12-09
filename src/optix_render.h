@@ -24,8 +24,9 @@ bool supports(const Scene& scene, std::string& why);
 
 // The traversable of `scene` as it is now (its address, Scene::generation and Scene::buildCount), built on
 // the current device on first asking and kept until another scene's is asked for, or 0 with the reason in
-// `err`. Loads the render build first.
-unsigned long long traversable(const Scene& scene, std::string& err);
+// `err`. Loads the render build first. `serial`, where given: which build it is, counted over the process --
+// a handle a route kept is that build's only while the serial is the same (a rebuild may reuse its address).
+unsigned long long traversable(const Scene& scene, std::string& err, unsigned long long* serial = nullptr);
 
 // The movers' global primitive numbers in device memory, as the traversable last built places them
 // (optixtrace::Accel::movers; DOtCommon::movers): null, with `n` 0, for a scene that holds still.

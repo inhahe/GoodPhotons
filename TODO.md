@@ -967,8 +967,14 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      6b, part done (0.463.0): a moving camera's posed copies by the launch index (the raygen's own offset copy of
      the set), the cameras' beam gather. Left: mode B's specular splat (every connection queued for kSphConnect,
      which runs after the launch, with the mirrors' and planes' too); the camera legs' pass-through walk (a gel, a
-     half mirror) -- done, 0.464.0, but in a moving scene under the shutter, where the movers' program would
-     have to pass a gel of its own (an enumeration as the crossing queries' mover branch).
+     half mirror) -- done, 0.464.0, and in a moving scene too, 0.464.2 (the movers' program: a mover of one
+     material its own test's, a moving instance's crossings each its own).
+     Measured 2026-12-09 for the specular splat: its body compiled into the forward programs (a direct
+     callable, as the other splats) is 266 k PTX lines against 210 k, but OptiX compiles it single-threaded
+     for over 15 minutes (the programs without it: ~20 s) -- so not that way. The queue it is: every
+     connection a request (spheres', mirror spheres' and planes' alike) run by kSphConnect after the launch,
+     the waves sized so the queue cannot overflow (the OptiX build cannot connect one inline), or a wave whose
+     queue did overflow traced again on the CUDA kernel from a scratch film.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and

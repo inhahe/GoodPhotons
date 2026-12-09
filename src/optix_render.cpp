@@ -252,6 +252,7 @@ struct State {
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
     uint64_t sceneGen = 0, sceneBuild = 0;
+    unsigned long long accelSerial = 0;      // which build `accel` is (traversable's serial)
 
     ~State() {
         accel.release();
@@ -634,16 +635,19 @@ bool supports(const Scene& scene, std::string& why) {
     return why.empty();
 }
 
-unsigned long long traversable(const Scene& scene, std::string& err) {
+unsigned long long traversable(const Scene& scene, std::string& err, unsigned long long* serial) {
     if (!context(err)) return 0;
     State& s = *g_state;
-    if (s.accel.handle() && s.scene == &scene && s.sceneGen == scene.generation && s.sceneBuild == scene.buildCount)
-        return s.accel.handle();
-    s.scene = nullptr;
-    if (!s.accel.build(s.ctx, scene, err, /*renderBuild=*/true)) return 0;
-    s.scene = &scene;
-    s.sceneGen = scene.generation;
-    s.sceneBuild = scene.buildCount;
+    if (!(s.accel.handle() && s.scene == &scene && s.sceneGen == scene.generation &&
+          s.sceneBuild == scene.buildCount)) {
+        s.scene = nullptr;
+        ++s.accelSerial;   // the old build is gone, whatever comes of this one
+        if (!s.accel.build(s.ctx, scene, err, /*renderBuild=*/true)) return 0;
+        s.scene = &scene;
+        s.sceneGen = scene.generation;
+        s.sceneBuild = scene.buildCount;
+    }
+    if (serial) *serial = s.accelSerial;
     return s.accel.handle();
 }
 

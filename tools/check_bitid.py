@@ -50,7 +50,7 @@ a GPU case whose every pixel is within that relative tolerance: a GPU kernel the
 re-compiled can differ in the last bits (instruction scheduling, fused multiply-adds) -- 1e-3,
 say. The CPU cases are always held to bit identity. GPU modes M and S are not bit-deterministic
 at all (atomic deposits), so they are always judged at a floor of 1e-4 (NONDET_FLOOR; 3e-4 for the
-coated scene's M, NONDET_CASE), and GPU modes J and U, whose queued merges are summed by atomics,
+coated and flat scenes' M, NONDET_CASE), and GPU modes J and U, whose queued merges are summed by atomics,
 at a rounding (1e-5), the determinism pass included. A change meant to alter some renders shows up here as differing
 cases, with the mean change to judge them by. Exits 0 when every case is identical (or within
 its tolerance), 1 otherwise.

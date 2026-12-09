@@ -977,6 +977,18 @@ static void dSetLenScale(const gpu::DScene& sc) {
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_lenScale, &sc.lenScale, sizeof sc.lenScale));
 }
 
+// Whether a surface of `scene` shows a material light passes straight on (Scene::passThroughAny counts those
+// declared, placed or not): a triangle, a sphere, an isosurface, a curve, or an instance's.
+static bool scenePlacesStraight(const Scene& scene) {
+    if (!scene.passThroughAny) return false;
+    const auto straight = [&](int m) { return m >= 0 && (size_t)m < scene.mats.size() && scene.mats[(size_t)m].straight; };
+    for (const Tri& t : scene.tris) if (straight(t.matId)) return true;
+    for (const Sphere& sp : scene.spheres) if (straight(sp.matId)) return true;
+    for (const Implicit& im : scene.implicits) if (straight(im.matId)) return true;
+    for (const CurveSeg& cs : scene.curveSegs) if (straight(cs.matId)) return true;
+    for (const MeshInstance& in : scene.instances) if (scene.instancePassesStraight(in)) return true;
+    return false;
+}
 static void buildUploadScene(const Scene& scene, DUpload& up) {
     using namespace gpu;
     auto keep = [&](void* p) { if (p) up.frees.push_back(p); return p; };
@@ -2114,7 +2126,9 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
     sc.sceneCenter = {scene.sceneCenter.x, scene.sceneCenter.y, scene.sceneCenter.z};
     sc.sceneRadius = scene.sceneRadius;
     sc.lenScale = scene.lenScale;
-    sc.passThroughAny = scene.passThroughAny ? 1 : 0;
+    // What a surface shows, not what the scene declares (Scene::passThroughAny): a camera leg then asks to pass
+    // such a face only where one stands (dLegThrough; the RT cores' kOtPassStraight).
+    sc.passThroughAny = scenePlacesStraight(scene) ? 1 : 0;
     sc.compoundStraightAny = scene.compoundStraightAny ? 1 : 0;
     // The spectral carrier's cells (Scene::specCells), and each emitter's emission over them.
     {
@@ -2646,8 +2660,9 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
 // render uploads anything (cameraPassMay, then otRouteDecide; otRouteRefuse): its cameras `cams` and mode, and how
 // launchForward runs it (`wavefront`, `heroC`, `beamGather`, `stableSeed`). Null without the OptiX build. And
 // readied once the scene is uploaded (otCameraMake). otCameraStale: whether a route kept across a render's calls
-// (CudaForwardRoute) was made for another traversable than `scene`'s now (optixrender keeps one: another scene's
-// render between two calls rebuilds it), and must be decided again.
+// (CudaForwardRoute, a flight's session) was made for another build of the traversable than `scene`'s now
+// (optixrender keeps one: another scene's render between two calls rebuilds it, maybe at the same address), and
+// must be decided again -- asking builds `scene`'s again where it was put out, as the next launch needs.
 static std::shared_ptr<OtForward> otCameraRoute(const Scene& scene, const std::vector<Camera>& cams, int camModeInt,
                                                 bool wavefront, int heroC, bool beamGather, bool stableSeed);
 static void otCameraMake(OtForward* ot, const DUpload& up);
@@ -2892,6 +2907,10 @@ struct SharedGpuSession {
     size_t posedCap = 0;                    // ...in DCameras
     SphQueue sphQ;                          // mode B's glass-sphere connection queue (launchForward)
     std::shared_ptr<OtForward> ot;          // the flight's route (otCameraRoute); null: the CUDA kernel's
+    // What it was decided for, to decide it again (otCameraStale): the scene, its cameras, the beams' gather.
+    const Scene* scene = nullptr;
+    std::vector<Camera> cams;
+    bool beamGather = false;
     gpu::DCamSet cs{};
     int  camModeInt = 0;
     bool wavefront = false;
@@ -2925,6 +2944,9 @@ SharedGpuSession* sharedForwardGpuBegin(const Scene& scene,
     s->maxBounce = maxBounce >= 1 ? maxBounce : 32;
     s->nc = nc; s->wavefront = wavefront; s->heroC = heroC;
     s->camModeInt = (camMode == 'A') ? CAM_A : CAM_B;   // shared pass never runs mode C
+    s->scene = &scene;
+    s->cams = cams;
+    s->beamGather = beamGather;
     s->ot = otCameraRoute(scene, cams, s->camModeInt, wavefront, heroC, beamGather, false);   // before the upload
 
     // Bake the scene ONCE, then bake every camera against it (the win: one photon set,
@@ -3000,6 +3022,10 @@ void sharedForwardGpuBatch(SharedGpuSession* s, long long N,
                            unsigned long long seedBase, bool diffraction) {
     if (!s || N <= 0) return;
     dSetLenScale(s->up.sc);
+    if (otCameraStale(*s->scene, s->ot.get())) {   // decided again for the traversable as it is now
+        s->ot = otCameraRoute(*s->scene, s->cams, s->camModeInt, s->wavefront, s->heroC, s->beamGather, false);
+        otCameraMake(s->ot.get(), s->up);
+    }
     launchForward(s->up, s->cs, s->d_energy, N, diffraction, seedBase,
                   s->wavefront, s->camModeInt, s->heroC, s->maxBounce, false, &s->d_posed,
                   &s->posedCap, &s->sphQ, s->ot.get());
@@ -4973,32 +4999,16 @@ static bool familyOnRtCores(optixrender::Family family, size_t paramsBytes, cons
     return optixrender::supports(scene, why) &&
            optixrender::prepare(family, paramsBytes, optixrender::reachOf(scene, false, timed) | more, prog, why);
 }
-// Whether a photon pass with cameras (modes A, B and C) may trace on the RT cores, why not where not (familyOnRtCores
-// asks the rest): on the megakernel (the wavefront backend, `wavefront` as launchForward settles it, stays CUDA's);
-// in modes A and B no face light passes straight on (a gel, a half mirror) where the photons carry a time over a
-// scene that moves (`timed`: their camera legs pass such faces by an any-hit query, kOtPassStraight, which the
-// movers' program, finding only a mover's nearest crossing, cannot answer); and in mode B nothing its specular
-// splat connects through -- a glass or mirror sphere, a mirror plane -- (compiled out of the OptiX build:
-// camSpecularSplatAllVtxN). A camera that moves under the shutter takes its posed copies by the launch index
-// (dCamSetSlot).
-// Whether a surface of `scene` shows a material light passes straight on (Scene::passThroughAny counts those
-// declared, placed or not): a triangle, a sphere, an isosurface, a curve, or an instance's.
-static bool scenePlacesStraight(const Scene& scene) {
-    if (!scene.passThroughAny) return false;
-    const auto straight = [&](int m) { return m >= 0 && (size_t)m < scene.mats.size() && scene.mats[(size_t)m].straight; };
-    for (const Tri& t : scene.tris) if (straight(t.matId)) return true;
-    for (const Sphere& sp : scene.spheres) if (straight(sp.matId)) return true;
-    for (const Implicit& im : scene.implicits) if (straight(im.matId)) return true;
-    for (const CurveSeg& cs : scene.curveSegs) if (straight(cs.matId)) return true;
-    for (const MeshInstance& in : scene.instances) if (scene.instancePassesStraight(in)) return true;
-    return false;
-}
-static bool cameraPassMay(const Scene& scene, int camModeInt, bool wavefront, bool timed, std::string& why) {
+// Whether a photon pass with cameras of mode `camModeInt` (modes A, B and C) may trace on the RT cores, every reason
+// why not in `why` where not (familyOnRtCores asks the rest): on the megakernel (`wavefront`: the wavefront backend,
+// as launchForward settles it, stays CUDA's), and in mode B nothing its specular splat connects through -- a glass
+// or mirror sphere, a mirror plane -- (compiled out of the OptiX build: camSpecularSplatAllVtxN). A camera leg
+// through a gel or a half mirror takes an any-hit query (kOtPassStraight), and a camera that moves under the shutter
+// its posed copies by the launch index (dCamSetSlot).
+static bool cameraPassMay(const Scene& scene, int camModeInt, bool wavefront, std::string& why) {
     std::string no;   // every reason (REFERENCE.md: a run that keeps to the CUDA walk names each)
     const auto add = [&](const char* r) { no += (no.empty() ? "" : "; ") + std::string(r); };
     if (wavefront) add("it runs on the wavefront backend");
-    if (camModeInt != gpu::CAM_C && timed && scenePlacesStraight(scene))
-        add("its camera legs cross a face light passes (a gel, a half mirror) in a scene that moves");
     if (camModeInt == gpu::CAM_B && !scene.dielSphereIdx.empty()) add("mode B connects through a glass sphere");
     if (camModeInt == gpu::CAM_B && !scene.mirrorSphereIdx.empty()) add("mode B connects through a mirror sphere");
     if (camModeInt == gpu::CAM_B && (!scene.mirrorPlanes.empty() || !scene.mirrorPlaneParts.empty()))
@@ -5095,6 +5105,7 @@ struct OtRoute {
     bool on = false;                // the launches trace on the RT cores
     optixrender::Prepared prog;
     unsigned long long handle = 0;  // the traversable
+    unsigned long long accelSerial = 0;   // ... which build of optixrender's (traversable's serial)
     std::string why;                // why not, where not
     unsigned reachMore = 0;         // what its stack holds besides the scene's reach (kReach bits; familyOnRtCores)
     std::shared_ptr<OtCommon> common;   // its launch state (otRouteMake), freed with the last route holding it
@@ -5210,7 +5221,7 @@ static void otRouteDecide(OtRoute& r, const Scene& scene, bool timed) {
     r.why.clear();
     r.handle = 0;
     if (familyOnRtCores(r.family, r.paramsBytes, scene, timed, r.reachMore, r.prog, r.why))
-        r.handle = optixrender::traversable(scene, r.why);
+        r.handle = optixrender::traversable(scene, r.why, &r.accelSerial);
     r.on = r.handle != 0;
     if (!r.on && g_rtCores == 2)
         throw std::runtime_error(std::string("-rtcores on: the ") + r.what +
@@ -5261,7 +5272,7 @@ static std::shared_ptr<OtForward> otCameraRoute(const Scene& scene, const std::v
                        });
     std::string no;
     if (cameraPassMay(scene, camModeInt, cudaForwardRunsWavefront(scene, wavefront, heroC, beamGather, nc, stableSeed),
-                      timed, no)) {
+                      no)) {
         otRouteDecide(*ot, scene, timed);
     } else {
         std::string more;   // the scene's own, which otRouteDecide would have named
@@ -5276,7 +5287,9 @@ static void otCameraMake(OtForward* ot, const DUpload& up) {
 static bool otCameraStale(const Scene& scene, const OtForward* ot) {
     if (!ot || !ot->on) return false;
     std::string why;
-    return optixrender::traversable(scene, why) != ot->handle;
+    unsigned long long serial = 0;
+    // Built again where another scene's took its place, as the next launch needs it; its serial then moves.
+    return optixrender::traversable(scene, why, &serial) == 0 || serial != ot->accelSerial;
 }
 // Whether a launch is to fail as a failed launch does, for check_rtcores to take the failure paths: env `env`
 // (FTRACE_RTCORES_FAIL_<...>_LAUNCH=<n>, its value `at`: otFailAt) names the n-th of the process's launches `count`
@@ -5481,6 +5494,11 @@ static bool otCameraStale(const Scene&, const OtForward*) { return false; }
 #endif
 
 static size_t mostLocalOf(const std::vector<const void*>& ks);
+#ifdef HAVE_OPTIX_RENDER
+// What route `r`'s launches reserve on the RT cores: its programs' stack for every thread the card holds, as OptiX
+// reserves it (the VRAM preflight's and a flight's room check's one rule).
+static size_t otRouteLocal(const OtRoute& r) { return r.prog.stackBytes * residentThreads(); }
+#endif
 // A render's kernel, and the OptiX route that takes its launches over where the render has one (null: none).
 struct RoutedKernel {
     const void* kernel;
@@ -5498,7 +5516,7 @@ static size_t routedLocalBytes(std::initializer_list<RoutedKernel> ks) {
     for (const RoutedKernel& k : ks) {
 #ifdef HAVE_OPTIX_RENDER
         if (k.route && k.route->on) {
-            most = std::max(most, k.route->prog.stackBytes * residentThreads());
+            most = std::max(most, otRouteLocal(*k.route));
             continue;
         }
 #endif
@@ -5509,7 +5527,7 @@ static size_t routedLocalBytes(std::initializer_list<RoutedKernel> ks) {
 
 static size_t otCameraLocalBytes(const OtForward* ot) {
 #ifdef HAVE_OPTIX_RENDER
-    return ot && ot->on ? ot->prog.stackBytes * residentThreads() : 0;
+    return ot && ot->on ? otRouteLocal(*ot) : 0;
 #else
     (void)ot;
     return 0;
@@ -5588,7 +5606,7 @@ GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool be
         std::string why;
         optixrender::Prepared prog;
         const int camModeInt = camMode == 'A' ? CAM_A : camMode == 'C' ? CAM_C : CAM_B;
-        if (cameraPassMay(scene, camModeInt, wf, timed, why) &&
+        if (cameraPassMay(scene, camModeInt, wf, why) &&
             familyOnRtCores(OtForward::kFamily, OtForward::kParamsBytes, scene, timed, optixrender::kReachCameras,
                             prog, why))
             return GpuRoute{(const void*)&g_rtCoresRoute[optixrender::kForward]};

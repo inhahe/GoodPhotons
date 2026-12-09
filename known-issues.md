@@ -665,12 +665,12 @@ own route: on rtbench_meshes (320x180, 8 passes) the visible points 3.7x the CUD
 (the density loop over a large early radius's photons stays on the shader cores), the session's kernels 2.3x
 with its photon passes.
 
-**The camera passes (RT-MODES stage 6, 0.462.0-0.463.0):** modes A, B and C -- a render, a shared flight, a moving
-camera under its shutter, the cameras' beam gather -- trace their photons and the splats to their cameras on the RT
-cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on the CUDA kernel, each saying why: the wavefront
-backend, modes A and B through a gel or a half mirror in a scene that moves under the shutter (the movers'
-program cannot pass one; elsewhere an any-hit query passes it, 0.464.0), and mode B through a glass or mirror sphere
-or a mirror (its specular splat, compiled out of the build).
+**The camera passes (RT-MODES stage 6, 0.462.0-0.464.2):** modes A, B and C -- a render, a shared flight, a moving
+camera under its shutter, the cameras' beam gather, legs through a gel or a half mirror (an any-hit query passes
+it, 0.464.0; in a scene that moves under the shutter too, the movers' program passing each crossing, 0.464.2) --
+trace their photons and the splats to their cameras on the RT cores: mode B 4.9x the CUDA kernel on
+rtbench_meshes. Still on the CUDA kernel, each saying why: the wavefront backend, and mode B through a glass or
+mirror sphere or a mirror (its specular splat, compiled out of the build; TODO 6b).
 
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
@@ -713,6 +713,19 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
+
+## DONE (0.464.2): REVIEW-v0.464 — the Opus (xhigh) review of 0.464.0-0.464.1 (camera legs through a gel, REVIEW-v0.463's fixes)
+
+Eleven findings, each checked against the code; all fixed (0.464.2's commit message has each). The device asked
+the pass-straight query wherever a gel was declared while the refusal asked where one was placed, so a moving
+scene declaring an unused gel reached the movers' trap (`DScene::passThroughAny` is the placed test now, which also
+spares a scene that only declares one the forced any-hit); the custom primitives' pass test read an any-hit
+query's unset material (`otCustomMat`); a kept route was judged by its traversable's handle, which a rebuild can
+reuse (optixrender's accel serial now), and a shared flight's route was never judged at all; the movers' program
+trapped on the query where it can pass each crossing (moving scenes now trace their gels on the RT cores, no
+refusal left for them); a misplaced doc comment, a flag carried in a pointer, the stack reservation computed
+twice, check_bitid's docstring; tests: a gel isosurface, sphere and instance, a moving scene with a gel and one
+declaring an unused gel.
 
 ## DONE (0.464.1): REVIEW-v0.463 — the Opus (xhigh) review of 0.463.0 (moving cameras, the beam gather, REVIEW-v0.462's fixes)
 

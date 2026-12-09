@@ -6121,17 +6121,17 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
 }
 // Whether the ray (o, dir) meets any primitive with t in [tmin, tMax] -- a camera leg's (`camLeg`) not what hides
 // from the camera, curves past `curveTmin`, sphere `skipSph` unseen.
-// `metPT`, where given: the faces light passes straight on do not block, and one the ray met sets it
-// (kOtPassStraight; occludedGeometry's skipPassThrough).
+// `passStraight`: the faces light passes straight on do not block (kOtPassStraight; occludedGeometry's
+// skipPassThrough), and one the ray met sets `*metPT` (where given).
 __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const DVec3& dir, Real tmin, Real tMax,
                                          bool camLeg = false, Real curveTmin = (Real)0, int skipSph = -1,
-                                         bool* metPT = nullptr) {
+                                         bool passStraight = false, bool* metPT = nullptr) {
     unsigned left = 0;
     const bool hit = dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
                                  make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax,
                                  kOtAnyHit | ((camLeg && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc) |
-                                     (metPT ? kOtPassStraight : 0u),
-                                 (float)curveTmin, skipSph, metPT ? &left : nullptr);
+                                     (passStraight ? kOtPassStraight : 0u),
+                                 (float)curveTmin, skipSph, &left);
     if (metPT && (left & kOtMetStraight)) *metPT = true;
     return hit;
 }
@@ -6552,17 +6552,11 @@ __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const 
                                          Real curveTmin = (Real)0, int skipSph = -1,
                                          bool skipPassThrough = false, bool* metPT = nullptr) {
     if (tmin < (Real)0) tmin = dEpsAt(o);
-    if (skipPassThrough && sc.passThroughAny) {
-#if FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY)
-        bool met = false;
-        const bool hit = dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph, &met);
-        if (metPT && met) *metPT = true;
-        return hit;
-#else
-        __trap();
+    const bool passStraight = skipPassThrough && sc.passThroughAny;
+#if !FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY)
+    if (passStraight) __trap();
 #endif
-    }
-    return dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph);
+    return dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph, passStraight, metPT);
 }
 #else
 __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
