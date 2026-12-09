@@ -407,15 +407,18 @@ inline bool intersectImplicit(const Ray& r, const Implicit& im, double tmin, Hit
         (eAx == 0 ? nEnter.x : eAx == 1 ? nEnter.y : nEnter.z) = eSgn;
         (xAx == 0 ? nExit.x  : xAx == 1 ? nExit.y  : nExit.z)  = xSgn;
     }
-    double t0 = tmin, t1 = hit.t;
+    // The march runs to the container's exit, never to hit.t, and stops past hit.t having found nothing
+    // nearer: where it brackets a root then depends on the ray alone, not on what the ray met first. (The
+    // device's OptiX intersection program can run again for its primitive, its box in two leaves, with hit.t
+    // that primitive's own root, which as the march's end would bracket and refine it anew; the twins march
+    // alike.)
+    double t0 = tmin;
     if (tEnter > t0) t0 = tEnter;
-    if (tExit  < t1) t1 = tExit;
-    if (t1 < t0) return false;
+    if (tExit < t0 || hit.t < t0) return false;
+    const double t1 = tExit;
     // `capped` draws the container face where the ray is inside the solid at a
-    // container crossing. `exitIsContainer` = the far clip ended at the container wall
-    // (not at a nearer surface via hit.t), so a far cap there is genuinely visible.
-    const bool capped          = im.capped;
-    const bool exitIsContainer = (tExit <= hit.t);
+    // container crossing.
+    const bool capped = im.capped;
 
     const double dlen    = length(r.d);
     const int    N       = (int)im.nodes.size();
@@ -497,8 +500,8 @@ inline bool intersectImplicit(const Ray& r, const Implicit& im, double tmin, Hit
             // bisection and the guarded regula-falsi only shrink the bracket), and
             // t >= t0 >= tmin, so when tn < hit.t acceptance is guaranteed — the
             // boolean answer is known without refining or computing the gradient.
-            // (tn == hit.t only on a `last` step clamped by hit.t; then refine below
-            // to decide th < hit.t exactly as the full path does.)
+            // (A step ending at or past hit.t refines below, to decide th < hit.t
+            // exactly as the full path does.)
             if (anyHit && tn < hit.t) return true;
             // Refine the bracket [t, tn] to a precise root (residual ~1e-12) so the
             // hit's ray-spawn offset (Scene::hitEps) lands safely on the correct side. Bisection
@@ -541,13 +544,14 @@ inline bool intersectImplicit(const Ray& r, const Implicit& im, double tmin, Hit
         }
         if (last) {
             // FAR CAP: reached the container exit still inside the solid (fn<0) — the
-            // exit face seals the sawn-off solid. Only when the far clip is the
-            // container itself (not a nearer surface via hit.t). Handles rays that
-            // originate inside the solid (bounce/transmission/shadow) and exit a cap.
-            if (capped && exitIsContainer && fn < 0.0 && tExit >= tmin && tExit < hit.t)
+            // exit face seals the sawn-off solid, where it is nearer than the closest
+            // hit so far. Handles rays that originate inside the solid
+            // (bounce/transmission/shadow) and exit a cap.
+            if (capped && fn < 0.0 && tExit >= tmin && tExit < hit.t)
                 return anyHit ? true : writeHit(tExit, r.o + r.d * tExit, nExit, 0.0);
             return false;
         }
+        if (tn >= hit.t) return false;   // what is left lies past the closest hit so far
         t = tn; f = fn;
     }
     return false;

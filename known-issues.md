@@ -714,6 +714,32 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
+## OPEN (2026-12-09): RT-COMPILE-ROUNDING — the RT cores' programs and the CUDA kernels round some arithmetic a last bit apart
+
+Through a glass isosurface whose field is more than a distance (check_rtcores' ISO blob, `r - 0.8 -
+0.15*noise(...)`, or `r - 0.8 - 0.15*sin(9*x)*sin(7*y)`), mode R on the RT cores and on the CUDA walk send 7-9 %
+of the pixels' paths elsewhere (`pixels off by >1%`), where a smooth blob (`r - 0.8`) agrees to 0.1 % (after
+ISO-MARCH-CAP below). Both routes are deterministic run to run, so it is not a race; the march and the
+intersection program are the same code with the same inputs, which leaves the compiles: the CUDA kernels are
+nvcc's for sm_89, the OptiX programs OptiX-IR for compute_75 that the driver compiles, and the field's float
+arithmetic (`dFieldEvalF`'s expression VM and leaf transforms, the march's `o + d t`) may be contracted into
+FMAs differently. The images agree in law (a glass path is chaotic, so any last bit sends it elsewhere), so
+nothing renders wrong; what is lost is check_rtcores' sample-by-sample comparison for such scenes. Next: find
+the operation that rounds apart (a field of one op at a time against the CUDA walk), then pin its rounding
+(`__fmul_rn`/`__fadd_rn`, or `__fmaf_rn` where an FMA is wanted) so both compiles evaluate it alike, and
+measure what that costs the march (gallery.ftsl).
+
+## DONE (0.464.3): ISO-MARCH-CAP — an isosurface's root moved with what else the ray met, so glass paths parted between the routes
+
+B_gelshapes (0.464.2) failed check_rtcores: through a gel blob 3.3 % of mode B's 8x8 blocks off by >1 %, through
+a glass one 1.9 % of mode R's pixels and 6.7 % of mode M's. `intersectImplicit` marched to the closest hit so far
+(`hit.t`), so the step that bracketed a root -- and the refined root -- depended on what the ray had met before.
+On the CUDA walk that rarely mattered; an OptiX intersection program that runs again for its primitive (its box
+in two leaves) runs with that primitive's own root as the closest, which as the march's end brackets and refines
+it anew, a last bit apart. The march now runs to the container's exit, accepting only a root nearer than the
+closest hit and stopping once past it (the host's twin alike). check_rtcores' `glassiso` (a smooth glass blob)
+fails without it (1.9 % of pixels) and passes with it (0.12 %).
+
 ## DONE (0.464.2): REVIEW-v0.464 — the Opus (xhigh) review of 0.464.0-0.464.1 (camera legs through a gel, REVIEW-v0.463's fixes)
 
 Eleven findings, each checked against the code; all fixed (0.464.2's commit message has each). The device asked

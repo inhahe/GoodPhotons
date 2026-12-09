@@ -4545,12 +4545,15 @@ __device__ static bool intersectImplicit(const DScene& sc, const DImplicit& im,
         if (eAx == 0) neX = eSgn; else if (eAx == 1) neY = eSgn; else neZ = eSgn;
         if (xAx == 0) nxX = xSgn; else if (xAx == 1) nxY = xSgn; else nxZ = xSgn;
     }
-    double t0 = tmin, t1 = hit.t;
+    // The march runs to the container's exit, never to hit.t, and stops past hit.t having found nothing nearer:
+    // where it brackets a root then depends on the ray alone, not on what the ray met first. An OptiX
+    // intersection program that runs again for its primitive (its box in two leaves) runs with hit.t that
+    // primitive's own root, which as the march's end would bracket and refine it anew (host twin).
+    double t0 = tmin;
     if (tEnter > t0) t0 = tEnter;
-    if (tExit  < t1) t1 = tExit;
-    if (t1 < t0) return false;
-    const bool capped          = (im.capped != 0);
-    const bool exitIsContainer = (tExit <= (double)hit.t);
+    if (tExit < t0 || (double)hit.t < t0) return false;
+    const double t1 = tExit;
+    const bool capped = (im.capped != 0);
 
     const double dlen = sqrt(dx*dx + dy*dy + dz*dz);
     const int MAX_STEP = 2048;
@@ -4610,8 +4613,8 @@ __device__ static bool intersectImplicit(const DScene& sc, const DImplicit& im,
             // [0, tn - t]: the trial point is guarded strictly interior). So when (double)t >=
             // tmin and (double)tn < (double)hit.t, the acceptance test below is guaranteed to
             // pass — return the boolean without refining. (The guard is conservative: t =
-            // (float)t0 can round below tmin, and tn == t1F can sit at/above hit.t after the
-            // float clamp; those rare corners take the full path.)
+            // (float)t0 can round below tmin, and tn can sit at/above hit.t; those take the
+            // full path.)
             if (anyHit && (double)t >= (double)tmin && (double)tn < (double)hit.t) return true;
             // Refine about the step's start, not the ray's origin. In float, o + d t rounds
             // like the ray's coordinates, which a camera far from the surface makes far coarser
@@ -4665,12 +4668,13 @@ __device__ static bool intersectImplicit(const DScene& sc, const DImplicit& im,
             return writeHit(th, px, py, pz, gx, gy, gz, curvG);
         }
         if (last) {
-            // FAR CAP: reached the container exit still inside the solid (fn<0), and the
-            // far clip is the container itself — seal the sawn-off solid.
-            if (capped && exitIsContainer && fn < 0.0f && tExit >= tmin && tExit < (double)hit.t)
+            // FAR CAP: reached the container exit still inside the solid (fn<0), nearer than
+            // the closest hit so far — seal the sawn-off solid.
+            if (capped && fn < 0.0f && tExit >= tmin && tExit < (double)hit.t)
                 return anyHit ? true : writeHit(tExit, ox + dx*tExit, oy + dy*tExit, oz + dz*tExit, nxX, nxY, nxZ, 0.0);
             return false;
         }
+        if ((double)tn >= (double)hit.t) return false;   // what is left lies past the closest hit so far
         t = tn; f = fn;
     }
     return false;

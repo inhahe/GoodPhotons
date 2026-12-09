@@ -14191,7 +14191,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   and reports the kind as the hit's. The query's state rides in three payload values (any-hit or closest, a
   camera ray's, the curves' tmin, the sphere to skip). After the traversal a sphere's or a curve's hit record
   is made again by the same test (cheap); an isosurface's, which is sphere-traced, is kept from the
-  intersection program that accepted it (`DOtCommon::slots`, a `DOtSlot` a launch index). gallery.ftsl renders
+  intersection program that accepted it (`DOtCommon::slots`, a `DOtSlot` a launch index). The march runs to
+  the container's exit whatever the ray met first, and accepts a root only nearer than that (0.464.3): it ended
+  at the closest hit so far, and an intersection program that runs again for its primitive (its box in two
+  leaves) does so with that primitive's own root as the closest, which as the march's end bracketed and refined
+  the root anew, a last bit apart -- through a glass blob, enough to send 1.9 % of mode R's pixels elsewhere
+  than the CUDA walk's (the march is the host's twin, so the CPU's changed alike). gallery.ftsl renders
   3.2x faster than with the CUDA walk (320x180, 64 spp: 2.46 s against 7.90) though its time is the
   isosurfaces' marching, which the RT cores do not do; hair_basics 2.3x (1.95 s against 0.84).
 - **Hair** runs the CUDA walk's own fibre code (the build no longer compiles it out). A shadow ray's

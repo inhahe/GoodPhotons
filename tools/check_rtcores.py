@@ -25,6 +25,9 @@ path went on differently: a few pixels, never the image's level.
                      the CUDA walk's own sphere test in the intersection program)
               iso    the box with an isosurface (a noisy blob) for the torus (its record kept from the
                      intersection program, not traced again)
+              glassiso a smooth glass blob before the back wall: rays that refract through it, each crossing
+                     a root the march brackets alike on both routes, whatever the ray met first (an
+                     intersection program run again for its primitive ended the march at its own root)
               gallery scenes/gallery.ftsl at 320x180: spheres, isosurfaces, glass, a mirror
               curve  the box with a diffuse curve for the torus
               hidden the box with a second light in view, `hide_camera on`: camera rays pass it (a
@@ -167,6 +170,14 @@ SPHERE = BOX.replace('mesh "glass_torus"', 'sphere {{ center 0.5 0.3 0.45  radiu
 ISO = BOX.replace('mesh "glass_torus"', 'isosurface {{ material steel  translate 0.5 0.3 0.45  scale 0.2\n'
                   '    function {{ expr "r - 0.8 - 0.15*noise(3*x, 3*y, 3*z)" }}\n'
                   '    contained_by {{ min -1.2 -1.2 -1.2  max 1.2 1.2 1.2 }}  max_gradient 3 }}\n# mesh "glass_torus"')
+# A smooth blob in glass: its rays bend at each crossing, so a crossing found a last bit apart sends a path
+# elsewhere. (ISO's noisy field is not used: the two routes' compiles evaluate it a last bit apart, known-issues.md
+# RT-COMPILE-ROUNDING.)
+GLASS_ISO = BOX.replace("{medium}",
+                        'isosurface {{ material glass  translate 0.25 0.25 0.75  scale 0.12\n'
+                        '    function {{ expr "r - 0.8" }}\n'
+                        '    contained_by {{ min -1.2 -1.2 -1.2  max 1.2 1.2 1.2 }}  max_gradient 3 }}\n'
+                        '{medium}')
 CURVE = BOX.replace('mesh "glass_torus"', 'curve {{ material white  radius 0.02  segments 16  point 0.3 0.1 0.4'
                     '  point 0.5 0.4 0.5  point 0.7 0.2 0.6  point 0.6 0.6 0.4 }}\n# mesh "glass_torus"')
 HIDDEN = BOX.replace("{medium}", """light area {{
@@ -425,7 +436,8 @@ def main():
             scenes["split1"] = (p, ["-spp", "64", "-heroc", "1", "-herosplit"])
     scenes["curv"] = (os.path.join(ROOT, "scenes", "pattern_curvature.ftsl"), ["-spp", "64", "-r", "360", "200"])
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
-    for name, text in (("sphere", SPHERE), ("iso", ISO), ("curve", CURVE), ("hidden", HIDDEN), ("gel", GEL),
+    for name, text in (("sphere", SPHERE), ("iso", ISO), ("glassiso", GLASS_ISO), ("curve", CURVE),
+                       ("hidden", HIDDEN), ("gel", GEL),
                        ("motion", MOTION), ("cammove", CAMMOVE)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
