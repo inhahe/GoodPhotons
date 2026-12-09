@@ -13909,13 +13909,17 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
 - **Families of programs.** Each kind of launch is a family of its own (`FT_OT_FAMILY`, `optix_render_dc.h`):
   the backward walk's (mode R: `__raygen__backward`, launched with a `DOtLaunch`), the forward trace's (a
   photon pass: `__raygen__forward`, with a `DOtForwardLaunch`) and the photon map's gather (mode M's camera
-  side: `__raygen__gather`, with a `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for it). optix_render_dev.cu is compiled once a family,
-  with the family's launch parameters (each begins with a `DOtCommon`: the scene, the launch indices' slots,
-  the movers, the reach), raygen and direct callables (`FT_OT_DC_LIST_BACKWARD`, `FT_OT_DC_LIST_FORWARD`; the
-  other family's dispatchers are still declared, their ids a number no table holds, `kOtDcNone`), and in the
-  two variants below: four modules, each compiled by the driver only when a render first wants it, so mode
-  R's compile is what it was. The host's tables are a family's (`optixrender::FamilyDesc`: its raygens, its
-  callables and the graph of their calls, those only some renders reach, each variant's IR), and
+  side: `__raygen__gather`, with a `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for it).
+  optix_render_dev.cu is compiled once a family, with the family's launch parameters (each begins with a
+  `DOtCommon`: the scene, the launch indices' threads and slots, the movers, the reach, and the gather's view
+  of `-stop` and its progress counter, `stopFlag`, `stopSeen`, `gatherDone`, null in the others), raygen and
+  direct callables (`FT_OT_DC_LIST_BACKWARD`, `_FORWARD`, `_GATHER`; the other families' dispatchers are still
+  declared, `FT_OT_DC_LIST_OTHER`, their ids a number no table holds, `kOtDcNone`), and in the two variants
+  below: six modules, each compiled by the driver only when a render first wants it, so mode R's compile is
+  what it was. Which families answer the footprint's crossing queries is `FT_OT_FAMILY_CROSSINGS`'s to say
+  (*The footprint's crossing queries*). The host's tables are a family's (`optixrender::FamilyDesc`: its
+  raygens, its callables and the graph of their calls, those only some renders reach, each variant's IR,
+  whether it answers crossing queries), and
   `prepare(family, ...)` readies one family's programs for the launches that follow. Each family's graph is
   read from its own PTX (`tools/optix_dc_graph.py --list FT_OT_DC_LIST_<FAMILY>`, into
   `optix_render_<family>_graph.h`). The forward trace's walks -- the single-wavelength photon walk
@@ -13965,9 +13969,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
 - **The photon map's gather** (RT-MODES, 0.459.0). Mode M's camera side, `kGather`'s body (`gaSamples`), runs
   as `__raygen__gather` in a family of its own -- its launch parameters are not the photon pass's -- through a
   route of its own (`OtGather`, an `OtRoute` as the photon passes' is; decided before the render uploads, a
-  loaded map's render too, and readied after), each launch's samples the CUDA kernel's (thread g of G). The
-  walk (`dPhotonGather`) is its direct callable, 130 k PTX lines inlined (the family 137 k), compiled in 29 s,
-  a 16.1 KB stack. A gather's launches are independent, so one that fails sends the render's later ones to
+  loaded map's render too, and readied once the deposit is done -- its ~40 MB of launch state would otherwise
+  shrink the deposit's photon buffer, which takes what the card has free -- before the maps' upload and the
+  films), each launch's samples the CUDA kernel's (thread g of G). The
+  walk (`dPhotonGather`) is its direct callable, 130 k PTX lines inlined (the family 137 k); since 0.460.1
+  the footprint's coverage is one too (`gaCoverage`), and the programs compile in ~21 s (~20 for motion), a
+  19.0 KB stack. A gather's launches are independent, so one that fails sends the render's later ones to
   kGather (under `-rtcores on`, fails it). The device's view of `-stop` and the gather's progress counter,
   device globals the host sets by symbol in the CUDA build (`g_dGatherStop`, `g_dStopSeen`, `g_dGatherDone`),
   come through the launch in this build (`DOtCommon::stopFlag`, `stopSeen`, `gatherDone`, read by
@@ -14092,10 +14099,14 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
-  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>` fails the process's n-th photon launch as a failed launch does
-  (the photon passes' failure paths, which check_rtcores takes). The VRAM preflight weighs that
+  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>` and `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>` fail the process's
+  n-th photon or gather launch as a failed launch does (`otFailAsked`; the failure paths, `otRouteFailed`,
+  which check_rtcores takes). The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
-  route's OptiX entry), as it weighs a CUDA kernel's local memory, and `optix_render.cpp` asserts each
+  route's OptiX entry), as it weighs a CUDA kernel's local memory -- the route's alone: a launch that fails
+  after the render's buffers are sized falls back to a CUDA kernel whose local memory may be more (kBackward 23
+  KB a thread against 12.8), and on a full card that fails the render (QUESTIONS.md 8, whether to set room
+  aside for it) -- and `optix_render.cpp` asserts each
   family's graph's depth against the depth the pipeline is linked for. A dispatcher's argument pack (`DOtArgs`) holds
   references to the dispatcher's own parameters, so a by-value argument is copied once, not also into it.
 - **The register budget.** The shading's time is local memory, not arithmetic: under OptiX's default of 128

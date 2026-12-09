@@ -66,6 +66,12 @@
     X(gaGather, (dPhotonGather_otdc))                                                    \
     X(gaCoverage, (dGatherCoverage_otdc))
 
+// Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
+// FT_OT_CROSSINGS, the host's FamilyDesc::crossings): every family whose code reaches the footprint
+// (dWalkSegment, dFaceKindsAt), the gather's. A family that reaches it unnamed here fails when its module is
+// created, on the unresolved dOtTraceFaceKinds.
+#define FT_OT_FAMILY_CROSSINGS(f) ((f) == FT_OT_FAMILY_GATHER)
+
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD
 #define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_GATHER(X)

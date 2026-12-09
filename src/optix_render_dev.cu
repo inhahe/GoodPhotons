@@ -26,7 +26,7 @@
 #endif
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
 // face, dFaceKindsAt's count): the gather's, whose footprint walk they are. The others' programs are as before.
-#define FT_OT_CROSSINGS (FT_OT_FAMILY == FT_OT_FAMILY_GATHER)
+#define FT_OT_CROSSINGS FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY)
 
 extern "C" {
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
@@ -165,7 +165,7 @@ extern "C" __global__ void __raygen__gather() {
 }
 #elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 // The photon trace (kTrace): the same photons as the CUDA kernel's thread g of G, the launch's index of its width.
-// No camera of its set moves (forwardOnRtCores), so there are no posed copies to seed.
+// No camera of its set moves (familyOnRtCores), so there are no posed copies to seed.
 extern "C" __global__ void __raygen__forward() {
     const gpu::DOtForwardLaunch& p = params;
     const gpu::DScene& sc = gpu::otScene();

@@ -109,3 +109,24 @@ lives only in `TODO.md`'s last section. It belongs in the project's `CLAUDE.md`,
 haven't touched it.
 
 Your answer (yes / no):
+
+---
+
+## 8. RTCORES-FALLBACK-ROOM: set aside room for the CUDA fallback of a render on the RT cores?
+
+A render on the RT cores (`-rtcores auto`) whose launch fails partway goes to the CUDA kernel for the rest
+-- a gather launch, a photon pass's first, mode R's. The VRAM budget weighs each route at its OptiX stack
+alone, and the CUDA kernel can need more local memory than that (mode R: 23 KB a thread against 12.8), so on
+a card the render has filled, the fallback's first launch can find no room and fail the render instead of
+finishing it. Measured on an RTX 4090 (the preflight's figures): mode R on the RT cores budgets 2.37 GB of
+local memory, 3.76 GB with its fallback; mode M 3.70 against 3.98.
+
+- **(a)** Keep it as is: every render on the RT cores keeps that room for its scene, and the rare launch that
+  fails on a full card ends the render (as under `-rtcores on`).
+- **(b)** Weigh both: the fallback always has room, and every render on the RT cores loses that much
+  (1.4 GB in mode R) -- mode R's smaller stack would no longer let a larger scene fit.
+
+My recommendation: **(a)**: a launch failing on the RT cores is itself the rare case (a driver fault, the
+card out of memory already), and (b) would give up for it the room the smaller stack bought every render.
+
+Your answer:

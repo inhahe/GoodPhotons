@@ -4983,13 +4983,14 @@ struct OtCommon {
 // upload before its own buffers (otRouteMake: OtCommon and the family's own device copies, makeOwn), and kept by
 // its every launch.
 struct OtRoute {
-    OtRoute(optixrender::Family fam, const char* label, size_t bytes, unsigned indices)
-        : family(fam), what(label), paramsBytes(bytes), width(indices) {}
+    OtRoute(optixrender::Family fam, const char* label, const char* oneLabel, size_t bytes, unsigned indices)
+        : family(fam), what(label), one(oneLabel), paramsBytes(bytes), width(indices) {}
     OtRoute(const OtRoute&) = delete;
     OtRoute& operator=(const OtRoute&) = delete;
     virtual ~OtRoute() = default;   // a family's own copies its destructor frees (release)
     const optixrender::Family family;
     const char* const what;         // what [rtcores] lines call its launches ("photon passes", "gathers")
+    const char* const one;          // ... and one of them ("a photon pass", "a gather")
     const size_t paramsBytes;       // its launch struct's size
     const unsigned width;           // its launch's indices: the CUDA kernel's grid's threads
     bool on = false;                // the launches trace on the RT cores
@@ -4997,9 +4998,6 @@ struct OtRoute {
     unsigned long long handle = 0;  // the traversable
     std::string why;                // why not, where not
     OtCommon common;
-    // The launches on the RT cores since the owner last cleared it (OtForward: where there are any, a pass that
-    // then fails cannot go to the CUDA kernel, whose photons would not be theirs -- a fill's not its count's).
-    long long launched = 0;
     // The launch state released; the route then the CUDA kernel's.
     void release() {
         releaseOwn();
@@ -5012,10 +5010,14 @@ struct OtRoute {
 // The photon passes' route: the camera set (no camera) copied in at each launch.
 struct OtForward : OtRoute {
     OtForward()
-        : OtRoute(optixrender::kForward, "photon passes", sizeof(gpu::DOtForwardLaunch),
+        : OtRoute(optixrender::kForward, "photon passes", "a photon pass", sizeof(gpu::DOtForwardLaunch),
                   (unsigned)(kFwdNumBlocks * kFwdBlockSize)) {}
     ~OtForward() override { release(); }
     gpu::DCamSet* cs = nullptr;
+    // The launches on the RT cores since the owner last cleared it (a mode-S session, each pass): where there are
+    // any, a pass that then fails cannot go to the CUDA kernel, whose photons would not be theirs -- a fill's not
+    // its count's. (A gather's launches are independent: its route keeps no such count.)
+    long long launched = 0;
     bool makeOwn() override { return cudaMalloc(&cs, sizeof *cs) == cudaSuccess; }
     void releaseOwn() override {
         cudaFree(cs);
@@ -5026,7 +5028,7 @@ struct OtForward : OtRoute {
 // cleared at each launch.
 struct OtGather : OtRoute {
     OtGather()
-        : OtRoute(optixrender::kMapGather, "gathers", sizeof(gpu::DOtGatherLaunch),
+        : OtRoute(optixrender::kMapGather, "gathers", "a gather", sizeof(gpu::DOtGatherLaunch),
                   (unsigned)(gpu::kGatherGrid * gpu::kGatherBlock)) {}
     ~OtGather() override { release(); }
     gpu::DCamera* cam = nullptr;
@@ -5079,7 +5081,6 @@ static void otRouteDecide(OtRoute& r, const Scene& scene, bool timed) {
 // card has no room, its launches take the CUDA kernel, or under -rtcores on that is an error (thrown, `r` holding
 // nothing). Says the route whenever it differs from the last said.
 static void otRouteMake(OtRoute& r, const DUpload& up) {
-    r.launched = 0;
     if (r.on) {
         if (!r.common.make(up.sc, r.handle, r.width, r.why)) {
             r.release();
@@ -5094,6 +5095,27 @@ static void otRouteMake(OtRoute& r, const DUpload& up) {
     }
     sayRoute(r, r.on ? std::string(r.what) + " trace on the RT cores (OptiX)"
                      : std::string(r.what) + " take the CUDA kernel: " + r.why);
+}
+// Whether a launch is to fail as a failed launch does, for check_rtcores to take the failure paths: env `env`
+// (FTRACE_RTCORES_FAIL_<...>_LAUNCH=<n>) names the n-th of the process's launches `count` counts. `why` then says so.
+static bool otFailAsked(const char* env, long long& count, std::string& why) {
+    const char* e = std::getenv(env);
+    const long long at = (e && *e) ? std::atoll(e) : 0LL;
+    if (at <= 0 || ++count != at) return false;
+    why = std::string("a failure asked for (") + env + ")";
+    return true;
+}
+// Route `r`'s launch failed (`why`), having launched nothing: its state released and the route the CUDA kernel's
+// for the rest of the render, said; under -rtcores on that is an error (thrown: the launch's owner's guards free
+// what it holds), otherwise a warning on stderr.
+static void otRouteFailed(OtRoute& r, const std::string& why) {
+    cudaGetLastError();
+    r.release();
+    r.why = why;
+    sayRoute(r, std::string(r.what) + " take the CUDA kernel: " + why);
+    if (g_rtCores == 2) throw std::runtime_error(std::string("-rtcores on: ") + r.one + " failed on the RT cores: " + why);
+    std::fprintf(stderr, "[rtcores] warning: %s failed on the RT cores (%s) -- this render's %s take the CUDA kernel\n",
+                 r.one, why.c_str(), r.what);
 }
 // One photon pass of launchForward through route `f`, its arguments kTrace's (`cs` its camera set, with no
 // camera; `seedBase` the kernel's seed): the same photons, the launch's index of its width the kernel's thread
@@ -5122,15 +5144,8 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
         p.camMode = camMode;
         p.heroC = heroC;
         p.perPhotonSeed = perPhotonSeed;
-        // FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>: the process's n-th photon launch fails as a failed launch does --
-        // the failure paths below, which check_rtcores takes.
-        static const long long failAt = [] {
-            const char* e = std::getenv("FTRACE_RTCORES_FAIL_PHOTON_LAUNCH");
-            return (e && *e) ? std::atoll(e) : 0LL;
-        }();
         static long long launches = 0;
-        if (failAt > 0 && ++launches == failAt) {
-            why = "a failure asked for (FTRACE_RTCORES_FAIL_PHOTON_LAUNCH)";
+        if (otFailAsked("FTRACE_RTCORES_FAIL_PHOTON_LAUNCH", launches, why)) {
         } else if (optixrender::launch(f.prog, "__raygen__forward", &p, sizeof p, f.width, why)) {
             cudaCheckKernel("forward (OptiX)");
             ++f.launched;
@@ -5138,17 +5153,15 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
         }
         why = "its launch: " + why;
     }
-    cudaGetLastError();
-    const bool mixed = f.launched > 0;
-    f.release();
-    f.why = why;
-    sayRoute(f, "photon passes take the CUDA kernel: " + why);
-    if (mixed)
+    if (f.launched > 0) {
+        cudaGetLastError();
+        f.release();
+        f.why = why;
+        sayRoute(f, std::string(f.what) + " take the CUDA kernel: " + why);
         throw std::runtime_error("a photon pass failed on the RT cores after others had traced there, so the "
                                  "render's passes cannot finish on one route: " + why);
-    if (g_rtCores == 2) throw std::runtime_error("-rtcores on: a photon pass failed on the RT cores: " + why);
-    std::fprintf(stderr, "[rtcores] warning: a photon pass failed on the RT cores (%s) -- this render's passes take "
-                         "the CUDA kernel\n", why.c_str());
+    }
+    otRouteFailed(f, why);
     return false;
 }
 // One gather launch through route `g`, its arguments kGather's (`bm` null where the render has no beam map; `cam`
@@ -5192,20 +5205,15 @@ static bool otGatherLaunch(OtGather& g, const DUpload& up, const gpu::DPhotonMap
         p.resX = resX;
         p.diffraction = diffraction;
         p.fgRays = fgRays;
-        if (optixrender::launch(g.prog, "__raygen__gather", &p, sizeof p, g.width, why)) {
+        static long long launches = 0;
+        if (otFailAsked("FTRACE_RTCORES_FAIL_GATHER_LAUNCH", launches, why)) {
+        } else if (optixrender::launch(g.prog, "__raygen__gather", &p, sizeof p, g.width, why)) {
             cudaCheckKernel("photon-gather (OptiX)");
-            ++g.launched;
             return true;
         }
         why = "its launch: " + why;
     }
-    cudaGetLastError();
-    g.release();
-    g.why = why;
-    sayRoute(g, "gathers take the CUDA kernel: " + why);
-    if (g_rtCores == 2) throw std::runtime_error("-rtcores on: a gather failed on the RT cores: " + why);
-    std::fprintf(stderr, "[rtcores] warning: a gather failed on the RT cores (%s) -- this render's gathers take the "
-                         "CUDA kernel\n", why.c_str());
+    otRouteFailed(g, why);
     return false;
 }
 // Whether route `g`'s last launch saw the stop (DOtCommon::stopSeen): read once the launch has completed.
@@ -5231,6 +5239,10 @@ struct RoutedKernel {
 };
 // The local memory a render's kernels `ks` reserve (mostLocalOf's), each weighed on its route as the render
 // decided it: its programs' stack where the route is on the RT cores, the CUDA kernel's local memory otherwise.
+// A route that fails on the RT cores after the render's buffers are sized around this goes to its CUDA kernel,
+// whose local memory may be more than its stack (kBackward 23 KB a thread against 12.8): where the card then has
+// no room for it, the fallback's first launch fails the render. Weighing both would take that much room from
+// every render on the RT cores for a failure that should not happen (QUESTIONS.md, RTCORES-FALLBACK-ROOM).
 static size_t routedLocalBytes(std::initializer_list<RoutedKernel> ks) {
     size_t most = 0;
     std::vector<const void*> cuda;
@@ -5252,10 +5264,13 @@ static size_t mostLocalOf(const std::vector<const void*>& ks) {
     for (const void* k : ks) {
         if (!k) continue;
 #ifdef HAVE_OPTIX_RENDER
-        // OptiX reserves a pipeline's stack for every thread the card holds, as CUDA does.
-        if ((const char*)k >= g_rtCoresRoute && (const char*)k < g_rtCoresRoute + optixrender::kNumFamilies) {
-            most = std::max(most, optixrender::stackBytesPerThread(
-                                      (optixrender::Family)((const char*)k - g_rtCoresRoute)));
+        // OptiX reserves a pipeline's stack for every thread the card holds, as CUDA does. (Equality: an order
+        // between pointers to unrelated objects is not defined.)
+        int family = -1;
+        for (int f = 0; f < optixrender::kNumFamilies; ++f)
+            if (k == (const void*)&g_rtCoresRoute[f]) family = f;
+        if (family >= 0) {
+            most = std::max(most, optixrender::stackBytesPerThread((optixrender::Family)family));
             continue;
         }
 #endif
@@ -5359,40 +5374,33 @@ GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, b
     return r;
 }
 
-// A photon pass with no camera (modes M and S): on the RT cores where it may (familyOnRtCores), kTrace otherwise.
-static const void* photonPassRoute(const Scene& scene, bool timed) {
+// What the VRAM preflight weighs for route type `Route`'s launches (OtForward: a photon pass with no camera, modes
+// M and S; OtGather: the photon map's gather) in a render of `scene` (its paths at a time where `timed`): its entry
+// in g_rtCoresRoute where they may take the RT cores (familyOnRtCores, as otRouteDecide asks), CUDA kernel
+// `kernel` otherwise.
+template <class Route>
+static const void* routeWeighed(const Scene& scene, bool timed, const void* kernel) {
 #ifdef HAVE_OPTIX_RENDER
+    const Route r;   // its family and launch struct: nothing is allocated
     std::string why;
     optixrender::Prepared prog;
-    if (familyOnRtCores(optixrender::kForward, sizeof(gpu::DOtForwardLaunch), scene, timed, prog, why))
-        return &g_rtCoresRoute[optixrender::kForward];
+    if (familyOnRtCores(r.family, r.paramsBytes, scene, timed, prog, why)) return &g_rtCoresRoute[r.family];
 #else
     (void)scene;
     (void)timed;
 #endif
-    return (const void*)gpu::kTrace;
-}
-// The photon map's gather: on the RT cores where it may (familyOnRtCores), kGather otherwise.
-static const void* mapGatherRoute(const Scene& scene, bool timed) {
-#ifdef HAVE_OPTIX_RENDER
-    std::string why;
-    optixrender::Prepared prog;
-    if (familyOnRtCores(optixrender::kMapGather, sizeof(gpu::DOtGatherLaunch), scene, timed, prog, why))
-        return &g_rtCoresRoute[optixrender::kMapGather];
-#else
-    (void)scene;
-    (void)timed;
-#endif
-    return (const void*)gpu::kGather;
+    return kernel;
 }
 
 GpuRoute cudaPhotonMapRoute(const Scene& scene, bool timed) {
-    return GpuRoute{photonPassRoute(scene, timed), mapGatherRoute(scene, timed)};
+    return GpuRoute{routeWeighed<OtForward>(scene, timed, (const void*)gpu::kTrace),
+                    routeWeighed<OtGather>(scene, timed, (const void*)gpu::kGather)};
 }
 
 GpuRoute cudaSppmRoute(const Scene& scene, bool timed) {
     using namespace gpu;
-    return GpuRoute{photonPassRoute(scene, timed), (const void*)kSppmVisiblePoint, (const void*)kSppmGather};
+    return GpuRoute{routeWeighed<OtForward>(scene, timed, (const void*)kTrace), (const void*)kSppmVisiblePoint,
+                    (const void*)kSppmGather};
 }
 
 // The hero bundle mode U's session carries for `heroC` asked: 1 to BDPT_NSEC + 1 wavelengths (its
@@ -6095,9 +6103,6 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
     DUpload up;
     sceneOrHeld(scene, held, up, "renderPhotonMapSharedCuda");
     UploadGuard upGuard{up};
-#ifdef HAVE_OPTIX_RENDER
-    otRouteMake(og, up);   // before the render's buffers
-#endif
     // A blurred moving scene's epoch (the host's refresh loop, under its PassTimeScope): the
     // deposit, the maps and the gather all at its one time.
     up.sc.mo.passU = hostPassU(scene);
@@ -6756,6 +6761,11 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
     ot.release();   // the deposit's passes done: their launch state is not the gather's
 #endif
     }   // end if (!mapLoaded): deposit + build + optional save
+#ifdef HAVE_OPTIX_RENDER
+    // The gathers' launch state, once the deposit (whose photon buffer takes what the card has free) is done,
+    // and before the maps' upload and the films.
+    otRouteMake(og, up);
+#endif
 
     // ---- upload the built grid ----
     // Shared by the global map and the caustic map: identical layout, identical fold, and the
@@ -6939,6 +6949,13 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
         // to the photon map this mode is already holding.
         double* s_film = nullptr; CUDA_CHECK(cudaMalloc(&s_film, npix * 3 * sizeof(double)));
         double* s_hits = nullptr; CUDA_CHECK(cudaMalloc(&s_hits, npix * sizeof(double)));
+        // The camera's films freed on every way out of its iteration: a gather that fails on the RT cores under
+        // -rtcores on throws (otGatherLaunch).
+        DeviceFrees camFrees;
+        camFrees.add(d_film);
+        camFrees.add(d_hits);
+        camFrees.add(s_film);
+        camFrees.add(s_hits);
         const unsigned long long seed = 0xA24BAED4963EE407ULL
                                       ^ (0x9E3779B97F4A7C15ULL * (unsigned long long)(c + 1))
                                       ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
@@ -7181,8 +7198,10 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
             prog->report(out[c], sppDone, false);
         }
         downloadFilm(c, d_film, d_hits, npix);   // ensure out[c] holds the final accumulation
-        cudaFree(d_film); cudaFree(d_hits);
-        cudaFree(s_film); cudaFree(s_hits);
+        for (double** b : {&d_film, &d_hits, &s_film, &s_hits}) {   // freed before the frame is handed on
+            cudaFree(*b);
+            *b = nullptr;
+        }
         // Hand the finished frame to the host for IMMEDIATE crash-safe write, then release
         // its buffers so a long flythrough runs in ~one frame of host RAM instead of holding
         // all nc films to the end (mirrors the CPU mode-M path, which writes per frame). If

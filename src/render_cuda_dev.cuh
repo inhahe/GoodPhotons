@@ -8964,7 +8964,7 @@ struct DCamSet {
     __device__ const DCamera& cam(int c) const {
 #ifdef FT_OPTIX
         // The OptiX build's photon passes have no posed copies (camStride 0: a moving camera keeps the forward
-        // trace on the CUDA kernel, forwardOnRtCores): a thread's index read out of line would inline its
+        // trace on the CUDA kernel, familyOnRtCores): a thread's index read out of line would inline its
         // every caller (dOtThread).
         return cams[c];
 #else
@@ -9335,7 +9335,8 @@ __device__ static FaceCounts dFaceKindsAt(const DScene& sc, const DVec3& o, cons
     Real b = t + tie;
     if (!(b > a)) return k;
 #ifdef FT_OPTIX
-    // On the RT cores: an any-hit program counts each face it crosses (kOtCountFaces).
+    // On the RT cores: an any-hit program counts each face it crosses (kOtCountFaces), in the families whose
+    // programs answer a crossing query (FT_OT_FAMILY_CROSSINGS, optix_render_dc.h).
     return dOtTraceFaceKinds(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
                              make_float3((float)d.x, (float)d.y, (float)d.z), (float)a, (float)b,
                              dOtTimeFlagsAt(sc, tu));
@@ -9938,12 +9939,11 @@ __device__ static inline float dMisRevDensity(float f, bool fromDelta) {
 FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
 FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
 FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
-#ifdef FT_OPTIX
-// The OptiX build has no mode J, whose carrier alone reads the window (DJSpec::winW, where mode J's walks hand the
-// beam gathers one; mode M's gather hands none): its default, so the gather's module links.
-#define c_jDispWin 10.0
-#else
-FT_DEVGLOBAL(__constant__ double c_jDispWin, = 10.0);   // the dispersive window's width, nm (host g_jDispWinNm)
+#ifndef FT_OPTIX
+// The dispersive window's width, nm (host g_jDispWinNm). Not in the OptiX build, whose modules cannot have a
+// constant the host sets by symbol: its one reader, a carrier's DJSpec::winW, traps there (mode J's walks hand the
+// beam gathers a carrier, and the OptiX build has no mode J; mode M's gather hands none).
+FT_DEVGLOBAL(__constant__ double c_jDispWin, = 10.0);
 #endif
 FT_DEVGLOBAL(__constant__ int    c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
 // Merges after a specular bounce read the light-side density's 0 as 1 (host bdpt::g_jDeltaMerge,
@@ -10146,8 +10146,14 @@ struct DJSpec {   // 104 B, unpadded: one rides on every recorded segment and ey
     __device__ double atC() const { return (logS == 0.0) ? 1.0 : exp(-logS); }
     // The window's weight for a monochromatic member at `lam` (host twin jDispWeight).
     __device__ double winW(double lam) const {
+#ifdef FT_OPTIX
+        (void)lam;
+        __trap();   // no OptiX family hands on a carrier (c_jDispWin)
+        return 0.0;
+#else
         if (!(fabs(lam - (double)lamC) <= 0.5 * c_jDispWin)) return 0.0;
         return (double)invPdfC / c_jDispWin;
+#endif
     }
     // Read at `lam` on the cells `c` the walk folded over (DScene::specCells; host twin JSpec::at and
     // specCellsAt, where the why is): the cell `lam` falls in, carried toward its neighbour across a
@@ -12886,7 +12892,7 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
         const D3& pd, const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w,
         int nUp, DRng& rng) {
 #ifdef FT_OPTIX
-    // The OptiX build's photon passes have no camera (forwardOnRtCores), and the dispatcher returns before a
+    // The OptiX build's photon passes have no camera (familyOnRtCores), and the dispatcher returns before a
     // call without one: compiled out, as its sphere connections' chain scans, inlined, are a program of 0.7 M
     // PTX lines whose compile every photon pass would wait for.
     (void)sc; (void)cs; (void)camMode; (void)pd; (void)vt; (void)lam; (void)beta; (void)w; (void)nUp; (void)rng;

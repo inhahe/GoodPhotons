@@ -703,6 +703,21 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
+## DONE (0.460.2): REVIEW-0460 — the Opus (xhigh) review of 0.459.0 and 0.460.0 (RT-MODES stages 5a and 5b)
+
+Fifteen findings, each checked against the code (0.460.2's commit message has each). Fixed: under -rtcores on a
+gather that failed threw past the camera's four film buffers, which leaked (guarded now); the gathers' failure
+paths were untested (FTRACE_RTCORES_FAIL_GATHER_LAUNCH, and check_rtcores' fail cases: a fallback's image is the
+clean render's); `--only` with a misspelt case ran nothing and passed; the gather's launch state was allocated
+before the deposit, whose photon buffer takes what the card has free (made after it now); `c_jDispWin` was a
+macro pinning the window to 10 nm in the OptiX build, silently (the carrier's one reader traps there now); which
+families answer crossing queries was said twice, host and device (`FT_OT_FAMILY_CROSSINGS`); an order between
+pointers to unrelated objects; the routes' duplicated code (one preflight template, one failure tail, the launch
+count OtForward's alone); design.md's families paragraph and REFERENCE.md's compile times; stale names. Already
+fixed by 0.460.1: the gather's first-launch wait. Left as decided: the device copies of the gather's camera and
+maps (a reference into OptiX's launch parameters is no address to hand on, and a few KB a slice cost
+microseconds). Asked (QUESTIONS.md 8): whether the VRAM budget should set room aside for a route's CUDA fallback.
+
 ## DONE (0.458.2): REVIEW-0458 — the Opus (xhigh) reviews of 0.458.0 (RT-MODES stages 1-4) and 0.458.1
 
 Fourteen findings on 0.458.0, each checked against the code; all addressed in 0.458.1 (its commit message has

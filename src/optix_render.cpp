@@ -178,15 +178,15 @@ const FamilyDesc kFamilies[kNumFamilies] = {
     {"OptiX render programs", kBackwardRaygens, (unsigned)std::size(kBackwardRaygens), kBackwardCallables,
      kBackwardCalls, (unsigned)std::size(kBackwardCallables), kBackwardReachOnly,
      (unsigned)std::size(kBackwardReachOnly), {ftraceOptixBackwardIr, ftraceOptixBackwardMotionIr},
-     {&ftraceOptixBackwardIrSize, &ftraceOptixBackwardMotionIrSize}, false},
+     {&ftraceOptixBackwardIrSize, &ftraceOptixBackwardMotionIrSize}, FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_BACKWARD)},
     {"OptiX photon programs", kForwardRaygens, (unsigned)std::size(kForwardRaygens), kForwardCallables,
      kForwardCalls, (unsigned)std::size(kForwardCallables), kForwardReachOnly,
      (unsigned)std::size(kForwardReachOnly),
      {ftraceOptixForwardIr, ftraceOptixForwardMotionIr}, {&ftraceOptixForwardIrSize, &ftraceOptixForwardMotionIrSize},
-     false},
+     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_FORWARD)},
     {"OptiX gather programs", kGatherRaygens, (unsigned)std::size(kGatherRaygens), kGatherCallables, kGatherCalls,
      (unsigned)std::size(kGatherCallables), nullptr, 0, {ftraceOptixGatherIr, ftraceOptixGatherMotionIr},
-     {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize}, true},
+     {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize}, FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_GATHER)},
 };
 static_assert(kBackward == FT_OT_FAMILY_BACKWARD && kForward == FT_OT_FAMILY_FORWARD &&
                   kMapGather == FT_OT_FAMILY_GATHER,

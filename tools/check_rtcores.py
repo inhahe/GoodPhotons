@@ -75,7 +75,10 @@ path went on differently: a few pixels, never the image's level.
             the first under -rtcores auto sends the render's passes to the CUDA kernel, which finishes it,
             saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
             two routes); the first under -rtcores on fails it. In mode S, a later pass's failing on its first
-            launch sends the session's passes to the CUDA kernel (its passes are independent).
+            launch sends the session's passes to the CUDA kernel (its passes are independent). Mode M's gathers
+            (FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>): the first, or the second after one traced on the RT
+            cores, failing under -rtcores auto sends the rest to kGather, which finishes the image as a clean
+            render on the RT cores has it (the photon cases' tolerances); under -rtcores on the first fails it.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -234,6 +237,11 @@ def sized_for(name, out, split, hair, movers="without", family="render"):
     return False
 
 
+# The hair cases: each a name, and the two runs it compares (a fur scene, -rtcores).
+HAIR_CASES = (("solid", ("solid", "on"), ("solid", "off")),
+              ("half", ("half", "on"), ("half", "off")),
+              ("pat", ("pat", "on"), ("pat", "off")),
+              ("null", ("zero", "on"), ("bare", "on")))
 SEEDS, BLOCK = 8, 40   # the hair cases': renders a walk, and the side of a block compared
 
 
@@ -321,6 +329,29 @@ def main():
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
     scenes["gallery"] = (os.path.join(ROOT, "scenes", "gallery.ftsl"), ["-spp", "64", "-r", "320", "180"])
 
+    # The photon passes: modes M and S, -rtcores on against off.
+    foot = {}
+    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT)):
+        foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
+        open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
+    photon = {
+        "M_box": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_box1": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8", "-heroc", "1"]),
+        "M_fog": (scenes["fog"][0], "M", ["-n", "200000", "-spp", "2", "-beams", "-beamcount", "0"]),
+        "M_meshes": (scenes["meshes"][0], "M", ["-n", "4000000", "-spp", "8", "-r", "320", "180"]),
+        "M_sphere": (scenes["sphere"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_iso": (scenes["iso"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_gel": (foot["gel"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
+        "M_curve": (foot["curve"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
+        "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
+        "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
+    }
+    unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
+    if unknown:
+        print("--only: no such case: %s" % ", ".join(sorted(unknown)))
+        return 2
+
     probe = run(exe, scenes["box"][0], os.path.join(a.out, "probe.png"), ["-spp", "1", "-rtcores", "on"])
     text = probe.stdout + probe.stderr
     low = text.lower()
@@ -362,24 +393,6 @@ def main():
     for r in rows:
         print("  " + r)
 
-    # The photon passes: modes M and S, -rtcores on against off.
-    foot = {}
-    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT)):
-        foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
-        open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
-    photon = {
-        "M_box": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8"]),
-        "M_box1": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8", "-heroc", "1"]),
-        "M_fog": (scenes["fog"][0], "M", ["-n", "200000", "-spp", "2", "-beams", "-beamcount", "0"]),
-        "M_meshes": (scenes["meshes"][0], "M", ["-n", "4000000", "-spp", "8", "-r", "320", "180"]),
-        "M_sphere": (scenes["sphere"][0], "M", ["-n", "2000000", "-spp", "8"]),
-        "M_iso": (scenes["iso"][0], "M", ["-n", "2000000", "-spp", "8"]),
-        "M_gel": (foot["gel"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
-        "M_curve": (foot["curve"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
-        "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
-        "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
-        "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
-    }
     photon = {k: v for k, v in photon.items() if wanted(k)}
     # The photon programs compiled before anything is timed: the still ones and those for motion.
     for warm in (scenes["box"][0], scenes["motion"][0]) if photon else ():
@@ -428,10 +441,7 @@ def main():
                                 ("zero", "0", COAT), ("bare", "1", "")):
         fur[name] = os.path.join(a.out, "fur_%s.ftsl" % name)
         open(fur[name], "w", encoding="utf-8").write(FUR.format(opacity=opacity, coat=coat))
-    hair = [h for h in (("solid", ("solid", "on"), ("solid", "off")),
-                        ("half", ("half", "on"), ("half", "off")),
-                        ("pat", ("pat", "on"), ("pat", "off")),
-                        ("null", ("zero", "on"), ("bare", "on"))) if wanted(h[0])]
+    hair = [h for h in HAIR_CASES if wanted(h[0])]
     if hair:
         print("hair:")
     for name, (sa, ra), (sb, rb) in hair:
@@ -470,9 +480,9 @@ def main():
     if wanted("fail"):
         box = scenes["box"][0]
 
-        def failing(tag, n, rt, mode, extra):
+        def failing(tag, n, rt, mode, extra, what="PHOTON"):
             r = run(exe, box, os.path.join(a.out, "fail_%s.png" % tag), extra + ["-rtcores", rt],
-                    {"FTRACE_RTCORES_FAIL_PHOTON_LAUNCH": str(n)}, mode=mode)
+                    {"FTRACE_RTCORES_FAIL_%s_LAUNCH" % what: str(n)} if n else None, mode=mode)
             return r.returncode, r.stdout + r.stderr
         m_args = ["-n", "200000", "-spp", "1"]
         rc1, t1 = failing("M1", 1, "auto", "M", m_args)
@@ -488,10 +498,38 @@ def main():
               % ("fell back" if fell1 else "DID NOT FALL BACK", "failed the render" if failed2 else "DID NOT FAIL IT",
                  "failed it" if failed3 else "DID NOT FAIL IT"))
         print("         mode S: a later pass's first launch %s" % ("fell back" if fell4 else "DID NOT FALL BACK"))
-        for good, rc, text in ((fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)):
+        # Mode M's gathers (FTRACE_RTCORES_FAIL_GATHER_LAUNCH): enough samples for several launches. A gather's
+        # launches are independent, so a later one's failure sends the rest to kGather too, and either way the
+        # image is the clean render's (photon's thresholds).
+        g_args = ["-n", "200000", "-spp", "16"]
+        rc0, t0 = failing("G0", 0, "on", "M", g_args)
+        clean = rc0 == 0 and "[rtcores] gathers trace on the RT cores" in t0
+        rows = []
+        for tag, n in (("G1", 1), ("G2", 2)):
+            rc, t = failing(tag, n, "auto", "M", g_args, "GATHER")
+            fell = rc == 0 and "warning: a gather failed on the RT cores" in t
+            agree = None
+            if fell and clean:
+                total, frac1, frac5 = compare(
+                    read_pfm(os.path.join(a.out, "fail_G0.pfm"), top_down=False).astype(np.float64),
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64))
+                agree = abs(total) <= 1e-4 and frac1 <= 0.01 and frac5 <= 5e-4
+            rows.append((fell and agree, rc, t, "fell back" if fell else "DID NOT FALL BACK",
+                         "" if agree is None else (", the image the clean render's" if agree
+                                                   else ", THE IMAGE NOT THE CLEAN RENDER'S")))
+        rc5, t5 = failing("Gon", 1, "on", "M", g_args, "GATHER")
+        failed5 = rc5 != 0 and "-rtcores on: a gather failed on the RT cores" in t5
+        print("         mode M's gathers: the first launch under auto %s%s; the second %s%s; the first under "
+              "-rtcores on %s" % (rows[0][3], rows[0][4], rows[1][3], rows[1][4],
+                                  "failed it" if failed5 else "DID NOT FAIL IT"))
+        if not clean:
+            print("  the clean render (exit %d) did not gather on the RT cores:%s%s" % (rc0, NL, t0[-600:]))
+        for good, rc, text in ((fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4),
+                               (rows[0][0], rows[0][1], rows[0][2]), (rows[1][0], rows[1][1], rows[1][2]),
+                               (failed5, rc5, t5)):
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-        ok &= fell1 and failed2 and failed3 and fell4
+        ok &= fell1 and failed2 and failed3 and fell4 and clean and rows[0][0] and rows[1][0] and failed5
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
