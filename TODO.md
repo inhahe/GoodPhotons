@@ -962,6 +962,11 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
      (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's
      queue for every connection, say -- and a moving camera's posed copies read threadIdx.
+     6a done (0.462.0; design.md, *The camera passes*): modes A, B and C on the RT cores where no camera moves,
+     no beams are gathered by cameras and mode B has nothing to connect through; mode B on rtbench_meshes 4.9x.
+     6b: mode B's specular splat (every connection queued for kSphConnect, which runs after the launch, with the
+     mirrors' and planes' too); a moving camera's posed copies indexed by the launch index as data; the beam
+     gather.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and

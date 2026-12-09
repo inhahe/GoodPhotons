@@ -21314,7 +21314,11 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 if (pBackwardOnGpu(scene, cam))
                     route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, cudaBackwardTimed(scene, cam)));
                 break;
-            default: route = cudaForwardRoute(scene, wavefront, g_heroC); break;   // A, B, C, V
+            default:   // A, B, C (their cameras as the render runs them), V
+                route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, false,
+                                         (m == 'A' || m == 'B' || m == 'C') ? m : 0,
+                                         cam.seesMotion(scene) && cam.moves(), cam.timed() && scene.hasMotion());
+                break;
         }
         return vramPreflight(m, route, film + queues, heldScene, wantGpu);
     };
@@ -30232,7 +30236,8 @@ static int run(int argc, char** argv) {
         if (it == meterRoom.end()) {
             GpuRoute route = (k == 'D') ? cudaBdptRoute(scene, false, kMeterBdptDepth, kMeterBdptHeroC)
                            : (k == 'R') ? cudaBackwardRoute(false, &scene, false, scene.hasMotion())
-                           :              cudaForwardRoute(scene, false, g_heroC);
+                           :              cudaForwardRoute(scene, false, g_heroC, false, 1, false,
+                                                           (k == 'A' || k == 'B' || k == 'C') ? k : 0);
             if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, scene.hasMotion()));
             it = meterRoom.emplace(std::make_tuple(k, W, H, extra),
                                    vramPreflight(k, route, (size_t)W * H * 3 * sizeof(double) * 2 + extra, 0,
@@ -30825,7 +30830,11 @@ static int run(int argc, char** argv) {
             });
             if (setMoves) films += cudaSharedFlightPosedBytes(scene, nc, wavefront, g_heroC, g_beamGather);
             films += cudaForwardWavefrontBytes(scene, wavefront, g_heroC, 1ll << 40, g_beamGather, nc);
-            groupGpu = vramPreflight(groupMode, cudaForwardRoute(scene, wavefront, g_heroC, g_beamGather, nc),
+            const bool setTimed = scene.hasMotion() &&
+                                  std::any_of(cams.begin(), cams.end(), [](const Camera& c) { return c.timed(); });
+            groupGpu = vramPreflight(groupMode,
+                                     cudaForwardRoute(scene, wavefront, g_heroC, g_beamGather, nc, false, groupMode,
+                                                      setMoves, setTimed),
                                      films, 0, !std::strcmp(device, "gpu"));
         }
 #endif

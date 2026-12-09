@@ -665,6 +665,11 @@ own route: on rtbench_meshes (320x180, 8 passes) the visible points 3.7x the CUD
 (the density loop over a large early radius's photons stays on the shader cores), the session's kernels 2.3x
 with its photon passes.
 
+**The camera passes (RT-MODES stage 6a, 0.462.0):** modes A, B and C -- a render, a shared flight -- trace their
+photons and the splats to their cameras on the RT cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on
+the CUDA kernel, each saying why: the wavefront backend, a camera moving under its shutter, the cameras' beam
+gather, and mode B through a glass or mirror sphere or a mirror (its specular splat compiled out of the build).
+
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
 next ones' 0.08, which on so small a render left the gather's wall-clock time (0.43 s) above 0.459.0's (0.25 s)
@@ -699,8 +704,9 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
   a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
-  are their own work. Next: the camera connections (modes A, B and C, and the specular splat the photon
-  passes compile out); mode S's visible points and gathers are done (0.461.0).
+  are their own work. Next: mode B's specular splat (compiled out: a glass or mirror sphere or a mirror
+  keeps a mode-B scene on the CUDA kernel), a moving camera's posed copies and the cameras' beam gather, which
+  keep their passes there too; modes A, B and C are done otherwise (0.462.0).
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers

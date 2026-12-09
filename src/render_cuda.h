@@ -56,9 +56,13 @@ constexpr size_t kVramHeadroomBytes = (size_t)256 * 1024 * 1024;
 // The forward photon walk (modes A, B, C, V, mode P's forward layer, a shared flight of `nCam`
 // cameras gathering photon beams by `beamGather`): the megakernel, or the wavefront's three kernels
 // where `wavefront` (-wavefront) is asked and nothing keeps the megakernel -- the hero bundle the
-// scene keeps of `heroC`, a flight's beams, mode P's stable seed (`stableSeed`).
+// scene keeps of `heroC`, a flight's beams, mode P's stable seed (`stableSeed`). With its cameras' mode (`camMode`
+// 'A', 'B' or 'C'; 0 for a walk that stays on the CUDA kernel, mode P's and V's), whether one moves under its shutter
+// (`camMoves`) and whether its photons carry a time (`timed`: a shutter over a scene that moves), the RT cores'
+// programs where the render takes them (-rtcores).
 GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool beamGather = false,
-                          int nCam = 1, bool stableSeed = false);
+                          int nCam = 1, bool stableSeed = false, char camMode = 0, bool camMoves = false,
+                          bool timed = false);
 // Whether that walk runs on the wavefront backend (cudaForwardRoute's choice).
 bool cudaForwardRunsWavefront(const Scene& scene, bool wavefront, int heroC, bool beamGather = false,
                               int nCam = 1, bool stableSeed = false);

@@ -73,9 +73,21 @@ path went on differently: a few pixels, never the image's level.
               S_gel     GEL_FOOT in mode S, its starting radius 5 cm: mode S's footprint
               S_motion  the moving box in mode S: each pass at a time (the programs for motion)
               S_cammove the box under a camera that moves over it: each pixel's ray posed at its own time
+              A_box, B_box  the box in modes A and B: photon passes that splat to the camera (the camera
+                        splats' programs, which the stack then holds), 2 M photons. Their images are held block
+                        by block, not pixel by pixel: a photon whose path a rounding turned moves each of its
+                        splats, a pixel's few among them -- the light within 0.01 %, all but 2 % of the 8x8
+                        blocks within 1 %, none past 3 % (measured 2026-12-09: at most 0.005 %, 1.16 % (mode C)
+                        and 1.82 %; two seeds of one route differ in 70 % of the blocks, up to 30 %)
+              C_lens    the box through a thin lens in mode C, 8 M photons (what crosses the aperture)
+              B_box1    mode B at -heroc 1 (the single-wavelength walk)
+              B_meshes  rtbench_meshes in mode B at 320x180, 4 M photons: the timing
+              B_curve   the curve box in mode B (a curve's splat)
+              B_motion  the moving box in mode B under its shutter: each photon at its own time
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
-            passes, refused before the render allocates anything).
+            passes, refused before the render allocates anything). And mode B through a glass sphere (its
+            specular splat is compiled out of the build): the same, and the reason named.
   fail      a photon launch that fails (FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>, the process's n-th): in mode M,
             the first under -rtcores auto sends the render's passes to the CUDA kernel, which finishes it,
             saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
@@ -87,6 +99,7 @@ path went on differently: a few pixels, never the image's level.
             And mode S's (the same knob counts the family's launches): a pass's visible points (its first) or
             its gather (its second) failing under auto sends the session's later launches to the CUDA kernels,
             the image the clean session's; under -rtcores on the first fails it.
+            A camera pass (mode B) failing under auto takes the CUDA kernel, the image the clean render's.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -189,6 +202,9 @@ MOTION = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                       "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
           .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
           .replace("{medium}", MOVERS))
+# The box through a wide thin lens: mode C counts what passes its aperture (the default's, 2 cm, lets few
+# through), as mode A shapes its depth of field; mode R takes no thin lens but a physical one.
+LENS = BOX.replace("    mode R\n", "    mode R\n    aperture 0.3  focus 2.2\n")
 # A camera that moves over a still scene, under its shutter: mode S poses each pixel's ray at a time of its own.
 CAMMOVE = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                        "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
@@ -234,19 +250,21 @@ def run(exe, scene, png, extra, env=None, seed=7, mode="R"):
                           env=dict(os.environ, **(env or {})))
 
 
-def sized_for(name, out, split, hair, movers="without", family="render"):
+def sized_for(name, out, split, hair, movers="without", family="render", cameras="without"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
-    split loops, `hair` hair and `movers` the movers' program ("with" or "without"): the last one set (the
-    decision sizes it for -herosplit, the render then for what it can reach) of the `family` programs ("render",
-    mode R's; "photon", a photon pass's). Says so where not."""
+    split loops, `hair` hair, `movers` the movers' program and `cameras` the camera splats ("with" or "without"):
+    the last one set (the decision sizes it for -herosplit, the render then for what it can reach) of the `family`
+    programs ("render", mode R's; "photon", a photon pass's). Says so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB "
                        r"\((with|without) the split loops, (with|without) hair, (with|without) movers"
-                       r"(?:, (?:with|without) cameras)?\)", out)
-    if sized and sized[-1] == (split, hair, movers):
+                       r"(?:, (with|without) cameras)?\)", out)
+    want = (split, hair, movers, cameras)
+    got = tuple(g or "without" for g in sized[-1]) if sized else None
+    if got == want:
         return True
-    print("%-7s rendered with the stack %s, not %s the split loops, %s hair and %s movers"
-          % (name, "%s the split loops, %s hair and %s movers" % sized[-1] if sized else "(none printed)", split,
-             hair, movers))
+    print("%-7s rendered with the stack %s, not %s the split loops, %s hair, %s movers and %s cameras"
+          % (name, "%s the split loops, %s hair, %s movers and %s cameras" % got if got else "(none printed)", split,
+             hair, movers, cameras))
     return False
 
 
@@ -303,6 +321,22 @@ def compare(x, y):
     return total, float((rel > 0.01).mean()), float((rel > 0.05).mean())
 
 
+def compare_blocks(x, y, k=8):
+    """Images `x` (-rtcores off) and `y` (on) of a pass that splats to a camera: the whole image's light's change,
+    as a fraction, and over k x k blocks' light (those above a thousandth of the brightest) the fraction more than
+    1 % off and the largest change. A photon whose path a rounding turned moves every splat it makes, a pixel's
+    few among them: pixel by pixel such an image differs by percents where its blocks agree."""
+    lum = lambda im: im.sum(axis=-1)
+    a, b = lum(x), lum(y)
+    total = (b.sum() - a.sum()) / max(abs(a.sum()), 1e-30)
+    H, W = (a.shape[0] // k) * k, (a.shape[1] // k) * k
+    A = a[:H, :W].reshape(H // k, k, W // k, k).sum(axis=(1, 3))
+    B = b[:H, :W].reshape(H // k, k, W // k, k).sum(axis=(1, 3))
+    m = A > 1e-3 * max(float(A.max()), 1e-30)
+    rel = np.abs(B[m] - A[m]) / A[m]
+    return total, float((rel > 0.01).mean()), float(rel.max()) if rel.size else 0.0
+
+
 def seconds(out):
     """The render's own time, from its last `[spp] n / n, <time>` line, in seconds."""
     m = re.findall(r"\[spp\] \d+ / \d+, (?:(\d+):)?(\d+(?:\.\d+)?)s?", out)
@@ -344,7 +378,7 @@ def main():
 
     # The photon passes: modes M and S, -rtcores on against off.
     foot = {}
-    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT)):
+    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS)):
         foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
         open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
@@ -363,6 +397,13 @@ def main():
         "S_gel": (foot["gel"], "S", ["-spp", "8", "-pmradius", "0.05"]),
         "S_motion": (scenes["motion"][0], "S", ["-spp", "8"]),
         "S_cammove": (scenes["cammove"][0], "S", ["-spp", "8"]),
+        "A_box": (scenes["box"][0], "A", ["-n", "2000000"]),
+        "B_box": (scenes["box"][0], "B", ["-n", "2000000"]),
+        "B_box1": (scenes["box"][0], "B", ["-n", "2000000", "-heroc", "1"]),
+        "C_lens": (foot["lens"], "C", ["-n", "8000000"]),
+        "B_meshes": (scenes["meshes"][0], "B", ["-n", "4000000", "-r", "320", "180"]),
+        "B_curve": (scenes["curve"][0], "B", ["-n", "2000000"]),
+        "B_motion": (scenes["motion"][0], "B", ["-n", "2000000"]),
     }
     unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
     if unknown:
@@ -444,19 +485,24 @@ def main():
                       % (name, NL, out[-600:]))
                 ok = False
             if rt == "on" and not sized_for(name, out, "without", "without",
-                                            "with" if name in ("M_motion", "S_motion") else "without",
-                                            family="photon"):
+                                            "with" if name in ("M_motion", "S_motion", "B_motion") else "without",
+                                            family="photon", cameras="with" if mode in "ABC" else "without"):
                 ok = False
             imgs[rt] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[rt] = elapsed   # the whole run's: the scene's load and the gathers too
         if len(imgs) < 2:
             continue
-        total, frac1, frac5 = compare(imgs["off"], imgs["on"])
-        good = abs(total) <= 1e-4 and frac1 <= 0.01 and frac5 <= 5e-4
+        if mode in "ABC":   # a camera's splats: block by block (compare_blocks)
+            total, frac1, worst = compare_blocks(imgs["off"], imgs["on"])
+            good = abs(total) <= 1e-4 and frac1 <= 0.02 and worst <= 0.03
+            line = "8x8 blocks off by >1%% %.2f%%, the worst %.2f%%" % (100.0 * frac1, 100.0 * worst)
+        else:
+            total, frac1, frac5 = compare(imgs["off"], imgs["on"])
+            good = abs(total) <= 1e-4 and frac1 <= 0.01 and frac5 <= 5e-4
+            line = "pixels off by >1%% %.2f%%, by >5%% %.3f%%" % (100.0 * frac1, 100.0 * frac5)
         ok &= good
-        print("  %-9s light %+.4f%%, pixels off by >1%% %.2f%%, by >5%% %.3f%%   CUDA %.2f s, RT cores %.2f s   %s"
-              % (name, 100.0 * total, 100.0 * frac1, 100.0 * frac5, times["off"], times["on"],
-                 "ok" if good else "FAIL"))
+        print("  %-9s light %+.4f%%, %s   CUDA %.2f s, RT cores %.2f s   %s"
+              % (name, 100.0 * total, line, times["off"], times["on"], "ok" if good else "FAIL"))
 
     fur = {}
     for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
@@ -497,6 +543,21 @@ def main():
                 "photon passes take the CUDA kernel: a pattern reads `cavity`" in (m_auto.stdout + m_auto.stderr))
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
+        ok &= refused and fell
+        # Mode B through a glass sphere: its specular splat is compiled out of the OptiX build.
+        sph = scenes["sphere"][0]
+        b_on = run(exe, sph, os.path.join(a.out, "sphere_B_on.png"), ["-n", "100000", "-rtcores", "on"], mode="B")
+        b_auto = run(exe, sph, os.path.join(a.out, "sphere_B_auto.png"), ["-n", "100000", "-rtcores", "auto"],
+                     mode="B")
+        b_text = b_on.stdout + b_on.stderr
+        refused = b_on.returncode != 0 and "mode B connects through a glass sphere" in b_text
+        fell = (b_auto.returncode == 0 and "photon passes take the CUDA kernel: mode B connects through a glass "
+                "sphere" in (b_auto.stdout + b_auto.stderr))
+        print("         mode B through a glass sphere: -rtcores on %s, -rtcores auto %s"
+              % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
+        if not (refused and fell):
+            print("  (exit %d / %d)%s%s%s%s" % (b_on.returncode, b_auto.returncode, NL, b_text[-400:], NL,
+                                               (b_auto.stdout + b_auto.stderr)[-400:]))
         ok &= refused and fell
 
     if wanted("fail"):
@@ -560,6 +621,22 @@ def main():
         if not cleanS:
             print("  the clean session (exit %d) did not run its pass on the RT cores:%s%s"
                   % (rcS0, NL, tS0[-600:]))
+        # A camera pass's (mode B): its launch failing under auto sends it to the CUDA kernel, the image the clean
+        # render's block by block.
+        b_args = ["-n", "2000000"]
+        rcB0, tB0 = failing("B0", 0, "on", "B", b_args)
+        cleanB = rcB0 == 0 and "[rtcores] photon passes trace on the RT cores" in tB0
+        rcB, tB = failing("B1", 1, "auto", "B", b_args)
+        fellB = rcB == 0 and "warning: a photon pass failed on the RT cores" in tB
+        agreeB = None
+        if fellB and cleanB:
+            total, frac1, worst = compare_blocks(
+                read_pfm(os.path.join(a.out, "fail_B0.pfm"), top_down=False).astype(np.float64),
+                read_pfm(os.path.join(a.out, "fail_B1.pfm"), top_down=False).astype(np.float64))
+            agreeB = abs(total) <= 1e-4 and frac1 <= 0.02 and worst <= 0.03
+        rows.append((bool(fellB and agreeB and cleanB), rcB, tB, "fell back" if fellB else "DID NOT FALL BACK",
+                     "" if agreeB is None else (", the image the clean render's" if agreeB
+                                                else ", THE IMAGE NOT THE CLEAN RENDER'S")))
         rcS1, tS1 = failing("Son", 1, "on", "S", s_args, "GATHER")
         failedS = rcS1 != 0 and "-rtcores on: a visible-point pass or a gather failed on the RT cores" in tS1
         rc5, t5 = failing("Gon", 1, "on", "M", g_args, "GATHER")
@@ -569,6 +646,9 @@ def main():
                                   "failed it" if failed5 else "DID NOT FAIL IT"))
         print("         mode S's: a pass's visible points under auto %s%s; its gather %s%s; the first under -rtcores "
               "on %s" % (rows[2][3], rows[2][4], rows[3][3], rows[3][4], "failed it" if failedS else "DID NOT FAIL IT"))
+        print("         mode B: its launch under auto %s%s" % (rows[4][3], rows[4][4]))
+        if not cleanB:
+            print("  the clean mode-B render (exit %d) did not trace on the RT cores:%s%s" % (rcB0, NL, tB0[-600:]))
         if not clean:
             print("  the clean render (exit %d) did not gather on the RT cores:%s%s" % (rc0, NL, t0[-600:]))
         checks = [(fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)]
@@ -576,7 +656,7 @@ def main():
         for good, rc, text in checks:
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-        ok &= bool(clean and cleanS and all(c[0] for c in checks))
+        ok &= bool(clean and cleanS and cleanB and all(c[0] for c in checks))
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

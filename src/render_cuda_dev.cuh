@@ -12961,6 +12961,11 @@ __device__ static void camSpecularSplatAllVtxN(const DScene& sc, const DCamSet& 
                                      decltype(&camSpecularSplatAllVtxN_otdc)>::value,
                   "the dispatcher's signature is its body's");
     if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
+    // The body's own early outs, made here, where they cost no call: modes A and C, mode P's split, and a scene
+    // with nothing to connect through. What is left -- mode B through a sphere or a mirror -- the body traps on, and
+    // launchForward keeps on the CUDA kernel (cameraPassMay).
+    if (camMode != CAM_B || cs.pSplit) return;
+    if (sc.nDielSph == 0 && sc.nMirrorSph == 0 && sc.nMirrorPlanes == 0 && sc.mo.nMirrorParts == 0) return;
     if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
     dOtCall(kOtDc_fwCamSpecular, &camSpecularSplatAllVtxN_otdc, sc, cs, camMode, pd, vt, lam, beta, w, nUp, rng);
 }
