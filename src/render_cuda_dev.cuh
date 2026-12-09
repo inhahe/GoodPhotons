@@ -9567,9 +9567,9 @@ __device__ static inline int dGateProbes(const DScene& sc, int M) {
 // `slack`: the gather's plane-test slack (gatherBandSlack at its map's radius), its photon test's.
 // Its probes stop on the faces photons lie on (DGATHER_PHOTONS); a merge's footprint, stopping on
 // the faces merge vertices lie on, is dSurfFootprint. `tu`: the path's time (dForEachCrossing).
-__device__ static double dGatherCoverage(const DScene& sc, const DVec3& p, const DVec3& n,
-                                         Real r, Real slack, DRng& rng, int M, Real reach,
-                                         Real fiberR, double tu) {
+__device__ static double FT_OT_DC(dGatherCoverage)(const DScene& sc, const DVec3& p, const DVec3& n,
+                                                    Real r, Real slack, DRng& rng, int M, Real reach,
+                                                    Real fiberR, double tu) {
     if (M <= 0 || !(r > (Real)0)) return 1.0;
     DVec3 t, b; onb(n, t, b);
     double area = 0.0;                       // in units of the full disc; 1.0 == fully covered
@@ -9584,6 +9584,15 @@ __device__ static double dGatherCoverage(const DScene& sc, const DVec3& p, const
     }
     return dCoverageFinish(sc, M, area, nRej, fiberR);
 }
+#ifdef FT_OPTIX
+// dGatherCoverage's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static double dGatherCoverage(const DScene& sc, const DVec3& p, const DVec3& n, Real r, Real slack,
+                                         DRng& rng, int M, Real reach, Real fiberR, double tu) {
+    static_assert(cuda::std::is_same<decltype(&dGatherCoverage), decltype(&dGatherCoverage_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    return dOtCall(kOtDc_gaCoverage, &dGatherCoverage_otdc, sc, p, n, r, slack, rng, M, reach, fiberR, tu);
+}
+#endif
 __device__ static inline double dGatherAreaScale(int gaBias, double cov) {
     // With the pseudo-count on, `cov` is bounded below by 1/(M+1) and the cliff would only
     // misfire at large M -- at M = 32 a zero-coverage gather lands at 0.030, under the threshold,

@@ -954,9 +954,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      OptiX one, still walking the CUDA tree in software.
      5b done (0.460.0; design.md, *The footprint's crossing queries*): the footprint walk's two queries on the
      RT cores (dWalkSegment's nearest face light does not pass; dFaceKindsAt's every face within a tie,
-     counted by any-hit programs into the payload); the gather 2.47x the CUDA kernel on gallery_rain, 1.63x
-     on rtbench_meshes. Its first launch in a process now waits ~0.2 s before the kernel starts
-     (known-issues, GPU-RT-CORES).
+     counted by any-hit programs into the payload); with the coverage a direct callable (0.460.1), the
+     gather 2.61x the CUDA kernel on gallery_rain, 1.72x on rtbench_meshes.
      5c: mode S's gather (kSppmGather, its time) and visible points, the same footprint queries.
   6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
      (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's

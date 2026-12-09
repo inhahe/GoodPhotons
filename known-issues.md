@@ -655,26 +655,31 @@ itself) is compiled out until the camera connections come over: 0.18 M lines, 27
 kernel on gallery_rain, 1.47x on rtbench_meshes, the footprint walk (`dForEachCrossing`) still in software.
 
 **The footprint's crossing queries (RT-MODES, 0.460.0):** the footprint walk's nearest face and its count of the
-faces there trace on the RT cores, any-hit programs passing the faces light passes and counting by kind; the
-gather 2.47x the CUDA kernel on gallery_rain (whose 16 M hair segments the software walk had to step past),
-1.63x on rtbench_meshes (Nsight Systems, the kernels' own time). Mode S's gather (its time, 1.0 s of 1.4 on
-rtbench_meshes) and mode J's merges walk the same footprint, and would ask the same queries.
+faces there trace on the RT cores, any-hit programs passing the faces light passes and counting by kind; with
+the footprint's coverage a direct callable (0.460.1, below) the gather is 2.61x the CUDA kernel on
+gallery_rain (whose 16 M hair segments the software walk had to step past), 1.72x on rtbench_meshes (Nsight
+Systems, the kernels' own time). Mode S's gather (its time, 1.0 s of 1.4 on rtbench_meshes) and mode J's
+merges walk the same footprint, and would ask the same queries.
 
-**Open: a family's first launch in a process waits ~0.2 s before its kernel starts (2026-12-08).** Since
-0.460.0 the gather's does, as the photon programs' always has (0.459.0's gather did not): on rtbench_meshes
-(mode M, 320x180) the first gather chunk takes 0.28 s against the next ones' 0.08, which on so small a render
-leaves the gather's wall-clock time (0.43 s) above 0.459.0's (0.25 s) although its kernels run 10 % faster.
-Nsight Systems: ~44 ms inside the first `optixLaunch` on the host, then ~160 ms with the GPU idle before the
-kernel starts; the kernel itself is no slower, and a second camera's gather in the same render, the same
-programs, does not wait. Ruled out, each by a build that changed it and a first chunk still 0.28 s: the local
-memory's reservation (the photon programs launched with the gather's stack, or with 24 or 32 KB -- the wait
-grew with the stack -- and `cudaDeviceLmemResizeToMax`), CUDA's lazy module loading (`CUDA_MODULE_LOADING=
-EAGER`), and the any-hit program the plain triangles' hit group gained. Left to suspect: OptiX loading a
-pipeline's code at its first launch, the gather's module larger now the queries are inlined. A wait once a
-process is a fixed cost a real render does not notice (gallery_rain's gather saves 0.38 s at 320x180 and 8
-spp, more at size); worth finding before many families each add one. Next: Nsight Systems with OptiX's own
-trace, the module's code size against 0.459.0's, and a warm-up launch at `prepare` to see whether the wait
-moves with it.
+**Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
+did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
+next ones' 0.08, which on so small a render left the gather's wall-clock time (0.43 s) above 0.459.0's (0.25 s)
+although its kernels ran 10 % faster. Nsight Systems: ~44 ms inside the first `optixLaunch` on the host, then
+~160 ms with the GPU idle before the kernel started; the kernel no slower, and a second camera's gather in the
+same render, the same programs, did not wait. Not the local memory's reservation (the photon programs
+launched with the gather's stack, or with 24 or 32 KB, and `cudaDeviceLmemResizeToMax`, left it as it was),
+nor CUDA's lazy module loading (`CUDA_MODULE_LOADING=EAGER`), nor the any-hit program the plain triangles'
+hit group gained. The size of the code: the queries' OptiX calls had OptiX inline the footprint's walks into
+each of the gather's four `dGatherCoverage` call sites, 220 k instructions in the programs (OptiX's pipeline
+statistics) against 0.459.0's 169 k. With `dGatherCoverage` a direct callable they are 170 k, and the first
+chunk takes what the others do.
+
+**Open: the photon programs' first launch in a process waits ~0.17 s the same way** (14 ms in `optixLaunch`,
+~160 ms of an idle GPU; 0.458.0 on), at 198 k instructions. A guess that fits all four programs measured --
+169 k and 170 k not waiting, 198 k and 220 k waiting, a later family waiting only where its code is larger
+than the earlier one's: the driver's room for code, grown at a launch that needs more, as the local memory
+is. Next: the photon walks' size (fwPhoton and fwPhotonHero inline shadeStep, and the custom primitives'
+tests at each of their trace sites), and whether a smaller set no longer waits.
 
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the

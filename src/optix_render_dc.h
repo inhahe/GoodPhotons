@@ -59,9 +59,12 @@
     X(fwSplatVolume, (splatVolumeAll_otdc))                                              \
     X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc))
 
-// The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are.
+// The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are; and
+// the footprint's coverage, which the walk calls from four sites -- inlined, each copied the footprint's walks
+// and their crossing queries, a quarter more code than the gather without them (and its first launch waited).
 #define FT_OT_DC_LIST_GATHER(X)                                                           \
-    X(gaGather, (dPhotonGather_otdc))
+    X(gaGather, (dPhotonGather_otdc))                                                    \
+    X(gaCoverage, (dGatherCoverage_otdc))
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD

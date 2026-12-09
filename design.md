@@ -13991,12 +13991,14 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `dForEachCrossing` walks them, a moving instance's every triangle) answer it too. The render build asks of
   every input one any-hit call a primitive (`REQUIRE_SINGLE_ANYHIT_CALL`), without which a builder that split
   a triangle's box would count it twice; mode R's and the photon passes' times did not grow by it (Nsight
-  Systems). The gather's frame grew from 16.2 KB to 19.9 KB, the queries inlined where the CUDA walk was a
-  call (level with the photon programs' 19.7), and the gather's first launch in a process now waits ~0.2 s
-  before its kernel starts, as the photon programs' always has (known-issues, GPU-RT-CORES: not the local
-  memory's reservation). The gather on gallery_rain (mode M, 320x180, 4 M photons, 8 spp; Nsight Systems,
-  the kernels' own time) takes 0.82 s against the CUDA kernel's 2.03 (2.47x; 1.68x with the footprint
-  walked in software, 0.459.0), on rtbench_meshes 0.223 against 0.362 (1.63x; 1.48x).
+  Systems). The footprint's coverage (`dGatherCoverage`) is a direct callable of the gather's (`gaCoverage`,
+  0.460.1): the queries' OptiX calls made OptiX inline the footprint's walks into each of the gather's four
+  call sites, 220 k instructions against 169 k, whose first launch in a process then waited ~0.2 s before
+  its kernel started (OptiX's, not the local memory's: known-issues, GPU-RT-CORES). Called, the programs are
+  170 k instructions, the stack 19.0 KB (the gather's frame 14.1, the coverage's 4.9), and no launch waits.
+  The gather on gallery_rain (mode M, 320x180, 4 M photons, 8 spp; Nsight Systems, the kernels' own time)
+  takes 0.78 s against the CUDA kernel's 2.03 (2.61x; 1.68x with the footprint walked in software, 0.459.0),
+  on rtbench_meshes 0.211 against 0.362 (1.72x; 1.48x).
   Images agree as the photon passes' do (check_rtcores, whose mode-M cases take both families; M_gel and
   M_curve hold the footprint to the faces light passes and to the curves).
 
