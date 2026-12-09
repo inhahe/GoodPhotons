@@ -658,8 +658,12 @@ kernel on gallery_rain, 1.47x on rtbench_meshes, the footprint walk (`dForEachCr
 faces there trace on the RT cores, any-hit programs passing the faces light passes and counting by kind; with
 the footprint's coverage a direct callable (0.460.1, below) the gather is 2.61x the CUDA kernel on
 gallery_rain (whose 16 M hair segments the software walk had to step past), 1.72x on rtbench_meshes (Nsight
-Systems, the kernels' own time). Mode S's gather (its time, 1.0 s of 1.4 on rtbench_meshes) and mode J's
-merges walk the same footprint, and would ask the same queries.
+Systems, the kernels' own time). Mode J's merges walk the same footprint, and would ask the same queries.
+
+**Mode S's visible points and gathers (RT-MODES, 0.461.0):** the gather family's raygens, through the session's
+own route: on rtbench_meshes (320x180, 8 passes) the visible points 3.7x the CUDA kernel, the gathers 1.33x
+(the density loop over a large early radius's photons stays on the shader cores), the session's kernels 2.3x
+with its photon passes.
 
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
@@ -695,9 +699,8 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
   a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
-  are their own work. Next: mode S's visible points and gathers (its footprint the crossing queries mode M's
-  gather asks since 0.460.0); then the camera connections (modes A, B and C, and the specular splat the photon
-  passes compile out).
+  are their own work. Next: the camera connections (modes A, B and C, and the specular splat the photon
+  passes compile out); mode S's visible points and gathers are done (0.461.0).
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers

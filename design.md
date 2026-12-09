@@ -13964,8 +13964,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   there 305 against 1390 (4.6x), gallery_rain's (4 M photons) 276 against 436 (1.6x: its 16 M hair segments
   are custom primitives, whose test the RT cores do not run). The images agree as mode R's do
   (check_rtcores' photon cases): a photon whose hit a rounding moves lands elsewhere, and moves the
-  estimate of the few pixels that gather it. What is left is the camera side: kGather (mode M's, now the
-  larger part of a gallery_rain frame) and mode S's visible points and gathers, then modes A, B and C.
+  estimate of the few pixels that gather it. The camera side came after (below): kGather (mode M's, then the
+  larger part of a gallery_rain frame) and mode S's visible points and gathers; modes A, B and C are left.
 - **The photon map's gather** (RT-MODES, 0.459.0). Mode M's camera side, `kGather`'s body (`gaSamples`), runs
   as `__raygen__gather` in a family of its own -- its launch parameters are not the photon pass's -- through a
   route of its own (`OtGather`, an `OtRoute` as the photon passes' is; decided before the render uploads, a
@@ -14008,6 +14008,21 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   on rtbench_meshes 0.211 against 0.362 (1.72x; 1.48x).
   Images agree as the photon passes' do (check_rtcores, whose mode-M cases take both families; M_gel and
   M_curve hold the footprint to the faces light passes and to the curves).
+- **Mode S's visible points and gathers** (RT-MODES, 0.461.0). `kSppmVisiblePoint`'s and `kSppmGather`'s bodies
+  (`sppmVisibleSamples`, `sppmGatherSamples`, the CUDA kernels' and the raygens' alike) run as the gather
+  family's `__raygen__sppmVisible` and `__raygen__sppmGather` -- the family that already answers the
+  footprint's crossing queries and holds its coverage -- through a route of the session's own (`OtSppm`,
+  decided beside the photon passes' before the upload and made after it), the same pixels as the CUDA kernels'
+  thread g of G (`kSppmBlocks` x `kSppmThreads`: a pixel's random numbers are its own). The family's launch is
+  one struct holding a union of its raygens' arguments (`DOtGatherLaunch::m`, mode M's gather; `::s`, mode
+  S's pass). The visible points' walk is a direct callable (`gaSppmVisible`): left in its raygen, its ~2 KB
+  frame was the continuation's, which every launch of the family reserves on top of the deepest chain (the
+  stack 21.0 KB against 19.0). A launch that fails sends the session's later ones to the CUDA kernels (a
+  launch's pixels are its own; `FTRACE_RTCORES_FAIL_GATHER_LAUNCH` counts the family's launches, mode M's and
+  mode S's). Measured on rtbench_meshes (320x180, 8 passes; Nsight Systems, the kernels' own time): the
+  visible points 7 ms against the CUDA kernel's 27, the gathers 767 against 1021 (1.33x: the early passes'
+  radius is large, and the density loop over its photons, which stays on the shader cores, is most of a
+  gather), the session's kernels 1.08 s against 2.45 with its photon passes (309 ms against 1400).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell

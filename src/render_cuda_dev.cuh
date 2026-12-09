@@ -20482,6 +20482,22 @@ __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHi
 }
 #endif
 
+// SPPM per-pixel state (structure-of-arrays on the device). One entry per pixel.
+struct DSppmState {
+    double* tau;       // npix*3  accumulated radius-rescaled flux (XYZ)
+    double* radius;    // npix    current gather radius R_i
+    double* nAcc;      // npix    accumulated photon count N_i
+    double* directSum; // npix*3  direct/specular-viewed emitter + env, summed over passes
+    DHit*   vpHit;     // npix    this pass's visible point (diffuse hit)
+    double* vpThr;     // npix    specular throughput camera -> visible point
+    unsigned char* vpValid; // npix
+    // SPPM-SPECTRAL (host twin SPPMState::vpRatio): the camera prefix's spectral ratio per cell of the
+    // scene's carrier, vpCells a pixel (the scene's DSpecThr::n), read where vpSpec is set.
+    float*  vpRatio;   // npix*vpCells
+    int     vpCells;
+    unsigned char* vpSpec;  // npix
+};
+
 // Backward reference megakernel (GPU mode R). Grid-strides over res*res*spp samples;
 // each samples a wavelength, generates a camera ray (physical lens or pinhole/fisheye),
 // estimates radiance, and accumulates cieXYZ * (L * lensWeight) into the film. The film
@@ -20541,11 +20557,12 @@ struct DOtForwardLaunch {
     unsigned long long seedBase;
     int diffraction, maxBounce, camMode, heroC, perPhotonSeed;
 };
-// DOtGatherLaunch is the gather family's (__raygen__gather), which the photon map's render fills: the common part,
-// the camera and the maps in device memory (the beam map null where the render has none), and kGather's
+// DOtGatherLaunch is the gather family's: the common part, and the arguments of the raygen launched -- mode M's
+// gather (__raygen__gather, `m`, which the photon map's render fills) or mode S's visible points or gather
+// (__raygen__sppmVisible, __raygen__sppmGather, `s`, which a mode-S session's pass fills).
+// m: the camera and the maps in device memory (the beam map null where the render has none), and kGather's
 // arguments (gaSamples).
-struct DOtGatherLaunch {
-    DOtCommon c;
+struct DOtMapGatherArgs {
     const DCamera* cam;
     const DPhotonMap* pm;
     const DPhotonMap* pmC;
@@ -20555,6 +20572,24 @@ struct DOtGatherLaunch {
     long long idxBase, idxEnd, chunkSpp, sppTotal, sampleBase;
     unsigned long long seedBase;
     int resX, diffraction, fgRays;
+};
+// s: the camera and the pass's map in device memory, and kSppmVisiblePoint's or kSppmGather's arguments
+// (sppmVisibleSamples, sppmGatherSamples).
+struct DOtSppmArgs {
+    const DCamera* cam;
+    const DPhotonMap* pm;
+    DSppmState st;
+    unsigned long long seedBase;
+    long long passIdx;
+    double alpha;
+    int resX, resY, maxBounce, perPixel;
+};
+struct DOtGatherLaunch {
+    DOtCommon c;
+    union {
+        DOtMapGatherArgs m;
+        DOtSppmArgs s;
+    };
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the

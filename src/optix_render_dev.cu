@@ -156,12 +156,31 @@ FT_OT_DC_LIST(FT_OT_DC_ENTRY)
 // The photon map's gather (kGather): the same samples as the CUDA kernel's thread g of G, the launch's index of its
 // width.
 extern "C" __global__ void __raygen__gather() {
-    const gpu::DOtGatherLaunch& p = params;
+    const gpu::DOtMapGatherArgs& p = params.m;
     const gpu::DScene& sc = gpu::otScene();
     D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
     gpu::gaSamples(sc, *p.pm, *p.pmC, p.bm, *p.cam, p.film, p.hits, p.idxBase, p.idxEnd, p.chunkSpp, p.sppTotal,
                    p.sampleBase, p.resX, p.diffraction, p.fgRays, p.seedBase, (long long)optixGetLaunchIndex().x,
                    (long long)optixGetLaunchDimensions().x);
+}
+// Mode S's pass (kSppmVisiblePoint, kSppmGather): the same pixels as the CUDA kernels' thread g of G, the launch's
+// index of its width. The state's pointers are copied out of the launch parameters, whose address is none to hand
+// on.
+extern "C" __global__ void __raygen__sppmVisible() {
+    const gpu::DOtSppmArgs& p = params.s;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
+    const gpu::DSppmState st = p.st;
+    gpu::sppmVisibleSamples(sc, *p.cam, st, p.resX, p.resY, p.maxBounce, p.seedBase, p.passIdx, p.perPixel,
+                            (long long)optixGetLaunchIndex().x, (long long)optixGetLaunchDimensions().x);
+}
+extern "C" __global__ void __raygen__sppmGather() {
+    const gpu::DOtSppmArgs& p = params.s;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();
+    const gpu::DSppmState st = p.st;
+    gpu::sppmGatherSamples(sc, *p.pm, st, p.resX, p.resY, p.alpha, p.seedBase, p.passIdx,
+                           (long long)optixGetLaunchIndex().x, (long long)optixGetLaunchDimensions().x);
 }
 #elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 // The photon trace (kTrace): the same photons as the CUDA kernel's thread g of G, the launch's index of its width.

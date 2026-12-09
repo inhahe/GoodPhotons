@@ -43,9 +43,9 @@ path went on differently: a few pixels, never the image's level.
                      multiplied up by the any-hit program
               pat    the same, its opacity a pattern
               null   at `opacity 0` the coat must vanish: on the RT cores, against the ball with no fur
-  photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), and mode M's
-            gathers (the gather's programs; mode S's stay on the CUDA kernels): each case below with -rtcores
-            on and off (same seed). The on run says its photons (and mode M's gathers) traced on the RT cores,
+  photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), mode M's
+            gathers and mode S's visible points and gathers (the gather's programs): each case below with
+            -rtcores on and off (same seed). The on run says its photons and the rest traced on the RT cores,
             the photons with the stack their case can reach (the movers' program for a moving scene's
             passes), and the images agree -- the whole image's light within 0.01 %, all
             but 1 % of the pixels within 1 % of the pixel and all but 0.05 % within 5 % (a photon whose path a
@@ -66,8 +66,10 @@ path went on differently: a few pixels, never the image's level.
               M_curve   the footprint sees no curve: a curve lying along the back wall (CURVE_FOOT)
               M_motion  the moving box in mode M under its shutter: each epoch's pass at a time (the
                         programs for motion)
-              S_box     the box in mode S, 8 passes
+              S_box     the box in mode S, 8 passes (its visible points and gathers in the gather's programs)
               S_sphere  the sphere box in mode S
+              S_meshes  rtbench_meshes in mode S at 320x180: the timing
+              S_gel     GEL_FOOT in mode S, its starting radius 5 cm: mode S's footprint
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
             passes, refused before the render allocates anything).
@@ -79,6 +81,8 @@ path went on differently: a few pixels, never the image's level.
             (FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>): the first, or the second after one traced on the RT
             cores, failing under -rtcores auto sends the rest to kGather, which finishes the image as a clean
             render on the RT cores has it (the photon cases' tolerances); under -rtcores on the first fails it.
+            And mode S's (the same knob counts the family's launches): a pass's gather, its second, failing
+            under auto sends the session's later launches to the CUDA kernels, the image the clean session's.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -346,6 +350,8 @@ def main():
         "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
         "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
+        "S_meshes": (scenes["meshes"][0], "S", ["-spp", "8", "-r", "320", "180"]),
+        "S_gel": (foot["gel"], "S", ["-spp", "8", "-pmradius", "0.05"]),
     }
     unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
     if unknown:
@@ -421,6 +427,10 @@ def main():
                 ok = False
             if rt == "on" and mode == "M" and "[rtcores] gathers trace on the RT cores" not in out:
                 print("  %-9s -rtcores on did not gather on the RT cores:%s%s" % (name, NL, out[-600:]))
+                ok = False
+            if rt == "on" and mode == "S" and "[rtcores] visible points and gathers trace on the RT cores" not in out:
+                print("  %-9s -rtcores on did not find its visible points and gather on the RT cores:%s%s"
+                      % (name, NL, out[-600:]))
                 ok = False
             if rt == "on" and not sized_for(name, out, "without", "without",
                                             "with" if name == "M_motion" else "without", family="photon"):
@@ -517,19 +527,40 @@ def main():
             rows.append((fell and agree, rc, t, "fell back" if fell else "DID NOT FALL BACK",
                          "" if agree is None else (", the image the clean render's" if agree
                                                    else ", THE IMAGE NOT THE CLEAN RENDER'S")))
+        # Mode S's: a pass's visible points, then its gather -- the second launch fails, and the session's later
+        # passes take the CUDA kernels; its image the clean session's.
+        s_args = ["-spp", "3"]
+        rcS0, tS0 = failing("S0", 0, "on", "S", s_args)
+        cleanS = rcS0 == 0 and "[rtcores] visible points and gathers trace on the RT cores" in tS0
+        rc, t = failing("SG2", 2, "auto", "S", s_args, "GATHER")
+        fell = rc == 0 and "warning: a visible-point pass or a gather failed on the RT cores" in t
+        agree = None
+        if fell and cleanS:
+            total, frac1, frac5 = compare(
+                read_pfm(os.path.join(a.out, "fail_S0.pfm"), top_down=False).astype(np.float64),
+                read_pfm(os.path.join(a.out, "fail_SG2.pfm"), top_down=False).astype(np.float64))
+            agree = abs(total) <= 1e-4 and frac1 <= 0.01 and frac5 <= 5e-4
+        rows.append((fell and agree and cleanS, rc, t, "fell back" if fell else "DID NOT FALL BACK",
+                     "" if agree is None else (", the image the clean session's" if agree
+                                               else ", THE IMAGE NOT THE CLEAN SESSION'S")))
+        if not cleanS:
+            print("  the clean session (exit %d) did not run its pass on the RT cores:%s%s"
+                  % (rcS0, NL, tS0[-600:]))
         rc5, t5 = failing("Gon", 1, "on", "M", g_args, "GATHER")
         failed5 = rc5 != 0 and "-rtcores on: a gather failed on the RT cores" in t5
         print("         mode M's gathers: the first launch under auto %s%s; the second %s%s; the first under "
               "-rtcores on %s" % (rows[0][3], rows[0][4], rows[1][3], rows[1][4],
                                   "failed it" if failed5 else "DID NOT FAIL IT"))
+        print("         mode S's: a pass's gather under auto %s%s" % (rows[2][3], rows[2][4]))
         if not clean:
             print("  the clean render (exit %d) did not gather on the RT cores:%s%s" % (rc0, NL, t0[-600:]))
         for good, rc, text in ((fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4),
                                (rows[0][0], rows[0][1], rows[0][2]), (rows[1][0], rows[1][1], rows[1][2]),
-                               (failed5, rc5, t5)):
+                               (rows[2][0], rows[2][1], rows[2][2]), (failed5, rc5, t5)):
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-        ok &= fell1 and failed2 and failed3 and fell4 and clean and rows[0][0] and rows[1][0] and failed5
+        ok &= (fell1 and failed2 and failed3 and fell4 and clean and rows[0][0] and rows[1][0] and rows[2][0]
+               and failed5)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

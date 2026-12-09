@@ -2482,6 +2482,9 @@ static int wavefrontSlots(long long N) {
 }
 // The forward megakernel's grid (launchForward's kTrace): ~262k threads.
 static constexpr int kFwdBlockSize = 128, kFwdNumBlocks = 2048;
+// Mode S's visible points' and gather's grid (kSppmVisiblePoint, kSppmGather), and their OptiX route's launch width
+// (OtSppm): a pixel's random numbers are its own, so the grid does not move the image.
+static constexpr int kSppmThreads = 128, kSppmBlocks = 2048;
 // Mode B's glass-sphere connection queue (launchForward): the requests it holds at most, and whether it is
 // used (FTRACE_NOSPHQ=1 connects every one inline, for comparing the two).
 static constexpr long long kSphQueueCap = 1LL << 19;
@@ -5054,6 +5057,28 @@ struct OtGather : OtRoute {
         seen = nullptr;
     }
 };
+// A mode-S session's visible points and gathers (the gather family's __raygen__sppmVisible and
+// __raygen__sppmGather; kSppmVisiblePoint's and kSppmGather's grid): the pass's camera and map copied in at each
+// launch.
+struct OtSppm : OtRoute {
+    OtSppm()
+        : OtRoute(optixrender::kMapGather, "visible points and gathers", "a visible-point pass or a gather",
+                  sizeof(gpu::DOtGatherLaunch), (unsigned)(kSppmBlocks * kSppmThreads)) {}
+    ~OtSppm() override { release(); }
+    gpu::DCamera* cam = nullptr;
+    gpu::DPhotonMap* pm = nullptr;
+    bool makeOwn() override {
+        return cudaMalloc(&cam, sizeof *cam) == cudaSuccess && cudaMalloc(&pm, sizeof *pm) == cudaSuccess;
+    }
+    void releaseOwn() override {
+        cudaFree(cam);
+        cudaFree(pm);
+        cam = nullptr;
+        pm = nullptr;
+    }
+};
+// The gather family's launches in the process, mode M's and mode S's: what FTRACE_RTCORES_FAIL_GATHER_LAUNCH counts.
+static long long g_gatherFamilyLaunches = 0;
 // Says route `r`'s state `now` (an [rtcores] line) where it differs from the last said of its family (-rtcores
 // not off).
 static void sayRoute(const OtRoute& r, const std::string& now) {
@@ -5190,23 +5215,22 @@ static bool otGatherLaunch(OtGather& g, const DUpload& up, const gpu::DPhotonMap
         p.c.stopFlag = stopDev;
         p.c.stopSeen = g.seen;
         p.c.gatherDone = doneDev;
-        p.cam = g.cam;
-        p.pm = g.pm;
-        p.pmC = g.pmC;
-        p.bm = bm ? g.bm : nullptr;
-        p.film = film;
-        p.hits = hits;
-        p.idxBase = idxBase;
-        p.idxEnd = idxEnd;
-        p.chunkSpp = chunkSpp;
-        p.sppTotal = sppTotal;
-        p.sampleBase = sampleBase;
-        p.seedBase = seedBase;
-        p.resX = resX;
-        p.diffraction = diffraction;
-        p.fgRays = fgRays;
-        static long long launches = 0;
-        if (otFailAsked("FTRACE_RTCORES_FAIL_GATHER_LAUNCH", launches, why)) {
+        p.m.cam = g.cam;
+        p.m.pm = g.pm;
+        p.m.pmC = g.pmC;
+        p.m.bm = bm ? g.bm : nullptr;
+        p.m.film = film;
+        p.m.hits = hits;
+        p.m.idxBase = idxBase;
+        p.m.idxEnd = idxEnd;
+        p.m.chunkSpp = chunkSpp;
+        p.m.sppTotal = sppTotal;
+        p.m.sampleBase = sampleBase;
+        p.m.seedBase = seedBase;
+        p.m.resX = resX;
+        p.m.diffraction = diffraction;
+        p.m.fgRays = fgRays;
+        if (otFailAsked("FTRACE_RTCORES_FAIL_GATHER_LAUNCH", g_gatherFamilyLaunches, why)) {
         } else if (optixrender::launch(g.prog, "__raygen__gather", &p, sizeof p, g.width, why)) {
             cudaCheckKernel("photon-gather (OptiX)");
             return true;
@@ -5221,6 +5245,43 @@ static bool otGatherSeen(const OtGather& g) {
     int v = 0;
     return g.on && g.seen && cudaMemcpy(&v, g.seen, sizeof v, cudaMemcpyDeviceToHost) == cudaSuccess && v != 0;
 }
+// One launch of a mode-S pass through route `r`: its visible points (`pm` null; kSppmVisiblePoint's arguments, `cam`
+// the pass's camera) or its gather (`pm` the pass's map; kSppmGather's), the same pixels, the launch's index of its
+// width the kernel's thread of its grid. False, having launched nothing, where the route is the CUDA kernels' or
+// the launch fails -- the session's later launches then take the CUDA kernels (a launch's pixels are its own, so
+// the routes may part between launches), said on stderr; under -rtcores on a failure fails the render (thrown).
+static bool otSppmLaunch(OtSppm& r, const DUpload& up, const gpu::DCamera& cam, const gpu::DPhotonMap* pm,
+                         const gpu::DSppmState& st, int resX, int resY, int maxBounce, int perPixel, double alpha,
+                         unsigned long long seedBase, long long passIdx) {
+    if (!r.on) return false;
+    std::string why;
+    if (!r.common.setScene(up.sc) || cudaMemcpy(r.cam, &cam, sizeof cam, cudaMemcpyHostToDevice) != cudaSuccess ||
+        (pm && cudaMemcpy(r.pm, pm, sizeof *pm, cudaMemcpyHostToDevice) != cudaSuccess)) {
+        why = "its launch's copies";
+    } else {
+        gpu::DOtGatherLaunch p{};
+        p.c = r.common.common(r.prog.reach);
+        p.s.cam = r.cam;
+        p.s.pm = pm ? r.pm : nullptr;
+        p.s.st = st;
+        p.s.seedBase = seedBase;
+        p.s.passIdx = passIdx;
+        p.s.alpha = alpha;
+        p.s.resX = resX;
+        p.s.resY = resY;
+        p.s.maxBounce = maxBounce;
+        p.s.perPixel = perPixel;
+        if (otFailAsked("FTRACE_RTCORES_FAIL_GATHER_LAUNCH", g_gatherFamilyLaunches, why)) {
+        } else if (optixrender::launch(r.prog, pm ? "__raygen__sppmGather" : "__raygen__sppmVisible", &p, sizeof p,
+                                       r.width, why)) {
+            cudaCheckKernel(pm ? "sppm-gather (OptiX)" : "sppm-visible-point (OptiX)");
+            return true;
+        }
+        why = "its launch: " + why;
+    }
+    otRouteFailed(r, why);
+    return false;
+}
 #else
 // Without the OptiX build a render has no route but the CUDA kernels': the routes' types, never made, so the code
 // that asks of one (routedLocalBytes) reads the same in both builds.
@@ -5229,6 +5290,7 @@ struct OtRoute {
 };
 struct OtForward : OtRoute {};
 struct OtGather : OtRoute {};
+struct OtSppm : OtRoute {};
 #endif
 
 static size_t mostLocalOf(const std::vector<const void*>& ks);
@@ -5399,8 +5461,14 @@ GpuRoute cudaPhotonMapRoute(const Scene& scene, bool timed) {
 
 GpuRoute cudaSppmRoute(const Scene& scene, bool timed) {
     using namespace gpu;
-    return GpuRoute{routeWeighed<OtForward>(scene, timed, (const void*)kTrace), (const void*)kSppmVisiblePoint,
-                    (const void*)kSppmGather};
+    GpuRoute r{routeWeighed<OtForward>(scene, timed, (const void*)kTrace)};
+    if (const void* sp = routeWeighed<OtSppm>(scene, timed, nullptr)) {
+        r.push_back(sp);   // the visible points and the gathers: one family's programs
+    } else {
+        r.push_back((const void*)kSppmVisiblePoint);
+        r.push_back((const void*)kSppmGather);
+    }
+    return r;
 }
 
 // The hero bundle mode U's session carries for `heroC` asked: 1 to BDPT_NSEC + 1 wavelengths (its
@@ -7242,10 +7310,13 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
 struct SppmSession {
     DUpload up;
 #ifdef HAVE_OPTIX_RENDER
-    OtForward ot;   // the passes' route (otRouteDecide, otRouteMake), at the session's start
+    OtForward ot;   // the photon passes' route (otRouteDecide, otRouteMake), at the session's start
+    OtSppm sp;      // ... and the visible points' and gathers'
     OtForward* route() { return &ot; }
+    OtSppm* spRoute() { return &sp; }
 #else
     OtForward* route() { return nullptr; }
+    OtSppm* spRoute() { return nullptr; }
 #endif
     gpu::DCamera cam{};
     const Scene* scene = nullptr;   // for a blurred pass's time and pose (sppmSessionPass)
@@ -7299,10 +7370,12 @@ SppmSession* sppmSessionBegin(const Scene& scene, const Camera& cam, int resX, i
     // The passes' route before the upload: sppmSessionPass's passes are at a time where a timed camera sees a
     // moving scene. Under -rtcores on a scene the RT cores cannot take fails here.
     otRouteDecide(s->ot, scene, cam.timed() && scene.hasMotion());
+    otRouteDecide(s->sp, scene, cam.timed() && scene.hasMotion());
 #endif
     buildUploadScene(scene, s->up);
 #ifdef HAVE_OPTIX_RENDER
     otRouteMake(s->ot, s->up);   // before the session's buffers
+    otRouteMake(s->sp, s->up);
 #endif
     s->cam = bakeCamera(scene, cam, resX, resY, s->up);
     s->scene = &scene; s->hostCam = cam;
@@ -7352,9 +7425,15 @@ void sppmSessionPass(SppmSession* s, long long photonsPerPass, double alpha) {
     s->up.sc.mo.passU = passTimed ? devicePassU(*s->scene, tPass) : -1.0f;
     const DCamera camPass = passTimed ? posedBaked(s->cam, hc, tPass) : s->cam;
     const int perPixel = (!passTimed && hc.timed() && hc.moves()) ? 1 : 0;
-    kSppmVisiblePoint<<<2048, 128>>>(s->up.sc, camPass, s->st, s->resX, s->resY,
-                                     s->maxBounce, vpSeed, passIdx + 1, perPixel);
-    cudaCheckKernel("sppm-visible-point");
+#ifdef HAVE_OPTIX_RENDER
+    if (!otSppmLaunch(s->sp, s->up, camPass, nullptr, s->st, s->resX, s->resY, s->maxBounce, perPixel, 0.0, vpSeed,
+                      passIdx + 1))
+#endif
+    {
+        kSppmVisiblePoint<<<kSppmBlocks, kSppmThreads>>>(s->up.sc, camPass, s->st, s->resX, s->resY, s->maxBounce,
+                                                          vpSeed, passIdx + 1, perPixel);
+        cudaCheckKernel("sppm-visible-point");
+    }
 
 #ifdef HAVE_OPTIX_RENDER
     // A pass's photons on one route: its count and its fill (sppmSessionPass's passes are independent, so a pass
@@ -7385,8 +7464,8 @@ void sppmSessionPass(SppmSession* s, long long photonsPerPass, double alpha) {
               // kTrace and kSppmGather have launched (pendingLocalBytes).
               const size_t pending =
                   pendingLocalBytes(routedLocalBytes({{(const void*)kTrace, s->route()},
-                                                      {(const void*)kSppmVisiblePoint, nullptr},
-                                                      {(const void*)kSppmGather, nullptr}}));
+                                                      {(const void*)kSppmVisiblePoint, s->spRoute()},
+                                                      {(const void*)kSppmGather, s->spRoute()}}));
               const size_t avail = freeB + s->photonsCap * sizeof(DPhoton);
               unsigned long long fit = (unsigned long long)((avail > pending ? avail - pending : 0) / 2 / sizeof(DPhoton));
               if (cap > fit) cap = fit; } }
@@ -7477,9 +7556,14 @@ void sppmSessionPass(SppmSession* s, long long photonsPerPass, double alpha) {
     // `vpSeed` / `passIdx + 1` are the same pair kSppmVisiblePoint was given, so the footprint
     // probe's stream is reproducible for a fixed pass sequence; the kernel offsets it so the two
     // do not overlap.
-    kSppmGather<<<2048, 128>>>(s->up.sc, dpm, s->st, s->resX, s->resY, alpha,
-                               vpSeed, passIdx + 1);
-    cudaCheckKernel("sppm-gather");
+#ifdef HAVE_OPTIX_RENDER
+    if (!otSppmLaunch(s->sp, s->up, camPass, &dpm, s->st, s->resX, s->resY, s->maxBounce, perPixel, alpha, vpSeed,
+                      passIdx + 1))
+#endif
+    {
+        kSppmGather<<<kSppmBlocks, kSppmThreads>>>(s->up.sc, dpm, s->st, s->resX, s->resY, alpha, vpSeed, passIdx + 1);
+        cudaCheckKernel("sppm-gather");
+    }
 }
 
 // Resolve the current accumulated state into `out` (radiance L, exactly like CPU sppmResolve).

@@ -88,11 +88,14 @@ const Callees kGatherCalls[] = {FT_OT_DC_LIST_GATHER(FT_OT_DC_CALLS_REF)};
 const int kBackwardRaygenCalls[] = FT_OT_RG_CALLS_backward;
 const int kForwardRaygenCalls[] = FT_OT_RG_CALLS_forward;
 const int kGatherRaygenCalls[] = FT_OT_RG_CALLS_gather;
+const int kSppmVisibleRaygenCalls[] = FT_OT_RG_CALLS_sppmVisible;
+const int kSppmGatherRaygenCalls[] = FT_OT_RG_CALLS_sppmGather;
 // The deepest chain of direct calls a pipeline is linked for, with room to spare (tools/optix_dc_graph.py
 // prints each family's). Its stack is sized from the frames along the heaviest chain (makePipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_DEPTH_forward &&
-                  kMaxDcDepth >= FT_OT_RG_DEPTH_gather,
+                  kMaxDcDepth >= FT_OT_RG_DEPTH_gather && kMaxDcDepth >= FT_OT_RG_DEPTH_sppmVisible &&
+                  kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather,
               "the direct-call graph is deeper than the pipeline is linked for");
 // The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The shading's
 // time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
@@ -156,7 +159,11 @@ struct Raygen {
 };
 const Raygen kBackwardRaygens[] = {{"__raygen__backward", kBackwardRaygenCalls, std::size(kBackwardRaygenCalls)}};
 const Raygen kForwardRaygens[] = {{"__raygen__forward", kForwardRaygenCalls, std::size(kForwardRaygenCalls)}};
-const Raygen kGatherRaygens[] = {{"__raygen__gather", kGatherRaygenCalls, std::size(kGatherRaygenCalls)}};
+// The gather family's: mode M's gather, mode S's visible points and its gather.
+const Raygen kGatherRaygens[] = {
+    {"__raygen__gather", kGatherRaygenCalls, std::size(kGatherRaygenCalls)},
+    {"__raygen__sppmVisible", kSppmVisibleRaygenCalls, std::size(kSppmVisibleRaygenCalls)},
+    {"__raygen__sppmGather", kSppmGatherRaygenCalls, std::size(kSppmGatherRaygenCalls)}};
 // A family of programs (optix_render_dc.h): what ftrace calls them, its raygens, its direct callables and what
 // each calls, those only some renders reach, and its module's OptiX-IR in each variant.
 struct FamilyDesc {

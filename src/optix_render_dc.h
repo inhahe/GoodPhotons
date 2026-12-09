@@ -62,9 +62,12 @@
 // The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are; and
 // the footprint's coverage, which the walk calls from four sites -- inlined, each copied the footprint's walks
 // and their crossing queries, a quarter more code than the gather without them (and its first launch waited).
+// Mode S's visible points (sppmVisibleSamples) are one too: in their raygen their frame was the continuation's,
+// which every launch of the family reserves on top of the deepest chain.
 #define FT_OT_DC_LIST_GATHER(X)                                                           \
     X(gaGather, (dPhotonGather_otdc))                                                    \
-    X(gaCoverage, (dGatherCoverage_otdc))
+    X(gaCoverage, (dGatherCoverage_otdc))                                                \
+    X(gaSppmVisible, (sppmVisibleSamples_otdc))
 
 // Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
 // FT_OT_CROSSINGS, the host's FamilyDesc::crossings): every family whose code reaches the footprint

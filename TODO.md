@@ -956,7 +956,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      RT cores (dWalkSegment's nearest face light does not pass; dFaceKindsAt's every face within a tie,
      counted by any-hit programs into the payload); with the coverage a direct callable (0.460.1), the
      gather 2.61x the CUDA kernel on gallery_rain, 1.72x on rtbench_meshes.
-     5c: mode S's gather (kSppmGather, its time) and visible points, the same footprint queries.
+     5c done (0.461.0; design.md, *Mode S's visible points and gathers*): kSppmVisiblePoint and kSppmGather
+     as the gather family's raygens; on rtbench_meshes the visible points 3.7x, the gathers 1.33x (their
+     photon density loop stays on the shader cores), the session's kernels 2.3x with its photon passes.
   6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
      (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's
      queue for every connection, say -- and a moving camera's posed copies read threadIdx.

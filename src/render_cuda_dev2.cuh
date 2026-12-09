@@ -1485,31 +1485,16 @@ __device__ static void dSppmVisiblePoint(const DScene& sc, DVec3 ro, DVec3 rd, R
     }
 }
 
-// SPPM per-pixel state (structure-of-arrays on the device). One entry per pixel.
-struct DSppmState {
-    double* tau;       // npix*3  accumulated radius-rescaled flux (XYZ)
-    double* radius;    // npix    current gather radius R_i
-    double* nAcc;      // npix    accumulated photon count N_i
-    double* directSum; // npix*3  direct/specular-viewed emitter + env, summed over passes
-    DHit*   vpHit;     // npix    this pass's visible point (diffuse hit)
-    double* vpThr;     // npix    specular throughput camera -> visible point
-    unsigned char* vpValid; // npix
-    // SPPM-SPECTRAL (host twin SPPMState::vpRatio): the camera prefix's spectral ratio per cell of the
-    // scene's carrier, vpCells a pixel (the scene's DSpecThr::n), read where vpSpec is set.
-    float*  vpRatio;   // npix*vpCells
-    int     vpCells;
-    unsigned char* vpSpec;  // npix
-};
-
 // Phase 1: resample each pixel's camera visible point for this pass and accumulate its
 // direct term. One thread per pixel. Seeds mirror kBackward/kGather (global sample index).
-#ifndef FT_FAMILY_TU
-__global__ void kSppmVisiblePoint(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, DSppmState st, int resX,
-                                  int resY, int maxBounce, unsigned long long seedBase, long long passIdx,
-                                  int perPixel) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
+// sppmVisibleSamples is that work for thread `g` of `G`, a grid-stride walk over the pixels: the CUDA kernel's,
+// and the OptiX build's raygen's (optix_render_dev.cu, __raygen__sppmVisible), which traces on the RT cores. The
+// caller has set the thread's time (D_MOTION_CLEAR).
+__device__ __forceinline__ static void FT_OT_DC(sppmVisibleSamples)(const DScene& sc, const DCamera& cam,
+                                                                     const DSppmState& st, int resX, int resY,
+                                                                     int maxBounce, unsigned long long seedBase,
+                                                                     long long passIdx, int perPixel, long long g,
+                                                                     long long G) {
     long long npix = (long long)resX * resY;
     for (long long pix = g; pix < npix; pix += G) {
         int px = (int)(pix % resX), py = (int)(pix / resX);
@@ -1558,18 +1543,38 @@ __global__ void kSppmVisiblePoint(const __grid_constant__ DScene sc, const __gri
         st.directSum[pix * 3 + 2] += dZ;
     }
 }
+#ifdef FT_OPTIX
+// sppmVisibleSamples' dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void sppmVisibleSamples(const DScene& sc, const DCamera& cam, const DSppmState& st, int resX,
+                                          int resY, int maxBounce, unsigned long long seedBase, long long passIdx,
+                                          int perPixel, long long g, long long G) {
+    static_assert(cuda::std::is_same<decltype(&sppmVisibleSamples), decltype(&sppmVisibleSamples_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_gaSppmVisible, &sppmVisibleSamples_otdc, sc, cam, st, resX, resY, maxBounce, seedBase, passIdx,
+            perPixel, g, G);
+}
+#endif
+#ifndef FT_FAMILY_TU
+__global__ void kSppmVisiblePoint(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, DSppmState st, int resX,
+                                  int resY, int maxBounce, unsigned long long seedBase, long long passIdx,
+                                  int perPixel) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    sppmVisibleSamples(sc, cam, st, resX, resY, maxBounce, seedBase, passIdx, perPixel,
+                       (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
+}
 #endif
 
 // Phase 3: gather each valid pixel's visible point at its current radius, then apply the
 // shared-statistics progressive radius/flux update. One thread per pixel. The photon records
 // carry pX/pY/pZ = cie(lambda)*power/pi (NO area/nEmitted fold — those depend on the current
 // per-pixel radius and are applied at resolve), so phi? += rho(lambda_p) * p?.
-#ifndef FT_FAMILY_TU
-__global__ void kSppmGather(const __grid_constant__ DScene sc, DPhotonMap pm, DSppmState st, int resX, int resY,
-                            double alpha, unsigned long long seedBase, long long passIdx) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
+// sppmGatherSamples is that work for thread `g` of `G`, a grid-stride walk over the pixels: the CUDA kernel's,
+// and the OptiX build's raygen's (__raygen__sppmGather), whose footprint traces on the RT cores. The caller has
+// set the thread's time (D_MOTION_CLEAR).
+__device__ __forceinline__ static void sppmGatherSamples(const DScene& sc, const DPhotonMap& pm, const DSppmState& st,
+                                                         int resX, int resY, double alpha,
+                                                         unsigned long long seedBase, long long passIdx,
+                                                         long long g, long long G) {
     long long npix = (long long)resX * resY;
     for (long long pix = g; pix < npix; pix += G) {
         if (!st.vpValid[pix]) continue;
@@ -1635,6 +1640,13 @@ __global__ void kSppmGather(const __grid_constant__ DScene sc, DPhotonMap pm, DS
         st.radius[pix] = R * sqrt(ratio2);
         st.nAcc[pix] = Nnew;
     }
+}
+#ifndef FT_FAMILY_TU
+__global__ void kSppmGather(const __grid_constant__ DScene sc, DPhotonMap pm, DSppmState st, int resX, int resY,
+                            double alpha, unsigned long long seedBase, long long passIdx) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    sppmGatherSamples(sc, pm, st, resX, resY, alpha, seedBase, passIdx,
+                      (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
 }
 #endif
 
