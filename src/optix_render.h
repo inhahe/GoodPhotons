@@ -44,7 +44,7 @@ enum : unsigned {
     kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
     kReachHair = 2u,     // the hair code: a material is hair (on a curve or not)
     kReachMotion = 4u,   // the programs for motion: something moves, at its paths' times (reachOf)
-    kReachCameras = 8u,  // the camera splats: a forward pass with a camera (none takes the RT cores yet)
+    kReachCameras = 8u,  // the camera splats: a forward pass with a camera (modes A, B and C)
 };
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and

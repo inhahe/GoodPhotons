@@ -119,7 +119,8 @@ constexpr ReachOnly kBackwardReachOnly[] = {
     {"__direct_callable__bkInteractHair", kReachHair},
     {"__direct_callable__bkHairHeroStep", kReachHair},
 };
-// The forward trace's camera splats: a photon pass has no camera, and its stack leaves their frames out.
+// The forward trace's camera splats: a photon pass with no camera (modes M and S) leaves their frames out of
+// its stack.
 constexpr ReachOnly kForwardReachOnly[] = {
     {"__direct_callable__fwSplatSurface", kReachCameras},
     {"__direct_callable__fwSplatSurfaceHero", kReachCameras},

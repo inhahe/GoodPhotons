@@ -8963,15 +8963,7 @@ struct DCamSet {
     // -max-bounce, which mode B's analytic connections count their own vertices against (host twin
     // Renderer::maxBounce); launchForward sets it.
     int maxBounce = 32;
-    __device__ const DCamera& cam(int c) const {
-#ifdef FT_OPTIX
-        // The OptiX build's photon passes have no posed copies (camStride 0: launchForward routes only a pass
-        // with no camera there): a thread's index read out of line would inline its every caller (dOtThread).
-        return cams[c];
-#else
-        return cams[(size_t)camStride * (blockIdx.x * blockDim.x + threadIdx.x) + c];
-#endif
-    }
+    __device__ const DCamera& cam(int c) const;
     // Photon-map deposit (mode M forward pass). When depCount != nullptr the forward
     // tracer appends a photon record at every diffuse / diffuse-transmit vertex (device
     // twin of Renderer::depositPhoton) instead of / in addition to splatting: the pass
@@ -9028,6 +9020,18 @@ struct DCamSet {
         return beamOrderMax == 0 || (nDone + 2) <= beamOrderMax;
     }
 };
+// Where this thread's posed copies of set `cs`'s cameras begin in cams / poseOut (camStride a thread; 0 for a still
+// set). The OptiX build's raygen hands its launch index a set already offset to its own (__raygen__forward), so
+// here it is 0: a launch index read out of line would make OptiX inline every caller (dOtThread).
+__device__ static inline size_t dCamSetSlot(const DCamSet& cs) {
+#ifdef FT_OPTIX
+    (void)cs;
+    return 0;
+#else
+    return (size_t)cs.camStride * (blockIdx.x * blockDim.x + threadIdx.x);
+#endif
+}
+__device__ inline const DCamera& DCamSet::cam(int c) const { return cams[dCamSetSlot(*this) + c]; }
 
 // Motion blur in the forward modes (host twin renderForward): each photon, and every splat it
 // makes, at one time in the shutter, drawn off a stream of its own keyed by the photon's unit, so
@@ -9046,20 +9050,12 @@ __device__ static inline float dPhotonTimeX(const DCamSet& cs, unsigned long lon
 // This thread's copies of the set's cameras, seeded from the baked ones once a launch
 // (dSeedPhotonCameras); a photon then rewrites only a moving camera's pose (dPosePhotonCameras).
 __device__ static void dSeedPhotonCameras(const DCamSet& cs) {
-#ifdef FT_OPTIX
-    (void)cs;   // no posed copies in the OptiX build (DCamSet::cam)
-    return;
-#endif
     if (cs.camStride <= 0) return;
-    DCamera* mine = cs.poseOut + (size_t)cs.camStride * (blockIdx.x * blockDim.x + threadIdx.x);
+    DCamera* mine = cs.poseOut + dCamSetSlot(cs);
     for (int c = 0; c < cs.nCam; ++c) mine[c] = cs.baseCams[c];
 }
 __device__ __noinline__ static void dPosePhotonCameras(const DCamSet& cs, double frames) {
-#ifdef FT_OPTIX
-    (void)cs; (void)frames;   // no posed copies in the OptiX build (DCamSet::cam)
-    return;
-#endif
-    DCamera* mine = cs.poseOut + (size_t)cs.camStride * (blockIdx.x * blockDim.x + threadIdx.x);
+    DCamera* mine = cs.poseOut + dCamSetSlot(cs);
     for (int c = 0; c < cs.nCam; ++c) {
         const DCamera& b = cs.baseCams[c];
         if (b.blur && b.nKeys > 0) dPoseCamera(b, frames, mine[c], /*whole=*/false);
@@ -12882,9 +12878,9 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
         const D3& pd, const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w,
         int nUp, DRng& rng) {
 #ifdef FT_OPTIX
-    // The OptiX build's photon passes have no camera (launchForward), and the dispatcher returns before a
-    // call without one: compiled out, as its sphere connections' chain scans, inlined, are a program of 0.7 M
-    // PTX lines whose compile every photon pass would wait for.
+    // Compiled out of the OptiX build, as its sphere connections' chain scans, inlined, are a program of 0.7 M
+    // PTX lines whose compile every photon pass would wait for. Its dispatcher returns before calling it but in
+    // mode B through a sphere or a mirror, which keeps to the CUDA kernel (cameraPassMay).
     (void)sc; (void)cs; (void)camMode; (void)pd; (void)vt; (void)lam; (void)beta; (void)w; (void)nUp; (void)rng;
     __trap();
 #else

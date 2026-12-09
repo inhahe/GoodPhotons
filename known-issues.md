@@ -665,10 +665,11 @@ own route: on rtbench_meshes (320x180, 8 passes) the visible points 3.7x the CUD
 (the density loop over a large early radius's photons stays on the shader cores), the session's kernels 2.3x
 with its photon passes.
 
-**The camera passes (RT-MODES stage 6a, 0.462.0):** modes A, B and C -- a render, a shared flight -- trace their
-photons and the splats to their cameras on the RT cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on
-the CUDA kernel, each saying why: the wavefront backend, a camera moving under its shutter, the cameras' beam
-gather, and mode B through a glass or mirror sphere or a mirror (its specular splat compiled out of the build).
+**The camera passes (RT-MODES stage 6, 0.462.0-0.463.0):** modes A, B and C -- a render, a shared flight, a moving
+camera under its shutter, the cameras' beam gather -- trace their photons and the splats to their cameras on the RT
+cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on the CUDA kernel, each saying why: the wavefront
+backend, modes A and B through a gel or a half mirror (their camera legs' pass-through walk is compiled out of the
+build), and mode B through a glass or mirror sphere or a mirror (its specular splat, compiled out too).
 
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
@@ -704,13 +705,28 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
   a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
-  are their own work. Next: mode B's specular splat (compiled out: a glass or mirror sphere or a mirror
-  keeps a mode-B scene on the CUDA kernel), a moving camera's posed copies and the cameras' beam gather, which
-  keep their passes there too; modes A, B and C are done otherwise (0.462.0).
+  are their own work. Next: mode B's specular splat and the camera legs' pass-through walk (both compiled out:
+  a glass or mirror sphere, a mirror, a gel or a half mirror keeps a mode-A/B scene on the CUDA kernel); modes A,
+  B and C are done otherwise (0.462.0-0.463.0).
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
+
+## DONE (0.463.0): REVIEW-0462 — the Opus (xhigh) review of 0.462.0 (modes A, B and C on the RT cores)
+
+Ten findings, each checked against the code (0.463.0's commit message has each). The worst: modes A and B went to
+the RT cores for a scene with a gel or a half mirror, whose camera legs walk through it in a walk the OptiX build
+compiles to a trap -- a crash under the default -rtcores auto (refused now, and check_rtcores' refuse section runs
+mode B on the gel box). Fixed besides: every renderForward call chose a camera route, mode V's and P's forward
+layers and the exposure meter's frames too, so -rtcores on refused those renders and their preflights weighed
+another kernel (a render's route is a handle only the A/B/C path hands on, CudaForwardRoute); each batch made and
+forgot its own route, so a failed launch was retried at every batch and the launch state reallocated (the handle
+keeps it for the render); the mixed-route rule keyed on a buffer pointer, not the route's kind; stale comments;
+compare_blocks on an empty image; tests for neither the gel nor a later camera launch's failure (B2, a -time
+render's second launch). And check_rtcores now requires each route to have launched on the RT cores: a moving
+camera's route was decided and then never taken (launchForward still asked for a still set) while every case
+passed.
 
 ## DONE (0.461.1): REVIEW-0461 — the Opus (xhigh) review of 0.460.1-0.461.0 (the coverage callable, REVIEW-0460's fixes, mode S on the RT cores)
 

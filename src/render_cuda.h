@@ -57,12 +57,10 @@ constexpr size_t kVramHeadroomBytes = (size_t)256 * 1024 * 1024;
 // cameras gathering photon beams by `beamGather`): the megakernel, or the wavefront's three kernels
 // where `wavefront` (-wavefront) is asked and nothing keeps the megakernel -- the hero bundle the
 // scene keeps of `heroC`, a flight's beams, mode P's stable seed (`stableSeed`). With its cameras' mode (`camMode`
-// 'A', 'B' or 'C'; 0 for a walk that stays on the CUDA kernel, mode P's and V's), whether one moves under its shutter
-// (`camMoves`) and whether its photons carry a time (`timed`: a shutter over a scene that moves), the RT cores'
-// programs where the render takes them (-rtcores).
+// 'A', 'B' or 'C'; 0 for a walk that stays on the CUDA kernel, mode P's and V's) and whether its photons carry a
+// time (`timed`: a shutter over a scene that moves), the RT cores' programs where the render takes them (-rtcores).
 GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool beamGather = false,
-                          int nCam = 1, bool stableSeed = false, char camMode = 0, bool camMoves = false,
-                          bool timed = false);
+                          int nCam = 1, bool stableSeed = false, char camMode = 0, bool timed = false);
 // Whether that walk runs on the wavefront backend (cudaForwardRoute's choice).
 bool cudaForwardRunsWavefront(const Scene& scene, bool wavefront, int heroC, bool beamGather = false,
                               int nCam = 1, bool stableSeed = false);
@@ -145,13 +143,21 @@ bool cudaForwardSupported(const Scene& scene);
 // `stableSeed`: each photon's stream from its absolute index (`seedBase` the photons before this
 // call), so a render split into calls anywhere traces the same photons (mode P's batches); it
 // runs on the megakernel. `held`, when non-null, is cudaHoldScene's copy of this same `scene`: the
-// call renders against it instead of uploading the scene itself (mode P's batches).
+// call renders against it instead of uploading the scene itself (mode P's batches). `route`, when non-null, is
+// the render's own (cudaForwardRouteBegin), which the call may trace on the RT cores (-rtcores): decided at the
+// render's first call, kept for its every batch -- a launch that fails there sends its later ones to the CUDA
+// kernel. A caller with none (mode V's and P's forward layers, the exposure meter) traces on the CUDA kernel.
+struct CudaForwardRoute;
 Film renderForwardCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                        long long N, EnergyReport& eOut, bool diffraction,
                        char camMode, unsigned long long seedBase = 0,
                        bool wavefront = false, int heroC = 1, bool pSplit = false,
                        bool stableSeed = false, const CudaSceneHold* held = nullptr,
-                       int maxBounce = 32);
+                       int maxBounce = 32, CudaForwardRoute* route = nullptr);
+// A mode A, B or C render's route, empty until its first renderForwardCuda call decides it; end it when the
+// render ends (it holds the route's launch state).
+CudaForwardRoute* cudaForwardRouteBegin();
+void cudaForwardRouteEnd(CudaForwardRoute* r);
 
 // GPU multi-camera shared forward trace (models A and B — the device twin of the CPU
 // renderForwardShared). Traces ONE set of N photons and splats each vertex to ALL

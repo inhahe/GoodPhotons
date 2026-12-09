@@ -14029,20 +14029,28 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   visible points 7 ms against the CUDA kernel's 27, the gathers 767 against 1021 (1.33x: the early passes'
   radius is large, and the density loop over its photons, which stays on the shader cores, is most of a
   gather), the session's kernels 1.08 s against 2.45 with its photon passes (309 ms against 1400).
-- **The camera passes** (RT-MODES stage 6a, 0.462.0). A photon pass that splats to cameras -- modes A, B and C,
-  a render's (`renderForwardCuda`) or a shared flight's (`SharedGpuSession`) -- runs `__raygen__forward` as the
-  photon passes do, through a route decided for cameras (`OtForward(true)`, `otCameraRoute` before the upload,
+- **The camera passes** (RT-MODES stage 6, 0.462.0-0.463.0). A photon pass that splats to cameras -- modes A, B
+  and C, a render's (`renderForwardCuda`) or a shared flight's (`SharedGpuSession`) -- runs `__raygen__forward` as
+  the photon passes do, through a route decided for cameras (`OtForward(true)`, `otCameraRoute` before the upload,
   `otCameraMake` after it): the forward family's programs prepared with the camera splats' frames
-  (`kReachCameras`, 23.6 KB a thread against 19.7), the camera set copied in with its films. What keeps a pass on
-  the CUDA kernel (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`): the wavefront backend;
-  a camera that moves under its shutter (its posed copies are a thread's, found by `threadIdx`, which the OptiX
-  build cannot read out of line: `DCamSet::cam`); photon beams the cameras gather; and in mode B a glass sphere,
-  a mirror sphere or a mirror plane, which its specular splat connects through -- compiled out of the build
+  (`kReachCameras`, 23.6 KB a thread against 19.7), the camera set copied in with its films. A single camera's
+  render owns its route for its length (`CudaForwardRoute`, which only the A/B/C render path hands
+  renderForwardCuda: decided at its first batch, its launch state made once, a failed launch's later batches on
+  the CUDA kernel); mode V's and P's forward layers and the exposure meter hand none and keep to the CUDA kernel.
+  What keeps a pass there (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`): the wavefront
+  backend; in modes A and B a face light passes (a gel, a half mirror: their camera legs walk through it in
+  `occludedGeometry`'s pass-through walk, compiled out of the build); and in mode B a glass sphere, a mirror
+  sphere or a mirror plane, which its specular splat connects through -- compiled out too
   (`camSpecularSplatAllVtxN` traps; its dispatcher makes the body's early outs first, so modes A and C and a
-  mode-B scene with nothing to connect through never call it). Mode P's split pass stays on the CUDA kernel. A
+  mode-B scene with nothing to connect through never call it). A camera that moves under its shutter poses its
+  copies per launch index: the raygen hands `fwSamples` its own copy of the set, offset to the index's slot, so
+  `DCamSet::cam` and the posing read slot 0 (`dCamSetSlot`) -- an index read out of line would make OptiX inline
+  every caller. The cameras' photon-beam gather (a shared flight in a medium, `-beams`) runs there as it is. A
   camera pass's launches are each their own: one that fails sends the render's later ones to the CUDA kernel,
-  which only a deposit's (a count and its fill) may not (`OtForward::launched`, read where `DCamSet::depCount`).
-  The VRAM preflight weighs the route at that stack (`cudaForwardRoute`, told the cameras' mode and motion).
+  which only a deposit's (a count and its fill) may not (`OtForward::launched`, read on a route without
+  cameras). The VRAM preflight weighs the route at that stack (`cudaForwardRoute`, told the cameras' mode and
+  time). Under FTRACE_RTCORES_DEBUG each route says at its end how many launches took the RT cores
+  (`OtRoute::taken`), which check_rtcores requires above none: a route decided and never launched once passed.
   Measured on rtbench_meshes (mode B, 320x180, 4 M photons; Nsight Systems, the kernels' own time): 105 ms
   against kTrace's 517 (4.9x). The images agree block by block, not pixel by pixel (check_rtcores' A, B and C
   cases, `compare_blocks`): a photon whose path a rounding turned moves each of its splats, a pixel's few among

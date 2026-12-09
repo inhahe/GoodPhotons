@@ -184,14 +184,22 @@ extern "C" __global__ void __raygen__sppmGather() {
 }
 #elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 // The photon trace (kTrace): the same photons as the CUDA kernel's thread g of G, the launch's index of its width.
-// A pass on the RT cores has no camera (launchForward routes only those), so there are no posed copies to seed.
+// Its camera set is its own copy, a moving camera's posed copies offset to the launch index's (dCamSetSlot): what
+// reads them is handed the slot, not the index.
 extern "C" __global__ void __raygen__forward() {
     const gpu::DOtForwardLaunch& p = params;
     const gpu::DScene& sc = gpu::otScene();
     D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a photon sets one
-    gpu::fwSamples(sc, *p.cs, p.energy, p.N, p.diffraction, p.seedBase, p.maxBounce, p.camMode, p.heroC,
-                   p.perPhotonSeed, p.photonBase, (long long)optixGetLaunchIndex().x,
-                   (long long)optixGetLaunchDimensions().x);
+    const long long g = (long long)optixGetLaunchIndex().x;
+    gpu::DCamSet cs = *p.cs;
+    if (cs.camStride > 0) {
+        const size_t slot = (size_t)cs.camStride * (size_t)g;
+        cs.cams += slot;
+        cs.poseOut += slot;
+    }
+    gpu::dSeedPhotonCameras(cs);   // a moving camera: this index's own copies, posed per photon (as kTrace's)
+    gpu::fwSamples(sc, cs, p.energy, p.N, p.diffraction, p.seedBase, p.maxBounce, p.camMode, p.heroC,
+                   p.perPhotonSeed, p.photonBase, g, (long long)optixGetLaunchDimensions().x);
 }
 #else
 // Mode R (kBackward): the same samples as the CUDA kernel's thread g of G, the launch's index of its width.

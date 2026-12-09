@@ -17146,12 +17146,14 @@ static void addBlurredSkyRows(Film& film, const Scene& scene, const Camera& cam,
 // bit-for-bit, so a plain `-n` render is unchanged. `stableSeed`: on the device too, each
 // photon's stream from its absolute index, so a render split into calls anywhere traces the same
 // photons (the host's are so always): mode P's batches. `held`: the device copy of the scene a
-// caller keeps across its calls (cudaHoldScene), or null.
+// caller keeps across its calls (cudaHoldScene), or null. `route`: a mode A, B or C render's own route
+// (cudaForwardRouteBegin), which may take the RT cores; null for the rest, which keep to the CUDA kernel.
 static Film renderForward(const Scene& scene, const Camera* cam, int resX, int resY, long long N,
                           int nThreads, bool forwardCatch, bool lensMode, bool useCamera,
                           EnergyReport& eOut, bool diffraction = true, bool useGpu = false,
                           uint64_t seedBase = 0, bool wavefront = false, bool pSplit = false,
-                          bool stableSeed = false, const CudaSceneHold* held = nullptr) {
+                          bool stableSeed = false, const CudaSceneHold* held = nullptr,
+                          CudaForwardRoute* route = nullptr) {
 #ifdef HAVE_CUDA
     // GPU path covers all three finite-lens camera models: the pinhole splat (B), the
     // brute-force catch (C), and the finite-lens next-event splat (A). Fluorescent
@@ -17169,7 +17171,7 @@ static Film renderForward(const Scene& scene, const Camera* cam, int resX, int r
         cudaAvailable() && cudaForwardSupported(scene)) {
         if (!blurG || forwardCatch || (pSplit && !scene.glowAny && !splitSeesSkyThrough(scene)))
             return renderForwardCuda(scene, *cam, resX, resY, N, eOut, diffraction, camModeG, seedBase,
-                                     wavefront, g_heroC, pSplit, stableSeed, held, effMaxBounce());
+                                     wavefront, g_heroC, pSplit, stableSeed, held, effMaxBounce(), route);
         Film sky; sky.resX = resX; sky.resY = resY; sky.alloc();
         std::vector<std::thread> skyPool;      // disjoint row bands of one film
         // Joined on every way out, the device call's exceptions included: a joinable thread's
@@ -17184,13 +17186,13 @@ static Film renderForward(const Scene& scene, const Camera* cam, int resX, int r
                                   (int)((long long)resY * (t + 1) / nThreads), /*glowsOnly=*/pSplit);
             });
         Film out = renderForwardCuda(scene, *cam, resX, resY, N, eOut, diffraction, camModeG, seedBase,
-                                     wavefront, g_heroC, pSplit, stableSeed, held, effMaxBounce());
+                                     wavefront, g_heroC, pSplit, stableSeed, held, effMaxBounce(), route);
         for (auto& th : skyPool) th.join();
         out.merge(sky);
         return out;
     }
 #else
-    (void)useGpu; (void)wavefront; (void)held;
+    (void)useGpu; (void)wavefront; (void)held; (void)route;
 #endif
     std::vector<Film> films(nThreads);
     std::vector<EnergyReport> reports(nThreads);
@@ -21317,7 +21319,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             default:   // A, B, C (their cameras as the render runs them), V
                 route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, false,
                                          (m == 'A' || m == 'B' || m == 'C') ? m : 0,
-                                         cam.seesMotion(scene) && cam.moves(), cam.timed() && scene.hasMotion());
+                                         cam.timed() && scene.hasMotion());
                 break;
         }
         return vramPreflight(m, route, film + queues, heldScene, wantGpu);
@@ -23355,10 +23357,20 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         }
     };
 
+    // The render's route on the RT cores, kept across its batches (cudaForwardRouteBegin): decided at its first,
+    // its launch state made once, and a launch that fails sends the later batches to the CUDA kernel.
+#ifdef HAVE_CUDA
+    std::unique_ptr<CudaForwardRoute, void (*)(CudaForwardRoute*)> fwdRoute(
+        useGpu && useCamera ? cudaForwardRouteBegin() : nullptr, cudaForwardRouteEnd);
+    CudaForwardRoute* const fwdRouteP = fwdRoute.get();
+#else
+    CudaForwardRoute* const fwdRouteP = nullptr;
+#endif
     auto runBatch = [&](long long batchN) {
         EnergyReport e;
         Film b = renderForward(scene, &cam, res, resY, batchN, nThreads, forwardCatch,
-                               lensMode, useCamera, e, diffraction, useGpu, (uint64_t)acc.N, wavefront);
+                               lensMode, useCamera, e, diffraction, useGpu, (uint64_t)acc.N, wavefront,
+                               false, false, nullptr, fwdRouteP);
         acc.film.merge(b);
         acc.N += batchN;
         acc.energy.emitted  += e.emitted;  acc.energy.absorbed += e.absorbed;
@@ -30236,8 +30248,7 @@ static int run(int argc, char** argv) {
         if (it == meterRoom.end()) {
             GpuRoute route = (k == 'D') ? cudaBdptRoute(scene, false, kMeterBdptDepth, kMeterBdptHeroC)
                            : (k == 'R') ? cudaBackwardRoute(false, &scene, false, scene.hasMotion())
-                           :              cudaForwardRoute(scene, false, g_heroC, false, 1, false,
-                                                           (k == 'A' || k == 'B' || k == 'C') ? k : 0);
+                           :              cudaForwardRoute(scene, false, g_heroC);   // the meter: no route
             if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, scene.hasMotion()));
             it = meterRoom.emplace(std::make_tuple(k, W, H, extra),
                                    vramPreflight(k, route, (size_t)W * H * 3 * sizeof(double) * 2 + extra, 0,
@@ -30834,7 +30845,7 @@ static int run(int argc, char** argv) {
                                   std::any_of(cams.begin(), cams.end(), [](const Camera& c) { return c.timed(); });
             groupGpu = vramPreflight(groupMode,
                                      cudaForwardRoute(scene, wavefront, g_heroC, g_beamGather, nc, false, groupMode,
-                                                      setMoves, setTimed),
+                                                      setTimed),
                                      films, 0, !std::strcmp(device, "gpu"));
         }
 #endif
