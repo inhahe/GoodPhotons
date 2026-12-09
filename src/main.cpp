@@ -23361,7 +23361,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     // its launch state made once, and a launch that fails sends the later batches to the CUDA kernel.
 #ifdef HAVE_CUDA
     std::unique_ptr<CudaForwardRoute, void (*)(CudaForwardRoute*)> fwdRoute(
-        useGpu && useCamera ? cudaForwardRouteBegin() : nullptr, cudaForwardRouteEnd);
+        useGpu ? cudaForwardRouteBegin() : nullptr, cudaForwardRouteEnd);
     CudaForwardRoute* const fwdRouteP = fwdRoute.get();
 #else
     CudaForwardRoute* const fwdRouteP = nullptr;

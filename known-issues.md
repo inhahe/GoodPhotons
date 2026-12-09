@@ -714,7 +714,20 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
-## DONE (0.463.0): REVIEW-0462 — the Opus (xhigh) review of 0.462.0 (modes A, B and C on the RT cores)
+## DONE (0.464.1): REVIEW-v0.463 — the Opus (xhigh) review of 0.463.0 (moving cameras, the beam gather, REVIEW-v0.462's fixes)
+
+Eleven findings, each checked against the code (0.464.1's commit message has each). Fixed: a moving-camera flight
+sized its posed copies' room against kTrace's local memory where its route reserved the RT cores' stack
+(otCameraLocalBytes); the gel refusal counted materials declared, not shown (scenePlacesStraight); a render's
+route kept its traversable across batches unchecked (otCameraStale decides it again where optixrender's was
+rebuilt); a moving camera's posed copies were allocated at every batch (kept with the route); a refusal named only
+its first reason; the raygen copied a still camera set; two flags where one does; a stale comment; tests for a
+moving camera in modes A and C and over a moving scene, and a warm-up so B2's -time budget is not the programs'
+compile; this file's review IDs, which the older sequence (REVIEW-0453..0463 at 0.451.x) already held: these are
+REVIEW-v0.xxx now. Acknowledged: 0.463.0 carried a feature with REVIEW-v0.462's fixes in one commit; 0.464.0 and
+0.464.1 are two.
+
+## DONE (0.463.0): REVIEW-v0.462 — the Opus (xhigh) review of 0.462.0 (modes A, B and C on the RT cores)
 
 Ten findings, each checked against the code (0.463.0's commit message has each). The worst: modes A and B went to
 the RT cores for a scene with a gel or a half mirror, whose camera legs walk through it in a walk the OptiX build
@@ -729,7 +742,7 @@ render's second launch). And check_rtcores now requires each route to have launc
 camera's route was decided and then never taken (launchForward still asked for a still set) while every case
 passed.
 
-## DONE (0.461.1): REVIEW-0461 — the Opus (xhigh) review of 0.460.1-0.461.0 (the coverage callable, REVIEW-0460's fixes, mode S on the RT cores)
+## DONE (0.461.1): REVIEW-v0.461 — the Opus (xhigh) review of 0.460.1-0.461.0 (the coverage callable, REVIEW-v0.460's fixes, mode S on the RT cores)
 
 Twelve findings, each checked against the code (0.461.1's commit message has each). Fixed: check_rtcores' mode-S
 fail row could make `ok &= None` raise rather than fail; mode S's moving scene, moving camera, failing visible
@@ -745,7 +758,7 @@ made after the deposit, whose buffer takes at most half the free memory, so the 
 card that has none fails after the deposit); mode S's raygens in the gather family, its stack its own chain's and
 its continuation empty -- what they add, mode M's gather carries, so growth is measured on both.
 
-## DONE (0.460.2): REVIEW-0460 — the Opus (xhigh) review of 0.459.0 and 0.460.0 (RT-MODES stages 5a and 5b)
+## DONE (0.460.2): REVIEW-v0.460 — the Opus (xhigh) review of 0.459.0 and 0.460.0 (RT-MODES stages 5a and 5b)
 
 Fifteen findings, each checked against the code (0.460.2's commit message has each). Fixed: under -rtcores on a
 gather that failed threw past the camera's four film buffers, which leaked (guarded now); the gathers' failure
@@ -760,7 +773,7 @@ fixed by 0.460.1: the gather's first-launch wait. Left as decided: the device co
 maps (a reference into OptiX's launch parameters is no address to hand on, and a few KB a slice cost
 microseconds). Asked (QUESTIONS.md 8): whether the VRAM budget should set room aside for a route's CUDA fallback.
 
-## DONE (0.458.2): REVIEW-0458 — the Opus (xhigh) reviews of 0.458.0 (RT-MODES stages 1-4) and 0.458.1
+## DONE (0.458.2): REVIEW-v0.458 — the Opus (xhigh) reviews of 0.458.0 (RT-MODES stages 1-4) and 0.458.1
 
 Fourteen findings on 0.458.0, each checked against the code; all addressed in 0.458.1 (its commit message has
 each). Ten more on 0.458.1's restructure, all addressed in 0.458.2: a pass that failed on the RT cores after
@@ -784,7 +797,7 @@ had decided; mode S decided after uploading the scene; OtCommon freed by hand; t
 * Cleanups: the launch state mode R and the photon passes share (`OtCommon`), dead parameters, a warning on
   stdout where mode R's is on stderr, stale names, a README sentence.
 
-## DONE (0.457.1): REVIEW-0457 — the Opus (xhigh) review of 0.454.0-0.457.0 (RT-SCENES)
+## DONE (0.457.1): REVIEW-v0.457 — the Opus (xhigh) review of 0.454.0-0.457.0 (RT-SCENES)
 
 Fourteen findings, each checked against the code; all addressed in 0.457.1 (its commit message has each):
 * Two bugs from 0.457.0's time-as-data: the glossy MIS record's time was left unset by mode R's
@@ -798,7 +811,7 @@ Fourteen findings, each checked against the code; all addressed in 0.457.1 (its 
 * Cleanups: design.md's stale names, the float-padded box, a dead launch field, the stack table, the two
   intersection programs' common part, a stranded comment, a second PTX compile.
 
-## DONE (0.453.1): REVIEW-0453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
+## DONE (0.453.1): REVIEW-v0.453 — the Opus (xhigh) review of 0.452.2 and 0.453.0
 
 Fifteen findings, each checked against the code; fixed in 0.453.1:
 * Under `-rtcores auto` a failure after the path was chosen (the programs' compile, the pipeline, a launch)

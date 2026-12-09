@@ -196,14 +196,17 @@ extern "C" __global__ void __raygen__forward() {
     const gpu::DScene& sc = gpu::otScene();
     D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a photon sets one
     const long long g = (long long)optixGetLaunchIndex().x;
-    gpu::DCamSet cs = *p.cs;
-    if (cs.camStride > 0) {
-        const size_t slot = (size_t)cs.camStride * (size_t)g;
-        cs.cams += slot;
-        cs.poseOut += slot;
+    const gpu::DCamSet* cs = p.cs;   // in device memory; a moving camera's set copied here, offset to its slot
+    gpu::DCamSet own;
+    if (cs->camStride > 0) {
+        own = *cs;
+        const size_t slot = (size_t)own.camStride * (size_t)g;
+        own.cams += slot;
+        own.poseOut += slot;
+        gpu::dSeedPhotonCameras(own);   // this index's own copies, posed per photon (as kTrace's)
+        cs = &own;
     }
-    gpu::dSeedPhotonCameras(cs);   // a moving camera: this index's own copies, posed per photon (as kTrace's)
-    gpu::fwSamples(sc, cs, p.energy, p.N, p.diffraction, p.seedBase, p.maxBounce, p.camMode, p.heroC,
+    gpu::fwSamples(sc, *cs, p.energy, p.N, p.diffraction, p.seedBase, p.maxBounce, p.camMode, p.heroC,
                    p.perPhotonSeed, p.photonBase, g, (long long)optixGetLaunchDimensions().x);
 }
 #else

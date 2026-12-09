@@ -85,7 +85,9 @@ path went on differently: a few pixels, never the image's level.
               B_meshes  rtbench_meshes in mode B at 320x180, 4 M photons: the timing
               B_curve   the curve box in mode B (a curve's splat)
               B_motion  the moving box in mode B under its shutter: each photon at its own time
-              B_cammove the box in mode B under a camera that moves (its posed copies a launch index's)
+              B_cammove the box in mode B under a camera that moves (its posed copies a launch index's); A_cammove
+                        in mode A (its lens posed too); C_cammove through a wide thin lens in mode C;
+                        B_motioncam a moving camera over the moving box (the programs for motion)
               B_beams2  the fog box seen by two cameras in mode B with -beams: a shared flight whose cameras
                         gather photon beams, each camera's image held so
               B_gel, A_gel  modes B and A behind a gel (B: GEL_ONLY; A: the gel box, its half mirror too):
@@ -212,6 +214,11 @@ MOTION = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                       "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
           .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
           .replace("{medium}", MOVERS))
+# A moving camera over the moving box (both under the shutter: the programs for motion, and each photon's camera
+# posed at its time).
+MOTIONCAM = MOTION.replace("    shutter_open -0.5  shutter_close 0.5\n",
+                           "    shutter_open -0.5  shutter_close 0.5\n"
+                           "    motion {{ key {{ eye 0.42 0.5 2.7 }}  key {{ eye 0.58 0.55 2.7 }} }}\n")
 # The box behind a gel alone (GEL's half mirror is a mirror mode B's specular splat would connect through).
 GEL_ONLY = BOX.replace('material "steel"',
                        'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
@@ -237,6 +244,8 @@ CAMMOVE = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                        "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
            .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n"
                     "    motion {{ key {{ eye 0.42 0.5 2.7 }}  key {{ eye 0.58 0.55 2.7 }} }}\n"))
+# The moving camera through a wide thin lens (mode C's catch through a posed lens).
+LENSCAM = CAMMOVE.replace("    mode R\n", "    mode R\n    aperture 0.3  focus 2.2\n")
 FUR = """scene {{ units meters  spectral 360 830 1 }}
 material "white" {{ type diffuse  reflect whitewall 0.75 }}
 material "grey"  {{ type diffuse  reflect 0.30 }}
@@ -410,7 +419,8 @@ def main():
     open(fog2, "w", encoding="utf-8").write(BOX.format(torus=torus, medium="medium { sigma_t 0.6  albedo 0.85  g 0.0 }")
                                             + CAM2)
     foot = {}
-    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS), ("gelonly", GEL_ONLY)):
+    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS), ("gelonly", GEL_ONLY),
+                       ("motioncam", MOTIONCAM), ("lenscam", LENSCAM)):
         foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
         open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
@@ -437,6 +447,9 @@ def main():
         "B_curve": (scenes["curve"][0], "B", ["-n", "2000000"]),
         "B_motion": (scenes["motion"][0], "B", ["-n", "2000000"]),
         "B_cammove": (scenes["cammove"][0], "B", ["-n", "2000000"]),
+        "A_cammove": (scenes["cammove"][0], "A", ["-n", "2000000"]),
+        "C_cammove": (foot["lenscam"], "C", ["-n", "8000000"]),
+        "B_motioncam": (foot["motioncam"], "B", ["-n", "2000000"]),
         "B_beams2": (fog2, "B", ["-n", "2000000", "-beams"], ("_cam", "_cam2")),
         "B_gel": (foot["gelonly"], "B", ["-n", "2000000"]),
         "A_gel": (scenes["gel"][0], "A", ["-n", "2000000"]),
@@ -530,7 +543,8 @@ def main():
                       % (name, NL, out[-600:]))
                 ok = False
             if rt == "on" and not sized_for(name, out, "without", "without",
-                                            "with" if name in ("M_motion", "S_motion", "B_motion") else "without",
+                                            "with" if name in ("M_motion", "S_motion", "B_motion", "B_motioncam")
+                                            else "without",
                                             family="photon", cameras="with" if mode in "ABC" else "without"):
                 ok = False
             imgs[rt] = [read_pfm(png[:-4] + x + ".pfm", top_down=False).astype(np.float64) for x in sfx]
@@ -705,6 +719,7 @@ def main():
         # ...and a later one (a -time render's second batch, through the render's one route): the batches after it
         # take the CUDA kernel and the render finishes -- a camera pass's launches are each their own, where a
         # deposit's refuse to mix.
+        failing("Bwarm", 0, "on", "B", ["-n", "10000"])   # the programs compiled: -time 3 is then several batches
         rcB2, tB2 = failing("B2", 2, "auto", "B", ["-time", "3"])
         fellB2 = (rcB2 == 0 and "warning: a photon pass failed on the RT cores" in tB2 and
                   "cannot finish on one route" not in tB2)
