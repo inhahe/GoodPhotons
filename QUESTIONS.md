@@ -130,3 +130,18 @@ My recommendation: **(a)**: a launch failing on the RT cores is itself the rare 
 card out of memory already), and (b) would give up for it the room the smaller stack bought every render.
 
 Your answer:
+
+---
+
+## 9. May I force-kill ftrace pid 56672 (a stuck OptiX compile)? -- only if it is still running
+
+At 03:47 on 2026-12-09 I started an experiment: mode B's specular splat compiled into the OptiX forward
+programs, to see how long the driver takes to compile them (TODO 6b). It is still inside that compile, now
+running as `ftrace.locked.144512007.exe`, because build.bat moved the old binary aside. At 05:25 it held
+**77 GB of committed memory**. That leaves only 8 GB of the machine's 128 GB of commit free, so other
+renders fail to reserve their GPU stacks (`cblCudaReconfigureLocalMemory failed with out of memory`) and
+check_rtcores can't run. A `ftrace -stop 56672` is pending, but it can only take effect once the compile
+returns. CLAUDE.md forbids `taskkill /F` on any ftrace, so I have left it running. The process holds no
+kernels in flight (it is in the host-side compile), which is the case CLAUDE.md's rule guards against.
+
+Your answer (yes, kill it / no, wait):
