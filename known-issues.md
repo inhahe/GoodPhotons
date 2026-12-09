@@ -652,10 +652,29 @@ where there is no camera, and the specular one (the glass spheres' and mirrors' 
 itself) is compiled out until the camera connections come over: 0.18 M lines, 27 s.
 
 **Mode M's gather (RT-MODES, 0.459.0):** kGather's body as `__raygen__gather`, a third family; 1.57x the CUDA
-kernel on gallery_rain, 1.47x on rtbench_meshes. The footprint walk under it (`dForEachCrossing`) still walks
-the CUDA tree in software: on rtbench_meshes it was a third of the CUDA gather (Nsight Compute), so about half of
-the OptiX one -- the next step, an any-hit program enumerating a ray's faces, which mode S's gather (its time,
-1.0 s of 1.4 on rtbench_meshes) and mode J's merges would share.
+kernel on gallery_rain, 1.47x on rtbench_meshes, the footprint walk (`dForEachCrossing`) still in software.
+
+**The footprint's crossing queries (RT-MODES, 0.460.0):** the footprint walk's nearest face and its count of the
+faces there trace on the RT cores, any-hit programs passing the faces light passes and counting by kind; the
+gather 2.47x the CUDA kernel on gallery_rain (whose 16 M hair segments the software walk had to step past),
+1.63x on rtbench_meshes (Nsight Systems, the kernels' own time). Mode S's gather (its time, 1.0 s of 1.4 on
+rtbench_meshes) and mode J's merges walk the same footprint, and would ask the same queries.
+
+**Open: a family's first launch in a process waits ~0.2 s before its kernel starts (2026-12-08).** Since
+0.460.0 the gather's does, as the photon programs' always has (0.459.0's gather did not): on rtbench_meshes
+(mode M, 320x180) the first gather chunk takes 0.28 s against the next ones' 0.08, which on so small a render
+leaves the gather's wall-clock time (0.43 s) above 0.459.0's (0.25 s) although its kernels run 10 % faster.
+Nsight Systems: ~44 ms inside the first `optixLaunch` on the host, then ~160 ms with the GPU idle before the
+kernel starts; the kernel itself is no slower, and a second camera's gather in the same render, the same
+programs, does not wait. Ruled out, each by a build that changed it and a first chunk still 0.28 s: the local
+memory's reservation (the photon programs launched with the gather's stack, or with 24 or 32 KB -- the wait
+grew with the stack -- and `cudaDeviceLmemResizeToMax`), CUDA's lazy module loading (`CUDA_MODULE_LOADING=
+EAGER`), and the any-hit program the plain triangles' hit group gained. Left to suspect: OptiX loading a
+pipeline's code at its first launch, the gather's module larger now the queries are inlined. A wait once a
+process is a fixed cost a real render does not notice (gallery_rain's gather saves 0.38 s at 320x180 and 8
+spp, more at size); worth finding before many families each add one. Next: Nsight Systems with OptiX's own
+trace, the module's code size against 0.459.0's, and a warm-up launch at `prepare` to see whether the wait
+moves with it.
 
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
@@ -671,9 +690,9 @@ the OptiX one -- the next step, an any-hit program enumerating a ray's faces, wh
   sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
   a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
-  are their own work. Next: the footprint walk (`dForEachCrossing`) on the RT cores -- an any-hit program
-  that enumerates faces -- for mode M's gather (done itself, 0.459.0) and mode S's visible points and gathers;
-  then the camera connections (modes A, B and C, and the specular splat the photon passes compile out).
+  are their own work. Next: mode S's visible points and gathers (its footprint the crossing queries mode M's
+  gather asks since 0.460.0); then the camera connections (modes A, B and C, and the specular splat the photon
+  passes compile out).
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers

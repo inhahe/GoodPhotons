@@ -1,6 +1,6 @@
 """Regression check: the RT cores (-rtcores; GPU-RT-CORES) render what the CUDA walks render.
 
-    D:/python314/python.exe -u tools/check_rtcores.py [--out png/check_rtcores] [--exe ftrace.exe]
+    D:/python314/python.exe -u tools/check_rtcores.py [--out png/check_rtcores] [--exe ftrace.exe] [--only CASES]
 
 The OptiX render build (optix_render.h) runs the renderer's own device code with its walks traced on the RT
 cores. The samples draw the same random numbers, so the two images differ only where a ray's hit came out
@@ -60,6 +60,10 @@ path went on differently: a few pixels, never the image's level.
               M_meshes  scenes/rtbench_meshes.ftsl in mode M at 320x180, 4 M photons: the timing
               M_sphere  the sphere box in mode M (custom primitives)
               M_iso     the isosurface box in mode M (the custom hit slot)
+              M_gel     the gather's footprint (its probes' crossing queries on the RT cores) passes the faces
+                        light passes: a gel and a half mirror under a ledge on the back wall, the radius 5 cm
+                        (GEL_FOOT says where they turn a probe's parity)
+              M_curve   the footprint sees no curve: a curve lying along the back wall (CURVE_FOOT)
               M_motion  the moving box in mode M under its shutter: each epoch's pass at a time (the
                         programs for motion)
               S_box     the box in mode S, 8 passes
@@ -72,6 +76,9 @@ path went on differently: a few pixels, never the image's level.
             saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
             two routes); the first under -rtcores on fails it. In mode S, a later pass's failing on its first
             launch sends the session's passes to the CUDA kernel (its passes are independent).
+
+--only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
+to try a change, or to see that a broken build fails the cases meant to catch it.
 
 Exits 1 on any failure; skips (and passes) without a CUDA device or a build without OptiX.
 """
@@ -134,6 +141,25 @@ GEL = BOX.replace('material "steel"', 'material "gel" {{ type filter  transmit g
                   'quad {{ origin 0.08 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material gel }}\n'
                   'quad {{ origin 0.57 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material half }}\n'
                   'material "steel"')
+# The footprint's crossing queries, on the back wall (seen head-on; the photon cases pin the gather radius at
+# 5 cm, -pmradius 0.05). A probe's count of the faces above it and of those its low leg crosses decides it by
+# parity, so a face the queries should not see changes the coverage only where it turns one: under GEL_FOOT's
+# ledge (an open face from the wall) a gel and a half mirror stand 2 cm off the wall, and a probe from above the
+# ledge that lands under it passes one coming down -- counted, it would make the ledge its low leg crosses a
+# wall it stands behind. CURVE_FOOT's curve lies along the wall, sunk a fifth of its radius into it, behind a
+# shelf 3 cm off the wall: a probe from beside the shelf that lands behind it passes the shelf coming down (and
+# the curve, a diffuse strand, which holds no photon), and its low leg ends inside the curve's tube -- seen, the
+# tube's one face there would put the probe behind a wall too.
+GEL_FOOT = BOX.replace('material "steel"', 'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                       'material "half" {{ type halfmirror  reflect 0.6 }}\n'
+                       'quad {{ origin 0.1 0.5 0  u 0.8 0 0  v 0 0 0.1  material white }}\n'
+                       'quad {{ origin 0.1 0.3 0.02  u 0.4 0 0  v 0 0.2 0  material gel }}\n'
+                       'quad {{ origin 0.5 0.3 0.02  u 0.4 0 0  v 0 0.2 0  material half }}\n'
+                       'material "steel"', 1)
+CURVE_FOOT = BOX.replace('material "steel"', 'curve {{ material white  radius 0.01  segments 8  point 0.1 0.5 0.008'
+                         '  point 0.5 0.5 0.008  point 0.9 0.5 0.008 }}\n'
+                         'quad {{ origin 0.1 0.47 0.03  u 0.8 0 0  v 0 0.06 0  material white }}\n'
+                         'material "steel"', 1)
 MOVERS = """group {{
     motion {{ key {{ translate -0.12 0 0 }}  key {{ translate 0.12 0.06 0 }} }}
     sphere {{ center 0.3 0.75 0.5  radius 0.08  material white }}
@@ -269,7 +295,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split(NL)[0])
     ap.add_argument("--out", default=os.path.join(ROOT, "png", "check_rtcores"))
     ap.add_argument("--exe", default=os.path.join(ROOT, "ftrace.exe"))
+    ap.add_argument("--only", default="", help="the cases to run, comma-separated (default: all)")
     a = ap.parse_args()
+    only = {c.strip() for c in a.only.split(",") if c.strip()}
+
+    def wanted(case):
+        return not only or case in only
     exe = os.path.abspath(a.exe)
     os.makedirs(a.out, exist_ok=True)
     torus = os.path.join(ROOT, "scenes", "torus_fat.obj").replace(chr(92), "/")
@@ -300,6 +331,8 @@ def main():
     ok = True
     rows = []
     for name, (scene, extra) in scenes.items():
+        if not wanted(name):
+            continue
         imgs, times = {}, {}
         for mode in ("on", "off"):
             png = os.path.join(a.out, "%s_%s.png" % (name, mode))
@@ -324,11 +357,16 @@ def main():
         ok &= good
         rows.append("%-7s light %+.4f%%, pixels off by >1%% %.3f%%   CUDA %.2f s, RT cores %.2f s   %s"
                     % (name, 100.0 * total, 100.0 * frac, times["off"], times["on"], "ok" if good else "FAIL"))
-    print("match:")
+    if rows:
+        print("match:")
     for r in rows:
         print("  " + r)
 
     # The photon passes: modes M and S, -rtcores on against off.
+    foot = {}
+    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT)):
+        foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
+        open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
         "M_box": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_box1": (scenes["box"][0], "M", ["-n", "2000000", "-spp", "8", "-heroc", "1"]),
@@ -336,18 +374,22 @@ def main():
         "M_meshes": (scenes["meshes"][0], "M", ["-n", "4000000", "-spp", "8", "-r", "320", "180"]),
         "M_sphere": (scenes["sphere"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_iso": (scenes["iso"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_gel": (foot["gel"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
+        "M_curve": (foot["curve"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
         "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
         "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
     }
+    photon = {k: v for k, v in photon.items() if wanted(k)}
     # The photon programs compiled before anything is timed: the still ones and those for motion.
-    for warm in (scenes["box"][0], scenes["motion"][0]):
+    for warm in (scenes["box"][0], scenes["motion"][0]) if photon else ():
         w = run(exe, warm, os.path.join(a.out, "warm.png"), ["-n", "10000", "-spp", "1", "-rtcores", "on"], mode="M")
         if w.returncode != 0 or "[rtcores] photon passes trace on the RT cores" not in w.stdout + w.stderr:
             print("  warm-up of %s did not trace on the RT cores (exit %d):%s%s"
                   % (os.path.basename(warm), w.returncode, NL, (w.stdout + w.stderr)[-600:]))
             ok = False
-    print("photon:")
+    if photon:
+        print("photon:")
     for name, (scene, mode, extra) in photon.items():
         imgs, times = {}, {}
         for rt in ("on", "off"):
@@ -386,11 +428,13 @@ def main():
                                 ("zero", "0", COAT), ("bare", "1", "")):
         fur[name] = os.path.join(a.out, "fur_%s.ftsl" % name)
         open(fur[name], "w", encoding="utf-8").write(FUR.format(opacity=opacity, coat=coat))
-    print("hair:")
-    for name, (sa, ra), (sb, rb) in (("solid", ("solid", "on"), ("solid", "off")),
-                                     ("half", ("half", "on"), ("half", "off")),
-                                     ("pat", ("pat", "on"), ("pat", "off")),
-                                     ("null", ("zero", "on"), ("bare", "on"))):
+    hair = [h for h in (("solid", ("solid", "on"), ("solid", "off")),
+                        ("half", ("half", "on"), ("half", "off")),
+                        ("pat", ("pat", "on"), ("pat", "off")),
+                        ("null", ("zero", "on"), ("bare", "on"))) if wanted(h[0])]
+    if hair:
+        print("hair:")
+    for name, (sa, ra), (sb, rb) in hair:
         la = light_over_seeds(exe, a.out, "fur_" + sa, fur[sa], ra)
         lb = light_over_seeds(exe, a.out, "fur_" + sb, fur[sb], rb)
         if isinstance(la, str) or isinstance(lb, str):
@@ -401,51 +445,53 @@ def main():
         ok &= good
         print("  %-6s %s   %s" % (name, line, "ok" if good else "FAIL"))
 
-    cav = os.path.join(a.out, "cavity.ftsl")
-    open(cav, "w", encoding="utf-8").write(CAVITY.format(torus=torus, medium=""))
-    on = run(exe, cav, os.path.join(a.out, "cavity_on.png"), ["-spp", "1", "-rtcores", "on"])
-    auto = run(exe, cav, os.path.join(a.out, "cavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
-    refused = on.returncode != 0 and "cavity" in (on.stdout + on.stderr)
-    fell = auto.returncode == 0 and "takes the CUDA walk: a pattern reads `cavity`" in (auto.stdout + auto.stderr)
-    print("refuse:  mode R: -rtcores on %s, -rtcores auto %s" % ("refused" if refused else "DID NOT REFUSE",
-                                                                 "took the CUDA walk" if fell else "DID NOT FALL BACK"))
-    ok &= refused and fell
-    m_on = run(exe, cav, os.path.join(a.out, "cavity_M_on.png"), ["-n", "100000", "-spp", "1", "-rtcores", "on"],
-               mode="M")
-    m_auto = run(exe, cav, os.path.join(a.out, "cavity_M_auto.png"), ["-n", "100000", "-spp", "1", "-rtcores", "auto"],
-                 mode="M")
-    m_text = m_on.stdout + m_on.stderr
-    refused = m_on.returncode != 0 and "photon passes cannot trace this scene" in m_text and "cavity" in m_text
-    fell = (m_auto.returncode == 0 and
-            "photon passes take the CUDA kernel: a pattern reads `cavity`" in (m_auto.stdout + m_auto.stderr))
-    print("         mode M: -rtcores on %s, -rtcores auto %s"
-          % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
-    ok &= refused and fell
+    if wanted("refuse"):
+        cav = os.path.join(a.out, "cavity.ftsl")
+        open(cav, "w", encoding="utf-8").write(CAVITY.format(torus=torus, medium=""))
+        on = run(exe, cav, os.path.join(a.out, "cavity_on.png"), ["-spp", "1", "-rtcores", "on"])
+        auto = run(exe, cav, os.path.join(a.out, "cavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
+        refused = on.returncode != 0 and "cavity" in (on.stdout + on.stderr)
+        fell = auto.returncode == 0 and "takes the CUDA walk: a pattern reads `cavity`" in (auto.stdout + auto.stderr)
+        print("refuse:  mode R: -rtcores on %s, -rtcores auto %s"
+              % ("refused" if refused else "DID NOT REFUSE", "took the CUDA walk" if fell else "DID NOT FALL BACK"))
+        ok &= refused and fell
+        m_on = run(exe, cav, os.path.join(a.out, "cavity_M_on.png"), ["-n", "100000", "-spp", "1", "-rtcores", "on"],
+                   mode="M")
+        m_auto = run(exe, cav, os.path.join(a.out, "cavity_M_auto.png"),
+                     ["-n", "100000", "-spp", "1", "-rtcores", "auto"], mode="M")
+        m_text = m_on.stdout + m_on.stderr
+        refused = m_on.returncode != 0 and "photon passes cannot trace this scene" in m_text and "cavity" in m_text
+        fell = (m_auto.returncode == 0 and
+                "photon passes take the CUDA kernel: a pattern reads `cavity`" in (m_auto.stdout + m_auto.stderr))
+        print("         mode M: -rtcores on %s, -rtcores auto %s"
+              % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
+        ok &= refused and fell
 
-    box = scenes["box"][0]
+    if wanted("fail"):
+        box = scenes["box"][0]
 
-    def failing(tag, n, rt, mode, extra):
-        r = run(exe, box, os.path.join(a.out, "fail_%s.png" % tag), extra + ["-rtcores", rt],
-                {"FTRACE_RTCORES_FAIL_PHOTON_LAUNCH": str(n)}, mode=mode)
-        return r.returncode, r.stdout + r.stderr
-    m_args = ["-n", "200000", "-spp", "1"]
-    rc1, t1 = failing("M1", 1, "auto", "M", m_args)
-    fell1 = rc1 == 0 and "warning: a photon pass failed on the RT cores" in t1
-    rc2, t2 = failing("M2", 2, "auto", "M", m_args)
-    failed2 = rc2 != 0 and "cannot finish on one route" in t2
-    rc3, t3 = failing("Mon", 1, "on", "M", m_args)
-    failed3 = rc3 != 0 and "-rtcores on: a photon pass failed on the RT cores" in t3
-    # Few enough photons a pass that its first buffer holds them: one launch a pass, so the second is pass 2's.
-    rc4, t4 = failing("S2", 2, "auto", "S", ["-n", "200000", "-spp", "3"])
-    fell4 = rc4 == 0 and "warning: a photon pass failed on the RT cores" in t4
-    print("fail:    mode M: the first launch under auto %s; the second %s; the first under -rtcores on %s"
-          % ("fell back" if fell1 else "DID NOT FALL BACK", "failed the render" if failed2 else "DID NOT FAIL IT",
-             "failed it" if failed3 else "DID NOT FAIL IT"))
-    print("         mode S: a later pass's first launch %s" % ("fell back" if fell4 else "DID NOT FALL BACK"))
-    for good, rc, text in ((fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)):
-        if not good:
-            print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-    ok &= fell1 and failed2 and failed3 and fell4
+        def failing(tag, n, rt, mode, extra):
+            r = run(exe, box, os.path.join(a.out, "fail_%s.png" % tag), extra + ["-rtcores", rt],
+                    {"FTRACE_RTCORES_FAIL_PHOTON_LAUNCH": str(n)}, mode=mode)
+            return r.returncode, r.stdout + r.stderr
+        m_args = ["-n", "200000", "-spp", "1"]
+        rc1, t1 = failing("M1", 1, "auto", "M", m_args)
+        fell1 = rc1 == 0 and "warning: a photon pass failed on the RT cores" in t1
+        rc2, t2 = failing("M2", 2, "auto", "M", m_args)
+        failed2 = rc2 != 0 and "cannot finish on one route" in t2
+        rc3, t3 = failing("Mon", 1, "on", "M", m_args)
+        failed3 = rc3 != 0 and "-rtcores on: a photon pass failed on the RT cores" in t3
+        # Few enough photons a pass that its first buffer holds them: one launch a pass, so the second is pass 2's.
+        rc4, t4 = failing("S2", 2, "auto", "S", ["-n", "200000", "-spp", "3"])
+        fell4 = rc4 == 0 and "warning: a photon pass failed on the RT cores" in t4
+        print("fail:    mode M: the first launch under auto %s; the second %s; the first under -rtcores on %s"
+              % ("fell back" if fell1 else "DID NOT FALL BACK", "failed the render" if failed2 else "DID NOT FAIL IT",
+                 "failed it" if failed3 else "DID NOT FAIL IT"))
+        print("         mode S: a later pass's first launch %s" % ("fell back" if fell4 else "DID NOT FALL BACK"))
+        for good, rc, text in ((fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)):
+            if not good:
+                print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
+        ok &= fell1 and failed2 and failed3 and fell4
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

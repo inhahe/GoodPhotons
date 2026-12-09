@@ -152,7 +152,10 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         DevBuf verts, sbtIndex;
         if (!verts.upload(v.data(), v.size() * sizeof(float3), err)) return false;
         static_assert(kHitTriFiltered == kHitTri + 1, "a triangle set's records are kHitTri's and the next");
-        const unsigned flags[2] = {OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT, OPTIX_GEOMETRY_FLAG_NONE};
+        // The render build's any-hit runs once a triangle a ray crosses: a crossing query (optix_render_dev.cu,
+        // kOtCrossing) enforces it to count each face.
+        const unsigned single = renderBuild ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL : 0u;
+        const unsigned flags[2] = {OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT | single, OPTIX_GEOMETRY_FLAG_NONE | single};
         OptixBuildInput in{};
         in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
         in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
@@ -237,18 +240,19 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         };
         auto aabb = [&](size_t g) { return toOptix(scene.primBox(g)); };
         // Any-hit off, but for the curves: a shadow ray's transmittance multiplies a soft fibre's in there
-        // (optix_render_dev.cu, __anyhit__softFibre), which must run once a segment the ray crosses.
+        // (optix_render_dev.cu, __anyhit__softFibre), which must run once a segment the ray crosses. Once a
+        // primitive everywhere, for a crossing query, which enforces it to count each face.
         std::vector<std::vector<OptixAabb>> boxes;
         std::vector<unsigned> flags;
         if (nS) {
             boxes.emplace_back();
             for (size_t i = 0; i < nS; ++i) boxes.back().push_back(aabb(nT + i));
-            flags.push_back(OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT);
+            flags.push_back(OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT | OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL);
         }
         if (nI) {
             boxes.emplace_back();
             for (size_t i = 0; i < nI; ++i) boxes.back().push_back(aabb(nT + nS + i));
-            flags.push_back(OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT);
+            flags.push_back(OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT | OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL);
         }
         if (nC) {
             boxes.emplace_back();

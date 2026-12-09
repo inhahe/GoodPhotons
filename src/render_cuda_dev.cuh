@@ -5938,13 +5938,25 @@ enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early o
                                        // 1 attenuates it rather than blocking (dOtSoftFibre)
                   kOtBounds = 16u,     // a closest query that reads the solid its hit bounds (closestHit<true>):
                                        // a moving instance's bounds walk (blasClosest<true>) is its alone
-                  kOtTimed = 8u };     // a query at the path's time (dTimed): the movers are where it has them
+                  kOtTimed = 8u,       // a query at the path's time (dTimed): the movers are where it has them
                                        // (the movers' geometry), not where they stand at the instant (any-hit
                                        // on: __anyhit__triFilter passes a moving triangle; the ray's mask a
                                        // moving instance, optixtrace::kRayMaskTimed)
+                  kOtCrossing = 32u,   // the footprint walk's (dForEachCrossing's view): curves and the faces
+                                       // light passes unseen, any-hit enforced on every primitive (the gather
+                                       // family's programs alone answer it)
+                  kOtCountFaces = 64u };   // ... counting every face it crosses by kind (dFaceKind), accepting none
 // The hit kind's bit that marks a soft fibre a transmittance query crossed (kOtSoftFibers): the any-hit program
 // multiplies what it lets through (the hit's two attributes, a double) into the query's transmittance.
 constexpr unsigned kOtSoftHit = 0x40u;
+// The hit kind's bit that marks a face a counting query crossed (kOtCountFaces), its kind (FaceKind) in the bits
+// kOtFaceShift up: the any-hit program counts it.
+constexpr unsigned kOtFaceHit = 0x20u;
+constexpr unsigned kOtFaceShift = 2u;
+// The faces the ray (o, d) crosses with t in [tmin, tmax), by kind (kOtCountFaces; `flags` kOtTimed or 0): the
+// gather family's alone (optix_render_dev.cu).
+__device__ FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                        unsigned flags);
 __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                   unsigned flags, float curveTmin, int skipSph);
 __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
@@ -5955,8 +5967,11 @@ __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, 
                                  unsigned flags, float curveTmin, double& T);
 // The launch index's custom hit slot (DOtSlot).
 __device__ DOtSlot& dOtSlot();
-// The flags a query at the path's time adds (kOtTimed where dTimed).
+// The flags a query at the path's time adds (kOtTimed where dTimed), and at the time `tu` a caller read.
 __device__ static inline unsigned dOtTimeFlags(const DScene& sc) { return dTimed(sc) ? kOtTimed : 0u; }
+__device__ static inline unsigned dOtTimeFlagsAt(const DScene& sc, double tu) {
+    return dTimedAt(sc, tu) ? kOtTimed : 0u;
+}
 
 // The kind of custom build input `k` of the custom geometry: spheres, isosurfaces and curves, those the scene
 // holds, in that order (optix_trace.cpp, Accel::build).
@@ -6053,6 +6068,24 @@ __device__ static inline bool dOtSoftMover(const DScene& sc, int g, const DVec3&
     return true;
 }
 
+// The record of the ray (., rd)'s hit on triangle `prim` of instance `inst` (0: the scene's own) at `t`,
+// barycentrics (b1, b2), in `h` (closestHit's, before dFinishHit); the solid it bounds returned (closestHit<true>'s
+// boundsOut: -1 for an instance that overrides its material).
+__device__ static inline int dOtTriRecord(const DScene& sc, unsigned prim, unsigned inst, float qb1, float qb2,
+                                          float qt, const DVec3& rd, DHit& h) {
+    const Real b1 = (Real)qb1, b2 = (Real)qb2, b0 = (Real)1 - b1 - b2;
+    const Real t = (Real)qt;
+    if (inst == 0) {
+        const DTri& tri = sc.tris[prim];
+        dTriFill(rd, tri, t, b0, b1, b2, h);
+        return tri.bounds;
+    }
+    const DInstance& in = sc.instances[inst - 1];
+    const DTri& tri = sc.blasTris[sc.blas[in.blasId].triOff + (int)prim];
+    dTriFill(affDir(in.Lm, rd), tri, t, b0, b1, b2, h);
+    instanceHitToWorld(sc, in, h);
+    return in.matOverride >= 0 ? -1 : tri.bounds;
+}
 // The nearest primitive the ray (ro, rd) meets with t in [tmin, tCap] -- a camera ray's (`flags`) without what
 // hides from it, curves past `curveTmin`, sphere `skipSph` unseen: its hit record in `h` (closestHit's, before
 // dFinishHit), and in `*boundsOut`, where given, the solid it bounds (closestHit<true>'s; -1 off a triangle).
@@ -6075,20 +6108,8 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
         if (q.kind == kOtSphere && sc.sphEmitter) h.emitter = sc.sphEmitter[q.prim];
         return;
     }
-    const Real b1 = (Real)q.b1, b2 = (Real)q.b2, b0 = (Real)1 - b1 - b2;
-    const Real t = (Real)q.t;
-    const unsigned prim = q.prim, inst = q.inst;
-    if (inst == 0) {
-        const DTri& tri = sc.tris[prim];
-        dTriFill(rd, tri, t, b0, b1, b2, h);
-        if (boundsOut) *boundsOut = tri.bounds;
-        return;
-    }
-    const DInstance& in = sc.instances[inst - 1];
-    const DTri& tri = sc.blasTris[sc.blas[in.blasId].triOff + (int)prim];
-    dTriFill(affDir(in.Lm, rd), tri, t, b0, b1, b2, h);
-    instanceHitToWorld(sc, in, h);
-    if (boundsOut) *boundsOut = in.matOverride >= 0 ? -1 : tri.bounds;
+    const int bounds = dOtTriRecord(sc, q.prim, q.inst, q.b1, q.b2, q.t, rd, h);
+    if (boundsOut) *boundsOut = bounds;
 }
 // Whether the ray (o, dir) meets any primitive with t in [tmin, tMax] -- a camera leg's (`camLeg`) not what hides
 // from the camera, curves past `curveTmin`, sphere `skipSph` unseen.
@@ -9313,11 +9334,18 @@ __device__ static FaceCounts dFaceKindsAt(const DScene& sc, const DVec3& o, cons
     const Real a = fmax(t0, t - tie);
     Real b = t + tie;
     if (!(b > a)) return k;
+#ifdef FT_OPTIX
+    // On the RT cores: an any-hit program counts each face it crosses (kOtCountFaces).
+    return dOtTraceFaceKinds(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
+                             make_float3((float)d.x, (float)d.y, (float)d.z), (float)a, (float)b,
+                             dOtTimeFlagsAt(sc, tu));
+#else
     dForEachCrossing(sc, o, d, a, b, tu, [&](const DHit& h, Real&) {
         const int f = dFaceKind(sc, h);
         if (f >= 0) ++k.n[f];
     });
     return k;
+#endif
 }
 __device__ static DSegmentCrossings dWalkSegment(const DScene& sc, const DVec3& o, const DVec3& d, Real len, Real eps,
                                                 double tu) {
@@ -9326,11 +9354,22 @@ __device__ static DSegmentCrossings dWalkSegment(const DScene& sc, const DVec3& 
     Real from = (Real)0;
     for (int k = 0; k < 32 && from < len && c.open < 15; ++k) {
         Real nearest = len, w = tie;   // the nearest face past the last place light does not pass, its tie
+#ifdef FT_OPTIX
+        {   // On the RT cores: the nearest crossing, the faces light passes and the curves unseen (kOtCrossing).
+            DHit h; h.t = len; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
+            dOtClosest(sc, o, d, from, len, kOtCrossing | dOtTimeFlagsAt(sc, tu), (Real)0, -1, h, nullptr);
+            if (h.valid) {
+                nearest = h.t;
+                w = fmax(tie, dHitEps(h));
+            }
+        }
+#else
         dForEachCrossing(sc, o, d, from, nearest, tu, [&](const DHit& h, Real& tm) {
             if (dFaceKind(sc, h) < 0) return;
             tm = h.t;
             w = fmax(tie, dHitEps(h));
         });
+#endif
         if (!(nearest < len)) break;
         const FaceCounts f = dFaceKindsAt(sc, o, d, from, nearest, w, tu);
         c.net -= f.left();

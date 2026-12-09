@@ -24,6 +24,9 @@
 #if FT_OT_FAMILY == FT_OT_FAMILY_GATHER
 #include "render_cuda_dev2.cuh"   // the gather (kGather's body, dPhotonGather)
 #endif
+// Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
+// face, dFaceKindsAt's count): the gather's, whose footprint walk they are. The others' programs are as before.
+#define FT_OT_CROSSINGS (FT_OT_FAMILY == FT_OT_FAMILY_GATHER)
 
 extern "C" {
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
@@ -57,8 +60,10 @@ __device__ DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
 // A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide)
 // and a query at the path's time (kOtTimed), whose any-hit program passes a camera-hidden or a moving triangle
 // (__anyhit__triFilter). The geometry with an any-hit program to run says so in its own flags
-// (Accel::build); the rest keeps it off there.
+// (Accel::build); the rest keeps it off there. A crossing query (kOtCrossing) enforces it on every primitive,
+// whose any-hit program passes a face light passes or counts it.
 __device__ static inline unsigned dOtRayFlags(unsigned flags) {
+    if (flags & kOtCrossing) return OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
     return (flags & (kOtCamHide | kOtTimed)) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
 }
 // A query's visibility mask: at the path's time, the movers' geometry for the moving instances where they stand
@@ -105,6 +110,23 @@ __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float
                   dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
     return optixHitObjectIsHit();
 }
+
+#if FT_OT_CROSSINGS
+// Every face the ray crosses with t in [tmin, tmax], by kind (dFaceKindsAt's): an any-hit program counts each in the
+// last two payload values (8 bits a kind) and lets the ray on, the faces light passes and the curves unseen.
+__device__ FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                        unsigned flags) {
+    static_assert(kFaceKinds == 5, "four kinds in one payload value, the fifth in the next");
+    flags |= kOtCrossing | kOtCountFaces;
+    unsigned p0 = flags, p1 = __float_as_uint(0.0f), p2 = (unsigned)-1, p3 = 0, p4 = 0;
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags), dOtRayFlags(flags), 0,
+                  1, 0, p0, p1, p2, p3, p4);
+    FaceCounts k;
+    for (int f = 0; f < 4; ++f) k.n[f] = (int)((p3 >> (8 * f)) & 0xFFu);
+    k.n[4] = (int)p4;
+    return k;
+}
+#endif
 
 __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                  unsigned flags, float curveTmin, double& T) {
@@ -198,6 +220,39 @@ __device__ __forceinline__ void otReportSoftFibre(float t, unsigned kind, double
 }
 }  // namespace
 
+#if FT_OT_CROSSINGS
+namespace {
+// Face kind `fk` a counting query crossed, counted in its payload (dOtTraceFaceKinds), up to 255 a kind.
+__device__ __forceinline__ void otCountFace(int fk) {
+    if (fk < 4) {
+        const unsigned c = optixGetPayload_3();
+        if (((c >> (8 * fk)) & 0xFFu) != 0xFFu) optixSetPayload_3(c + (1u << (8 * fk)));
+    } else {
+        optixSetPayload_4(optixGetPayload_4() + 1u);
+    }
+}
+// A crossing query's triangle (any-hit, kOtCrossing): its record made as a closest query's would be
+// (dOtTriRecord), a face light passes ignored, and under a count every face counted and none accepted.
+__device__ __forceinline__ void otTriangleCrossing(const gpu::DScene& sc, unsigned flags) {
+    gpu::DHit h;
+    h.valid = false;
+    h.matId = 0;
+    h.sensorId = -1;
+    h.emitter = -1;
+    const float3 d = optixGetWorldRayDirection();
+    const float2 bc = optixGetTriangleBarycentrics();
+    gpu::dOtTriRecord(sc, optixGetPrimitiveIndex(), optixGetInstanceId(), bc.x, bc.y, optixGetRayTmax(),
+                      gpu::DVec3{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z}, h);
+    const int fk = gpu::dFaceKind(sc, h);
+    if (flags & gpu::kOtCountFaces) {
+        if (fk >= 0) otCountFace(fk);
+        optixIgnoreIntersection();
+    }
+    if (fk < 0) optixIgnoreIntersection();   // light passes it
+}
+}  // namespace
+#endif
+
 // The custom primitives' test (spheres, isosurfaces, curves): the CUDA walk's own (dOtIntersectCustom), against the
 // closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's (with
 // kOtSoftHit for a soft fibre a transmittance query crossed); a closest query's isosurface record is kept for the
@@ -207,6 +262,9 @@ extern "C" __global__ void __intersection__custom() {
     const gpu::DScene& sc = gpu::otScene();
     const unsigned kind = gpu::dOtKindOfInput(sc, optixGetSbtGASIndex());
     if (!gpu::dOtStillHere(sc, kind, optixGetPrimitiveIndex(), optixGetPayload_0())) return;
+#if FT_OT_CROSSINGS
+    if ((optixGetPayload_0() & gpu::kOtCrossing) && kind == gpu::kOtCurve) return;   // the footprint sees no curve
+#endif
     OtQuery q;
     if (kind == gpu::kOtCurve && (q.flags & gpu::kOtSoftFibers)) {
         // A shadow ray's transmittance (dOtTraceTransmit): a soft fibre is reported with what it lets through,
@@ -222,6 +280,16 @@ extern "C" __global__ void __intersection__custom() {
     if (!gpu::dOtIntersectCustom(sc, kind, optixGetPrimitiveIndex(), q.ro, q.rd, optixGetRayTmin(), q.flags,
                                  q.curveTmin, q.skipSph, q.h))
         return;
+#if FT_OT_CROSSINGS
+    if (q.flags & gpu::kOtCrossing) {   // the footprint walk's: a face light passes unseen, a count's counted
+        const int fk = gpu::dFaceKind(sc, q.h);
+        if (fk < 0) return;
+        if (q.flags & gpu::kOtCountFaces) {
+            optixReportIntersection(q.h.t, kind | gpu::kOtFaceHit | ((unsigned)fk << gpu::kOtFaceShift));
+            return;
+        }
+    }
+#endif
     if (optixReportIntersection(q.h.t, kind) && kind == gpu::kOtImplicit && !(q.flags & gpu::kOtAnyHit))
         gpu::dOtSlot().hit = q.h;
 }
@@ -235,6 +303,50 @@ extern "C" __global__ void __intersection__mover() {
     const gpu::DScene& sc = gpu::otScene();
     const int g = params.c.movers[optixGetPrimitiveIndex()];
     OtQuery q;
+#if FT_OT_CROSSINGS
+    if (q.flags & gpu::kOtCrossing) {
+        // The footprint walk's (dForEachCrossing's movers): each crossing the mover's own -- a moving instance's
+        // every triangle on its own -- light-passing faces and curves unseen; a count's reported for the any-hit
+        // program to count, the nearest of the rest kept for a closest query.
+        const bool count = (q.flags & gpu::kOtCountFaces) != 0;
+        const gpu::Real tmin = optixGetRayTmin();
+        gpu::DMotionNow mc((double)gpu::dMotionU());
+        const int iBase = sc.nTris + sc.nSph + sc.nImplicits + sc.nCurveSegs;
+        bool found = false;
+        gpu::DHit best = q.h;   // h.t the closest yet (OtQuery)
+        auto take = [&](const gpu::DHit& h, gpu::Real& tm) {
+            const int fk = gpu::dFaceKind(sc, h);
+            if (fk < 0) return;
+            if (count) {
+                optixReportIntersection(h.t, gpu::kOtMover | gpu::kOtFaceHit | ((unsigned)fk << gpu::kOtFaceShift));
+            } else if (h.t < best.t) {
+                best = h;
+                tm = h.t;
+                found = true;
+            }
+        };
+        gpu::Real tm = q.h.t;
+        if (g < sc.nTris) {
+            gpu::DHit h = gpu::dHitUpTo(tm);
+            if (gpu::dIntersectTriNow(sc, gpu::makeTriShear(q.rd), q.ro, q.rd, g, tmin, h, mc, false)) take(h, tm);
+        } else if (g >= iBase) {
+            const int set = sc.mo.instMotion[g - iBase];
+            const gpu::DInstance& inst = sc.instances[g - iBase];
+            gpu::DVec3 lro, lrd;
+            gpu::dInstanceLocalRay(sc, inst, set, mc, q.ro, q.rd, lro, lrd);
+            gpu::dInstanceCrossings(sc, inst, lro, lrd, tmin, tm, set, mc, take);
+        } else if (g < sc.nTris + sc.nSph + sc.nImplicits) {
+            gpu::DHit h = gpu::dHitUpTo(tm);
+            if (gpu::dIntersectOtherNow(sc, q.ro, q.rd, g, tmin, (gpu::Real)0, h, mc, false)) take(h, tm);
+        }   // a curve: unseen
+        if (found && optixReportIntersection(best.t, gpu::kOtMover)) {
+            gpu::DOtSlot& slot = gpu::dOtSlot();
+            slot.hit = best;
+            slot.bounds = -1;
+        }
+        return;
+    }
+#endif
     if (q.flags & gpu::kOtSoftFibers) {
         bool crossed;
         double pass;
@@ -260,6 +372,12 @@ extern "C" __global__ void __intersection__mover() {
 // (OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL on the curves' build input): a builder may split a primitive's
 // box, and the intersection program then runs once a piece.
 extern "C" __global__ void __anyhit__softFibre() {
+#if FT_OT_CROSSINGS
+    if (optixGetHitKind() & gpu::kOtFaceHit) {   // a counting query's face (the intersection programs')
+        otCountFace((int)((optixGetHitKind() >> gpu::kOtFaceShift) & 7u));
+        optixIgnoreIntersection();
+    }
+#endif
     if (!(optixGetHitKind() & gpu::kOtSoftHit)) return;
     double T = __hiloint2double((int)optixGetPayload_4(), (int)optixGetPayload_3());
     T *= __hiloint2double((int)optixGetAttribute_1(), (int)optixGetAttribute_0());
@@ -278,7 +396,19 @@ extern "C" __global__ void __anyhit__triFilter() {
     const unsigned prim = optixGetPrimitiveIndex();   // the scene's own triangle (instance 0)
     if ((flags & gpu::kOtTimed) && sc.mo.primMoves && sc.mo.primMoves[prim]) optixIgnoreIntersection();
     if ((flags & gpu::kOtCamHide) && sc.mats[sc.tris[prim].matId].hideCamera != 0) optixIgnoreIntersection();
+#if FT_OT_CROSSINGS
+    if (flags & gpu::kOtCrossing) otTriangleCrossing(sc, flags);
+#endif
 }
+
+#if FT_OT_CROSSINGS
+// The scene's other triangles' and the instances' any-hit program: a crossing query's alone, the one query that
+// enforces it there (their geometry keeps it off).
+extern "C" __global__ void __anyhit__crossing() {
+    const unsigned flags = optixGetPayload_0();
+    if (flags & gpu::kOtCrossing) otTriangleCrossing(gpu::otScene(), flags);
+}
+#endif
 
 // With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),
 // and this reports them; otherwise none is raised and this never runs.

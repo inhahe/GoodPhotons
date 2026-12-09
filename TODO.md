@@ -952,9 +952,12 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      5a done (0.459.0): kGather on the RT cores, a third family; 1.57x on gallery_rain, 1.47x on
      rtbench_meshes. On rtbench_meshes the footprint walk was a third of the CUDA gather -- about half of the
      OptiX one, still walking the CUDA tree in software.
-     5b: the footprint walk's two queries on the RT cores (dWalkSegment's nearest face light does not pass: a
-     filtering any-hit program; dFaceKindsAt's every face within a tie: an any-hit program counting into the
-     launch index's slot), for the gather; then mode S's gather (kSppmGather, its time) and visible points.
+     5b done (0.460.0; design.md, *The footprint's crossing queries*): the footprint walk's two queries on the
+     RT cores (dWalkSegment's nearest face light does not pass; dFaceKindsAt's every face within a tie,
+     counted by any-hit programs into the payload); the gather 2.47x the CUDA kernel on gallery_rain, 1.63x
+     on rtbench_meshes. Its first launch in a process now waits ~0.2 s before the kernel starts
+     (known-issues, GPU-RT-CORES).
+     5c: mode S's gather (kSppmGather, its time) and visible points, the same footprint queries.
   6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
      (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's
      queue for every connection, say -- and a moving camera's posed copies read threadIdx.

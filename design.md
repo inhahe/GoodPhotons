@@ -13973,13 +13973,32 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   come through the launch in this build (`DOtCommon::stopFlag`, `stopSeen`, `gatherDone`, read by
   `dGatherStopped`, `dGatherRetire`): an OptiX module's globals are its own. `c_jDispWin`, which mode J's
   spectral carrier alone reads, is its default constant here (no OptiX walk is handed a carrier). The
-  footprint walk under the gather (`dForEachCrossing`, `dWalkSegment`, `dFaceKindsAt`, `dCoverageProbe`,
-  `dGatherCoverage`) takes the path's time from its caller (it is kept out of line, and read through the
-  launch index the time left the programs for motion unlinkable), and still walks the CUDA tree in software
-  -- the RT cores' traversal takes the gather's own rays (the walk's, its NEE, its final-gather sub-rays).
-  The gather runs 1.57x the CUDA kernel's speed on gallery_rain (mode M, 320x180, 2 M photons: 0.432 s
-  against 0.677) and 1.47x on rtbench_meshes; images agree as the photon passes' do (check_rtcores, whose
-  mode-M cases now take both families).
+  footprint walk under the gather (`dWalkSegment`, `dFaceKindsAt`, `dCoverageProbe`, `dGatherCoverage`)
+  takes the path's time from its caller (it was kept out of line, and read through the launch index the
+  time left the programs for motion unlinkable).
+- **The footprint's crossing queries** (RT-MODES, 0.460.0). The footprint walk's two questions, which the
+  CUDA build answers by walking its own tree (`dForEachCrossing`), trace on the RT cores in the gather's
+  programs: `dWalkSegment`'s nearest face light does not pass is a closest query under `kOtCrossing`, and
+  `dFaceKindsAt`'s every face within a tie of it (`dOtTraceFaceKinds`) one under `kOtCountFaces` as well,
+  whose programs count each face by kind (`dFaceKind`) in the payload -- the first four kinds 8 bits each in
+  one value, the open faces in the next -- and accept none. As `dForEachCrossing` does, both pass the faces
+  light passes and do not see a curve. A crossing query enforces any-hit on every primitive
+  (`OPTIX_RAY_FLAG_ENFORCE_ANYHIT` overrides the geometry's `DISABLE_ANYHIT`): the plain triangles' hit group
+  holds `__anyhit__crossing` in the gather's family alone (`FT_OT_CROSSINGS`: the other families compile no
+  crossing code, and their triangles' group no any-hit program); the filtered triangles' `__anyhit__triFilter`,
+  the custom primitives' intersection program (which reports a counted face's kind in the hit kind,
+  `kOtFaceHit`, for `__anyhit__softFibre` to count) and the movers' (a mover's crossings as
+  `dForEachCrossing` walks them, a moving instance's every triangle) answer it too. The render build asks of
+  every input one any-hit call a primitive (`REQUIRE_SINGLE_ANYHIT_CALL`), without which a builder that split
+  a triangle's box would count it twice; mode R's and the photon passes' times did not grow by it (Nsight
+  Systems). The gather's frame grew from 16.2 KB to 19.9 KB, the queries inlined where the CUDA walk was a
+  call (level with the photon programs' 19.7), and the gather's first launch in a process now waits ~0.2 s
+  before its kernel starts, as the photon programs' always has (known-issues, GPU-RT-CORES: not the local
+  memory's reservation). The gather on gallery_rain (mode M, 320x180, 4 M photons, 8 spp; Nsight Systems,
+  the kernels' own time) takes 0.82 s against the CUDA kernel's 2.03 (2.47x; 1.68x with the footprint
+  walked in software, 0.459.0), on rtbench_meshes 0.223 against 0.362 (1.63x; 1.48x).
+  Images agree as the photon passes' do (check_rtcores, whose mode-M cases take both families; M_gel and
+  M_curve hold the footprint to the faces light passes and to the curves).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
@@ -14001,8 +14020,10 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `shadowTransmittance` trace the scene's traversable (`DScene::otHandle`) through `dOtTraceClosest` /
   `dOtTraceAny`, which the unit defines with `optixTraverse` (no hit programs, any-hit off), and make the
   hit record from the triangle found as `kTraceBenchFill` does: `dTriFill`, `instanceHitToWorld`,
-  `dFinishHit`. The CUDA walks are not compiled into it. `dForEachCrossing` (every face in a stretch) has
-  no OptiX twin and walks the CUDA tree, which the upload carries as ever; mode R does not call it.
+  `dFinishHit`. The CUDA walks are not compiled into it. `dForEachCrossing` (every face in a stretch) is
+  the CUDA build's alone: the gather's programs answer its two uses with crossing queries of their own
+  (*The footprint's crossing queries*). The upload carries the CUDA tree as ever, for the CUDA kernels a
+  render may fall back to and for the movers' program, which walks a moving instance's asset.
 - **No shared memory.** OptiX programs may not use it. The path's time (in the programs for motion, below;
   the constant instant in the others) and the first-event slots of mode P's split (`dFirstEvSlot`,
   `dFirstSecSlot`) are a `DOtThread` a launch index, which render_cuda.cu allocates.

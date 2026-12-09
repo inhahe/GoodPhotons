@@ -170,19 +170,23 @@ struct FamilyDesc {
     unsigned numReachOnly;
     const unsigned char* ir[2];   // by Variant
     const size_t* irSize[2];
+    // Whether its programs answer the footprint walk's crossing queries (optix_render_dev.cu, FT_OT_CROSSINGS):
+    // the plain triangles' hit group then holds the any-hit program a crossing query enforces.
+    bool crossings;
 };
 const FamilyDesc kFamilies[kNumFamilies] = {
     {"OptiX render programs", kBackwardRaygens, (unsigned)std::size(kBackwardRaygens), kBackwardCallables,
      kBackwardCalls, (unsigned)std::size(kBackwardCallables), kBackwardReachOnly,
      (unsigned)std::size(kBackwardReachOnly), {ftraceOptixBackwardIr, ftraceOptixBackwardMotionIr},
-     {&ftraceOptixBackwardIrSize, &ftraceOptixBackwardMotionIrSize}},
+     {&ftraceOptixBackwardIrSize, &ftraceOptixBackwardMotionIrSize}, false},
     {"OptiX photon programs", kForwardRaygens, (unsigned)std::size(kForwardRaygens), kForwardCallables,
      kForwardCalls, (unsigned)std::size(kForwardCallables), kForwardReachOnly,
      (unsigned)std::size(kForwardReachOnly),
-     {ftraceOptixForwardIr, ftraceOptixForwardMotionIr}, {&ftraceOptixForwardIrSize, &ftraceOptixForwardMotionIrSize}},
+     {ftraceOptixForwardIr, ftraceOptixForwardMotionIr}, {&ftraceOptixForwardIrSize, &ftraceOptixForwardMotionIrSize},
+     false},
     {"OptiX gather programs", kGatherRaygens, (unsigned)std::size(kGatherRaygens), kGatherCallables, kGatherCalls,
      (unsigned)std::size(kGatherCallables), nullptr, 0, {ftraceOptixGatherIr, ftraceOptixGatherMotionIr},
-     {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize}},
+     {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize}, true},
 };
 static_assert(kBackward == FT_OT_FAMILY_BACKWARD && kForward == FT_OT_FAMILY_FORWARD &&
                   kMapGather == FT_OT_FAMILY_GATHER,
@@ -453,7 +457,11 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
         d.miss.entryFunctionName = "__miss__none";
         desc.push_back(d);
         OptixProgramGroupDesc h{};
-        h.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // no programs: the RT cores' triangle test alone
+        h.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;   // the RT cores' triangle test alone...
+        if (fd.crossings) {   // ... and a crossing query's any-hit program, which only that query enforces
+            h.hitgroup.moduleAH = s.module;
+            h.hitgroup.entryFunctionNameAH = "__anyhit__crossing";
+        }
         desc.push_back(h);
         OptixProgramGroupDesc x{};
         x.kind = OPTIX_PROGRAM_GROUP_KIND_EXCEPTION;
