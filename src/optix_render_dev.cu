@@ -12,18 +12,24 @@
 // slot and the traversal, the direct callables' programs and the raygen.
 //
 // It is compiled once a family of programs (FT_OT_FAMILY, optix_render_dc.h): the backward walk's (mode R's
-// raygen) and the forward trace's (the photon passes'), each its own module, with its own launch parameters,
-// raygen and direct callables -- and each in two variants, the time held at the instant or not (FT_OT_MOTION).
+// raygen), the forward trace's (the photon passes') and the photon map's gather (mode M's camera side), each its
+// own module, with its own launch parameters, raygen and direct callables -- and each in two variants, the time
+// held at the instant or not (FT_OT_MOTION).
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
 #include <optix.h>
 
 #include "optix_trace_shared.h"
 #include "render_cuda_dev.cuh"
+#if FT_OT_FAMILY == FT_OT_FAMILY_GATHER
+#include "render_cuda_dev2.cuh"   // the gather (kGather's body, dPhotonGather)
+#endif
 
 extern "C" {
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 __constant__ gpu::DOtForwardLaunch params;
+#elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
+__constant__ gpu::DOtGatherLaunch params;
 #else
 __constant__ gpu::DOtLaunch params;
 #endif
@@ -39,6 +45,10 @@ __device__ static inline const DScene& otScene() { return *params.c.sc; }
 __device__ DOtThread& dOtThread() { return params.c.threads[threadIdx.x]; }
 
 __device__ bool dOtReaches(unsigned bit) { return (params.c.reach & bit) != 0; }
+
+__device__ int* dOtStopFlag() { return params.c.stopFlag; }
+__device__ int* dOtStopSeen() { return params.c.stopSeen; }
+__device__ unsigned long long* dOtGatherDone() { return params.c.gatherDone; }
 
 __device__ double dOtLenScale() { return otScene().lenScale; }
 
@@ -120,7 +130,18 @@ FT_OT_DC_LIST(FT_OT_DC_ENTRY)
 #undef FT_OT_DC_ENTRY
 #undef FT_OT_STRIP
 
-#if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
+#if FT_OT_FAMILY == FT_OT_FAMILY_GATHER
+// The photon map's gather (kGather): the same samples as the CUDA kernel's thread g of G, the launch's index of its
+// width.
+extern "C" __global__ void __raygen__gather() {
+    const gpu::DOtGatherLaunch& p = params;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
+    gpu::gaSamples(sc, *p.pm, *p.pmC, p.bm, *p.cam, p.film, p.hits, p.idxBase, p.idxEnd, p.chunkSpp, p.sppTotal,
+                   p.sampleBase, p.resX, p.diffraction, p.fgRays, p.seedBase, (long long)optixGetLaunchIndex().x,
+                   (long long)optixGetLaunchDimensions().x);
+}
+#elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 // The photon trace (kTrace): the same photons as the CUDA kernel's thread g of G, the launch's index of its width.
 // No camera of its set moves (forwardOnRtCores), so there are no posed copies to seed.
 extern "C" __global__ void __raygen__forward() {

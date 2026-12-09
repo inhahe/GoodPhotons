@@ -949,6 +949,12 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      evaluation ~25 % (which stays on the shader cores) -- so ~1.3-1.5x there, more on a mesh scene. The
      gather reads two device globals the OptiX unit must provide or take through its launch (g_dGatherStop,
      the retire counter).
+     5a done (0.459.0): kGather on the RT cores, a third family; 1.57x on gallery_rain, 1.47x on
+     rtbench_meshes. On rtbench_meshes the footprint walk was a third of the CUDA gather -- about half of the
+     OptiX one, still walking the CUDA tree in software.
+     5b: the footprint walk's two queries on the RT cores (dWalkSegment's nearest face light does not pass: a
+     filtering any-hit program; dFaceKindsAt's every face within a tie: an any-hit program counting into the
+     launch index's slot), for the gather; then mode S's gather (kSppmGather, its time) and visible points.
   6. The camera connections (modes A, B, C: nCam > 0): the splats are programs already; the specular splat
      (the glass spheres' and mirrors' images, 0.7 M PTX lines inlined) needs another shape -- kSphConnect's
      queue for every connection, say -- and a moving camera's posed copies read threadIdx.

@@ -651,6 +651,12 @@ of a dozen camera-splat sites inlined the camera connections. The splats are dir
 where there is no camera, and the specular one (the glass spheres' and mirrors' images, 0.7 M lines by
 itself) is compiled out until the camera connections come over: 0.18 M lines, 27 s.
 
+**Mode M's gather (RT-MODES, 0.459.0):** kGather's body as `__raygen__gather`, a third family; 1.57x the CUDA
+kernel on gallery_rain, 1.47x on rtbench_meshes. The footprint walk under it (`dForEachCrossing`) still walks
+the CUDA tree in software: on rtbench_meshes it was a third of the CUDA gather (Nsight Compute), so about half of
+the OptiX one -- the next step, an any-hit program enumerating a ray's faces, which mode S's gather (its time,
+1.0 s of 1.4 on rtbench_meshes) and mode J's merges would share.
+
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
   CUDA kernel's time) would allow ~5x, and the stack was not the reason: the local memory's traffic was. One
@@ -665,10 +671,9 @@ itself) is compiled out until the camera connections come over: 0.18 M lines, 27
   sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
   a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
-  are their own work. Next: mode M's gather (kGather, now the larger part of a gallery_rain frame: 469 ms to
-  the photon pass's 276 at 1 spp) and mode S's visible points and gathers -- `dForEachCrossing` (the footprint
-  walk) needs an any-hit program that enumerates faces -- then the camera connections (modes A, B and C, and
-  the specular splat the photon passes compile out).
+  are their own work. Next: the footprint walk (`dForEachCrossing`) on the RT cores -- an any-hit program
+  that enumerates faces -- for mode M's gather (done itself, 0.459.0) and mode S's visible points and gathers;
+  then the camera connections (modes A, B and C, and the specular splat the photon passes compile out).
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers

@@ -23,13 +23,15 @@
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code.
 //
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
-// loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward) and the
-// forward trace's (the photon passes', __raygen__forward). FT_OT_DC_LIST is the family's being compiled;
-// FT_OT_DC_LIST_OTHER the other's, whose dispatchers the device code still declares (never called there).
+// loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward), the forward
+// trace's (the photon passes', __raygen__forward) and the photon map's gather (mode M's camera side,
+// __raygen__gather). FT_OT_DC_LIST is the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose
+// dispatchers the device code still declares (never called there).
 #pragma once
 
 #define FT_OT_FAMILY_BACKWARD 0
 #define FT_OT_FAMILY_FORWARD 1
+#define FT_OT_FAMILY_GATHER 2
 #ifndef FT_OT_FAMILY
 #define FT_OT_FAMILY FT_OT_FAMILY_BACKWARD
 #endif
@@ -57,10 +59,17 @@
     X(fwSplatVolume, (splatVolumeAll_otdc))                                              \
     X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc))
 
+// The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are.
+#define FT_OT_DC_LIST_GATHER(X)                                                           \
+    X(gaGather, (dPhotonGather_otdc))
+
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD
-#define FT_OT_DC_LIST_OTHER FT_OT_DC_LIST_BACKWARD
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_GATHER(X)
+#elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
+#define FT_OT_DC_LIST FT_OT_DC_LIST_GATHER
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X)
 #else
 #define FT_OT_DC_LIST FT_OT_DC_LIST_BACKWARD
-#define FT_OT_DC_LIST_OTHER FT_OT_DC_LIST_FORWARD
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X)
 #endif

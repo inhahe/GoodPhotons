@@ -250,18 +250,21 @@ if(CMAKE_CUDA_COMPILER)
             endif()
             set(FTRACE_OPTIX_RENDER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dev.cu")
             # A module a family of programs (FT_OT_FAMILY, optix_render_dc.h: the backward walk's, mode R's; the
-            # forward trace's, the photon passes') and variant: the programs for a scene that holds still, whose
-            # path's time is the instant (every branch on a time compiled out), and those for one that moves
+            # forward trace's, the photon passes'; the photon map's gather, mode M's camera side) and variant: the
+            # programs for a scene that holds still, whose path's time is the instant (every branch on a time
+            # compiled out), and those for one that moves
             # (FT_OT_MOTION: the path's time a launch index's), each loaded only when a render first wants it.
             # Embedded as ftraceOptix<Family>[Motion]Ir (optix_render.cpp).
             set(FTRACE_OPTIX_RENDER_GENERATED)
-            foreach(family backward forward)
+            foreach(family backward forward gather)
                 string(TOUPPER "${family}" FAMILY_UPPER)
                 string(SUBSTRING "${FAMILY_UPPER}" 0 1 family_initial)
                 string(SUBSTRING "${family}" 1 -1 family_rest)
                 set(family_sym "${family_initial}${family_rest}")
                 if(family STREQUAL "forward")   # FT_OT_FAMILY_FORWARD, optix_render_dc.h
                     set(family_flags -DFT_OT_FAMILY=1)
+                elseif(family STREQUAL "gather")   # FT_OT_FAMILY_GATHER
+                    set(family_flags -DFT_OT_FAMILY=2)
                 else()
                     set(family_flags -DFT_OT_FAMILY=0)
                 endif()

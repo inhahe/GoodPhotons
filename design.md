@@ -13842,8 +13842,9 @@ runs its own cases first (exit 2 where the scanner itself is wrong), and runs af
 ## OptiX ray traversal on the RT cores (`optix_trace.cpp`, `optix_render.cpp`; GPU-RT-CORES)
 
 The CUDA kernels walk their own BVH (`closestHit`, `occludedGeometry`, `dForEachCrossing`, the movers'
-trees), so an RTX card's RT cores sit idle. `optixtrace::Accel` builds a scene for OptiX. Mode R and the
-photon passes of modes M and S render through it (`-rtcores`, *The OptiX render build* below); `-rtbench` (`optix_bench.cpp`, with
+trees), so an RTX card's RT cores sit idle. `optixtrace::Accel` builds a scene for OptiX. Mode R, the
+photon passes of modes M and S, and mode M's gather render through it (`-rtcores`, *The OptiX render build*
+below); `-rtbench` (`optix_bench.cpp`, with
 `optixtrace::Tracer`) times OptiX's traversal against the CUDA walk on the same rays (known-issues.md,
 GPU-RT-CORES).
 
@@ -13903,11 +13904,12 @@ by the driver's OptiX the first time a render needs it -- about two minutes and 
 fails), once a build, since the driver caches it; that first launch's render time holds it. Mode R's
 `kBackward` and the raygen `__raygen__backward` run the same `bkSamples`, thread g of G over the chunk's
 samples, so the two draw the same random numbers; the photon trace's `kTrace` and `__raygen__forward` the same
-`fwSamples`.
+`fwSamples`, mode M's gather `kGather` and `__raygen__gather` the same `gaSamples`.
 
 - **Families of programs.** Each kind of launch is a family of its own (`FT_OT_FAMILY`, `optix_render_dc.h`):
-  the backward walk's (mode R: `__raygen__backward`, launched with a `DOtLaunch`) and the forward trace's (a
-  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`). optix_render_dev.cu is compiled once a family,
+  the backward walk's (mode R: `__raygen__backward`, launched with a `DOtLaunch`), the forward trace's (a
+  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`) and the photon map's gather (mode M's camera
+  side: `__raygen__gather`, with a `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for it). optix_render_dev.cu is compiled once a family,
   with the family's launch parameters (each begins with a `DOtCommon`: the scene, the launch indices' slots,
   the movers, the reach), raygen and direct callables (`FT_OT_DC_LIST_BACKWARD`, `FT_OT_DC_LIST_FORWARD`; the
   other family's dispatchers are still declared, their ids a number no table holds, `kOtDcNone`), and in the
@@ -13921,18 +13923,18 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   inlined; `kTrace`'s body is `fwSamples`, the CUDA kernel's and the raygen's alike.
 - **The photon passes** (RT-MODES, 0.458.0). A photon pass with no camera -- mode M's deposits (the main pass
   and the aimed caustic pass) and mode S's -- traces on the RT cores through the forward family.
-  `forwardOnRtCores` (render_cuda.cu) decides, as `backwardOnRtCores` does for mode R, and a render's route and
+  `familyOnRtCores` (render_cuda.cu) decides, as `backwardOnRtCores` does for mode R, and a render's route and
   the VRAM preflight's routes (`cudaPhotonMapRoute`, `cudaSppmRoute`, given the scene and whether the passes
   have a time) both ask it: not `-rtcores off`, a scene `supports` takes, and its programs prepared -- those
   for motion where a pass has a time (an epoch of a blurred moving scene, a mode S pass of one). Only a pass
   with no camera asks (the camera connections are not in the build yet), and on the megakernel (no photon
   pass runs on the wavefront backend, which stays CUDA's). A render decides its passes' route once
-  (`OtForward`): before it uploads anything (`otForwardDecide`: the programs, and the traversable, whose memory
-  its buffers' budget then sees) -- a mode-M deposit at its start, or once a `-loadmap` has failed, a mode-S
-  session at its start -- and readies it for the upload before its own buffers (`otForwardMake`: what every
-  OptiX launch carries, `OtCommon`, which mode R's launch uses too). Every pass keeps to it, so a count pass
+  (`OtForward`, an `OtRoute`): before it uploads anything (`otRouteDecide`: the programs, and the
+  traversable, whose memory its buffers' budget then sees) -- a mode-M deposit at its start, or once a
+  `-loadmap` has failed, a mode-S session at its start -- and readies it for the upload before its own buffers
+  (`otRouteMake`: what every OptiX launch carries, `OtCommon`, which mode R's launch uses too). Every pass keeps to it, so a count pass
   and its fill draw the same photons, and the render's own budget weighs that route's memory
-  (`photonPassesLocalBytes`: the programs' stack, `Prepared::stackBytes`, or kTrace's). `launchForward` hands
+  (`routedLocalBytes`: the programs' stack, `Prepared::stackBytes`, or kTrace's). `launchForward` hands
   each pass with no camera to it (`otForwardLaunch`): `__raygen__forward` over as many launch indices as
   kTrace's grid has threads, with kTrace's arguments (`DOtForwardLaunch`, the scene copied in again for a
   pass's time), so the two draw the same photons. Under `-rtcores on` a scene the route cannot take fails
@@ -13960,6 +13962,24 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   (check_rtcores' photon cases): a photon whose hit a rounding moves lands elsewhere, and moves the
   estimate of the few pixels that gather it. What is left is the camera side: kGather (mode M's, now the
   larger part of a gallery_rain frame) and mode S's visible points and gathers, then modes A, B and C.
+- **The photon map's gather** (RT-MODES, 0.459.0). Mode M's camera side, `kGather`'s body (`gaSamples`), runs
+  as `__raygen__gather` in a family of its own -- its launch parameters are not the photon pass's -- through a
+  route of its own (`OtGather`, an `OtRoute` as the photon passes' is; decided before the render uploads, a
+  loaded map's render too, and readied after), each launch's samples the CUDA kernel's (thread g of G). The
+  walk (`dPhotonGather`) is its direct callable, 130 k PTX lines inlined (the family 137 k), compiled in 29 s,
+  a 16.1 KB stack. A gather's launches are independent, so one that fails sends the render's later ones to
+  kGather (under `-rtcores on`, fails it). The device's view of `-stop` and the gather's progress counter,
+  device globals the host sets by symbol in the CUDA build (`g_dGatherStop`, `g_dStopSeen`, `g_dGatherDone`),
+  come through the launch in this build (`DOtCommon::stopFlag`, `stopSeen`, `gatherDone`, read by
+  `dGatherStopped`, `dGatherRetire`): an OptiX module's globals are its own. `c_jDispWin`, which mode J's
+  spectral carrier alone reads, is its default constant here (no OptiX walk is handed a carrier). The
+  footprint walk under the gather (`dForEachCrossing`, `dWalkSegment`, `dFaceKindsAt`, `dCoverageProbe`,
+  `dGatherCoverage`) takes the path's time from its caller (it is kept out of line, and read through the
+  launch index the time left the programs for motion unlinkable), and still walks the CUDA tree in software
+  -- the RT cores' traversal takes the gather's own rays (the walk's, its NEE, its final-gather sub-rays).
+  The gather runs 1.57x the CUDA kernel's speed on gallery_rain (mode M, 320x180, 2 M photons: 0.432 s
+  against 0.677) and 1.47x on rtbench_meshes; images agree as the photon passes' do (check_rtcores, whose
+  mode-M cases now take both families).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell

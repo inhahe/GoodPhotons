@@ -158,7 +158,7 @@ __device__ static void dPhotonGatherSub(const DScene& sc, const DPhotonMap& pm,
             if (sc.gatherArea) {
                 const double ms = dGatherAreaScale(sc.gaBias,
                     dGatherCoverage(sc, h.p, gn, (Real)sqrt((double)r2), slkM, rng, sc.gatherArea, h.pscale,
-                                    h.fiberRadius));
+                                    h.fiberRadius, (double)dMotionU()));
                 gx = (float)((double)gx * ms);
                 gy = (float)((double)gy * ms);
                 gz = (float)((double)gz * ms);
@@ -190,7 +190,7 @@ __device__ static void dPhotonGatherSub(const DScene& sc, const DPhotonMap& pm,
                 double cs = 1.0;
                 if (sc.gatherArea)
                     cs = dGatherAreaScale(sc.gaBias, dGatherCoverage(sc, h.p, gn, rq, slkC, rng, sc.gatherArea, h.pscale,
-                                                          h.fiberRadius));
+                                                          h.fiberRadius, (double)dMotionU()));
                 gx += cx * (float)(aw * cs);
                 gy += cy * (float)(aw * cs);
                 gz += cz * (float)(aw * cs);
@@ -630,7 +630,7 @@ __device__ static void dCamMediaTrSpec(const DScene& sc, const DVec3& o, const D
 // buildAuto sizes it for the majority, which is the broad ambient wash, and a caustic is a thin
 // high-contrast concentration that such a radius convolves flat. The two sets are disjoint and
 // share nEmitted, so the estimates just add: nothing is double-counted and nothing is dropped.
-__device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
+__device__ static void FT_OT_DC(dPhotonGather)(const DScene& sc, const DPhotonMap& pm,
                                      const DPhotonMap& pmC, int diffraction,
                                      DVec3 ro, DVec3 rd, Real lambda, double invPdfL, DRng& rng,
                                      int fgRays, const DBeamMap* bm,
@@ -915,7 +915,7 @@ __device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
             if (sc.gatherArea) {
                 const double ms = dGatherAreaScale(sc.gaBias,
                     dGatherCoverage(sc, h.p, gn, (Real)sqrt((double)r2), slkM, rng, sc.gatherArea, h.pscale,
-                                    h.fiberRadius));
+                                    h.fiberRadius, (double)dMotionU()));
                 gx = (float)((double)gx * ms);
                 gy = (float)((double)gy * ms);
                 gz = (float)((double)gz * ms);
@@ -950,7 +950,7 @@ __device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
                 double cs = 1.0;
                 if (sc.gatherArea)
                     cs = dGatherAreaScale(sc.gaBias, dGatherCoverage(sc, h.p, gn, rq, slkC, rng, sc.gatherArea, h.pscale,
-                                                          h.fiberRadius));
+                                                          h.fiberRadius, (double)dMotionU()));
                 gx += cx * (float)(aw * cs);
                 gy += cy * (float)(aw * cs);
                 gz += cz * (float)(aw * cs);
@@ -1129,6 +1129,18 @@ __device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
         if (thr <= 0.0) return;
     }
 }
+#ifdef FT_OPTIX
+// dPhotonGather's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm, const DPhotonMap& pmC, int diffraction,
+                                     DVec3 ro, DVec3 rd, Real lambda, double invPdfL, DRng& rng, int fgRays,
+                                     const DBeamMap* bm, double& oX, double& oY, double& oZ,
+                                     const DMediumStack& stk0) {
+    static_assert(cuda::std::is_same<decltype(&dPhotonGather), decltype(&dPhotonGather_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_gaGather, &dPhotonGather_otdc, sc, pm, pmC, diffraction, ro, rd, lambda, invPdfL, rng, fgRays, bm,
+            oX, oY, oZ, stk0);
+}
+#endif
 
 // One thread per (pixel, sample); grid-strides over [idxBase, idxEnd) of this chunk's flat
 // (pixel, sample) index space. Mirrors kBackward's seeding (global sample index) so a
@@ -1149,16 +1161,13 @@ __device__ static void dPhotonGather(const DScene& sc, const DPhotonMap& pm,
 // renderPhotonMapSharedCuda for the 11x that cost before the floor was tied to this.
 static constexpr int kGatherGrid  = 2048;
 static constexpr int kGatherBlock = 128;
-#ifndef FT_FAMILY_TU
-__global__ void kGather(const __grid_constant__ DScene sc, DPhotonMap pm, DPhotonMap pmC, DBeamMap bm, const __grid_constant__ DCamera cam,
-                        double* film, double* hits,
-                        long long idxBase, long long idxEnd,
-                        long long chunkSpp, long long sppTotal,
-                        long long sampleBase, int resX, int diffraction, int fgRays,
-                        unsigned long long seedBase) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
+// kGather's work for thread `g` of `G` (its arguments kGather's, the beam map null where off): the CUDA
+// kernel's, and the OptiX build's raygen's (optix_render_dev.cu, __raygen__gather), which traces on the RT
+// cores, so the two draw the same random numbers. The caller has set the thread's time (D_MOTION_CLEAR).
+__device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const DPhotonMap& pmC, const DBeamMap* bmp,
+                                 const DCamera& cam, double* film, double* hits, long long idxBase, long long idxEnd,
+                                 long long chunkSpp, long long sppTotal, long long sampleBase, int resX,
+                                 int diffraction, int fgRays, unsigned long long seedBase, long long g, long long G) {
     int poll = 0;
     for (long long idx = idxBase + g; idx < idxEnd; idx += G) {
         // Cooperative cancellation, and the ONLY thing that makes a gather interruptible.
@@ -1227,8 +1236,8 @@ __global__ void kGather(const __grid_constant__ DScene sc, DPhotonMap pm, DPhoto
         dGenRay(camS, px, py, jx, jy, ro, rd);           // pinhole only (lens cams gated to CPU)
 
         double oX, oY, oZ;
-        dPhotonGather(sc, pm, pmC, diffraction, ro, rd, lambda, invPdfL, rng, fgRays,
-                      bm.on ? &bm : nullptr, oX, oY, oZ, camS.enclosure);
+        dPhotonGather(sc, pm, pmC, diffraction, ro, rd, lambda, invPdfL, rng, fgRays, bmp, oX, oY, oZ,
+                      camS.enclosure);
         size_t o = ((size_t)py * resX + px) * 3;
         atomicAdd(&film[o + 0], oX);
         atomicAdd(&film[o + 1], oY);
@@ -1236,6 +1245,16 @@ __global__ void kGather(const __grid_constant__ DScene sc, DPhotonMap pm, DPhoto
         if (hits) atomicAdd(&hits[(size_t)py * resX + px], 1.0);
         dGatherRetire();   // one retired sample — the host's only view inside this launch
     }
+}
+#ifndef FT_FAMILY_TU
+__global__ void kGather(const __grid_constant__ DScene sc, DPhotonMap pm, DPhotonMap pmC, DBeamMap bm,
+                        const __grid_constant__ DCamera cam, double* film, double* hits, long long idxBase,
+                        long long idxEnd, long long chunkSpp, long long sppTotal, long long sampleBase, int resX,
+                        int diffraction, int fgRays, unsigned long long seedBase) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    gaSamples(sc, pm, pmC, bm.on ? &bm : nullptr, cam, film, hits, idxBase, idxEnd, chunkSpp, sppTotal, sampleBase,
+              resX, diffraction, fgRays, seedBase, (long long)blockIdx.x * blockDim.x + threadIdx.x,
+              (long long)gridDim.x * blockDim.x);
 }
 #endif
 
@@ -1598,7 +1617,8 @@ __global__ void kSppmGather(const __grid_constant__ DScene sc, DPhotonMap pm, DS
                                  + 0x5851F42D4C957F2DULL;
             DRng grng; grng.seedUnit(s, seedBase + 23);
             const double cs = dGatherAreaScale(sc.gaBias,
-                dGatherCoverage(sc, h.p, gn, (Real)R, slkS, grng, sc.gatherArea, h.pscale, h.fiberRadius));
+                dGatherCoverage(sc, h.p, gn, (Real)R, slkS, grng, sc.gatherArea, h.pscale, h.fiberRadius,
+                                (double)dMotionU()));
             gx = (float)((double)gx * cs);
             gy = (float)((double)gy * cs);
             gz = (float)((double)gz * cs);

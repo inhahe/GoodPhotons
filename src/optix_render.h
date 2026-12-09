@@ -32,9 +32,10 @@ unsigned long long traversable(const Scene& scene, std::string& err);
 const int* movers(unsigned& n);
 
 // The families of programs (optix_render_dc.h's FT_OT_FAMILY_*, which optix_render.cpp asserts they are): the
-// backward walk's (mode R: __raygen__backward, launched with a gpu::DOtLaunch) and the forward trace's (a photon
-// pass: __raygen__forward, with a gpu::DOtForwardLaunch).
-enum Family : int { kBackward = 0, kForward = 1 };
+// backward walk's (mode R: __raygen__backward, launched with a gpu::DOtLaunch), the forward trace's (a photon
+// pass: __raygen__forward, with a gpu::DOtForwardLaunch) and the photon map's gather (mode M's camera side:
+// __raygen__gather, with a gpu::DOtGatherLaunch).
+enum Family : int { kBackward = 0, kForward = 1, kMapGather = 2, kNumFamilies = 3 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
 // `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair and kOtReachCameras (render_cuda.cu asserts

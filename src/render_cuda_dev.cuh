@@ -5791,11 +5791,13 @@ __device__ static inline bool dPrimPassesStraight(const DScene& sc, int prim) {
     return prim >= ib && sc.instances[prim - ib].passThrough != 0;
 }
 // The segment tree of the path's time: the movers boxed over its stretch of the interval.
-__device__ static inline int dMotionSegRoot(const DScene& sc) {
-    int k = (int)(dMotionU() * (float)sc.mo.nSeg);
+// dMotionSegRoot at the time `tu` a caller read (dTimedAt).
+__device__ static inline int dMotionSegRootAt(const DScene& sc, double tu) {
+    int k = (int)((float)tu * (float)sc.mo.nSeg);
     k = k < 0 ? 0 : (k >= sc.mo.nSeg ? sc.mo.nSeg - 1 : k);
     return sc.mo.segRoot[k];
 }
+__device__ static inline int dMotionSegRoot(const DScene& sc) { return dMotionSegRootAt(sc, (double)dMotionU()); }
 // The movers' nearest hit nearer than tMax, written to h (world space); true if one was found.
 // `boundsOut` (closestHit<true>'s): the nearest mover's DTri::bounds, a triangle's or a moving instance's.
 __device__ __noinline__ static bool dTimedClosest(const DScene& sc, const DVec3& ro, const DVec3& rd, const DVec3& invD,
@@ -9234,16 +9236,18 @@ __device__ static void dInstanceCrossings(const DScene& sc, const DInstance& ins
 // Every face the ray (ro, rd) crosses with t in [tmin, tMax), curves unseen, handed to leaf(h, tMax) one
 // at a time: each primitive's nearest crossing there, and every triangle of an instance on its own, so of
 // two faces lying on each other both are seen. `h` is in world space, as closestHit returns it less the
-// shading touches; the leaf may lower tMax. Host twin Scene::forEachCrossing.
+// shading touches; the leaf may lower tMax. `tu` is the path's time (dMotionU), which the caller reads: the
+// OptiX build may keep this out of line, where it may read no per-thread state (dTimedAt). Host twin
+// Scene::forEachCrossing.
 template <class Leaf>
 __device__ static void dForEachCrossing(const DScene& sc, const DVec3& ro, const DVec3& rd, Real tmin, Real& tMax,
-                                        Leaf&& leaf) {
+                                        double tu, Leaf&& leaf) {
     if (sc.nNodes == 0) return;
     const DVec3 invD{(Real)1 / rd.x, (Real)1 / rd.y, (Real)1 / rd.z};
     const DTriShear sh = makeTriShear(rd);
     const int iBase = sc.nTris + sc.nSph + sc.nImplicits + sc.nCurveSegs;
-    DMotionNow mc((double)dMotionU());
-    const bool timed = dTimed(sc);
+    DMotionNow mc(tu);
+    const bool timed = dTimedAt(sc, tu);
     // The still primitives, the movers skipped where the query has a time; then the movers' tree for it.
     dTraverseNear(sc.nodes, 0, ro, invD, tmin, tMax, [&](int s, Real& tm) {
         const int prim = sc.primIdx[s];
@@ -9264,7 +9268,7 @@ __device__ static void dForEachCrossing(const DScene& sc, const DVec3& ro, const
         }
     });
     if (!timed) return;
-    const int root = dMotionSegRoot(sc);
+    const int root = dMotionSegRootAt(sc, tu);
     if (root < 0) return;
     dTraverseNear(sc.mo.segNodes, root, ro, invD, tmin, tMax, [&](int s, Real& tm) {
         const int prim = sc.mo.segPrim[s];
@@ -9303,30 +9307,32 @@ __device__ static inline int dFaceKind(const DScene& sc, const DHit& h) {
 }
 // The faces lying where a query along (o, d) met its nearest face, at `t`: those with t in
 // [t - tie, t + tie), none before `t0`, where that query began (host twin faceKindsAt).
-__device__ static FaceCounts dFaceKindsAt(const DScene& sc, const DVec3& o, const DVec3& d, Real t0, Real t, Real tie) {
+__device__ static FaceCounts dFaceKindsAt(const DScene& sc, const DVec3& o, const DVec3& d, Real t0, Real t, Real tie,
+                                          double tu) {
     FaceCounts k;
     const Real a = fmax(t0, t - tie);
     Real b = t + tie;
     if (!(b > a)) return k;
-    dForEachCrossing(sc, o, d, a, b, [&](const DHit& h, Real&) {
+    dForEachCrossing(sc, o, d, a, b, tu, [&](const DHit& h, Real&) {
         const int f = dFaceKind(sc, h);
         if (f >= 0) ++k.n[f];
     });
     return k;
 }
-__device__ static DSegmentCrossings dWalkSegment(const DScene& sc, const DVec3& o, const DVec3& d, Real len, Real eps) {
+__device__ static DSegmentCrossings dWalkSegment(const DScene& sc, const DVec3& o, const DVec3& d, Real len, Real eps,
+                                                double tu) {
     DSegmentCrossings c{0, 0, 0, 0, 0};
     const Real tie = eps * (Real)1e-3;   // faces this near, or within their own error, lie at one place
     Real from = (Real)0;
     for (int k = 0; k < 32 && from < len && c.open < 15; ++k) {
         Real nearest = len, w = tie;   // the nearest face past the last place light does not pass, its tie
-        dForEachCrossing(sc, o, d, from, nearest, [&](const DHit& h, Real& tm) {
+        dForEachCrossing(sc, o, d, from, nearest, tu, [&](const DHit& h, Real& tm) {
             if (dFaceKind(sc, h) < 0) return;
             tm = h.t;
             w = fmax(tie, dHitEps(h));
         });
         if (!(nearest < len)) break;
-        const FaceCounts f = dFaceKindsAt(sc, o, d, from, nearest, w);
+        const FaceCounts f = dFaceKindsAt(sc, o, d, from, nearest, w, tu);
         c.net -= f.left();
         c.low = c.net < c.low ? c.net : c.low;
         c.net += f.entered();
@@ -9342,11 +9348,11 @@ __device__ static DSegmentCrossings dWalkSegment(const DScene& sc, const DVec3& 
 // uniform point of the disc of radius `r` about `p` (frame t, b, n), cast down from r above. Its
 // area -- 1/cos where it ends on this surface facing its way (inside the ball, under -gaball), else
 // 0 -- and whether it found geometry facing the wrong way. Draws from `rng`. `pathEps`: the segments'
-// step past a face (dWalkSegment); `holds`: DGatherHolds.
+// step past a face (dWalkSegment); `holds`: DGatherHolds; `tu`: the path's time (dForEachCrossing).
 struct DProbe { double area; int rej; };
 __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const DVec3& n, const DVec3& t,
                                         const DVec3& b, Real r, Real slack, Real pathEps, DRng& rng,
-                                        int holds) {
+                                        int holds, double tu) {
     DProbe o{0.0, 0};
     const double rr = (double)r * sqrt((double)rng.uniform());
     const double ph = 2.0 * DPI * (double)rng.uniform();
@@ -9382,7 +9388,7 @@ __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const 
                 topWalked = true;
                 const DVec3 so = p + n * pathEps, top = q + n * r;
                 const Real len = length(top - so);
-                topWalk = dWalkSegment(sc, so, (top - so) * ((Real)1 / len), len, pathEps);
+                topWalk = dWalkSegment(sc, so, (top - so) * ((Real)1 / len), len, pathEps, tu);
             }
             return topWalk;
         };
@@ -9398,7 +9404,8 @@ __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const 
             if (!legAsked) {
                 legAsked = true;
                 if (rr > (double)pathEps)
-                    leg = dWalkSegment(sc, p + n * ((Real)kLowLegFrac * r), (q - p) * (Real)(1.0 / rr), (Real)rr, pathEps);
+                    leg = dWalkSegment(sc, p + n * ((Real)kLowLegFrac * r), (q - p) * (Real)(1.0 / rr), (Real)rr,
+                                       pathEps, tu);
             }
             return leg;
         };
@@ -9437,7 +9444,7 @@ __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const 
             // (host twin's cross: two boxes stacked).
             const auto cross = [&]() {
                 const Real t0 = curveTmin > (Real)0 ? (Real)0 : (relTmin < (Real)0 ? dEpsAt(o) : relTmin);
-                FaceCounts f = dFaceKindsAt(sc, o, dn, t0, h.t - tAcc, dHitEps(h));
+                FaceCounts f = dFaceKindsAt(sc, o, dn, t0, h.t - tAcc, dHitEps(h), tu);
                 f.keep(dFaceKind(sc, h));
                 if (f.left()) lastSolid = -1;
                 if (f.entered()) lastSolid = 1;
@@ -9520,10 +9527,10 @@ __device__ static inline int dGateProbes(const DScene& sc, int M) {
 }
 // `slack`: the gather's plane-test slack (gatherBandSlack at its map's radius), its photon test's.
 // Its probes stop on the faces photons lie on (DGATHER_PHOTONS); a merge's footprint, stopping on
-// the faces merge vertices lie on, is dSurfFootprint.
+// the faces merge vertices lie on, is dSurfFootprint. `tu`: the path's time (dForEachCrossing).
 __device__ static double dGatherCoverage(const DScene& sc, const DVec3& p, const DVec3& n,
                                          Real r, Real slack, DRng& rng, int M, Real reach,
-                                         Real fiberR) {
+                                         Real fiberR, double tu) {
     if (M <= 0 || !(r > (Real)0)) return 1.0;
     DVec3 t, b; onb(n, t, b);
     double area = 0.0;                       // in units of the full disc; 1.0 == fully covered
@@ -9532,7 +9539,7 @@ __device__ static double dGatherCoverage(const DScene& sc, const DVec3& p, const
     const Real pathEps = fmax(fmax((Real)1e-4 * r, (Real)2 * dEpsAt(p)), dReachEps(reach));
     for (int i = 0; i < M; ++i) {
         if (i == probe0 && area >= (double)probe0 * 0.995) return 1.0;
-        const DProbe o = dCoverageProbe(sc, p, n, t, b, r, slack, pathEps, rng, DGATHER_PHOTONS);
+        const DProbe o = dCoverageProbe(sc, p, n, t, b, r, slack, pathEps, rng, DGATHER_PHOTONS, tu);
         area += o.area;
         nRej += o.rej;
     }
@@ -9883,7 +9890,13 @@ __device__ static inline float dMisRevDensity(float f, bool fromDelta) {
 FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
 FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
 FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
+#ifdef FT_OPTIX
+// The OptiX build has no mode J, whose carrier alone reads the window (DJSpec::winW, where mode J's walks hand the
+// beam gathers one; mode M's gather hands none): its default, so the gather's module links.
+#define c_jDispWin 10.0
+#else
 FT_DEVGLOBAL(__constant__ double c_jDispWin, = 10.0);   // the dispersive window's width, nm (host g_jDispWinNm)
+#endif
 FT_DEVGLOBAL(__constant__ int    c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
 // Merges after a specular bounce read the light-side density's 0 as 1 (host bdpt::g_jDeltaMerge,
 // MODE-J-SDS, 0.387.0). 0 = the pre-0.387.0 reading, for A/B runs (FTRACE_JDELTA=0).
@@ -10448,11 +10461,25 @@ struct DBeamMergeW {
 // it from its own flag, which a stop raised against a concurrent clear can leave out of step.
 FT_DEVGLOBAL(__device__ int* g_dGatherStop, = nullptr);
 FT_DEVGLOBAL(__device__ int g_dStopSeen, = 0);
+#ifdef FT_OPTIX
+// The OptiX build's are its launch's (DOtCommon::stopFlag, stopSeen, gatherDone; optix_render_dev.cu): a module's
+// globals are its own, not the CUDA module's, which the host sets by symbol.
+__device__ int* dOtStopFlag();
+__device__ int* dOtStopSeen();
+__device__ unsigned long long* dOtGatherDone();
+__device__ __forceinline__ bool dGatherStopped() {
+    int* const flag = dOtStopFlag();
+    if (flag == nullptr || *(const volatile int*)flag == 0) return false;
+    if (int* const seen = dOtStopSeen()) *seen = 1;
+    return true;
+}
+#else
 __device__ __forceinline__ bool dGatherStopped() {
     if (g_dGatherStop == nullptr || *(const volatile int*)g_dGatherStop == 0) return false;
     g_dStopSeen = 1;
     return true;
 }
+#endif
 // A walk's stop poll, at most every ~1 ms of clock (2^21 cycles), and the clock read only every
 // 16 steps: the flag is mapped host memory, a PCIe round trip that a dense map's long walks
 // (J-FIELD-SLOW) cannot hide every few dozen nodes. Kept across a thread's walks, so many short
@@ -10496,11 +10523,16 @@ struct DStopPoll {
 // failure mode a progress bar can absorb.
 FT_DEVGLOBAL(__device__ unsigned long long* g_dGatherDone, = nullptr);
 __device__ __forceinline__ void dGatherRetire() {
-    if (!g_dGatherDone) return;
-#if __CUDA_ARCH__ >= 600
-    atomicAdd_system(g_dGatherDone, 1ull);
+#ifdef FT_OPTIX
+    unsigned long long* const done = dOtGatherDone();
 #else
-    atomicAdd(g_dGatherDone, 1ull);
+    unsigned long long* const done = g_dGatherDone;
+#endif
+    if (!done) return;
+#if __CUDA_ARCH__ >= 600
+    atomicAdd_system(done, 1ull);
+#else
+    atomicAdd(done, 1ull);
 #endif
 }
 
@@ -20427,6 +20459,11 @@ struct DOtCommon {
     DOtSlot* slots;     // a launch index's custom hit slot (dOtSlot), where the scene has isosurfaces or movers
     const int* movers;  // the movers' global primitive numbers, by their index in the movers' geometry
                         // (optixtrace::Accel::movers)
+    // The device's view of -stop and the gather's progress, where the launch keeps them (null where not): the
+    // mapped flag (dGatherStopped), the record that a launch saw it, the retired-sample counter (dGatherRetire).
+    int* stopFlag;
+    int* stopSeen;
+    unsigned long long* gatherDone;
 };
 // DOtLaunch is the backward family's launch (optix_render_dev.cu, __raygen__backward), which renderBackwardCuda
 // fills: the common part, the camera in device memory, and kBackward's arguments.
@@ -20449,6 +20486,21 @@ struct DOtForwardLaunch {
     long long N, photonBase;
     unsigned long long seedBase;
     int diffraction, maxBounce, camMode, heroC, perPhotonSeed;
+};
+// DOtGatherLaunch is the gather family's (__raygen__gather), which the photon map's render fills: the common part,
+// the camera and the maps in device memory (the beam map null where the render has none), and kGather's
+// arguments (gaSamples).
+struct DOtGatherLaunch {
+    DOtCommon c;
+    const DCamera* cam;
+    const DPhotonMap* pm;
+    const DPhotonMap* pmC;
+    const DBeamMap* bm;
+    double* film;
+    double* hits;
+    long long idxBase, idxEnd, chunkSpp, sppTotal, sampleBase;
+    unsigned long long seedBase;
+    int resX, diffraction, fgRays;
 };
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the
@@ -22938,7 +22990,8 @@ __device__ static double dSurfFootprint(const DScene& sc, const DMergeFootprint&
     for (int i = 0; i < fp.M; ++i) {
         if (i == probe0 && area >= (double)probe0 * 0.995) return 1.0;   // dGatherCoverage's early gate
         DRng prng = dMergeProbeRng(seed, i);
-        const DProbe o = dCoverageProbe(sc, fp.p, fp.n, t, b, fp.r, fp.slack, pathEps, prng, DGATHER_MERGES);
+        const DProbe o = dCoverageProbe(sc, fp.p, fp.n, t, b, fp.r, fp.slack, pathEps, prng, DGATHER_MERGES,
+                                        (double)dMotionU());
         area += o.area;
         nRej += o.rej;
     }
@@ -22956,7 +23009,8 @@ __device__ static double dSurfFootprintWarp(const DScene& sc, const DMergeFootpr
     int nRej = 0;
     for (int i = lane; i < fp.M; i += 32) {
         DRng prng = dMergeProbeRng(seed, i);
-        const DProbe o = dCoverageProbe(sc, fp.p, fp.n, t, b, fp.r, fp.slack, pathEps, prng, DGATHER_MERGES);
+        const DProbe o = dCoverageProbe(sc, fp.p, fp.n, t, b, fp.r, fp.slack, pathEps, prng, DGATHER_MERGES,
+                                        (double)dMotionU());
         area += o.area;
         nRej += o.rej;
         if (i < probe0) area0 += o.area;

@@ -43,10 +43,11 @@ path went on differently: a few pixels, never the image's level.
                      multiplied up by the any-hit program
               pat    the same, its opacity a pattern
               null   at `opacity 0` the coat must vanish: on the RT cores, against the ball with no fur
-  photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), their
-            gathers on the CUDA kernels: each case below with -rtcores on and off (same seed). The on run
-            says its photons traced on the RT cores with the stack its case can reach (the movers' program
-            for a moving scene's passes), and the images agree -- the whole image's light within 0.01 %, all
+  photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), and mode M's
+            gathers (the gather's programs; mode S's stay on the CUDA kernels): each case below with -rtcores
+            on and off (same seed). The on run says its photons (and mode M's gathers) traced on the RT cores,
+            the photons with the stack their case can reach (the movers' program for a moving scene's
+            passes), and the images agree -- the whole image's light within 0.01 %, all
             but 1 % of the pixels within 1 % of the pixel and all but 0.05 % within 5 % (a photon whose path a
             rounding turned lands elsewhere, and moves the estimate of the pixels that gather it; measured
             2026-12-08, at most 0.001 %, 0.31 % and 0.003 %). Times both runs whole, after a
@@ -362,6 +363,9 @@ def main():
                 break
             if rt == "on" and "[rtcores] photon passes trace on the RT cores" not in out:
                 print("  %-9s -rtcores on did not trace its photons on the RT cores:%s%s" % (name, NL, out[-600:]))
+                ok = False
+            if rt == "on" and mode == "M" and "[rtcores] gathers trace on the RT cores" not in out:
+                print("  %-9s -rtcores on did not gather on the RT cores:%s%s" % (name, NL, out[-600:]))
                 ok = False
             if rt == "on" and not sized_for(name, out, "without", "without",
                                             "with" if name == "M_motion" else "without", family="photon"):
