@@ -4962,14 +4962,16 @@ static bool familyOnRtCores(optixrender::Family family, size_t paramsBytes, cons
 }
 // Whether a photon pass with cameras (modes A, B and C) may trace on the RT cores, why not where not (familyOnRtCores
 // asks the rest): on the megakernel (the wavefront backend, `wavefront` as launchForward settles it, stays CUDA's);
-// in modes A and B no face light passes (a gel, a half mirror: their camera legs walk through it, in a walk the
-// OptiX build compiles out -- occludedGeometry's skipPassThrough); and in mode B nothing its specular splat
-// connects through -- a glass or mirror sphere, a mirror plane -- (compiled out too: camSpecularSplatAllVtxN). A
-// camera that moves under the shutter takes its posed copies by the launch index (dCamSetSlot).
-static bool cameraPassMay(const Scene& scene, int camModeInt, bool wavefront, std::string& why) {
+// in modes A and B no face light passes straight on (a gel, a half mirror) where the photons carry a time over a
+// scene that moves (`timed`: their camera legs pass such faces by an any-hit query, kOtPassStraight, which the
+// movers' program, finding only a mover's nearest crossing, cannot answer); and in mode B nothing its specular
+// splat connects through -- a glass or mirror sphere, a mirror plane -- (compiled out of the OptiX build:
+// camSpecularSplatAllVtxN). A camera that moves under the shutter takes its posed copies by the launch index
+// (dCamSetSlot).
+static bool cameraPassMay(const Scene& scene, int camModeInt, bool wavefront, bool timed, std::string& why) {
     if (wavefront) why = "it runs on the wavefront backend";
-    else if (camModeInt != gpu::CAM_C && scene.passThroughAny)
-        why = "its camera legs cross a face light passes (a gel, a half mirror)";
+    else if (camModeInt != gpu::CAM_C && scene.passThroughAny && timed)
+        why = "its camera legs cross a face light passes (a gel, a half mirror) in a scene that moves";
     else if (camModeInt == gpu::CAM_B && !scene.dielSphereIdx.empty()) why = "mode B connects through a glass sphere";
     else if (camModeInt == gpu::CAM_B && !scene.mirrorSphereIdx.empty())
         why = "mode B connects through a mirror sphere";
@@ -5232,7 +5234,7 @@ static std::shared_ptr<OtForward> otCameraRoute(const Scene& scene, const std::v
                        });
     std::string no;
     if (cameraPassMay(scene, camModeInt, cudaForwardRunsWavefront(scene, wavefront, heroC, beamGather, nc, stableSeed),
-                      no))
+                      timed, no))
         otRouteDecide(*ot, scene, timed);
     else
         otRouteRefuse(*ot, no);
@@ -5540,7 +5542,7 @@ GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool be
         std::string why;
         optixrender::Prepared prog;
         const int camModeInt = camMode == 'A' ? CAM_A : camMode == 'C' ? CAM_C : CAM_B;
-        if (cameraPassMay(scene, camModeInt, wf, why) &&
+        if (cameraPassMay(scene, camModeInt, wf, timed, why) &&
             familyOnRtCores(OtForward::kFamily, OtForward::kParamsBytes, scene, timed, optixrender::kReachCameras,
                             prog, why))
             return GpuRoute{(const void*)&g_rtCoresRoute[optixrender::kForward]};

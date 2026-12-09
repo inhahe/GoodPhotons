@@ -13993,8 +13993,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   one value, the open faces in the next -- and accept none. As `dForEachCrossing` does, both pass the faces
   light passes and do not see a curve. A crossing query enforces any-hit on every primitive
   (`OPTIX_RAY_FLAG_ENFORCE_ANYHIT` overrides the geometry's `DISABLE_ANYHIT`): the plain triangles' hit group
-  holds `__anyhit__crossing` in the gather's family alone (`FT_OT_CROSSINGS`: the other families compile no
-  crossing code, and their triangles' group no any-hit program); the filtered triangles' `__anyhit__triFilter`,
+  holds `__anyhit__filter` in the gather's family (`FT_OT_CROSSINGS`: the backward family compiles no crossing
+  code, and its triangles' group no any-hit program; the forward family's holds it for its camera legs, *The
+  camera passes*); the filtered triangles' `__anyhit__triFilter`,
   the custom primitives' intersection program (which reports a counted face's kind in the hit kind,
   `kOtFaceHit`, for `__anyhit__softFibre` to count) and the movers' (a mover's crossings as
   `dForEachCrossing` walks them, a moving instance's every triangle) answer it too. The render build asks of
@@ -14038,9 +14039,13 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   renderForwardCuda: decided at its first batch, its launch state made once, a failed launch's later batches on
   the CUDA kernel); mode V's and P's forward layers and the exposure meter hand none and keep to the CUDA kernel.
   What keeps a pass there (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`): the wavefront
-  backend; in modes A and B a face light passes (a gel, a half mirror: their camera legs walk through it in
-  `occludedGeometry`'s pass-through walk, compiled out of the build); and in mode B a glass sphere, a mirror
-  sphere or a mirror plane, which its specular splat connects through -- compiled out too
+  backend; in modes A and B a face light passes straight on (a gel, a half mirror) in a scene that moves under
+  the shutter -- their camera legs pass such faces by an any-hit query (`kOtPassStraight`, 0.464.0:
+  `occludedGeometry`'s skipPassThrough, the walk then `dWalkStraight`'s closest queries), whose programs pass
+  the face and note it in the payload (`kOtMetStraight`; `__anyhit__filter` on the forward family's triangles,
+  `FT_OT_FAMILY_PASS_STRAIGHT`), but the movers' program finds only a mover's nearest crossing and traps on
+  one; and in mode B a glass sphere, a mirror sphere or a mirror plane (a half mirror is one), which its
+  specular splat connects through -- compiled out of the build
   (`camSpecularSplatAllVtxN` traps; its dispatcher makes the body's early outs first, so modes A and C and a
   mode-B scene with nothing to connect through never call it). A camera that moves under its shutter poses its
   copies per launch index: the raygen hands `fwSamples` its own copy of the set, offset to the index's slot, so

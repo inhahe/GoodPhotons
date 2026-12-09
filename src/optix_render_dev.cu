@@ -27,6 +27,9 @@
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
 // face, dFaceKindsAt's count): the gather's, whose footprint walk they are. The others' programs are as before.
 #define FT_OT_CROSSINGS FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY)
+// Whether they answer a camera leg's occlusion query through the faces light passes straight on (kOtPassStraight):
+// the forward trace's, whose camera splats walk those legs.
+#define FT_OT_PASS_STRAIGHT FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY)
 
 extern "C" {
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
@@ -61,9 +64,10 @@ __device__ DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
 // and a query at the path's time (kOtTimed), whose any-hit program passes a camera-hidden or a moving triangle
 // (__anyhit__triFilter). The geometry with an any-hit program to run says so in its own flags
 // (Accel::build); the rest keeps it off there. A crossing query (kOtCrossing) enforces it on every primitive,
-// whose any-hit program passes a face light passes or counts it.
+// whose any-hit program passes a face light passes or counts it, and so does a camera leg's through the faces light
+// passes straight on (kOtPassStraight).
 __device__ static inline unsigned dOtRayFlags(unsigned flags) {
-    if (flags & kOtCrossing) return OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
+    if (flags & (kOtCrossing | kOtPassStraight)) return OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
     return (flags & (kOtCamHide | kOtTimed)) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
 }
 // A query's visibility mask: at the path's time, the movers' geometry for the moving instances where they stand
@@ -104,10 +108,11 @@ __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d,
 }
 
 __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
-                            float curveTmin, int skipSph) {
+                            float curveTmin, int skipSph, unsigned* flagsOut) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
                   dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
+    if (flagsOut) *flagsOut = p0;
     return optixHitObjectIsHit();
 }
 
@@ -280,6 +285,30 @@ __device__ __forceinline__ void otTriangleCrossing(const gpu::DScene& sc, unsign
 }  // namespace
 #endif
 
+#if FT_OT_PASS_STRAIGHT
+namespace {
+// A camera leg's query (kOtPassStraight) met a face whose material `m` light passes straight on: it notes it and
+// passes it (the caller's: optixIgnoreIntersection, or no report). False for any other material.
+__device__ __forceinline__ bool otPassedStraight(const gpu::DScene& sc, int matId) {
+    if (!gpu::dPassesStraight(sc.mats[matId])) return false;
+    optixSetPayload_0(optixGetPayload_0() | gpu::kOtMetStraight);
+    return true;
+}
+// That query's triangle (any-hit): the scene's own (instance 0) or an instance's, by the material it shows.
+__device__ __forceinline__ void otTrianglePassStraight(const gpu::DScene& sc) {
+    const unsigned prim = optixGetPrimitiveIndex(), inst = optixGetInstanceId();
+    int matId;
+    if (inst == 0) {
+        matId = sc.tris[prim].matId;
+    } else {
+        const gpu::DInstance& in = sc.instances[inst - 1];
+        matId = in.matOverride >= 0 ? in.matOverride : sc.blasTris[sc.blas[in.blasId].triOff + (int)prim].matId;
+    }
+    if (otPassedStraight(sc, matId)) optixIgnoreIntersection();
+}
+}  // namespace
+#endif
+
 // The custom primitives' test (spheres, isosurfaces, curves): the CUDA walk's own (dOtIntersectCustom), against the
 // closest hit yet, the query's state from the payload (dOtTraceClosest). The hit's kind is the primitive's (with
 // kOtSoftHit for a soft fibre a transmittance query crossed); a closest query's isosurface record is kept for the
@@ -316,6 +345,9 @@ extern "C" __global__ void __intersection__custom() {
             return;
         }
     }
+#endif
+#if FT_OT_PASS_STRAIGHT
+    if ((q.flags & gpu::kOtPassStraight) && otPassedStraight(sc, q.h.matId)) return;   // a camera leg passes it
 #endif
     if (optixReportIntersection(q.h.t, kind) && kind == gpu::kOtImplicit && !(q.flags & gpu::kOtAnyHit))
         gpu::dOtSlot().hit = q.h;
@@ -382,6 +414,11 @@ extern "C" __global__ void __intersection__mover() {
             return;
         }
     }
+#if FT_OT_PASS_STRAIGHT
+    // A camera leg through the faces light passes straight on, at the path's time: the mover's nearest crossing
+    // alone would hide what stands behind a gel of its own, so no such pass takes the RT cores (cameraPassMay).
+    if (q.flags & gpu::kOtPassStraight) __trap();
+#endif
     int bounds = -1;
     if (!gpu::dOtIntersectMover(sc, g, q.ro, q.rd, optixGetRayTmin(), q.flags, q.curveTmin, q.skipSph, q.h, bounds))
         return;
@@ -426,14 +463,22 @@ extern "C" __global__ void __anyhit__triFilter() {
 #if FT_OT_CROSSINGS
     if (flags & gpu::kOtCrossing) otTriangleCrossing(sc, flags);
 #endif
+#if FT_OT_PASS_STRAIGHT
+    if (flags & gpu::kOtPassStraight) otTrianglePassStraight(sc);
+#endif
 }
 
-#if FT_OT_CROSSINGS
-// The scene's other triangles' and the instances' any-hit program: a crossing query's alone, the one query that
-// enforces it there (their geometry keeps it off).
-extern "C" __global__ void __anyhit__crossing() {
+#if FT_OT_CROSSINGS || FT_OT_PASS_STRAIGHT
+// The scene's other triangles' and the instances' any-hit program: a crossing query's and a camera leg's through
+// the faces light passes straight on, the queries that enforce it there (their geometry keeps it off).
+extern "C" __global__ void __anyhit__filter() {
     const unsigned flags = optixGetPayload_0();
+#if FT_OT_CROSSINGS
     if (flags & gpu::kOtCrossing) otTriangleCrossing(gpu::otScene(), flags);
+#endif
+#if FT_OT_PASS_STRAIGHT
+    if (flags & gpu::kOtPassStraight) otTrianglePassStraight(gpu::otScene());
+#endif
 }
 #endif
 

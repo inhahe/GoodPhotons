@@ -967,7 +967,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      6b, part done (0.463.0): a moving camera's posed copies by the launch index (the raygen's own offset copy of
      the set), the cameras' beam gather. Left: mode B's specular splat (every connection queued for kSphConnect,
      which runs after the launch, with the mirrors' and planes' too); the camera legs' pass-through walk (a gel, a
-     half mirror: an any-hit query multiplying what each passed face lets through, as the soft fibres' does).
+     half mirror) -- done, 0.464.0, but in a moving scene under the shutter, where the movers' program would
+     have to pass a gel of its own (an enumeration as the crossing queries' mover branch).
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and

@@ -5947,7 +5947,12 @@ enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early o
                   kOtCrossing = 32u,   // the footprint walk's (dForEachCrossing's view): curves and the faces
                                        // light passes unseen, any-hit enforced on every primitive (the gather
                                        // family's programs alone answer it)
-                  kOtCountFaces = 64u };   // ... counting every face it crosses by kind (dFaceKind), accepting none
+                  kOtCountFaces = 64u,     // ... counting every face it crosses by kind (dFaceKind), accepting none
+                  kOtPassStraight = 128u,  // an occlusion query that passes the faces light passes straight on
+                                           // (dPassesStraight: a gel, a half mirror), any-hit enforced on every
+                                           // primitive, noting one it met (kOtMetStraight): a camera leg's
+                                           // (occludedGeometry's skipPassThrough; the forward family's alone)
+                  kOtMetStraight = 1u << 30 };   // ... set in its payload by the programs that passed one
 // The hit kind's bit that marks a soft fibre a transmittance query crossed (kOtSoftFibers): the any-hit program
 // multiplies what it lets through (the hit's two attributes, a double) into the query's transmittance.
 constexpr unsigned kOtSoftHit = 0x40u;
@@ -5961,8 +5966,9 @@ __device__ FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, flo
                                         unsigned flags);
 __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                   unsigned flags, float curveTmin, int skipSph);
+// `flagsOut`, where given: the query's flags as its programs left them (kOtMetStraight).
 __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
-                            float curveTmin, int skipSph);
+                            float curveTmin, int skipSph, unsigned* flagsOut = nullptr);
 // An occlusion query that multiplies `T` by what each soft fibre it crosses lets through (kOtSoftFibers); true if
 // something opaque blocks it, or T falls to nothing. `flags` kOtTimed or 0.
 __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
@@ -6115,12 +6121,19 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
 }
 // Whether the ray (o, dir) meets any primitive with t in [tmin, tMax] -- a camera leg's (`camLeg`) not what hides
 // from the camera, curves past `curveTmin`, sphere `skipSph` unseen.
+// `metPT`, where given: the faces light passes straight on do not block, and one the ray met sets it
+// (kOtPassStraight; occludedGeometry's skipPassThrough).
 __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const DVec3& dir, Real tmin, Real tMax,
-                                         bool camLeg = false, Real curveTmin = (Real)0, int skipSph = -1) {
-    return dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
-                       make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax,
-                       kOtAnyHit | ((camLeg && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc),
-                       (float)curveTmin, skipSph);
+                                         bool camLeg = false, Real curveTmin = (Real)0, int skipSph = -1,
+                                         bool* metPT = nullptr) {
+    unsigned left = 0;
+    const bool hit = dOtTraceAny(sc.otHandle, make_float3((float)o.x, (float)o.y, (float)o.z),
+                                 make_float3((float)dir.x, (float)dir.y, (float)dir.z), (float)tmin, (float)tMax,
+                                 kOtAnyHit | ((camLeg && sc.camHiddenAny) ? kOtCamHide : 0u) | dOtTimeFlags(sc) |
+                                     (metPT ? kOtPassStraight : 0u),
+                                 (float)curveTmin, skipSph, metPT ? &left : nullptr);
+    if (metPT && (left & kOtMetStraight)) *metPT = true;
+    return hit;
 }
 #endif
 
@@ -6531,16 +6544,24 @@ __device__ static double dHairOpacityAt(const DScene& sc, const DMaterial& m, co
 // `skipPassThrough`: a gel or half mirror, or an instance that may hold one, does not block; one the
 // segment meets sets `*metPT` (where given), and dCamLegThrough then walks it (host twin).
 #ifdef FT_OPTIX
-// The OptiX build's (dOtBlocked), which a light-passing surface blocks as any does: skipPassThrough is the
-// forward modes' camera legs' (dLegThrough), which mode R never walks. One that did would need an any-hit
-// program noting such surfaces, so it traps.
+// The OptiX build's (dOtBlocked). skipPassThrough is the forward modes' camera legs' (dLegThrough): a query whose
+// programs pass a face light passes straight on and note it (kOtPassStraight), which the forward family's alone
+// answer (FT_OT_FAMILY_PASS_STRAIGHT); another family would see such a face block, so it traps there.
 __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const DVec3& dir,
                                          Real maxDist, Real tmin = RAY_TMIN, bool camLeg = false,
                                          Real curveTmin = (Real)0, int skipSph = -1,
                                          bool skipPassThrough = false, bool* metPT = nullptr) {
-    (void)metPT;
-    if (skipPassThrough && sc.passThroughAny) __trap();
     if (tmin < (Real)0) tmin = dEpsAt(o);
+    if (skipPassThrough && sc.passThroughAny) {
+#if FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY)
+        bool met = false;
+        const bool hit = dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph, &met);
+        if (metPT && met) *metPT = true;
+        return hit;
+#else
+        __trap();
+#endif
+    }
     return dOtBlocked(sc, o, dir, tmin, maxDist - tmin, camLeg, curveTmin, skipSph);
 }
 #else

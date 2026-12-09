@@ -88,11 +88,14 @@ path went on differently: a few pixels, never the image's level.
               B_cammove the box in mode B under a camera that moves (its posed copies a launch index's)
               B_beams2  the fog box seen by two cameras in mode B with -beams: a shared flight whose cameras
                         gather photon beams, each camera's image held so
+              B_gel, A_gel  modes B and A behind a gel (B: GEL_ONLY; A: the gel box, its half mirror too):
+                        camera legs through what light passes straight on (an any-hit query that passes it
+                        and notes it, kOtPassStraight)
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
-            passes, refused before the render allocates anything). And mode B through a gel (its camera
-            legs' pass-through walk) and through a glass sphere (its specular splat), both compiled out of the
-            build: the same, and the reason named.
+            passes, refused before the render allocates anything). And mode B through a gel in a scene that
+            moves (its camera legs at a photon's time, which the movers' program cannot pass) and through a
+            glass sphere (its specular splat, compiled out of the build): the same, and the reason named.
   fail      a photon launch that fails (FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>, the process's n-th): in mode M,
             the first under -rtcores auto sends the render's passes to the CUDA kernel, which finishes it,
             saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
@@ -209,6 +212,16 @@ MOTION = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                       "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
           .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
           .replace("{medium}", MOVERS))
+# The box behind a gel alone (GEL's half mirror is a mirror mode B's specular splat would connect through).
+GEL_ONLY = BOX.replace('material "steel"',
+                       'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                       'quad {{ origin 0.08 0.05 0.95  u 0.84 0 0  v 0 0.45 0  material gel }}\n'
+                       'material "steel"', 1)
+# A gel before the moving box (MOTION's), for the refusal of a camera leg past it at a photon's time.
+MOTION_GEL = MOTION.replace('material "steel"',
+                            'material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                            'quad {{ origin 0.08 0.05 0.95  u 0.35 0 0  v 0 0.45 0  material gel }}\n'
+                            'material "steel"', 1)
 # A second camera, for a shared flight (appended to a formatted scene).
 CAM2 = """camera "cam2" {
     eye 0.3 0.6 2.5   look_at 0.5 0.4 0.5   up 0 1 0   fov_y 45
@@ -397,7 +410,7 @@ def main():
     open(fog2, "w", encoding="utf-8").write(BOX.format(torus=torus, medium="medium { sigma_t 0.6  albedo 0.85  g 0.0 }")
                                             + CAM2)
     foot = {}
-    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS)):
+    for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS), ("gelonly", GEL_ONLY)):
         foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
         open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
@@ -425,6 +438,8 @@ def main():
         "B_motion": (scenes["motion"][0], "B", ["-n", "2000000"]),
         "B_cammove": (scenes["cammove"][0], "B", ["-n", "2000000"]),
         "B_beams2": (fog2, "B", ["-n", "2000000", "-beams"], ("_cam", "_cam2")),
+        "B_gel": (foot["gelonly"], "B", ["-n", "2000000"]),
+        "A_gel": (scenes["gel"][0], "A", ["-n", "2000000"]),
     }
     unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
     if unknown:
@@ -577,15 +592,18 @@ def main():
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
-        # Mode B on the gel box: its camera legs would walk through the gel, in a walk compiled out of the build.
-        gel = scenes["gel"][0]
-        g_on = run(exe, gel, os.path.join(a.out, "gel_B_on.png"), ["-n", "100000", "-rtcores", "on"], mode="B")
-        g_auto = run(exe, gel, os.path.join(a.out, "gel_B_auto.png"), ["-n", "100000", "-rtcores", "auto"], mode="B")
+        # Mode B through a gel in a scene that moves, under its shutter: a camera leg past the gel at a photon's
+        # time would ask the movers' program, which finds only a mover's nearest crossing.
+        mgel = os.path.join(a.out, "motion_gel.ftsl")
+        open(mgel, "w", encoding="utf-8").write(MOTION_GEL.format(torus=torus, medium=""))
+        g_on = run(exe, mgel, os.path.join(a.out, "mgel_B_on.png"), ["-n", "100000", "-rtcores", "on"], mode="B")
+        g_auto = run(exe, mgel, os.path.join(a.out, "mgel_B_auto.png"), ["-n", "100000", "-rtcores", "auto"],
+                     mode="B")
         g_text = g_on.stdout + g_on.stderr
-        reason = "its camera legs cross a face light passes"
+        reason = "its camera legs cross a face light passes (a gel, a half mirror) in a scene that moves"
         refused = g_on.returncode != 0 and reason in g_text
         fell = g_auto.returncode == 0 and "photon passes take the CUDA kernel: " + reason in g_auto.stdout + g_auto.stderr
-        print("         mode B through a gel: -rtcores on %s, -rtcores auto %s"
+        print("         mode B through a gel in a scene that moves: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         if not (refused and fell):
             print("  (exit %d / %d)%s%s%s%s" % (g_on.returncode, g_auto.returncode, NL, g_text[-400:], NL,
