@@ -372,11 +372,12 @@ IN_LAW = {"B_sphcam"}
 
 
 def light_over_seeds(exe, out, tag, scene, rt, mode="R", extra=("-spp", "32"), env=None,
-                     traced="[rtcores] mode R traces on the RT cores", sized=lambda text: True):
+                     traced="[rtcores] mode R traces on the RT cores", sized=lambda text: True, launched=None):
     """`scene` rendered in `mode` with arguments `extra` and environment `env`, -rtcores `rt`, over SEEDS seeds:
     each render's light, the whole image's (the first column) and each BLOCK x BLOCK block's, a row a seed. On the
-    RT cores the output must say `traced`, and the first render's `sized` (its stack's check) hold. A string (what
-    went wrong) on failure."""
+    RT cores the output must say `traced`, the route `launched` names have launched there (FTRACE_RTCORES_DEBUG's
+    count, where given), and the first render's `sized` (its stack's check) hold. A string (what went wrong) on
+    failure."""
     rows = []
     for k in range(SEEDS):
         png = os.path.join(out, "%s_%s.png" % (tag, rt))
@@ -389,6 +390,10 @@ def light_over_seeds(exe, out, tag, scene, rt, mode="R", extra=("-spp", "32"), e
             return "-rtcores on did not trace on the RT cores:%s%s" % (NL, text[-600:])
         if rt == "on" and k == 0 and not sized(text):
             return "its stack is not the one its scene needs"
+        if rt == "on" and launched:
+            n = [int(x) for x in re.findall(r"\[rtcores\] " + launched + r": (\d+) launches on the RT cores", text)]
+            if not (n and min(n) > 0):
+                return "-rtcores on: its %s launched %s times on the RT cores" % (launched, n or "no")
         lum = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64).sum(axis=-1)
         h, w = lum.shape[0] - lum.shape[0] % BLOCK, lum.shape[1] - lum.shape[1] % BLOCK
         blocks = lum[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).sum(axis=(1, 3)).ravel()
@@ -593,7 +598,7 @@ def main():
             rows = {}
             for rt in ("on", "off"):
                 got = light_over_seeds(exe, a.out, name, scene, rt, mode, extra, env,
-                                       "[rtcores] photon passes trace on the RT cores")
+                                       "[rtcores] photon passes trace on the RT cores", launched="photon passes")
                 if isinstance(got, str):
                     print("  %-9s %s" % (name, got))
                     ok = False
@@ -728,8 +733,9 @@ def main():
         o_off = run(exe, sph, os.path.join(a.out, "overflow_off.png"), ["-n", "400000", "-rtcores", "off"], sq,
                     mode="B")
         o_text = o_auto.stdout + o_auto.stderr
-        fellO = o_auto.returncode == 0 and re.search(r"photon passes take the CUDA kernel: its connections, \d+ a "
-                                                     r"photon, overflow a queue of 4096 at every wave", o_text)
+        fellO = (o_auto.returncode == 0 and "failed on the RT cores" not in o_text and
+                 re.search(r"photon passes take the CUDA kernel: its connections \([\d.]+ a photon\) would retrace "
+                           r"each wave \d+ times on a queue of 4096", o_text))
         agreeO = None
         if fellO and o_off.returncode == 0:
             total, frac1, worst = compare_blocks(
@@ -841,7 +847,8 @@ def main():
         rR = run(exe, scenes["sphere"][0], os.path.join(a.out, "fail_BR.png"), ["-n", "200000", "-rtcores", "auto"],
                  dict(sq, FTRACE_RTCORES_FAIL_PHOTON_LAUNCH="2"), mode="B")
         tR = rR.stdout + rR.stderr
-        fellR = rR.returncode == 0 and "warning: a photon pass failed on the RT cores" in tR
+        fellR = (rR.returncode == 0 and "warning: a photon pass failed on the RT cores" in tR and
+                 "a replay of a wave's connections failed on the RT cores: the CUDA kernel finishes it" in tR)
         agreeR = None
         if fellR and rR0.returncode == 0:
             total, frac1, worst = compare_blocks(

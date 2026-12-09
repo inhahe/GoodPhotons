@@ -3763,15 +3763,16 @@ struct Scene {
                     blasPassThrough[b] = 1;
                     break;
                 }
-        placesStraightAny = false;
-        if (passThroughAny) {
-            const auto shows = [&](int m) { return m >= 0 && (size_t)m < mats.size() && mats[(size_t)m].straight; };
-            for (const Tri& t : tris) placesStraightAny = placesStraightAny || shows(t.matId);
-            for (const Sphere& sp : spheres) placesStraightAny = placesStraightAny || shows(sp.matId);
-            for (const Implicit& im : implicits) placesStraightAny = placesStraightAny || shows(im.matId);
-            for (const CurveSeg& cs : curveSegs) placesStraightAny = placesStraightAny || shows(cs.matId);
-            for (const MeshInstance& in : instances) placesStraightAny = placesStraightAny || instancePassesStraight(in);
-        }
+        const auto shows = [&](const auto& prim) {
+            return prim.matId >= 0 && (size_t)prim.matId < mats.size() && passesStraight(mats[(size_t)prim.matId]);
+        };
+        placesStraightAny = passThroughAny &&
+                            (std::any_of(tris.begin(), tris.end(), shows) ||
+                             std::any_of(spheres.begin(), spheres.end(), shows) ||
+                             std::any_of(implicits.begin(), implicits.end(), shows) ||
+                             std::any_of(curveSegs.begin(), curveSegs.end(), shows) ||
+                             std::any_of(instances.begin(), instances.end(),
+                                         [&](const MeshInstance& in) { return instancePassesStraight(in); }));
         glowXYZ.clear();
         glowAny = false;
         for (size_t i = 0; i < mats.size(); ++i) {

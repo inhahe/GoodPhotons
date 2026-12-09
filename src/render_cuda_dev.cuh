@@ -1805,8 +1805,8 @@ constexpr int kMotionSlots = 256;
 // kernel does (D_MOTION_CLEAR).
 // A photon's mode-B connections as its thread counts them in a pass that notes what its queue turns away
 // (DCamSet::sphDrop; dSpecAsk): those it asked for, those an earlier trace of its wave queued (a replay's to skip),
-// and the first the queue turned away (-1: none). The OptiX build's in the launch index's record, the CUDA kernels'
-// in shared memory as the path's time is (dSphCount).
+// and the first the queue turned away (-1: none). The OptiX build's in the launch index's record, the CUDA kernel's
+// in an array a replay it finishes hands it (DCamSet::sphCounts; dSphCount).
 struct DSphCount { int seq, skip, drop; };
 struct DOtThread {
     float motionU;
@@ -1836,13 +1836,10 @@ __device__ static inline float dMotionU() { return -1.0f; }
 __device__ static inline void dSetMotionU(float) {}
 #define D_MOTION_CLEAR() ((void)0)
 #endif
-__device__ static inline DSphCount& dSphCount() { return dOtThread().sph; }
 #else
 static __shared__ float s_dMotionU[kMotionSlots];
 __device__ static inline float dMotionU() { return s_dMotionU[threadIdx.x]; }
 __device__ static inline void dSetMotionU(float u) { s_dMotionU[threadIdx.x] = u; }
-static __shared__ DSphCount s_dSphCount[kMotionSlots];   // set for each photon before it is read (fwSamples)
-__device__ static inline DSphCount& dSphCount() { return s_dSphCount[threadIdx.x]; }
 #define D_MOTION_CLEAR()                                                                        \
     do {                                                                                        \
         if (blockDim.x > (unsigned)kMotionSlots || blockDim.y != 1 || blockDim.z != 1) __trap(); \
@@ -9004,6 +9001,7 @@ struct DCamSet {
     // queue turns away (dSpecAsk).
     int* sphDrop = nullptr;
     int  sphReplay = 0;
+    DSphCount* sphCounts = nullptr;   // the CUDA kernel's replay: a thread's counts each (dSphCount)
     double* const* reqFilms = nullptr;
     double* const* reqHits = nullptr;
     // -max-bounce, which mode B's analytic connections count their own vertices against (host twin
@@ -9078,6 +9076,16 @@ __device__ static inline size_t dCamSetSlot(const DCamSet& cs) {
 #endif
 }
 __device__ inline const DCamera& DCamSet::cam(int c) const { return cams[dCamSetSlot(*this) + c]; }
+// This thread's DSphCount in a pass of set `cs` that notes what its queue turns away (DCamSet::sphDrop).
+__device__ static inline DSphCount& dSphCount(const DCamSet& cs) {
+#ifdef FT_OPTIX
+    (void)cs;
+    return dOtThread().sph;
+#else
+    if (!cs.sphCounts) __trap();   // the replay that sets sphDrop hands them (otSphReplay)
+    return cs.sphCounts[(size_t)blockIdx.x * blockDim.x + threadIdx.x];
+#endif
+}
 
 // Motion blur in the forward modes (host twin renderForward): each photon, and every splat it
 // makes, at one time in the shutter, drawn off a stream of its own keyed by the photon's unit, so
@@ -13041,7 +13049,7 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
     if (cs.pSplit) return;                          // mode P's blurred split: the camera side's
     const int room = cs.maxBounce - vt.depth;       // the vertices a connection may add (host twin)
     if (room < 1) return;
-    DSphCount* const count = cs.sphDrop ? &dSphCount() : nullptr;   // the thread's, read here (dSpecAsk)
+    DSphCount* const count = cs.sphDrop ? &dSphCount(cs) : nullptr;   // the thread's, read here (dSpecAsk)
     const float motionU = dMotionU();
     // sc.dielSph / sc.mirrorSph are the ascending indices of the qualifying spheres
     // (host-precomputed with the same predicates the loops below used to test inline),
@@ -16531,7 +16539,7 @@ __device__ static void fwSamples(const DScene& sc, const DCamSet& cs, double* en
         if (cs.sphDrop) {
             const int skip = cs.sphReplay ? cs.sphDrop[i] : 0;
             if (skip < 0) continue;   // a replay: this photon's requests were all queued
-            dSphCount() = DSphCount{0, skip, -1};
+            dSphCount(cs) = DSphCount{0, skip, -1};
         }
         // PER-PHOTON SEEDING (launchForward's stable seeding, or FTRACE_GPU_PHOTONSEED=1). The
         // default above seeds once per THREAD and runs that thread's photons along one stream;
@@ -16552,7 +16560,7 @@ __device__ static void fwSamples(const DScene& sc, const DCamSet& cs, double* en
             fwPhoton(sc, cs, camMode, diffraction, maxBounce, rng, eEmitted, eAbsorbed, eSensor, eEscaped, eResidual);
         }
         if (cs.sphDrop) {
-            const int drop = dSphCount().drop;
+            const int drop = dSphCount(cs).drop;
             if (drop >= 0 || cs.sphReplay) cs.sphDrop[i] = drop;   // -1 again once a replay queued them all
         }
     }

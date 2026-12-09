@@ -14062,19 +14062,24 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   them all (`kSphConnect` after each launch, on the shader cores: its legs walk the CUDA tree). Every pass that
   may ask has a queue (`makeSphQueue`; where none fits, the route fails over to the CUDA kernel), seeded per
   photon, its waves sized by the request rate as the CUDA kernel's are and at most `kOtSphWaveMax` (4 M)
-  photons. A request the queue turns away is not lost: each photon counts its requests (`DOtThread::sphSeq`) and
+  photons. A request the queue turns away is not lost: each photon counts its requests (`DSphCount::seq`) and
   notes the first turned away (`sphDrop`, an int a photon of the wave in `SphQueue::drop`) -- the count only
   grows, so the rest of the wave's are turned away too -- and `otSphReplay` traces the wave again for them:
-  those photons alone, each from its first turned-away request on (`sphSkip`), drawing what they drew (seeded per
+  those photons alone, each from its first turned-away request on (`DSphCount::skip`), drawing what they drew (seeded per
   photon), their splats muted (the replay's films and hit counts null, which `filmAdd` passes over; the requests'
   the films', `DCamSet::reqFilms`) and their energies counted aside, each round's queue run by kSphConnect, until
   a round asks no more than the queue holds (each round queues what it holds, so the rounds are the requests
-  turned away over its size). The counts are a launch index's on the RT cores and a thread's in shared memory on
-  the CUDA kernel (`dSphCount`), so a replay launch that fails on the RT cores is finished by the CUDA kernel
-  (0.465.1): one trace of the photons still noted, connecting inline what its queue turns away, and the render's
-  rest there, said as any failure is. Under auto a pass whose connections a least wave's overflow the queue
-  (their measured rate times the least wave, against the queue) takes the CUDA kernel too, which connects those
-  inline where the RT cores would trace every wave again and again; under `-rtcores on` it replays. The VRAM
+  turned away over its size). The counts are a launch index's on the RT cores (`DOtThread::sph`) and, on the
+  CUDA kernel, an array a replay it finishes allocates (`DCamSet::sphCounts`; shared memory would cost every CUDA
+  photon kernel blocks a multiprocessor): a replay launch that fails on the RT cores is finished by the CUDA kernel
+  (0.465.1), one trace of the photons still noted connecting inline what its queue turns away, and the render's
+  rest there, said as any failure is. That trace skips the requests the RT cores queued by their number, so where
+  its walk parts from theirs before them (a last bit apart, rare) a photon's tail of connections is a parted
+  path's: the same in law, not the same samples. Under auto a pass whose connections a least wave's overflow the
+  queue more than twice over (their measured rate times the least wave, against the queue: each replay round
+  retraces most of the wave, which the RT cores' 2.6-4.9x over the CUDA kernel in mode B stops paying for) takes
+  the CUDA kernel, said as a choice, not a failure, which connects those inline; under `-rtcores on` it replays.
+  The VRAM
   preflight's route counts kSphConnect's stack too (`cudaForwardRoute`; `otCameraLocalBytes` for a flight's
   posed copies), and the replay's notes (16 MB) are made the first time a pass on the RT cores asks
   (`makeSphDrop`; where they find no room, the pass takes the CUDA kernel, which keeps the queue). A camera that moves under its shutter poses its
@@ -14088,7 +14093,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   their own material, `otCustomMat`, which an any-hit query's record leaves unset; the movers' by a mover's own
   test where it is one material, by each crossing of a moving instance, `dInstanceCrossings`, where it is
   many), asked only where a surface shows such a material (`DScene::passThroughAny` is `Scene::placesStraightAny`,
-  which Scene::build sets and the CPU's walk is gated on too, not the scene's declared flag). The cameras'
+  which Scene::finalizeEmitters sets -- at the end of Scene::build, and wherever the materials are rebuilt -- and
+  the CPU's walk is gated on too, not the scene's declared flag). The cameras'
   photon-beam gather (a shared flight in a medium,
   `-beams`) runs there as it is. A
   camera pass's launches are each their own: one that fails sends the render's later ones to the CUDA kernel,
