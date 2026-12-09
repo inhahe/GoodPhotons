@@ -382,7 +382,7 @@ inline bool legThrough(const Scene& scene, const Vec3& o, const Vec3& dir, doubl
     for (int i = 0; i < n; ++i) T[i] = 1.0;
     if (crossed) *crossed = 0;
     if (leg.split && !scene.compoundStraightAny) leg.room = 0;   // every crossing a specular type's
-    if (std::min(leg.room, kCamLegThroughMax) <= 0 || !scene.passThroughAny)
+    if (std::min(leg.room, kCamLegThroughMax) <= 0 || !scene.placesStraightAny)
         return !scene.occluded(o, dir, maxDist, tmin, camLeg, curveTmin);
     bool metPT = false;
     if (scene.occludedGeometry(o, dir, maxDist, tmin, camLeg, curveTmin, /*skipPassThrough=*/true, &metPT) ||
@@ -3098,7 +3098,7 @@ struct Renderer {
     static bool mirrorSeenThrough(const Scene& scene, const Vec3& eye, const Vec3& wE, double dE, Hit& hm,
                                   LegRule leg, const double* lam, int n, double* T) {
         for (int i = 0; i < n; ++i) T[i] = 1.0;
-        if (!scene.passThroughAny || std::min(leg.room, kCamLegThroughMax) <= 0)
+        if (!scene.placesStraightAny || std::min(leg.room, kCamLegThroughMax) <= 0)
             return mirrorSeenAt(scene, eye, wE, dE, hm);
         const double tol = 1e-4 * (1.0 + dE);
         const auto sought = [&](double t, const Material& m) { return std::fabs(t - dE) <= tol && mirrorConnectsMat(m); };

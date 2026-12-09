@@ -31,7 +31,7 @@ GPU mode B, the queue's image against the inline one's:
   - a mirror ball beside the glass one and a mirror on the wall behind them (each a request of its own
     kind; kSphConnect poses the plane again), and the same in the thinning fog (a mirror's connection
     draws from its own stream too, 0.465.0);
-  - the eye moving across the shutter: each request holds its camera as posed (DCamSet::sphCams).
+  - the eye moving across the shutter: kSphConnect poses each request's camera at its photon's time.
 
 Each queued run must show the queue used (its wave lines). Exits 1 on any failure.
 """

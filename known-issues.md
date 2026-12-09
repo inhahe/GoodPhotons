@@ -713,27 +713,31 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
   would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
 
-## OPEN (2026-12-09): RT-COMPILE-ROUNDING — the RT cores' programs and the CUDA kernels round some arithmetic a last bit apart
+## DONE (2026-12-09, no change): RT-COMPILE-ROUNDING — the RT cores' programs and the CUDA kernels fuse multiply-adds differently
 
-Through a glass isosurface whose field is more than a distance (check_rtcores' ISO blob, `r - 0.8 -
-0.15*noise(...)`, or `r - 0.8 - 0.15*sin(9*x)*sin(7*y)`), mode R on the RT cores and on the CUDA walk send 7-9 %
-of the pixels' paths elsewhere (`pixels off by >1%`), where a smooth blob (`r - 0.8`) agrees to 0.1 % (after
-ISO-MARCH-CAP below). Both routes are deterministic run to run, so it is not a race; the march and the
-intersection program are the same code with the same inputs, which leaves the compiles: the CUDA kernels are
-nvcc's for sm_89, the OptiX programs OptiX-IR for compute_75 that the driver compiles, and the field's float
-arithmetic (`dFieldEvalF`'s expression VM and leaf transforms, the march's `o + d t`) may be contracted into
-FMAs differently. The images agree in law (a glass path is chaotic, so any last bit sends it elsewhere), so
-nothing renders wrong; what is lost is check_rtcores' sample-by-sample comparison for such scenes. Next: find
-the operation that rounds apart (a field of one op at a time against the CUDA walk), then pin its rounding
-(`__fmul_rn`/`__fadd_rn`, or `__fmaf_rn` where an FMA is wanted) so both compiles evaluate it alike, and
-measure what that costs the march (gallery.ftsl).
+Through a glass isosurface whose field varies fast (check_rtcores' ISO blob, `r - 0.8 - 0.15*noise(3*x, 3*y,
+3*z)`; `0.15*sin(9*x)`), mode R on the RT cores and on the CUDA walk sent 7-9 % of the pixels' paths elsewhere,
+where a smooth blob agrees to 0.1 % (after ISO-MARCH-CAP below) -- 2.2 % even in a scene with no triangle at all
+(a room of spheres), so not only the RT cores' own triangle test. Both routes are deterministic run to run.
+The cause, shown: built with `-fmad=false` for both the CUDA units and the OptiX-IR, the noisy and the rippled
+blob render to the bit alike on both routes (0 pixels apart). nvcc and the driver's OptiX compile fuse a
+multiply and an add into one rounding in different places, and a glass surface that varies fast turns any last
+bit anywhere along a path into another path. Pinning the field's own arithmetic (its sample points, leaf
+transforms and `r`, with `__fmaf_rn`) changed nothing: the bits part elsewhere along the path too.
 
-The same shows in mode B under a camera that moves, through a glass sphere (check_rtcores' B_sphcam): one pixel
-of 36 864 a firefly on the CUDA kernel (12x its neighbours) and not on the RT cores, the rest within 0.14 %. The
-connections themselves run in one kernel for both routes (kSphConnect, the queue's images the inline ones' to the
-bit: check_sphere_queue), so what differs is what the walk hands them -- the camera posed at the photon's time
-(dPoseCamera: lerps, normalize, cross, tan) or the vertex -- a last bit apart, which a connection near a caustic's
-singularity turns into a firefly. B_sphcam is held in law over 8 seeds until both compiles pose alike.
+Kept as it is: `-fmad=false` costs nothing measurable in mode R, the photon passes or mode M (within 1 %), but
+mode B through a glass sphere 12-13 % (kSphConnect's chain scans, in double, where every multiply-add counts
+twice unfused), and what it buys is only check_rtcores' sample-by-sample comparison for such scenes -- the
+images agree in law. So the comparison uses a smooth glass blob (`glassiso`), which agrees to the bit. Were the
+bit-for-bit agreement wanted after all, the way is `-fmad=false` for the units the two routes share, with
+kSphConnect in a unit of its own that keeps its fused arithmetic -- measured first on hair, whose BCSDF is
+double too.
+
+Mode B under a camera that moves, through a glass sphere (B_sphcam), parts the same way by a single firefly (one
+pixel of 36 864, 12x its neighbours, on the CUDA kernel and not the RT cores; the rest within 0.14 %): a
+connection near a caustic's singularity, whose vertex the walk places a last bit apart on the two routes (the RT
+cores' own triangle test, "the odd ray"). Posing the camera in kSphConnect, one compile for both routes (0.465.1),
+changed neither image -- the two compiles posed it alike -- so B_sphcam is held in law (check_rtcores IN_LAW).
 
 ## DONE (0.464.3): ISO-MARCH-CAP — an isosurface's root moved with what else the ray met, so glass paths parted between the routes
 

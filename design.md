@@ -11714,8 +11714,13 @@ time, the vertex and its splat records with the hit they read, the wavelengths i
 depth cap leaves, the camera with its film and hit counts by address, the path's time, and its stream) and
 `kSphConnect` runs them, a thread each, after each wave of photons (`launchForward`). The camera is held by
 address because the set a vertex splats to can be a slice of the launch's -- the beam gather's one-camera
-slice, where every camera is index 0; a camera that moves is held by a copy as posed (`DCamSet::sphCams`, a
-camera a request), its thread's own being reposed for the thread's next photon. **Every connection draws
+slice, where every camera is index 0; a camera that moves is held by its base (`DCamSet::baseCams`, which the
+slice offsets too) and the photon's shutter fraction (`DCamera::posedX`, which `dPosePhotonCameras` records in
+the thread's copy), and kSphConnect poses it there -- the thread's own copy being reposed for its next photon,
+and kSphConnect's pose, one compile's, being the same whichever route traced the photon (the frame time is one
+rounding, `dShutterFrames`). Before asking, the body makes a mirror plane's and a mirror sphere's cheap tests
+(`dPlaneGeom`, `dMirrorSphereSide`, their connectors' first step), so a mirror the vertex cannot be seen in costs
+no request. **Every connection draws
 from a stream of its own** (`dSphStream`: `seedUnit` from the walk's state, salted with its increment, what
 it goes through -- a sphere's index, a plane's past the spheres' -- the camera and the group's first
 wavelength), queued or inline, and never from the walk: so a walk runs the same whether its request won a
@@ -11724,12 +11729,12 @@ cameras' connections at a vertex draw apart. (A mirror's drew from the walk unti
 medium's transmittance along its legs ever read.) **A call that queues seeds per photon** (kTrace's `perPhotonSeed`, from the photons' absolute
 indices), so its image depends on its seed and photon count alone, never on how the waves split them.
 The queue (`SphQueue`, `makeSphQueue`) is sized as the merge queues are (`mergeQueueCap`): the larger of
-2^19 requests and a least wave's (4 a photon a sphere, a camera and a hero group), or an eighth of the
-memory left beside kTrace's and kSphConnect's stacks before their first launch reserves them
-(`pendingLocalBytes`), none below 65 536 -- a request with its camera where the set's cameras move; its
-count is 64-bit, so it never wraps into live slots. A shared
-flight's session keeps one across its launches (8 ms to make and free on the 4090), a single render makes
-its own. Each wave (`sphWave`) is as many photons as fill the queue to 90 % at the last wave's requests a
+2^19 requests and a least wave's (4 a photon for each camera and each thing it connects through, `sphKinds`: a
+glass sphere's a group of the hero bundle's wavelengths, a mirror sphere's, a plane's, a moving plane's part's
+one), or an eighth of the memory left beside kTrace's and kSphConnect's stacks before their first launch
+reserves them (`pendingLocalBytes`), none below 65 536; its count is 64-bit, so it never wraps into live
+slots. A shared flight's session keeps one across its launches (8 ms to make and free on the 4090), and so do a
+render's route across its batches (`CudaForwardRoute`) and a held scene; a lone call makes its own. Each wave (`sphWave`) is as many photons as fill the queue to 90 % at the last wave's requests a
 photon, never fewer than kTrace's resident threads, and the waves of one call one size; the rate carries
 across the calls of one scene and camera count on a host thread (a render's batches; the scene as
 `CudaSceneHold` tells scenes apart, `DUpload::sceneId`), and a call without it starts with a wave of the
@@ -14064,9 +14069,15 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   photon), their splats muted (the replay's films and hit counts null, which `filmAdd` passes over; the requests'
   the films', `DCamSet::reqFilms`) and their energies counted aside, each round's queue run by kSphConnect, until
   a round asks no more than the queue holds (each round queues what it holds, so the rounds are the requests
-  turned away over its size). A replay that fails on the RT cores fails the render: the CUDA kernel replays
-  nothing, and its wave's connections could be finished nowhere. The VRAM preflight's route then counts
-  kSphConnect's stack too (`cudaForwardRoute`; `otCameraLocalBytes` for a flight's posed copies). A camera that moves under its shutter poses its
+  turned away over its size). The counts are a launch index's on the RT cores and a thread's in shared memory on
+  the CUDA kernel (`dSphCount`), so a replay launch that fails on the RT cores is finished by the CUDA kernel
+  (0.465.1): one trace of the photons still noted, connecting inline what its queue turns away, and the render's
+  rest there, said as any failure is. Under auto a pass whose connections a least wave's overflow the queue
+  (their measured rate times the least wave, against the queue) takes the CUDA kernel too, which connects those
+  inline where the RT cores would trace every wave again and again; under `-rtcores on` it replays. The VRAM
+  preflight's route counts kSphConnect's stack too (`cudaForwardRoute`; `otCameraLocalBytes` for a flight's
+  posed copies), and the replay's notes (16 MB) are made the first time a pass on the RT cores asks
+  (`makeSphDrop`; where they find no room, the pass takes the CUDA kernel, which keeps the queue). A camera that moves under its shutter poses its
   copies per launch index: the raygen hands `fwSamples` its own copy of the set (a still set's is read where it
   is), offset to the index's slot, so
   `DCamSet::cam` and the posing read slot 0 (`dCamSetSlot`) -- an index read out of line would make OptiX inline
@@ -14076,8 +14087,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `__anyhit__filter` on the forward family's triangles, `FT_OT_FAMILY_PASS_STRAIGHT`; the custom primitives' by
   their own material, `otCustomMat`, which an any-hit query's record leaves unset; the movers' by a mover's own
   test where it is one material, by each crossing of a moving instance, `dInstanceCrossings`, where it is
-  many), asked only where a surface shows such a material (`DScene::passThroughAny` is `scenePlacesStraight`'s
-  at upload, not the scene's declared flag). The cameras' photon-beam gather (a shared flight in a medium,
+  many), asked only where a surface shows such a material (`DScene::passThroughAny` is `Scene::placesStraightAny`,
+  which Scene::build sets and the CPU's walk is gated on too, not the scene's declared flag). The cameras'
+  photon-beam gather (a shared flight in a medium,
   `-beams`) runs there as it is. A
   camera pass's launches are each their own: one that fails sends the render's later ones to the CUDA kernel,
   which only a deposit's (a count and its fill) may not (`OtForward::launched`, read on a route without

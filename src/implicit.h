@@ -408,10 +408,8 @@ inline bool intersectImplicit(const Ray& r, const Implicit& im, double tmin, Hit
         (xAx == 0 ? nExit.x  : xAx == 1 ? nExit.y  : nExit.z)  = xSgn;
     }
     // The march runs to the container's exit, never to hit.t, and stops past hit.t having found nothing
-    // nearer: where it brackets a root then depends on the ray alone, not on what the ray met first. (The
-    // device's OptiX intersection program can run again for its primitive, its box in two leaves, with hit.t
-    // that primitive's own root, which as the march's end would bracket and refine it anew; the twins march
-    // alike.)
+    // nearer: the root it finds depends on the ray alone, not on what the ray met first, so a test made again
+    // with that root as hit.t finds it again and nothing nearer (design.md, the RT cores' isosurfaces).
     double t0 = tmin;
     if (tEnter > t0) t0 = tEnter;
     if (tExit < t0 || hit.t < t0) return false;

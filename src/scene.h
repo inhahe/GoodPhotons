@@ -3281,6 +3281,11 @@ struct Scene {
         return inst.blasId >= 0 && (size_t)inst.blasId < blasPassThrough.size() &&
                blasPassThrough[(size_t)inst.blasId] != 0;
     }
+    // Whether a surface shows such a material -- a triangle, sphere, isosurface or curve in one, or a placement
+    // that may (instancePassesStraight) -- where passThroughAny counts one declared and placed nowhere too: what
+    // gates the camera legs' walk through them (camLegThrough, mirrorSeenThrough; the GPU's DScene::passThroughAny).
+    // Rebuilt with passThroughAny.
+    bool placesStraightAny = false;
     // The materials that glow with no emitter to sample them (isLight, and matHasEmitter finds
     // none): by material, the XYZ of the emission, sum over the 1 nm grid of CIE x emit -- the
     // directly viewed colour, as envXYZ is the sky's -- and {0, 0, 0} for every other material.
@@ -3758,6 +3763,15 @@ struct Scene {
                     blasPassThrough[b] = 1;
                     break;
                 }
+        placesStraightAny = false;
+        if (passThroughAny) {
+            const auto shows = [&](int m) { return m >= 0 && (size_t)m < mats.size() && mats[(size_t)m].straight; };
+            for (const Tri& t : tris) placesStraightAny = placesStraightAny || shows(t.matId);
+            for (const Sphere& sp : spheres) placesStraightAny = placesStraightAny || shows(sp.matId);
+            for (const Implicit& im : implicits) placesStraightAny = placesStraightAny || shows(im.matId);
+            for (const CurveSeg& cs : curveSegs) placesStraightAny = placesStraightAny || shows(cs.matId);
+            for (const MeshInstance& in : instances) placesStraightAny = placesStraightAny || instancePassesStraight(in);
+        }
         glowXYZ.clear();
         glowAny = false;
         for (size_t i = 0; i < mats.size(); ++i) {
