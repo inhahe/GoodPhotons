@@ -973,6 +973,15 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      photon, their splats muted). Its body compiled into the programs instead was measured 2026-12-09: 266 k PTX
      lines against 210 k, which OptiX compiled single-threaded for over 15 minutes (the programs without it:
      ~20 s).
+  7. Modes D, J and U, the bidirectional ones: kBdptT's body (render_cuda_bdpt.cu, a unit of its own for its
+     register cap) as a fourth family's raygen, `__raygen__bdpt`, the same samples as the CUDA kernel's thread g
+     of G. Its vertex stacks are the thread's (~8 KB at BDPT_MAXDEPTH, more at BDPT_DEEPDEPTH), so the frames and
+     the stack OptiX reserves are measured first, and the walks and the connection loop are direct callables
+     as the other families' are; the connections' shadow rays are any-hit queries.
+     7a. Mode D (MERGE false): the scalar and the hero variants, both depths, the stratified waves.
+     7b. Mode J (MERGE true): the beam and surface merges, kJSurfLightT's light side.
+     7c. Mode U: kVcmLightT, kVcmCameraT and the merge gathers.
+     Each its check_rtcores cases (the box, fog, glass, motion) and timings.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
