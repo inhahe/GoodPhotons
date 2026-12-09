@@ -100,10 +100,20 @@ path went on differently: a few pixels, never the image's level.
               B_motiongel  a gel before the moving box, and its moving instance in gel (the movers' program:
                         a moving instance's crossings each its own)
               B_motiondecl the moving box declaring a gel it places nowhere (no query to pass it)
+              B_sphere, B_mirrors, B_half  mode B's specular splat through glass spheres (SPHERE), off a mirror
+                        sphere and a mirror plane (MIRRORS), off a half mirror beside a gel (GEL): each connection
+                        queued for kSphConnect on both routes
+              B_specmotion  through a moving glass sphere and off a moving mirror (MOTION_SPEC; the programs for
+                        motion, kSphConnect posing the plane again)
+              B_sphcam  through a glass sphere under a camera that moves (each request its camera as posed),
+                        held in law over 8 seeds (IN_LAW: the two compiles pose the camera a last bit apart)
+              B_sphover the glass spheres with a queue too small for a wave (FTRACE_SPHQCAP=32768): the RT cores'
+                        waves traced again for the connections it turned away (FTRACE_WAVE_DEBUG: replayed in
+                        rounds), the CUDA kernel connecting them inline
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
-            passes, refused before the render allocates anything). And mode B through a glass sphere (its
-            specular splat, compiled out of the build): the same, and the reason named.
+            passes, refused before the render allocates anything). And mode B on the wavefront backend
+            (-wavefront at one wavelength), which stays CUDA's: the same, and the reason named.
   fail      a photon launch that fails (FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>, the process's n-th): in mode M,
             the first under -rtcores auto sends the render's passes to the CUDA kernel, which finishes it,
             saying so; the second, after one traced on the RT cores, fails the render (its passes would end on
@@ -117,7 +127,8 @@ path went on differently: a few pixels, never the image's level.
             the image the clean session's; under -rtcores on the first fails it.
             A camera pass (mode B) failing under auto takes the CUDA kernel, the image the clean render's; a
             later batch's (a -time render's second launch) too, the render finishing rather than refusing to mix
-            routes as a deposit does.
+            routes as a deposit does. A replay's (a wave whose connections' queue overflowed, traced again for
+            them: FTRACE_SPHQCAP) fails the render: the CUDA kernel replays nothing.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -275,6 +286,19 @@ CAMMOVE = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                     "    motion {{ key {{ eye 0.42 0.5 2.7 }}  key {{ eye 0.58 0.55 2.7 }} }}\n"))
 # The moving camera through a wide thin lens (mode C's catch through a posed lens).
 LENSCAM = CAMMOVE.replace("    mode R\n", "    mode R\n    aperture 0.3  focus 2.2\n")
+# Mode B's specular splat connects through a mirror sphere and a mirror on the left wall, 1 mm off it (SPHERE's glass
+# spheres and GEL's half mirror the rest): every connection queued for kSphConnect, on both routes.
+MIRRORS = BOX.replace('mesh "glass_torus"', 'material "chrome" {{ type mirror reflect 0.9 }}\n'
+                      'sphere {{ center 0.5 0.3 0.45  radius 0.18  material chrome }}\n'
+                      'quad {{ origin 0.001 0.1 0.2  u 0 0.6 0  v 0 0 0.6  material chrome }}\n# mesh "glass_torus"')
+# The moving box (MOTION's) with its sphere in glass and its quad a mirror: connections through what moves, at each
+# photon's time (the sphere posed, the plane posed again by kSphConnect).
+MOTION_SPEC = (MOTION.replace('material "steel"', 'material "chrome" {{ type mirror reflect 0.9 }}\nmaterial "steel"', 1)
+               .replace('radius 0.08  material white', 'radius 0.08  material glass', 1)
+               .replace('v 0 0.14 0  material red', 'v 0 0.14 0  material chrome', 1))
+# A camera that moves (CAMMOVE's) through SPHERE's glass sphere: each request holds its camera as posed.
+SPHERE_CAM = CAMMOVE.replace('mesh "glass_torus"', 'sphere {{ center 0.5 0.3 0.45  radius 0.2  material glass }}\n'
+                             '# mesh "glass_torus"')
 FUR = """scene {{ units meters  spectral 360 830 1 }}
 material "white" {{ type diffuse  reflect whitewall 0.75 }}
 material "grey"  {{ type diffuse  reflect 0.30 }}
@@ -339,6 +363,10 @@ HAIR_CASES = (("solid", ("solid", "on"), ("solid", "off")),
               ("pat", ("pat", "on"), ("pat", "off")),
               ("null", ("zero", "on"), ("bare", "on")))
 SEEDS, BLOCK = 8, 40   # the hair cases': renders a walk, and the side of a block compared
+# Photon cases held in law, as the hair is: B_sphcam's posed camera is rounded a last bit apart by the two routes'
+# compiles (known-issues.md RT-COMPILE-ROUNDING), which a glass connection near a caustic's singularity makes a
+# firefly on one route and not the other.
+IN_LAW = {"B_sphcam"}
 
 
 def light_over_seeds(exe, out, tag, scene, rt):
@@ -356,10 +384,33 @@ def light_over_seeds(exe, out, tag, scene, rt):
             return "-rtcores on did not trace on the RT cores:%s%s" % (NL, text[-600:])
         if rt == "on" and k == 0 and not sized_for(tag, text, "without", "with"):
             return "its stack is not the one a hair scene needs"
-        lum = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64).sum(axis=-1)
-        h, w = lum.shape[0] - lum.shape[0] % BLOCK, lum.shape[1] - lum.shape[1] % BLOCK
-        blocks = lum[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).sum(axis=(1, 3)).ravel()
-        rows.append(np.concatenate(([lum.sum()], blocks)))
+        rows.append(light_row(png))
+    return np.array(rows)
+
+
+def light_row(png):
+    """The light of render `png`'s HDR image: the whole image's, then each BLOCK x BLOCK block's."""
+    lum = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64).sum(axis=-1)
+    h, w = lum.shape[0] - lum.shape[0] % BLOCK, lum.shape[1] - lum.shape[1] % BLOCK
+    blocks = lum[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).sum(axis=(1, 3)).ravel()
+    return np.concatenate(([lum.sum()], blocks))
+
+
+def photon_over_seeds(exe, out, tag, scene, mode, extra, rt, env):
+    """Photon case `tag` (its scene, mode, arguments and environment) rendered with -rtcores `rt` over SEEDS seeds:
+    light_over_seeds' rows. A string (what went wrong) on failure."""
+    rows = []
+    for k in range(SEEDS):
+        png = os.path.join(out, "%s_%s.png" % (tag, rt))
+        r = run(exe, scene, png, extra + ["-rtcores", rt],
+                dict(env, **({"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else {})), seed=100 + k, mode=mode)
+        text = r.stdout + r.stderr
+        if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
+            return "-rtcores %s failed (exit %d)%s%s" % (rt, r.returncode, NL, text[-600:])
+        n = [int(x) for x in re.findall(r"\[rtcores\] photon passes: (\d+) launches on the RT cores", text)]
+        if rt == "on" and not (n and min(n) > 0):
+            return "-rtcores on: its photon passes launched %s times on the RT cores" % (n or "no")
+        rows.append(light_row(png))
     return np.array(rows)
 
 
@@ -451,7 +502,8 @@ def main():
     foot = {}
     for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS), ("gelonly", GEL_ONLY),
                        ("motioncam", MOTIONCAM), ("lenscam", LENSCAM), ("motiongel", MOTION_GEL),
-                       ("motiondecl", MOTION_DECL), ("gelshapes", GEL_SHAPES)):
+                       ("motiondecl", MOTION_DECL), ("gelshapes", GEL_SHAPES), ("mirrors", MIRRORS),
+                       ("motionspec", MOTION_SPEC), ("sphcam", SPHERE_CAM)):
         foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
         open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
@@ -487,6 +539,13 @@ def main():
         "B_gelshapes": (foot["gelshapes"], "B", ["-n", "2000000"]),
         "B_motiongel": (foot["motiongel"], "B", ["-n", "2000000"]),
         "B_motiondecl": (foot["motiondecl"], "B", ["-n", "2000000"]),
+        "B_sphere": (scenes["sphere"][0], "B", ["-n", "2000000"]),
+        "B_mirrors": (foot["mirrors"], "B", ["-n", "2000000"]),
+        "B_half": (scenes["gel"][0], "B", ["-n", "2000000"]),
+        "B_specmotion": (foot["motionspec"], "B", ["-n", "2000000"]),
+        "B_sphcam": (foot["sphcam"], "B", ["-n", "2000000"]),
+        "B_sphover": (scenes["sphere"][0], "B", ["-n", "2000000"], ("",),
+                      {"FTRACE_SPHQCAP": "32768", "FTRACE_WAVE_DEBUG": "1"}),
     }
     unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
     if unknown:
@@ -547,12 +606,27 @@ def main():
     for name, case in photon.items():
         scene, mode, extra = case[:3]
         sfx = case[3] if len(case) > 3 else ("",)   # the outputs' suffixes, a camera each (several: _cam, _cam2)
+        env = case[4] if len(case) > 4 else {}      # both routes' environment
+        if name in IN_LAW:
+            rows = {}
+            for rt in ("on", "off"):
+                got = photon_over_seeds(exe, a.out, name, scene, mode, extra, rt, env)
+                if isinstance(got, str):
+                    print("  %-9s %s" % (name, got))
+                    ok = False
+                    break
+                rows[rt] = got
+            if len(rows) == 2:
+                good, line = agree_in_law(rows["on"], rows["off"])
+                ok &= good
+                print("  %-9s %s (in law, %d seeds)   %s" % (name, line, SEEDS, "ok" if good else "FAIL"))
+            continue
         imgs, times = {}, {}
         for rt in ("on", "off"):
             png = os.path.join(a.out, "%s_%s.png" % (name, rt))
             t0 = time.perf_counter()
-            r = run(exe, scene, png, extra + ["-rtcores", rt], {"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else None,
-                    mode=mode)
+            r = run(exe, scene, png, extra + ["-rtcores", rt], dict(env, **({"FTRACE_RTCORES_DEBUG": "1"} if rt == "on"
+                                                                             else {})), mode=mode)
             elapsed = time.perf_counter() - t0
             out = r.stdout + r.stderr
             if r.returncode != 0 or not all(os.path.exists(png[:-4] + x + ".pfm") for x in sfx):
@@ -569,6 +643,13 @@ def main():
                 if rt == "on" and not (n and min(n) > 0):
                     print("  %-9s -rtcores on: its %s launched %s times on the RT cores" % (name, what, n or "no"))
                     ok = False
+            # A queue too small for its waves (FTRACE_SPHQCAP): the RT cores' waves traced again for what it turned
+            # away (FTRACE_WAVE_DEBUG's lines).
+            if rt == "on" and "FTRACE_SPHQCAP" in env:
+                rounds = [int(x) for x in re.findall(r"replayed in (\d+) rounds", out)]
+                if not (rounds and max(rounds) > 0):
+                    print("  %-9s -rtcores on: no wave was replayed (rounds: %s)" % (name, rounds or "none"))
+                    ok = False
             if rt == "on" and mode == "M" and "[rtcores] gathers trace on the RT cores" not in out:
                 print("  %-9s -rtcores on did not gather on the RT cores:%s%s" % (name, NL, out[-600:]))
                 ok = False
@@ -578,7 +659,8 @@ def main():
                 ok = False
             if rt == "on" and not sized_for(name, out, "without", "without",
                                             "with" if name in ("M_motion", "S_motion", "B_motion", "B_motioncam",
-                                                               "B_motiongel", "B_motiondecl") else "without",
+                                                               "B_motiongel", "B_motiondecl", "B_specmotion")
+                                            else "without",
                                             family="photon", cameras="with" if mode in "ABC" else "without"):
                 ok = False
             imgs[rt] = [read_pfm(png[:-4] + x + ".pfm", top_down=False).astype(np.float64) for x in sfx]
@@ -640,16 +722,16 @@ def main():
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
-        # Mode B through a glass sphere: its specular splat is compiled out of the OptiX build.
-        sph = scenes["sphere"][0]
-        b_on = run(exe, sph, os.path.join(a.out, "sphere_B_on.png"), ["-n", "100000", "-rtcores", "on"], mode="B")
-        b_auto = run(exe, sph, os.path.join(a.out, "sphere_B_auto.png"), ["-n", "100000", "-rtcores", "auto"],
-                     mode="B")
+        # A camera pass on the wavefront backend (-wavefront at one wavelength), which stays CUDA's.
+        box = scenes["box"][0]
+        wf = ["-n", "100000", "-wavefront", "-heroc", "1"]
+        b_on = run(exe, box, os.path.join(a.out, "wavefront_B_on.png"), wf + ["-rtcores", "on"], mode="B")
+        b_auto = run(exe, box, os.path.join(a.out, "wavefront_B_auto.png"), wf + ["-rtcores", "auto"], mode="B")
         b_text = b_on.stdout + b_on.stderr
-        refused = b_on.returncode != 0 and "mode B connects through a glass sphere" in b_text
-        fell = (b_auto.returncode == 0 and "photon passes take the CUDA kernel: mode B connects through a glass "
-                "sphere" in (b_auto.stdout + b_auto.stderr))
-        print("         mode B through a glass sphere: -rtcores on %s, -rtcores auto %s"
+        refused = b_on.returncode != 0 and "it runs on the wavefront backend" in b_text
+        fell = (b_auto.returncode == 0 and "photon passes take the CUDA kernel: it runs on the wavefront backend"
+                in (b_auto.stdout + b_auto.stderr))
+        print("         mode B on the wavefront backend: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         if not (refused and fell):
             print("  (exit %d / %d)%s%s%s%s" % (b_on.returncode, b_auto.returncode, NL, b_text[-400:], NL,
@@ -741,6 +823,14 @@ def main():
         fellB2 = (rcB2 == 0 and "warning: a photon pass failed on the RT cores" in tB2 and
                   "cannot finish on one route" not in tB2)
         rows.append((fellB2, rcB2, tB2, "fell back" if fellB2 else "DID NOT FALL BACK", ""))
+        # ...and a replay's (a wave whose queue turned connections away, traced again for them: FTRACE_SPHQCAP holds
+        # few, so the second launch is the first wave's replay): the CUDA kernel replays nothing, so the wave's
+        # connections could be finished nowhere, and the render fails.
+        rR = run(exe, scenes["sphere"][0], os.path.join(a.out, "fail_BR.png"), ["-n", "200000", "-rtcores", "auto"],
+                 {"FTRACE_RTCORES_FAIL_PHOTON_LAUNCH": "2", "FTRACE_SPHQCAP": "4096"}, mode="B")
+        tR = rR.stdout + rR.stderr
+        failedR = rR.returncode != 0 and "a replay of a wave's mode-B connections failed on the RT cores" in tR
+        rows.append((failedR, rR.returncode, tR, "failed the render" if failedR else "DID NOT FAIL IT", ""))
         rcS1, tS1 = failing("Son", 1, "on", "S", s_args, "GATHER")
         failedS = rcS1 != 0 and "-rtcores on: a visible-point pass or a gather failed on the RT cores" in tS1
         rc5, t5 = failing("Gon", 1, "on", "M", g_args, "GATHER")
@@ -750,7 +840,8 @@ def main():
                                   "failed it" if failed5 else "DID NOT FAIL IT"))
         print("         mode S's: a pass's visible points under auto %s%s; its gather %s%s; the first under -rtcores "
               "on %s" % (rows[2][3], rows[2][4], rows[3][3], rows[3][4], "failed it" if failedS else "DID NOT FAIL IT"))
-        print("         mode B: its launch under auto %s%s; a later batch's %s" % (rows[4][3], rows[4][4], rows[5][3]))
+        print("         mode B: its launch under auto %s%s; a later batch's %s; a replay's %s"
+              % (rows[4][3], rows[4][4], rows[5][3], rows[6][3]))
         if not cleanB:
             print("  the clean mode-B render (exit %d) did not trace on the RT cores:%s%s" % (rcB0, NL, tB0[-600:]))
         if not clean:

@@ -1803,7 +1803,14 @@ constexpr int kMotionSlots = 256;
 // FT_OT_MOTION) and its first-event slots (dFirstEvSlot) are its launch index's record in an array the launch
 // hands (render_cuda.cu allocates it), which dOtThread (defined there) returns. Its raygen sets the time as a
 // kernel does (D_MOTION_CLEAR).
-struct DOtThread { float motionU; signed char firstEv; signed char firstSec[hero::kHeroMax]; };
+// A photon's mode-B connections (dSpecAsk) count there too: those it asked for, those an earlier trace of its wave
+// queued (a replay's to skip), and the first its queue turned away (-1: none).
+struct DOtThread {
+    float motionU;
+    signed char firstEv;
+    signed char firstSec[hero::kHeroMax];
+    int sphSeq, sphSkip, sphDrop;
+};
 // What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; the host's twins
 // optixrender::kReachSplit, kReachHair and kReachCameras): a direct callable outside it is never called under
 // that stack.
@@ -7192,6 +7199,7 @@ __device__ static bool gratingDiffract(const DMaterial& m, const DHit& h, const 
 // don't track it.
 __device__ static void filmAdd(double* film, double* hits, int resX, int px, int py,
                                Real lambda, Real w) {
+    if (!film) return;   // a replay's (DCamSet::sphReplay): its splats were made by the trace it replays
     size_t pix = (size_t)py * resX + px;
     size_t idx = pix * 3;
     atomicAdd(&film[idx + 0], (double)(cieX(lambda) * w));
@@ -8974,11 +8982,23 @@ struct DCamSet {
     // side draws -- no analytic connection through a mirror or glass, and no glossy lobe's on a
     // surface whose own material is a specular type.
     int pSplit = 0;
-    // Mode B's glass-sphere connections queued for kSphConnect (DSphReq, typed where it is defined), or
-    // null: each connected inline. sphCount counts the turned-away requests too, which connect inline.
+    // Mode B's connections through a glass sphere, off a mirror sphere and off a mirror plane, queued for
+    // kSphConnect (DSphReq, typed where it is defined), or null: each connected inline. sphCount counts the
+    // turned-away requests too, which the CUDA kernel connects inline. A request holds a still camera by
+    // address; with a camera that moves, its own copy of the camera as posed, in sphCams (a slot a request).
     void* sphReqs = nullptr;
     unsigned long long* sphCount = nullptr;
     int   sphCap = 0;
+    DCamera* sphCams = nullptr;
+    // The RT cores' route, which connects nothing inline (launchForward): a photon whose queue turned a request
+    // away notes the first it turned away in sphDrop (by the photon's index in its wave; -1: none), and the wave
+    // is traced again for them (sphReplay): those photons alone, each queueing its requests from that one on, its
+    // other splats muted -- the replay's films and hit counts null, the requests' the films' (reqFilms, reqHits;
+    // null: films and hits).
+    int* sphDrop = nullptr;
+    int  sphReplay = 0;
+    double* const* reqFilms = nullptr;
+    double* const* reqHits = nullptr;
     // -max-bounce, which mode B's analytic connections count their own vertices against (host twin
     // Renderer::maxBounce); launchForward sets it.
     int maxBounce = 32;
@@ -12489,18 +12509,20 @@ __device__ static const DSphere& dSphereNow(const DScene& sc, int k, DSphere& tm
     tmp = dMovedSphere(s0, D);
     return tmp;
 }
-// A mirror plane as a path at its own time sees it (host twin Scene::mirrorPlaneNow): `mp` itself,
+// A mirror plane as a path at its own time `tu` sees it (host twin Scene::mirrorPlaneNow): `mp` itself,
 // or `tmp` filled with it carried by its members' motion -- or null for a mixed plane (its parts
-// serve), a part at the instant, or a deforming face collapsed at that time.
+// serve), a part at the instant, or a deforming face collapsed at that time. Out of line, so the time is
+// its caller's to read (dMotionU): the OptiX build cannot keep out of line what reads a launch index's state
+// (dTimedAt).
 __device__ __noinline__ static const DMirrorPlane* dMirrorPlaneNow(const DScene& sc, const DMirrorPlane& mp,
-                                                                 DMirrorPlane& tmp) {
-    if (!dTimed(sc)) return mp.part ? nullptr : &mp;
+                                                                 DMirrorPlane& tmp, double tu) {
+    if (!dTimedAt(sc, tu)) return mp.part ? nullptr : &mp;
     if (mp.mixed) return nullptr;
     if (mp.deformTri >= 0) {
         // The plane through its reference face at the path's time; the box, the members' at the
         // two keys about it (each vertex moves between its keys' places), carried by the face's
         // motion when it rides a moving group.
-        const double u = (double)dMotionU();
+        const double u = tu;
         DVec3 c[3];
         DMotionNow mc(u);
         dDeformedCorners(sc, mp.deformTri, u, c, nullptr, &mc);
@@ -12530,7 +12552,7 @@ __device__ __noinline__ static const DMirrorPlane* dMirrorPlaneNow(const DScene&
     }
     if (mp.motionSet < 0) return &mp;
     DAff D, Di;
-    dMotionAt(sc.mo, mp.motionSet, (double)dMotionU(), D);
+    dMotionAt(sc.mo, mp.motionSet, tu, D);
     dAffInverse(D, Di);
     // The normal by the inverse transpose; the plane through the carried foot of the normal.
     double nx = Di.m[0] * mp.nx + Di.m[3] * mp.ny + Di.m[6] * mp.nz;
@@ -12808,15 +12830,20 @@ __device__ static void dConnectSpecularSphereMirror(const DScene& sc, const DCam
     pend.flush(splat);
 }
 
-// A glass-sphere connection queued for kSphConnect (DCamSet::sphReqs): what dConnectSpecularSphere reads
-// of the vertex's thread -- the sphere at the path's time, the index the camera sees it with, the vertex
-// and its splat records (their hit copied in `hit`, their pointers set again by the kernel), the
-// wavelengths that see it alike, the room the depth cap leaves, the camera with its film and hit counts,
-// the path's time, and the connection's own random stream (dSphStream).
+// What a mode-B connection queued for kSphConnect (DSphReq::kind) goes through: a glass sphere
+// (dConnectSpecularSphere), a mirror sphere (dConnectSpecularSphereMirror), a mirror plane (dConnectSpecularPlane).
+enum : int { kDSpecGlass = 0, kDSpecMirror = 1, kDSpecPlane = 2 };
+// A connection queued for kSphConnect (DCamSet::sphReqs): what its connector reads of the vertex's thread --
+// the sphere at the path's time (a glass or mirror sphere's), the index the camera sees a glass sphere with, the
+// plane by its list (0: DScene::mirrorPlanes, 1: DMotion::mirrorParts) and its index there (a plane's, which the
+// kernel poses again at the path's time), the vertex and its splat records (their hit copied in `hit`, their
+// pointers set again by the kernel), the wavelengths it carries (a glass sphere's: those that see it alike), the
+// room the depth cap leaves, the camera with its film and hit counts, the path's time, and the connection's own
+// random stream (dSphStream).
 // The camera is held by address, not by its index in a set: the set the vertex splats to may be a slice of
 // the launch's (the beam gather's one camera a slice), whose indices are not the launch's. A camera posed
-// for its thread's photon would be reposed for the next one before kSphConnect runs, so no request is made
-// for a set whose cameras move (launchForward).
+// for its thread's photon would be reposed for the next one before kSphConnect runs, so a camera that moves
+// is held by its copy as posed (DCamSet::sphCams).
 namespace {
 struct DSphReq {
     DSphere S;
@@ -12833,12 +12860,13 @@ struct DSphReq {
     DRng rng;
     float motionU;
     int nL, room, sphIdx;
+    int kind, planeList, planeIdx;
 };
 }  // namespace
-// A glass-sphere connection's own random stream: from the walk's state at its vertex, salted with the
-// walk's increment, the sphere, the camera and the group's first wavelength. Queued or connected inline,
-// a connection draws from this and never from the walk, so the walk runs the same whichever it was and
-// two cameras' connections at one vertex draw apart.
+// A connection's own random stream: from the walk's state at its vertex, salted with the walk's increment,
+// what it goes through (`sphIdx`: a sphere's index, a plane's past the spheres'), the camera and the group's
+// first wavelength. Queued or connected inline, a connection draws from this and never from the walk, so the
+// walk runs the same whichever it was and two cameras' connections at one vertex draw apart.
 __device__ static DRng dSphStream(const DRng& walk, int sphIdx, int c, Real lam0) {
     DRng r;
     r.seedUnit(walk.state, walk.inc ^ dMix64(((unsigned long long)(unsigned)(sphIdx + 1) << 40) ^
@@ -12846,31 +12874,64 @@ __device__ static DRng dSphStream(const DRng& walk, int sphIdx, int c, Real lam0
                                              (unsigned long long)__float_as_uint((float)lam0)));
     return r;
 }
-// Queues vertex p's connection through S for camera c of `cs` (dConnectSpecularSphere's arguments, its
-// stream dSphStream's) for kSphConnect; false where there is no queue, the queue is full, or the vertex's
-// splat records read two hits, and the caller connects inline.
-__device__ static bool dSphEnqueue(const DCamSet& cs, int c, const DSphere& S, const DSphIndex& ix, const D3& p,
-                                   const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w, int nL,
-                                   int room, int sphIdx, const DRng& rng) {
+// Queues vertex p's connection of kind `kind` for camera c of `cs` (its connector's arguments: S and ix a
+// sphere's, `ix` a glass sphere's, planeList and planeIdx a plane's; its stream dSphStream's) for kSphConnect;
+// false where there is no queue, the queue is full, or the vertex's splat records read two hits, and the caller
+// connects inline.
+__device__ static bool dSphEnqueue(const DCamSet& cs, int c, int kind, const DSphere* S, const DSphIndex* ix,
+                                   int planeList, int planeIdx, const D3& p, const DSpecVtx& vt, const Real* lam,
+                                   const Real* beta, const Real* w, int nL, int room, int sphIdx, const DRng& rng) {
     if (!cs.sphReqs) return false;
     const DHit* h = vt.glossy ? vt.glossy->h : (vt.coat ? vt.coat->h : nullptr);
     if (vt.glossy && vt.coat && vt.coat->h != h) return false;
     const unsigned long long slot = atomicAdd(cs.sphCount, 1ull);   // 64 bits: a count never wraps
     if (slot >= (unsigned long long)cs.sphCap) return false;
     DSphReq& q = ((DSphReq*)cs.sphReqs)[slot];
-    q.S = S; q.ix = ix; q.p = p; q.vt = vt;   // vt's record pointers: kept as flags, re-aimed by the kernel
+    if (S) q.S = *S;
+    if (ix) q.ix = *ix;
+    q.p = p; q.vt = vt;   // vt's record pointers: kept as flags, re-aimed by the kernel
     if (h) q.hit = *h;
     if (vt.glossy) q.gs = *vt.glossy;
     if (vt.coat) q.cs = *vt.coat;
     for (int i = 0; i < nL; ++i) { q.lam[i] = lam[i]; q.beta[i] = beta[i]; q.w[i] = w[i]; }
-    q.cam = &cs.cam(c); q.film = cs.films[c]; q.hits = cs.hits[c];
+    if (cs.sphCams) {
+        cs.sphCams[slot] = cs.cam(c);
+        q.cam = &cs.sphCams[slot];
+    } else {
+        q.cam = &cs.cam(c);
+    }
+    q.film = (cs.reqFilms ? cs.reqFilms : cs.films)[c];
+    q.hits = (cs.reqHits ? cs.reqHits : cs.hits)[c];
     q.rng = rng;
     q.motionU = dMotionU();
     q.nL = nL; q.room = room; q.sphIdx = sphIdx;
+    q.kind = kind; q.planeList = planeList; q.planeIdx = planeIdx;
     return true;
 }
-// The queued glass-sphere connections (DSphReq), a thread each, so a warp's lanes run connections together
-// -- inline, only the lanes at a vertex together did (GPU-SPHERE-CONNECT-SLOW). `n`: the requests held.
+// Asks for vertex p's connection of kind `kind` (dSphEnqueue's arguments): true where that is seen to, false
+// where the caller connects it inline. The CUDA kernel's is dSphEnqueue's. The RT cores' connects nothing inline
+// -- its connectors' code, compiled into the forward programs, takes OptiX a quarter of an hour -- so a request
+// the queue turns away is the wave's replay's (DCamSet::sphDrop): each of the photon's requests counted
+// (DOtThread::sphSeq), the first turned away noted, and in a replay those queued before it skipped. Every pass
+// that may ask has a queue (launchForward), and a vertex's splat records share its hit.
+__device__ static bool dSpecAsk(const DCamSet& cs, int c, int kind, const DSphere* S, const DSphIndex* ix,
+                                int planeList, int planeIdx, const D3& p, const DSpecVtx& vt, const Real* lam,
+                                const Real* beta, const Real* w, int nL, int room, int sphIdx, const DRng& rng) {
+#ifdef FT_OPTIX
+    if (!cs.sphReqs || !cs.sphDrop || (vt.glossy && vt.coat && vt.glossy->h != vt.coat->h)) __trap();
+    DOtThread& t = dOtThread();
+    const int seq = t.sphSeq++;
+    if (seq < t.sphSkip) return true;   // queued by the trace this replays
+    if (!dSphEnqueue(cs, c, kind, S, ix, planeList, planeIdx, p, vt, lam, beta, w, nL, room, sphIdx, rng) &&
+        t.sphDrop < 0)
+        t.sphDrop = seq;   // and every later one: the count only grows, so the queue stays full for the wave
+    return true;
+#else
+    return dSphEnqueue(cs, c, kind, S, ix, planeList, planeIdx, p, vt, lam, beta, w, nL, room, sphIdx, rng);
+#endif
+}
+// The queued connections (DSphReq), a thread each, so a warp's lanes run connections together -- inline, only
+// the lanes at a vertex together did (GPU-SPHERE-CONNECT-SLOW). `n`: the requests held.
 #ifndef FT_FAMILY_TU
 __global__ void kSphConnect(const __grid_constant__ DScene sc, DCamSet cs, int n) {
     D_MOTION_CLEAR();   // this thread's time, set to each request's below
@@ -12881,8 +12942,21 @@ __global__ void kSphConnect(const __grid_constant__ DScene sc, DCamSet cs, int n
         if (q.vt.glossy) { q.gs.sc = &sc; q.gs.h = &q.hit; q.vt.glossy = &q.gs; }
         if (q.vt.coat) { q.cs.sc = &sc; q.cs.h = &q.hit; q.vt.coat = &q.cs; }
         dSetMotionU(q.motionU);
-        dConnectSpecularSphere(sc, *q.cam, q.film, q.hits, q.S, q.ix, q.p, q.vt, q.lam, q.beta, q.w, q.nL,
-                               q.room, q.sphIdx, q.rng);
+        if (q.kind == kDSpecGlass) {
+            dConnectSpecularSphere(sc, *q.cam, q.film, q.hits, q.S, q.ix, q.p, q.vt, q.lam, q.beta, q.w, q.nL,
+                                   q.room, q.sphIdx, q.rng);
+        } else if (q.kind == kDSpecMirror) {
+            dConnectSpecularSphereMirror(sc, *q.cam, q.film, q.hits, q.S, q.p, q.vt, q.lam, q.beta, q.w, q.nL,
+                                         q.room, q.sphIdx, q.rng);
+        } else {
+            // The plane at the path's time, as the vertex's thread found it (not a mixed plane's whole).
+            const DMirrorPlane& at = (q.planeList == 0 ? sc.mirrorPlanes : sc.mo.mirrorParts)[q.planeIdx];
+            DMirrorPlane moved;
+            const DMirrorPlane* mp = sc.mo.sets ? dMirrorPlaneNow(sc, at, moved, (double)dMotionU()) : &at;
+            if (mp)
+                dConnectSpecularPlane(sc, *q.cam, q.film, q.hits, *mp, q.p, q.vt, q.lam, q.beta, q.w, q.nL,
+                                      q.room, q.rng);
+        }
     }
 }
 #endif
@@ -12893,16 +12967,18 @@ __global__ void kSphConnect(const __grid_constant__ DScene sc, DCamSet cs, int n
 //
 // `w[i]` is the vertex's per-λ weight (Lambertian rho / single-scatter albedo); vt.weight
 // is ignored, and vt is copied per λ for the dielectric path.
+//
+// Each connection draws from its own stream (dSphStream: a mirror sphere's by its index, a plane's by an index past
+// the spheres'), never from the walk's, so the walk runs the same whether a connection is made here or queued for
+// kSphConnect (dSpecAsk) -- in the OptiX build, every one is: its connectors are not compiled there.
+#ifdef FT_OPTIX
+#define D_SPEC_INLINE(call) ((void)0)
+#else
+#define D_SPEC_INLINE(call) call
+#endif
 __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const DCamSet& cs, int camMode,
         const D3& pd, const DSpecVtx& vt, const Real* lam, const Real* beta, const Real* w,
         int nUp, DRng& rng) {
-#ifdef FT_OPTIX
-    // Compiled out of the OptiX build, as its sphere connections' chain scans, inlined, are a program of 0.7 M
-    // PTX lines whose compile every photon pass would wait for. Its dispatcher returns before calling it but in
-    // mode B through a sphere or a mirror, which keeps to the CUDA kernel (cameraPassMay).
-    (void)sc; (void)cs; (void)camMode; (void)pd; (void)vt; (void)lam; (void)beta; (void)w; (void)nUp; (void)rng;
-    __trap();
-#else
     if (camMode != CAM_B) return;
     if (cs.pSplit) return;                          // mode P's blurred split: the camera side's
     const int room = cs.maxBounce - vt.depth;       // the vertices a connection may add (host twin)
@@ -12933,9 +13009,10 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
                             done[j] = true;
                         }
                     DRng own = dSphStream(rng, sc.dielSph[k], c, gl[0]);
-                    if (!dSphEnqueue(cs, c, S, ix[i], pd, vt, gl, gb, gw, m, room, sc.dielSph[k], own))
-                        dConnectSpecularSphere(sc, cs.cam(c), cs.films[c], cs.hits[c], S, ix[i], pd, vt, gl, gb, gw,
-                                               m, room, sc.dielSph[k], own);
+                    if (!dSpecAsk(cs, c, kDSpecGlass, &S, &ix[i], 0, 0, pd, vt, gl, gb, gw, m, room, sc.dielSph[k],
+                                  own))
+                        D_SPEC_INLINE(dConnectSpecularSphere(sc, cs.cam(c), cs.films[c], cs.hits[c], S, ix[i], pd, vt,
+                                                             gl, gb, gw, m, room, sc.dielSph[k], own));
                 }
             }
         }
@@ -12944,10 +13021,14 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
     for (int k = 0; k < sc.nMirrorSph; ++k) {
         DSphere moved;
         const DSphere& S = dSphereNow(sc, sc.mirrorSph[k], moved);
-        for (int c = 0; c < cs.nCam; ++c)
-            if (!cs.cam(c).hasLens)   // a physical lens has no pinhole to aim at
-                dConnectSpecularSphereMirror(sc, cs.cam(c), cs.films[c], cs.hits[c], S,
-                                             pd, vt, lam, beta, w, nUp, room, sc.mirrorSph[k], rng);
+        for (int c = 0; c < cs.nCam; ++c) {
+            if (cs.cam(c).hasLens) continue;   // a physical lens has no pinhole to aim at
+            DRng own = dSphStream(rng, sc.mirrorSph[k], c, lam[0]);
+            if (!dSpecAsk(cs, c, kDSpecMirror, &S, nullptr, 0, 0, pd, vt, lam, beta, w, nUp, room, sc.mirrorSph[k],
+                          own))
+                D_SPEC_INLINE(dConnectSpecularSphereMirror(sc, cs.cam(c), cs.films[c], cs.hits[c], S, pd, vt, lam,
+                                                           beta, w, nUp, room, sc.mirrorSph[k], own));
+        }
     }
     // The planes, at the path's time; one whose faces move differently or deform (mixed) by
     // its parts, each moving as one (host twin camSpecularSplatAllVtxN).
@@ -12956,16 +13037,21 @@ __device__ static void FT_OT_DC(camSpecularSplatAllVtxN)(const DScene& sc, const
         const int nPlanes = list == 0 ? sc.nMirrorPlanes : (dTimed(sc) ? sc.mo.nMirrorParts : 0);
         for (int mi = 0; mi < nPlanes; ++mi) {
             DMirrorPlane movedP;
-            const DMirrorPlane* mp = sc.mo.sets ? dMirrorPlaneNow(sc, planes[mi], movedP) : &planes[mi];
+            const DMirrorPlane* mp =
+                sc.mo.sets ? dMirrorPlaneNow(sc, planes[mi], movedP, (double)dMotionU()) : &planes[mi];
             if (!mp) continue;                      // a mixed plane: its parts serve
-            for (int c = 0; c < cs.nCam; ++c)
-                if (!cs.cam(c).hasLens)   // a physical lens has no pinhole to aim at
-                    dConnectSpecularPlane(sc, cs.cam(c), cs.films[c], cs.hits[c],
-                                          *mp, pd, vt, lam, beta, w, nUp, room, rng);
+            for (int c = 0; c < cs.nCam; ++c) {
+                if (cs.cam(c).hasLens) continue;   // a physical lens has no pinhole to aim at
+                DRng own = dSphStream(rng, sc.nSph + list * sc.nMirrorPlanes + mi, c, lam[0]);
+                if (!dSpecAsk(cs, c, kDSpecPlane, nullptr, nullptr, list, mi, pd, vt, lam, beta, w, nUp, room, -1,
+                              own))
+                    D_SPEC_INLINE(dConnectSpecularPlane(sc, cs.cam(c), cs.films[c], cs.hits[c], *mp, pd, vt, lam,
+                                                        beta, w, nUp, room, own));
+            }
         }
     }
-#endif
 }
+#undef D_SPEC_INLINE
 #ifdef FT_OPTIX
 // camSpecularSplatAllVtxN's dispatcher in the OptiX build: its stub above as a direct callable
 // (optix_render_dc.h).
@@ -12977,8 +13063,7 @@ __device__ static void camSpecularSplatAllVtxN(const DScene& sc, const DCamSet& 
                   "the dispatcher's signature is its body's");
     if (cs.nCam <= 0) return;   // no camera to splat to (a photon pass): an exact no-op, and no call to pay
     // The body's own early outs, made here, where they cost no call: modes A and C, mode P's split, and a scene
-    // with nothing to connect through. What is left -- mode B through a sphere or a mirror -- the body traps on, and
-    // launchForward keeps on the CUDA kernel (cameraPassMay).
+    // with nothing to connect through. What is left -- mode B through a sphere or a mirror -- the body queues.
     if (camMode != CAM_B || cs.pSplit) return;
     if (sc.nDielSph == 0 && sc.nMirrorSph == 0 && sc.nMirrorPlanes == 0 && sc.mo.nMirrorParts == 0) return;
     if (!dOtReaches(kOtReachCameras)) __trap();   // a pass with no camera has a stack without this frame
@@ -15404,6 +15489,7 @@ __device__ static int shadeStep(const DScene& sc, const DCamSet& cs,
             // a 1-camera slice of the set so the "All" helper targets only camera c.
             DCamSet cs1 = cs; cs1.nCam = 1; cs1.cams = &cc; cs1.camStride = 0;
             cs1.films = &cs.films[c]; cs1.hits = &cs.hits[c];
+            if (cs.reqFilms) { cs1.reqFilms = &cs.reqFilms[c]; cs1.reqHits = &cs.reqHits[c]; }
             camSpecularSplatVolumeAll(sc, smc, cs1, camMode, depth, xc, rd, lambda, betaC, *crng);
         }
         // Mode M: store the crossing itself, so every camera of a flyby can gather from it
@@ -16365,15 +16451,30 @@ __device__ static void traceHeroPhoton(const DScene& sc, const DCamSet& cs, int 
 // The photon trace's work for thread `g` of `G`: a grid-stride walk over the N photons -- kTrace's, and the OptiX
 // build's raygen's (optix_render_dev.cu, __raygen__forward), which traces on the RT cores, so the two draw the
 // same random numbers. Each thread's energies are added to `energy` at its end. The caller has set the thread's
-// time (D_MOTION_CLEAR) and seeded its cameras (dSeedPhotonCameras).
+// time (D_MOTION_CLEAR) and seeded its cameras (dSeedPhotonCameras). In the OptiX build a pass whose mode-B
+// connections are queued (DCamSet::sphDrop) notes each photon's first the queue turned away, and its replay
+// (sphReplay) traces those photons alone, seeded per photon as the pass was.
 __device__ static void fwSamples(const DScene& sc, const DCamSet& cs, double* energy, long long N, int diffraction,
                                  unsigned long long seedBase, int maxBounce, int camMode, int heroC,
                                  int perPhotonSeed, long long photonBase, long long g, long long G) {
     DRng rng; rng.seedUnit((unsigned long long)g, seedBase);
 
     double eEmitted = 0, eAbsorbed = 0, eSensor = 0, eEscaped = 0, eResidual = 0;
+#ifdef FT_OPTIX
+    if (cs.sphDrop && !perPhotonSeed) __trap();   // a replay's photon must draw what its pass's drew
+#endif
 
     for (long long i = g; i < N; i += G) {
+#ifdef FT_OPTIX
+        if (cs.sphDrop) {
+            const int skip = cs.sphReplay ? cs.sphDrop[i] : 0;
+            if (skip < 0) continue;   // a replay: this photon's requests were all queued
+            DOtThread& t = dOtThread();
+            t.sphSeq = 0;
+            t.sphSkip = skip;
+            t.sphDrop = -1;
+        }
+#endif
         // PER-PHOTON SEEDING (launchForward's stable seeding, or FTRACE_GPU_PHOTONSEED=1). The
         // default above seeds once per THREAD and runs that thread's photons along one stream;
         // this seeds each photon from its index -- absolute, `photonBase` on, under stable
@@ -16389,9 +16490,15 @@ __device__ static void fwSamples(const DScene& sc, const DCamSet& cs, double* en
             // chromatic noise. De-heros to the single-λ shadeStep at a dispersive interface.
             traceHeroPhoton(sc, cs, camMode, diffraction, maxBounce, heroC, rng,
                             eEmitted, eAbsorbed, eSensor, eEscaped, eResidual);
-            continue;
+        } else {
+            fwPhoton(sc, cs, camMode, diffraction, maxBounce, rng, eEmitted, eAbsorbed, eSensor, eEscaped, eResidual);
         }
-        fwPhoton(sc, cs, camMode, diffraction, maxBounce, rng, eEmitted, eAbsorbed, eSensor, eEscaped, eResidual);
+#ifdef FT_OPTIX
+        if (cs.sphDrop) {
+            const int drop = dOtThread().sphDrop;
+            if (drop >= 0 || cs.sphReplay) cs.sphDrop[i] = drop;   // -1 again once a replay queued them all
+        }
+#endif
     }
 
     atomicAdd(&energy[0], eEmitted);

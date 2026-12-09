@@ -11706,31 +11706,36 @@ the stack, which the driver reserves for every resident thread (the lists hold s
 photons, 17.5 -> 9.2 s (the CPU's 32 threads, 11.7 s); the kernel's FP64 instructions 29 -> 17 G. Still
 3.8 lanes: only the lanes at a vertex together run a connection together (GPU-SPHERE-CONNECT-SLOW).
 
-**Queued, a kernel of their own (0.450.44).** So the connections themselves run a warp's lanes together,
-the photon kernel queues each one (`dSphEnqueue`: a `DSphReq` holds the sphere at the path's time, the
-index the camera sees it with, the vertex and its splat records with the hit they read, the wavelengths
-that see it alike, the room the depth cap leaves, the camera with its film and hit counts by address, the
-path's time, and its stream) and `kSphConnect` runs them, a thread each, after each wave of photons
-(`launchForward`). The camera is held by address because the set a vertex splats to can be a slice of the
-launch's -- the beam gather's one-camera slice, where every camera is index 0. A moving camera's
-connections stay inline: its posed copy is its thread's, reposed for the thread's next photon. **Every
-glass-sphere connection draws from a stream of its own** (`dSphStream`: `seedUnit` from the walk's state,
-salted with its increment, the sphere, the camera and the group's first wavelength), queued or inline, and
-never from the walk: so a walk runs the same whether its request won a slot or was turned away to the
-inline connection, which the slots' `atomicAdd` order decides, and two cameras' connections at a vertex
-draw apart. **A call that queues seeds per photon** (kTrace's `perPhotonSeed`, from the photons' absolute
+**Queued, a kernel of their own (0.450.44; mirrors and planes too, 0.465.0).** So the connections themselves
+run a warp's lanes together, the photon kernel queues each one (`dSpecAsk`, `dSphEnqueue`: a `DSphReq` holds
+its kind -- a glass sphere, a mirror sphere, a mirror plane -- the sphere at the path's time, the index the
+camera sees a glass one with, a plane by its list and index, which `kSphConnect` poses again at the path's
+time, the vertex and its splat records with the hit they read, the wavelengths it carries, the room the
+depth cap leaves, the camera with its film and hit counts by address, the path's time, and its stream) and
+`kSphConnect` runs them, a thread each, after each wave of photons (`launchForward`). The camera is held by
+address because the set a vertex splats to can be a slice of the launch's -- the beam gather's one-camera
+slice, where every camera is index 0; a camera that moves is held by a copy as posed (`DCamSet::sphCams`, a
+camera a request), its thread's own being reposed for the thread's next photon. **Every connection draws
+from a stream of its own** (`dSphStream`: `seedUnit` from the walk's state, salted with its increment, what
+it goes through -- a sphere's index, a plane's past the spheres' -- the camera and the group's first
+wavelength), queued or inline, and never from the walk: so a walk runs the same whether its request won a
+slot or was turned away to the inline connection, which the slots' `atomicAdd` order decides, and two
+cameras' connections at a vertex draw apart. (A mirror's drew from the walk until 0.465.0, which only a
+medium's transmittance along its legs ever read.) **A call that queues seeds per photon** (kTrace's `perPhotonSeed`, from the photons' absolute
 indices), so its image depends on its seed and photon count alone, never on how the waves split them.
 The queue (`SphQueue`, `makeSphQueue`) is sized as the merge queues are (`mergeQueueCap`): the larger of
 2^19 requests and a least wave's (4 a photon a sphere, a camera and a hero group), or an eighth of the
 memory left beside kTrace's and kSphConnect's stacks before their first launch reserves them
-(`pendingLocalBytes`), none below 65 536; its count is 64-bit, so it never wraps into live slots. A shared
+(`pendingLocalBytes`), none below 65 536 -- a request with its camera where the set's cameras move; its
+count is 64-bit, so it never wraps into live slots. A shared
 flight's session keeps one across its launches (8 ms to make and free on the 4090), a single render makes
 its own. Each wave (`sphWave`) is as many photons as fill the queue to 90 % at the last wave's requests a
 photon, never fewer than kTrace's resident threads, and the waves of one call one size; the rate carries
 across the calls of one scene and camera count on a host thread (a render's batches; the scene as
 `CudaSceneHold` tells scenes apart, `DUpload::sceneId`), and a call without it starts with a wave of the
-least size, which measures it. A request past the queue connects inline -- most of them for a flight of
-dozens of cameras, more than the queue can hold. Under per-photon seeding the queue's images are the
+least size, which measures it. A request past the queue connects inline on the CUDA kernel -- most of them
+for a flight of dozens of cameras, more than the queue can hold; on the RT cores, whose programs connect
+nothing inline, its wave is replayed for it (*The camera passes*, below). Under per-photon seeding the queue's images are the
 inline ones' to the bit, through any medium (`tools/check_sphere_queue.py`: outside and inside a glass
 ball, over a glossy and a coated floor, a queue shrunk to many waves and spilling inline, two cameras
 through fog with `-beams`, a ball sliding across the shutter, a dispersive ball under `-heroc 4`, a fog
@@ -13956,9 +13961,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   cameras, so this is an exact no-op): inlined, every one of a dozen call sites carried a copy of the camera
   connections, and the family came to 15.8 M PTX lines (`tools/optix_inline_size.py`), the hero walk 10 M,
   which OptiX compiled on one thread for over an hour; as programs, 0.18 M, compiled in 27 s. The specular
-  splat (`camSpecularSplatAllVtxN`: the glass spheres' and mirrors' images of a vertex) is compiled out, a
-  trapping stub, since its sphere connections' chain scans alone come to 0.7 M lines; the camera connections
-  (RT-MODES stage 5) need it some other way (kSphConnect's queue, say). A pass with no camera has a stack
+  splat (`camSpecularSplatAllVtxN`: the glass spheres' and mirrors' images of a vertex) connects nothing there,
+  since its sphere connections' chain scans alone come to 0.7 M lines: it queues every connection for
+  kSphConnect (0.465.0, *The camera passes*). A pass with no camera has a stack
   without the splats' frames (`kReachCameras`, which a pass with a camera would set): 19.7 KB a thread, 3.7
   GB over the 4090's threads against kTrace's 4.0. The photon pass on rtbench_meshes (mode M, 8 M photons)
   takes 318 ms against kTrace's 1800 (5.7x; Nsight Systems, the kernels' own time), mode S's eight passes
@@ -14030,7 +14035,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   visible points 7 ms against the CUDA kernel's 27, the gathers 767 against 1021 (1.33x: the early passes'
   radius is large, and the density loop over its photons, which stays on the shader cores, is most of a
   gather), the session's kernels 1.08 s against 2.45 with its photon passes (309 ms against 1400).
-- **The camera passes** (RT-MODES stage 6, 0.462.0-0.463.0). A photon pass that splats to cameras -- modes A, B
+- **The camera passes** (RT-MODES stage 6, 0.462.0-0.465.0). A photon pass that splats to cameras -- modes A, B
   and C, a render's (`renderForwardCuda`) or a shared flight's (`SharedGpuSession`) -- runs `__raygen__forward` as
   the photon passes do, through a route decided for cameras (`OtForward(true)`, `otCameraRoute` before the upload,
   `otCameraMake` after it): the forward family's programs prepared with the camera splats' frames
@@ -14043,10 +14048,25 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   it); mode V's and P's forward layers and the
   exposure meter hand none and keep to the CUDA kernel. A refusal names every reason, the scene's own
   (`optixrender::supports`) too.
-  What keeps a pass there (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`, every reason
-  named): the wavefront backend, and in mode B a glass sphere, a mirror sphere or a mirror plane (a half mirror
-  is one), which its specular splat connects through -- compiled out of the build (`camSpecularSplatAllVtxN` traps; its dispatcher makes the body's early outs first, so modes A and C and a
-  mode-B scene with nothing to connect through never call it). A camera that moves under its shutter poses its
+  What keeps a pass there (`cameraPassMay`, beside familyOnRtCores; refused under `-rtcores on`): the wavefront
+  backend alone. Mode B's specular splat -- its connections through a glass sphere, off a mirror sphere or a
+  mirror plane (a half mirror is one) -- connects nothing in the programs (0.465.0): its connectors compiled in
+  took OptiX over a quarter of an hour, single-threaded (the programs without them: ~20 s), so its body
+  (`camSpecularSplatAllVtxN`, a direct callable; its dispatcher makes the early outs first, so modes A and C and
+  a mode-B scene with nothing to connect through never call it) asks for each (`dSpecAsk`) and the queue takes
+  them all (`kSphConnect` after each launch, on the shader cores: its legs walk the CUDA tree). Every pass that
+  may ask has a queue (`makeSphQueue`; where none fits, the route fails over to the CUDA kernel), seeded per
+  photon, its waves sized by the request rate as the CUDA kernel's are and at most `kOtSphWaveMax` (4 M)
+  photons. A request the queue turns away is not lost: each photon counts its requests (`DOtThread::sphSeq`) and
+  notes the first turned away (`sphDrop`, an int a photon of the wave in `SphQueue::drop`) -- the count only
+  grows, so the rest of the wave's are turned away too -- and `otSphReplay` traces the wave again for them:
+  those photons alone, each from its first turned-away request on (`sphSkip`), drawing what they drew (seeded per
+  photon), their splats muted (the replay's films and hit counts null, which `filmAdd` passes over; the requests'
+  the films', `DCamSet::reqFilms`) and their energies counted aside, each round's queue run by kSphConnect, until
+  a round asks no more than the queue holds (each round queues what it holds, so the rounds are the requests
+  turned away over its size). A replay that fails on the RT cores fails the render: the CUDA kernel replays
+  nothing, and its wave's connections could be finished nowhere. The VRAM preflight's route then counts
+  kSphConnect's stack too (`cudaForwardRoute`; `otCameraLocalBytes` for a flight's posed copies). A camera that moves under its shutter poses its
   copies per launch index: the raygen hands `fwSamples` its own copy of the set (a still set's is read where it
   is), offset to the index's slot, so
   `DCamSet::cam` and the posing read slot 0 (`dCamSetSlot`) -- an index read out of line would make OptiX inline

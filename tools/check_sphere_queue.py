@@ -1,11 +1,12 @@
-"""Regression check: GPU mode B's queued glass-sphere connections render what the inline ones render.
+"""Regression check: GPU mode B's queued connections render what the inline ones render.
 
     python tools/check_sphere_queue.py [--out png/check_sphere_queue] [--exe ftrace.exe]
 
-GPU-SPHERE-CONNECT-SLOW. launchForward queues each photon vertex's connections through a glass sphere
-(DSphReq: the sphere, the vertex, its splat records with their hit, its wavelengths, its stream) and
-kSphConnect runs them after each wave of photons, a warp's lanes together, where inline each ran in the
-photon's own thread (FTRACE_NOSPHQ=1). Under per-photon seeding (FTRACE_GPU_PHOTONSEED=1) the two trace
+GPU-SPHERE-CONNECT-SLOW. launchForward queues each photon vertex's connections through a glass sphere, off
+a mirror sphere and off a mirror plane (DSphReq: what it goes through, the vertex, its splat records with
+their hit, its wavelengths, its camera, its stream) and kSphConnect runs them after each wave of photons, a
+warp's lanes together, where inline each ran in the photon's own thread (FTRACE_NOSPHQ=1). The CUDA
+kernel's (-rtcores off): the RT cores' route always queues, and check_rtcores holds it to this one. Under per-photon seeding (FTRACE_GPU_PHOTONSEED=1) the two trace
 the same photons and make the same connections, each drawing from a stream of its own (a medium's
 transmittance is all a connection draws), and only the order of the film's sums differs: images within
 ORDER_TOL. Each case,
@@ -26,7 +27,11 @@ GPU mode B, the queue's image against the inline one's:
   - a dispersive (SF10) ball under `-heroc 4`: a bundle's wavelengths split into groups that see the
     ball each with its own index, each group a request;
   - the fog thinning with height (a density field): its transmittance draws, from the connection's
-    own stream whether it is queued or not, so the images still agree to the bit.
+    own stream whether it is queued or not, so the images still agree to the bit;
+  - a mirror ball beside the glass one and a mirror on the wall behind them (each a request of its own
+    kind; kSphConnect poses the plane again), and the same in the thinning fog (a mirror's connection
+    draws from its own stream too, 0.465.0);
+  - the eye moving across the shutter: each request holds its camera as posed (DCamSet::sphCams).
 
 Each queued run must show the queue used (its wave lines). Exits 1 on any failure.
 """
@@ -43,7 +48,7 @@ import fogbox  # noqa: E402
 from pfm import ORDER_TOL, image_diff, read_pfm  # noqa: E402
 from check_ball_images import BALL, INSIDE_OFF, OUTSIDE, ROOM  # noqa: E402
 
-WAVE = re.compile(r"\[wave\] B sphere connections: wave (\d+), (\d+) photons, (\d+) queued, (\d+) inline")
+WAVE = re.compile(r"\[wave\] B connections: wave (\d+), (\d+) photons, \d+ asked, (\d+) queued, (\d+) inline")
 PHOTONS = "2000000"
 
 
@@ -84,6 +89,12 @@ def main():
     sf10 = 'material "sf10" { type dielectric  ior glass:SF10 }'
     hazy = ('medium { sigma_t 0.6  albedo 0.9  g 0.2  density "0.2 + 0.8*saturate(1.0 - y/3.0)"  '
             'density_max 1  bounds { min -2 0 -2  max 2 3 2 } }')
+    chrome = 'material "chrome" { type mirror reflect 0.9 }'
+    mirrors = [chrome, "sphere { center 0.2 1.42 1.9  radius 0.05  material chrome }",
+               "quad { origin -0.4 1.2 1.999  u 0.8 0 0  v 0 0.6 0  material chrome }"]
+    moving_eye = shutter.replace("film {", "motion { key { eye 0.78 1.5 1.7 }  key { eye 0.82 1.52 1.7 } }  film {")
+    assert moving_eye != shutter
+    timed_room = ROOM.replace("scene { units meters }", "scene { units meters  motion_interval -0.5 0.5 }")
     cases = [
         ("outside", scene("outside", ROOM, BALL, OUTSIDE), {}, [], [""]),
         ("inside", scene("inside", ROOM, BALL, INSIDE_OFF), {}, [], [""]),
@@ -97,6 +108,9 @@ def main():
         ("hero", scene("hero", ROOM, sf10, BALL.replace("material glass", "material sf10"), OUTSIDE), {},
          ["-heroc", "4"], [""]),
         ("hetero", scene("hetero", ROOM, hazy, BALL, OUTSIDE), {}, [], [""]),
+        ("mirrors", scene("mirrors", ROOM, BALL, *mirrors, OUTSIDE), {}, [], [""]),
+        ("mirrorfog", scene("mirrorfog", ROOM, hazy, BALL, *mirrors, OUTSIDE), {}, [], [""]),
+        ("eyemoves", scene("eyemoves", timed_room, BALL, moving_eye), {}, [], [""]),
     ]
 
     def run(tag, path, env, extra, cams):
@@ -107,7 +121,7 @@ def main():
             if os.path.exists(stale):
                 os.remove(stale)
         cmd = [exe, "-in", path, "-mode", "B", "-device", "gpu", "-n", PHOTONS, "-max-bounce", "64",
-               "-seed", "3", "-hdr", "-no-meter", "-window-min", "-o", png] + extra
+               "-seed", "3", "-hdr", "-no-meter", "-window-min", "-rtcores", "off", "-o", png] + extra
         full = dict(os.environ, FTRACE_GPU_PHOTONSEED="1", FTRACE_WAVE_DEBUG="1", **env)
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", env=full)

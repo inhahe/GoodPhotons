@@ -49,7 +49,8 @@
 // backward walks are (shadeStep, which each calls at every bounce, inlined into it); and the splats to the
 // cameras, which a walk calls from a dozen sites: inlined, each site's copy of the camera connections made the
 // walks 16 M PTX lines. A splat's dispatcher makes no call where there is no camera (a photon pass). The
-// specular splat (fwCamSpecular) is a trapping stub: its sphere connections alone are 0.7 M lines.
+// specular splat (fwCamSpecular) queues its connections for kSphConnect (dSpecAsk): its connectors, compiled in,
+// took OptiX over a quarter of an hour.
 #define FT_OT_DC_LIST_FORWARD(X)                                                          \
     X(fwPhoton, (fwPhoton_otdc))                                                         \
     X(fwPhotonHero, (traceHeroPhoton_otdc))                                              \

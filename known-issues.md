@@ -665,12 +665,13 @@ own route: on rtbench_meshes (320x180, 8 passes) the visible points 3.7x the CUD
 (the density loop over a large early radius's photons stays on the shader cores), the session's kernels 2.3x
 with its photon passes.
 
-**The camera passes (RT-MODES stage 6, 0.462.0-0.464.2):** modes A, B and C -- a render, a shared flight, a moving
+**The camera passes (RT-MODES stage 6, 0.462.0-0.465.0):** modes A, B and C -- a render, a shared flight, a moving
 camera under its shutter, the cameras' beam gather, legs through a gel or a half mirror (an any-hit query passes
-it, 0.464.0; in a scene that moves under the shutter too, the movers' program passing each crossing, 0.464.2) --
-trace their photons and the splats to their cameras on the RT cores: mode B 4.9x the CUDA kernel on
-rtbench_meshes. Still on the CUDA kernel, each saying why: the wavefront backend, and mode B through a glass or
-mirror sphere or a mirror (its specular splat, compiled out of the build; TODO 6b).
+it, 0.464.0; in a scene that moves under the shutter too, the movers' program passing each crossing, 0.464.2),
+mode B's specular splat through glass spheres and off mirrors (every connection queued for kSphConnect, a wave
+whose queue overflowed replayed for what it turned away, 0.465.0) -- trace their photons and the splats to their
+cameras on the RT cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on the CUDA kernel, saying why: the
+wavefront backend.
 
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
@@ -704,11 +705,9 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   module compiles in ~130 s (the driver caches it). Left: the walks' own frames still write 1.7 GB to DRAM a
   4.7 ms launch, and ~10 of a warp's 32 lanes are active an instruction -- paths diverge (a wavefront that
   sorts them by what they do next would be the lever, a larger change).
-* **The other modes** (RT-MODES; D, J, U, B, A/C, and M's and S's camera sides): each kernel's body becomes
-  a raygen the same way; the BDPT kernels have heavier call trees, so their direct-callable lists and stacks
-  are their own work. Next: mode B's specular splat (compiled out: a glass or mirror sphere or a mirror keeps
-  a mode-B scene on the CUDA kernel), and a camera leg through a gel in a moving scene (the movers' program);
-  modes A, B and C are done otherwise (0.462.0-0.464.0).
+* **The other modes** (RT-MODES; D, J, U and V): each kernel's body becomes a raygen the same way; the BDPT
+  kernels have heavier call trees, so their direct-callable lists and stacks are their own work. Modes A, B
+  and C are done (0.462.0-0.465.0), and M's and S's camera sides.
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
@@ -728,6 +727,13 @@ nothing renders wrong; what is lost is check_rtcores' sample-by-sample compariso
 the operation that rounds apart (a field of one op at a time against the CUDA walk), then pin its rounding
 (`__fmul_rn`/`__fadd_rn`, or `__fmaf_rn` where an FMA is wanted) so both compiles evaluate it alike, and
 measure what that costs the march (gallery.ftsl).
+
+The same shows in mode B under a camera that moves, through a glass sphere (check_rtcores' B_sphcam): one pixel
+of 36 864 a firefly on the CUDA kernel (12x its neighbours) and not on the RT cores, the rest within 0.14 %. The
+connections themselves run in one kernel for both routes (kSphConnect, the queue's images the inline ones' to the
+bit: check_sphere_queue), so what differs is what the walk hands them -- the camera posed at the photon's time
+(dPoseCamera: lerps, normalize, cross, tan) or the vertex -- a last bit apart, which a connection near a caustic's
+singularity turns into a firefly. B_sphcam is held in law over 8 seeds until both compiles pose alike.
 
 ## DONE (0.464.3): ISO-MARCH-CAP — an isosurface's root moved with what else the ray met, so glass paths parted between the routes
 
