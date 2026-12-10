@@ -144,4 +144,4 @@ check_rtcores can't run. A `ftrace -stop 56672` is pending, but it can only take
 returns. CLAUDE.md forbids `taskkill /F` on any ftrace, so I have left it running. The process holds no
 kernels in flight (it is in the host-side compile), which is the case CLAUDE.md's rule guards against.
 
-Your answer (yes, kill it / no, wait):
+Your answer (yes, kill it / no, wait): **yes** (2026-12-10). By then it had exited on its own; nothing was killed.
