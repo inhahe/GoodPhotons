@@ -5279,12 +5279,6 @@ static bool cameraPassMay(bool wavefront, std::string& why) {
 // A route's entry for an OptiX family's programs (optixrender::Family), which mostLocalOf weighs at what that
 // pipeline reserves a thread (optixrender::reserveBytesPerThread).
 static const char g_rtCoresRoute[optixrender::kNumFamilies] = {};
-static_assert((unsigned)optixrender::kReachSplit == (unsigned)gpu::kOtReachSplit &&
-                  (unsigned)optixrender::kReachHair == (unsigned)gpu::kOtReachHair &&
-                  (unsigned)optixrender::kReachCameras == (unsigned)gpu::kOtReachCameras &&
-                  (unsigned)optixrender::kReachDeep == (unsigned)gpu::kOtReachDeep &&
-                  (unsigned)optixrender::kReachMerge == (unsigned)gpu::kOtReachMerge,
-              "the host's reach bits are not the device's (DOtCommon::reach)");
 
 // What every OptiX render launch carries in device memory (gpu::DOtCommon), held for a render's launches: the
 // scene as uploaded, with the traversable its walks trace (a reference into OptiX's launch parameters is no

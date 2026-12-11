@@ -20924,7 +20924,7 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
         return local - std::min(held, local) + buffers + kVramHeadroomBytes;
     };
     const double toGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
-    // The RT cores' programs reserve more than some CUDA kernels' local memory (mode D's launches 82 KB a thread
+    // The RT cores' programs reserve more than some CUDA kernels' local memory (mode D's launches 46 KB a thread
     // against kBdptT's 15): where the card cannot hold them beside the render, the CUDA kernels take the render if
     // they need less, whether or not the card then holds them (forced past the test below, they spill less). Said
     // once the render's device is settled: a render the test below sends to the CPU steps down to nothing.

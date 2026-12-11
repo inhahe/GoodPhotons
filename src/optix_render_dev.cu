@@ -13,8 +13,10 @@
 //
 // It is compiled once a family of programs (FT_OT_FAMILY, optix_render_dc.h): the backward walk's (mode R's
 // raygen), the forward trace's (the photon passes'), the gathers' (mode M's camera side, and mode S's visible
-// points and gathers) and BDPT's (mode D's), each its own module, with its own launch parameters, raygens and
-// direct callables -- and each in two variants, the time held at the instant or not (FT_OT_MOTION).
+// points and gathers) and BDPT's (modes D's and J's), each its own module -- BDPT's split by reach into several
+// (FT_OT_PART), which one pipeline links, so what each defines out of line is static -- with its own launch
+// parameters, raygens and direct callables, and each in two variants, the time held at the instant or not
+// (FT_OT_MOTION).
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
 #include <optix.h>
@@ -52,23 +54,23 @@ __device__ static inline const DScene& otScene() { return *params.c.sc; }
 // A launch index's slots by threadIdx, which OptiX makes the launch index (Programming Guide 6.2: %tid). Not by
 // optixGetLaunchIndex(): OptiX inlines every caller of an API function into its callers, and the path's time
 // (dMotionU) is read by the pattern evaluators and the motion helpers, which the walks keep out of line.
-__device__ DOtThread& dOtThread() { return params.c.threads[threadIdx.x]; }
+__device__ static DOtThread& dOtThread() { return params.c.threads[threadIdx.x]; }
 
-__device__ bool dOtReaches(unsigned bit) { return (params.c.reach & bit) != 0; }
+__device__ static bool dOtReaches(unsigned bit) { return (params.c.reach & bit) != 0; }
 
-__device__ int* dOtStopFlag() { return params.c.stopFlag; }
-__device__ int* dOtStopSeen() { return params.c.stopSeen; }
-__device__ unsigned long long* dOtGatherDone() { return params.c.gatherDone; }
+__device__ static int* dOtStopFlag() { return params.c.stopFlag; }
+__device__ static int* dOtStopSeen() { return params.c.stopSeen; }
+__device__ static unsigned long long* dOtGatherDone() { return params.c.gatherDone; }
 
-__device__ double dOtLenScale() { return otScene().lenScale; }
+__device__ static double dOtLenScale() { return otScene().lenScale; }
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_BDPT
 // What the CUDA kernel reads from constants (DBdptKnobs), the launch's: a copy, as no reference into the launch
 // parameters is an address to hand on.
-__device__ DBdptKnobs dOtBdptKnobs() { return params.knobs; }
+__device__ static DBdptKnobs dOtBdptKnobs() { return params.knobs; }
 #endif
 
-__device__ DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
+__device__ static DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
 
 // A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide)
 // and a query at the path's time (kOtTimed), whose any-hit program passes a camera-hidden or a moving triangle
@@ -157,15 +159,65 @@ __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, 
 
 }  // namespace gpu
 
-// The direct callables, in FT_OT_DC_LIST's order (the shader binding table's).
-#define FT_OT_DC_ENTRY(label, fn)                                                       \
-    extern "C" __device__ void __direct_callable__##label(void* args) {                 \
+// The module this compile is, in a family split by reach (FT_OT_FAMILY_SPLITS, optix_render_dc.h): FT_OT_PART, the
+// reach of the callables it holds, the base's (FT_OT_REACH_NONE) also holding the raygens and the hit, miss and
+// exception programs. Unset (an unsplit family's one module, the call graph's PTX): every program.
+#if defined(FT_OT_PART) && FT_OT_FAMILY_SPLITS(FT_OT_FAMILY)
+#define FT_OT_IN_PART(reach) (FT_OT_PART == (reach))
+#else
+#define FT_OT_IN_PART(reach) 1
+#endif
+// The text of a program of reach token R (NONE, DEEP, ...: a list entry's third) where this module holds it.
+#if FT_OT_IN_PART(FT_OT_REACH_NONE)
+#define FT_OT_EMIT_NONE(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_NONE(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_SPLIT)
+#define FT_OT_EMIT_SPLIT(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_SPLIT(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_HAIR)
+#define FT_OT_EMIT_HAIR(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_HAIR(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_CAMERAS)
+#define FT_OT_EMIT_CAMERAS(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_CAMERAS(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_DEEP)
+#define FT_OT_EMIT_DEEP(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_DEEP(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_MERGE)
+#define FT_OT_EMIT_MERGE(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_MERGE(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_MERGE_DEEP)
+#define FT_OT_EMIT_MERGE_DEEP(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_MERGE_DEEP(...)
+#endif
+
+// The direct callables, in FT_OT_DC_LIST's order (the shader binding table's), each in its reach's module.
+#define FT_OT_DC_ENTRY(label, fn, reach)                                                \
+    FT_OT_EMIT_##reach(extern "C" __device__ void __direct_callable__##label(void* args) { \
         gpu::dOtInvoke(&gpu::FT_OT_STRIP fn, args);                                      \
-    }
+    })
 #define FT_OT_STRIP(...) __VA_ARGS__
 FT_OT_DC_LIST(FT_OT_DC_ENTRY)
 #undef FT_OT_DC_ENTRY
 #undef FT_OT_STRIP
+
+#if FT_OT_IN_PART(FT_OT_REACH_NONE)   // the base module's: the rest of the programs
+// What a pipeline's shader binding table puts where a callable stands whose module it does not link (a render that
+// cannot reach it): never called, the callable's dispatcher trapping first on the launch's reach (DOtCommon::reach).
+extern "C" __device__ void __direct_callable__unreached(void*) { __trap(); }
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_GATHER
 // The photon map's gather (kGather): the same samples as the CUDA kernel's thread g of G, the launch's index of its
@@ -569,3 +621,4 @@ extern "C" __global__ void __anyhit__filter() {
 extern "C" __global__ void __exception__report() {
     printf("[rtcores] OptiX exception %d at launch index %u\n", optixGetExceptionCode(), optixGetLaunchIndex().x);
 }
+#endif   // the base module's programs

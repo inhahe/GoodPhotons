@@ -270,6 +270,14 @@ if(CMAKE_CUDA_COMPILER)
                 else()
                     set(family_flags -DFT_OT_FAMILY=0)
                 endif()
+                # A family split by reach (FT_OT_FAMILY_SPLITS, optix_render_dc.h) is a module a part: Name=reach
+                # (FT_OT_PART, an FT_OT_REACH_* value), the base's embedded under the family's own name. Any other
+                # is one module, every program in it.
+                if(family STREQUAL "bdpt")
+                    set(family_parts "Base=0" "Deep=16" "Merge=32" "MergeDeep=48")
+                else()
+                    set(family_parts "Base")
+                endif()
                 foreach(variant still motion)
                     if(variant STREQUAL "motion")
                         set(variant_flags -DFT_OT_MOTION=1)
@@ -282,22 +290,43 @@ if(CMAKE_CUDA_COMPILER)
                         set(variant_sym "")
                         set(variant_says "")
                     endif()
-                    set(ir "${CMAKE_CURRENT_BINARY_DIR}/optix_render_${family}${variant_suffix}.optixir")
-                    set(ir_cpp "${CMAKE_CURRENT_BINARY_DIR}/optix_render_${family}${variant_suffix}_ir.cpp")
-                    add_custom_command(OUTPUT "${ir}"
-                        COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir ${FTRACE_OPTIX_RENDER_FLAGS} ${family_flags}
-                                ${variant_flags} -o "${ir}" "${FTRACE_OPTIX_RENDER_SRC}"
-                        DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
-                        COMMENT "OptiX-IR of src/optix_render_dev.cu, the ${family} programs${variant_says}"
-                        VERBATIM)
-                    add_custom_command(OUTPUT "${ir_cpp}"
-                        COMMAND "${CMAKE_COMMAND}" "-DIN=${ir}" "-DOUT=${ir_cpp}"
-                                -DSYM=ftraceOptix${family_sym}${variant_sym}Ir
-                                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-                        DEPENDS "${ir}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-                        COMMENT "Embedding the OptiX ${family} programs${variant_says}"
-                        VERBATIM)
-                    list(APPEND FTRACE_OPTIX_RENDER_GENERATED "${ir_cpp}")
+                    foreach(part ${family_parts})
+                        string(REPLACE "=" ";" part_kv "${part}")
+                        list(GET part_kv 0 part_name)
+                        list(LENGTH part_kv part_n)
+                        if(part_n GREATER 1)
+                            list(GET part_kv 1 part_reach)
+                            set(part_flags -DFT_OT_PART=${part_reach})
+                        else()
+                            set(part_flags)
+                        endif()
+                        if(part_name STREQUAL "Base")
+                            set(part_sym "")
+                            set(part_suffix "")
+                            set(part_says "")
+                        else()
+                            set(part_sym "${part_name}")
+                            set(part_suffix "_${part_name}")
+                            set(part_says ", part ${part_name}")
+                        endif()
+                        set(ir "${CMAKE_CURRENT_BINARY_DIR}/optix_render_${family}${variant_suffix}${part_suffix}.optixir")
+                        set(ir_cpp
+                            "${CMAKE_CURRENT_BINARY_DIR}/optix_render_${family}${variant_suffix}${part_suffix}_ir.cpp")
+                        add_custom_command(OUTPUT "${ir}"
+                            COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir ${FTRACE_OPTIX_RENDER_FLAGS} ${family_flags}
+                                    ${variant_flags} ${part_flags} -o "${ir}" "${FTRACE_OPTIX_RENDER_SRC}"
+                            DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
+                            COMMENT "OptiX-IR of src/optix_render_dev.cu, the ${family} programs${variant_says}${part_says}"
+                            VERBATIM)
+                        add_custom_command(OUTPUT "${ir_cpp}"
+                            COMMAND "${CMAKE_COMMAND}" "-DIN=${ir}" "-DOUT=${ir_cpp}"
+                                    -DSYM=ftraceOptix${family_sym}${variant_sym}${part_sym}Ir
+                                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                            DEPENDS "${ir}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                            COMMENT "Embedding the OptiX ${family} programs${variant_says}${part_says}"
+                            VERBATIM)
+                        list(APPEND FTRACE_OPTIX_RENDER_GENERATED "${ir_cpp}")
+                    endforeach()
                 endforeach()
                 # The family's direct-call graph, from the programs for motion's PTX: the others are the same code
                 # with every branch on a time compiled out, so their calls are among these, and one graph sizes

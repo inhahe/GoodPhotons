@@ -11,6 +11,8 @@
 // Built only with OptiX's headers (HAVE_OPTIX).
 #pragma once
 
+#include "optix_render_dc.h"   // the reach bits' values (FT_OT_REACH_*)
+
 #include <cstddef>
 #include <string>
 
@@ -40,17 +42,19 @@ const int* movers(unsigned& n);
 enum Family : int { kBackward = 0, kForward = 1, kMapGather = 2, kBdpt = 3, kNumFamilies = 4 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
-// `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair, kOtReachCameras, kOtReachDeep and
-// kOtReachMerge (render_cuda.cu asserts they agree); kReachMotion is the host's alone: it picks the programs for motion
-// (prepare), whose time is live.
+// `reach`): optix_render_dc.h's FT_OT_REACH_*, as the device's gpu::kOtReach* are; kReachMotion is the host's alone:
+// it picks the programs for motion (prepare), whose time is live.
 enum : unsigned {
-    kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
-    kReachHair = 2u,     // the hair code: a material is hair (on a curve or not)
-    kReachMotion = 4u,   // the programs for motion: something moves, at its paths' times (reachOf)
-    kReachCameras = 8u,  // the camera splats: a forward pass with a camera (modes A, B and C)
-    kReachDeep = 16u,    // BDPT's deep vertex stacks: a depth past the default stack's (BDPT_MAXDEPTH)
-    kReachMerge = 32u,   // BDPT's merges: mode J's samples
+    kReachSplit = FT_OT_REACH_SPLIT,       // the split loops: it splits at dispersion and carries a hero bundle
+    kReachHair = FT_OT_REACH_HAIR,         // the hair code: a material is hair (on a curve or not)
+    kReachMotion = 4u,                     // the programs for motion: something moves, at its paths' times (reachOf)
+    kReachCameras = FT_OT_REACH_CAMERAS,   // the camera splats: a forward pass with a camera (modes A, B and C)
+    kReachDeep = FT_OT_REACH_DEEP,         // BDPT's deep vertex stacks: a depth past the default stack's
+    kReachMerge = FT_OT_REACH_MERGE,       // BDPT's merges: mode J's samples
 };
+static_assert((kReachMotion & (FT_OT_REACH_SPLIT | FT_OT_REACH_HAIR | FT_OT_REACH_CAMERAS | FT_OT_REACH_DEEP |
+                               FT_OT_REACH_MERGE)) == 0,
+              "the programs for motion's bit is the host's alone");
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and
 // kReachMotion where something in it moves and its paths carry a time (`timed`: a camera that sees motion, a pass
@@ -64,6 +68,7 @@ struct Prepared {
     int family = -1;        // optixrender::Family; -1: none prepared
     int variant = -1;       // 1: the programs for motion; 0: those that hold the time still
     unsigned reach = 0;     // what the stack holds (DOtCommon::reach)
+    unsigned parts = 0;     // the family's modules its pipeline links (a mask: the base, and those `reach` holds)
     size_t stackBytes = 0;  // the stack a thread OptiX is set to: the heaviest chain of frames `reach` allows
     // What a launch reserves a thread, for every thread the card holds: the stack, and beside it the module's largest
     // frame and a little more (kStackBaseMargin), which the driver reserves whatever the stack.
@@ -73,9 +78,11 @@ struct Prepared {
 // Load family `family`'s programs and make their pipeline for launch parameters of `paramsBytes` bytes (its
 // launch struct's), once a process: the driver compiles them the first time a build uses them (minutes; it
 // caches them) -- those for motion where `reach` holds kReachMotion, the others otherwise, each set loaded on
-// first use. Then size its stack for what a render reaches (`reach`, reachOf's): the direct calls a render
-// cannot make are left out of its deepest chain. The programs in `out`. False, with why in `err` and `out`
-// none, if it cannot -- a failed load kept, and returned again.
+// first use; in a family split by reach (optix_render_dc.h, FT_OT_FAMILY_SPLITS) only the modules `reach` holds,
+// each when a render first reaches it, and a pipeline for each set of them. Then size its stack for what a render
+// reaches (`reach`, reachOf's): the direct calls a render cannot make are left out of its deepest chain. The
+// programs in `out`. False, with why in `err` and `out` none, if it cannot -- a failed load kept, and returned
+// again.
 bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, std::string& err);
 
 // What family `family`'s programs reserve a thread as prepare() last readied them (Prepared::reserveBytes; 0 where

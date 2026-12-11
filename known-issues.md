@@ -570,7 +570,7 @@ condition variable that its end notifies, rather than sleeping -- B through mirr
 of six, no steps), a 32x32 CPU render 0.12 s against 0.28. `tools/check_exit_wait.py` holds it (FTRACE_EXIT_DEBUG:
 the watcher's end under 50 ms in each of eight runs; with the sleep put back it took 7-212 ms).
 
-## OPEN (2026-12-10, 0.467.0): RT-STACK-BASE — a launch on the RT cores reserves its module's largest frame beside its stack
+## DONE (2026-12-11, 0.467.0-0.467.3): RT-STACK-BASE — a launch on the RT cores reserves its module's largest frame beside its stack
 
 Measured with FTRACE_RTCORES_DEBUG's first-launch line (the card's free memory around the launch): for every
 resident thread a launch reserves the stack its pipeline is set to, and beside it the largest direct-callable frame
@@ -588,12 +588,16 @@ reserved: 23.8 GB of 24) paged to system memory and ran 7x slower than its CUDA 
 and `-rtcores auto` takes the CUDA kernel for such a render; check_rtcores fails a launch that takes more than it is
 weighed at.
 
-Open: the base itself. The fix is each family's module split by reach -- the callables only some renders reach
-(`ReachOnly`) compiled into modules of their own, and a pipeline for each reach linking those it reaches -- so a
-render's base is the largest frame it can reach: mode D on the box ~40 KB a thread (7.8 GB), mode J ~53 (10.4 GB);
-deep mode J fits a 24 GB card neither way. (A stack set below the chain, down to none, rendered byte for byte the
-same with no overflow reported, so the frames may well be reserved twice; but OptiX's contract is the chain's whole
-stack, and an overflow need not show, so the stack stays the chain's.)
+The base itself, fixed in 0.467.3: BDPT's module split by reach (FT_OT_FAMILY_SPLITS) -- the callables a reach
+needs compiled into a module of their own (FT_OT_PART), and a pipeline for each set of modules a render reaches,
+its shader binding table putting a trapping stand-in where a callable it leaves out stands -- so a render's base is
+the largest frame it can reach. Measured: mode D on the glass box 40.0 KB a thread, 7.50 GB (15.1 before); deep,
+85.5 KB, 16.0 GB (20.8); mode J 55 KB, 10.8 GB (17.6). Deep mode J reserves its own 55.5 KB frame either way,
+more than a 24 GB card holds beside a render, so `auto` takes its CUDA kernel. The other families are not split:
+the render programs' split loop would save 0.8 GB, the photon programs' largest frame is in their base already.
+(A stack set below the chain, down to none, rendered byte for byte the same with no overflow reported, so the
+frames may well be reserved twice; but OptiX's contract is the chain's whole stack, and an overflow need not
+show, so the stack stays the chain's.)
 
 ## DONE (0.466.1): RT-SPEC-SLOW — mode B through glass spheres or mirrors ran slower on the RT cores than on the CUDA kernel
 

@@ -115,10 +115,10 @@
 #endif
 
 #include "render_cuda.h"
+#include "optix_render_dc.h"   // the OptiX build's lists, and the reach bits' values (FT_OT_REACH_*)
 #ifdef FT_OPTIX
 #include <cuda/std/tuple>
 #include <cuda/std/type_traits>
-#include "optix_render_dc.h"
 #endif
 #include "render_progress.h"
 #include "pattern_device.cuh"   // DPattern / DPatEnvT / dPatternEval — shared with raster_cuda.cu
@@ -247,8 +247,8 @@ namespace gpu {
 #define FT_OT_DC(name) name##_otdc
 // The family's own callables numbered as its shader binding table holds them; the other family's (whose
 // dispatchers the device code declares all the same) a number no table holds -- never called in this one.
-#define FT_OT_DC_ID(label, fn) kOtDc_##label,
-#define FT_OT_DC_ID_OTHER(label, fn) kOtDc_##label = kOtDcNone,
+#define FT_OT_DC_ID(label, fn, reach) kOtDc_##label,
+#define FT_OT_DC_ID_OTHER(label, fn, reach) kOtDc_##label = kOtDcNone,
 enum DOtDc { FT_OT_DC_LIST(FT_OT_DC_ID) kOtDcCount, kOtDcNone = 0x7fff, FT_OT_DC_LIST_OTHER(FT_OT_DC_ID_OTHER) };
 #undef FT_OT_DC_ID
 #undef FT_OT_DC_ID_OTHER
@@ -337,7 +337,7 @@ static constexpr double COORD_REL_EPS = 0.0;
 // that scales them with it, so it renders as the same scene drawn larger does (GPU-MINIATURE-SCALE).
 #ifdef FT_OPTIX
 // The OptiX build reads its launch's scene's (optix_render_dev.cu), which every upload sets as it sets this.
-__device__ double dOtLenScale();
+__device__ static double dOtLenScale();
 #define c_lenScale (::gpu::dOtLenScale())
 #else
 FT_DEVGLOBAL(__constant__ double c_lenScale, = 1.0);   // double: the fp64 build is the host's exact twin
@@ -1814,18 +1814,18 @@ struct DOtThread {
     signed char firstSec[hero::kHeroMax];
     DSphCount sph;
 };
-// What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; the host's twins
-// optixrender::kReachSplit, kReachHair, kReachCameras, kReachDeep and kReachMerge): a direct callable outside it is
-// never called under that stack.
-enum : unsigned { kOtReachSplit = 1u,     // the split loops (-herosplit)
-                  kOtReachHair = 2u,      // the hair code
-                  kOtReachCameras = 8u,   // the forward trace's camera splats
-                  kOtReachDeep = 16u,     // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
-                  kOtReachMerge = 32u };  // the BDPT sample's merges (mode J's)
+// What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; optix_render_dc.h's
+// FT_OT_REACH_*, as the host's optixrender::kReach* are): a direct callable outside it is never called under that
+// stack.
+enum : unsigned { kOtReachSplit = FT_OT_REACH_SPLIT,       // the split loops (-herosplit)
+                  kOtReachHair = FT_OT_REACH_HAIR,         // the hair code
+                  kOtReachCameras = FT_OT_REACH_CAMERAS,   // the forward trace's camera splats
+                  kOtReachDeep = FT_OT_REACH_DEEP,         // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
+                  kOtReachMerge = FT_OT_REACH_MERGE };     // the BDPT sample's merges (mode J's)
 #ifdef FT_OPTIX
-__device__ DOtThread& dOtThread();
+__device__ static DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
-__device__ bool dOtReaches(unsigned bit);
+__device__ static bool dOtReaches(unsigned bit);
 #if FT_OT_MOTION
 // The programs for a scene that moves (optix_render.cpp, kMoving): the path's time its launch index's.
 __device__ static inline float dMotionU() { return dOtThread().motionU; }
@@ -6004,7 +6004,7 @@ __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float
 __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                  unsigned flags, float curveTmin, double& T);
 // The launch index's custom hit slot (DOtSlot).
-__device__ DOtSlot& dOtSlot();
+__device__ static DOtSlot& dOtSlot();
 // The flags a query at the path's time adds (kOtTimed where dTimed), and at the time `tu` a caller read.
 __device__ static inline unsigned dOtTimeFlags(const DScene& sc) { return dTimed(sc) ? kOtTimed : 0u; }
 __device__ static inline unsigned dOtTimeFlagsAt(const DScene& sc, double tu) {
@@ -10041,7 +10041,7 @@ struct DBdptKnobs {
 #define FT_OT_BDPT_KNOBS 0
 #endif
 #if FT_OT_BDPT_KNOBS
-__device__ DBdptKnobs dOtBdptKnobs();
+__device__ static DBdptKnobs dOtBdptKnobs();
 #define c_jSpecOn (::gpu::dOtBdptKnobs().jSpecOn)
 #define c_jChroma (::gpu::dOtBdptKnobs().jChroma)
 #define c_jTrSpec (::gpu::dOtBdptKnobs().jTrSpec)
@@ -10624,9 +10624,9 @@ FT_DEVGLOBAL(__device__ int g_dStopSeen, = 0);
 #ifdef FT_OPTIX
 // The OptiX build's are its launch's (DOtCommon::stopFlag, stopSeen, gatherDone; optix_render_dev.cu): a module's
 // globals are its own, not the CUDA module's, which the host sets by symbol.
-__device__ int* dOtStopFlag();
-__device__ int* dOtStopSeen();
-__device__ unsigned long long* dOtGatherDone();
+__device__ static int* dOtStopFlag();
+__device__ static int* dOtStopSeen();
+__device__ static unsigned long long* dOtGatherDone();
 __device__ __forceinline__ bool dGatherStopped() {
     int* const flag = dOtStopFlag();
     if (flag == nullptr || *(const volatile int*)flag == 0) return false;
@@ -23400,6 +23400,7 @@ __device__ static double dSurfFootprint(const DScene& sc, const DMergeFootprint&
     static_assert(cuda::std::is_same<decltype(&dSurfFootprint), decltype(&dSurfFootprint_otdc)>::value,
                   "the dispatcher's signature is its body's");
     if (!fp.on() || !(fp.r > (Real)0)) return 1.0;
+    if (!dOtReaches(kOtReachMerge)) __trap();   // mode D's launches have a stack and modules without it
     return dOtCall(kOtDc_bdFootprint, &dSurfFootprint_otdc, sc, fp, seed);
 }
 #endif

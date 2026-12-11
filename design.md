@@ -13930,12 +13930,19 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   and the progress counter, `stopFlag`, `stopSeen`, `gatherDone`, null where a launch keeps none), raygen and
   direct callables (`FT_OT_DC_LIST_BACKWARD`, `_FORWARD`, `_GATHER`, `_BDPT`; the other families' dispatchers are
   still declared, `FT_OT_DC_LIST_OTHER`, their ids a number no table holds, `kOtDcNone`), and in the two variants
-  below: eight modules, each compiled by the driver only when a render first wants it, so mode R's compile is
-  what it was. Which families answer the footprint's crossing queries is `FT_OT_FAMILY_CROSSINGS`'s to say
+  below, each compiled by the driver only when a render first wants it, so mode R's compile is what it was.
+  BDPT's is split by reach (`FT_OT_FAMILY_SPLITS`, 0.467.3): a module for the callables each reach needs -- its
+  base (the raygen, the hit, miss and exception programs, mode D's samples and the walk), the deep samples', the
+  merges' (with the footprint) and the deep merges' (`FT_OT_PART`, which `FT_OT_EMIT_<reach>` reads) -- since a
+  launch reserves its modules' largest frame beside its stack (*What a launch reserves*): fourteen modules in all.
+  Which families answer the footprint's crossing queries is `FT_OT_FAMILY_CROSSINGS`'s to say
   (*The footprint's crossing queries*). The host's tables are a family's (`optixrender::FamilyDesc`: its
-  raygens, its callables and the graph of their calls, those only some renders reach, each variant's IR,
-  whether it answers crossing queries), and
-  `prepare(family, ...)` readies one family's programs for the launches that follow. Each family's graph is
+  raygens, its callables, the graph of their calls and what each needs a render to reach -- the list's own third
+  field, `FT_OT_REACH_*`, whose values the host's `kReach*` and the device's `kOtReach*` take -- its parts with
+  each variant's IR, and whether it answers crossing queries), and `prepare(family, ...)` readies one family's
+  programs for the launches that follow: the parts the render's reach holds, each loaded when first reached
+  (`loadPart`), and a pipeline for that set of them (`linkPipeline`, `Programs::pipes`), its shader binding
+  table putting a stand-in that traps (`__direct_callable__unreached`) where a callable it leaves out stands. Each family's graph is
   read from its own PTX (`tools/optix_dc_graph.py --list FT_OT_DC_LIST_<FAMILY>`, into
   `optix_render_<family>_graph.h`). The forward trace's walks -- the single-wavelength photon walk
   (`fwPhoton`) and the hero bundle's (`traceHeroPhoton`) -- are its direct callables, each with `shadeStep`
@@ -14185,7 +14192,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   both routes -- the queued surface gather (`kWfSurfGather`: 0.75 s on the box, 4.1 s on rtbench_meshes), the light
   pass (`kJSurfLightT`, 0.2-0.3 s) and the host's work between the epochs (~1.7 s of the box's 3.2).
 - **The preflight's step down** (0.466.4). The RT cores' programs can reserve more than a route's CUDA kernels (mode
-  D's launches 82 KB a thread against kBdptT's 15.1; mode B's photon programs' 9.2 GB on an RTX 4090 against
+  D's launches 46 KB a thread against kBdptT's 15.1; mode B's photon programs' 9.9 GB on an RTX 4090 against
   kTrace's 3.28: *What a launch reserves*, below). `vramPreflight` (main.cpp) takes the route as a function: where, under `-rtcores auto`, the card
   cannot hold the route on the RT cores beside the render's buffers, it bars them (`cudaSetRtStepDown`) and asks
   again, and keeps the CUDA kernels where they need less -- whether or not the card then holds them, the smaller
@@ -14212,10 +14219,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   its own frame beyond the runtime's limit, so holding the whole made each kernel between the launches reserve more
   (mode B through mirrors 1.30 s against 1.05, mode J on the box 1.80 against 1.30). The debug line warns where a
   launch takes more than it is weighed at, which fails check_rtcores. Mode J's point-merge queue is sized beside
-  the call's own route (`otBdptLocal`: the RT cores' reservation where its launches take them). So mode J at `-max-bounce 12` (a 63.4 KB stack and `bdSampleJDeep`'s 55.4 KB frame: 23 GB) steps
-  down to its CUDA kernel on a 24 GB card; weighed at its stack alone it paged to system memory, 7x slower. Every
-  BDPT render carries mode J's deep frame (mode D on the glass box 16 GB against 0.466.4's 12.3), until the modules
-  are split by reach (known-issues, RT-STACK-BASE).
+  the call's own route (`otBdptLocal`: the RT cores' reservation where its launches take them). So mode J at
+  `-max-bounce 12` (a 63.6 KB stack and `bdSampleJDeep`'s 55.5 KB frame: 24 GB) steps down to its CUDA kernel on a
+  24 GB card; weighed at its stack alone it paged to system memory, 7x slower. Since BDPT's modules are split by
+  reach (0.467.3, RT-STACK-BASE), a render reserves the largest frame of only those it reaches: mode D on the glass
+  box 40 KB a thread, 7.5 GB (with mode J's deep frame in its module, 15.1), deep 85.5 KB, 16 GB (20.8); mode J 55
+  KB, 10.8 GB (17.6).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
@@ -14297,8 +14306,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   a bundle that splits (`bkSamples` takes `bkRadianceHero` for a bundle alone; a lens or a medium that
   varies with the wavelength leaves one wavelength a path), the hair code where a material is hair. The
   launch says what it was sized for (`DOtCommon::reach`), and the dispatcher of each callable outside it
-  traps if it is reached -- never a silent overflow. `kBackwardReachOnly` names them, every entry checked
-  against `FT_OT_DC_LIST_BACKWARD` as the build compiles (the forward trace's programs have none). A third bit, `kReachMotion`, picks the programs for motion (below),
+  traps if it is reached -- never a silent overflow. The lists' third field names what each needs
+  (`FT_OT_DC_LIST_BACKWARD`'s SPLIT and HAIR). A third bit, `kReachMotion`, picks the programs for motion (below),
   whose continuation stack alone holds the movers' intersection program (OptiX's own figure). Past the card's
   memory the stack pages to the host: at 90 KB (24 GB on a 4090) a render ran 3.7x slower, so at the old
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,

@@ -19,16 +19,30 @@
 // function, moves the warps' reconvergence points (the walks ran 2-3x slower, a few lanes in 32 active); as a
 // program of its own it does not.
 //
-// X(label, function): `label` names the program __direct_callable__<label>; `function` is the body it runs
-// (render_cuda_dev.cuh, FT_OT_DC), read only by the device code.
+// X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
+// (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
+// (FT_OT_REACH_<reach>, below): a render that cannot has a stack that leaves its frames out, and in a family split by
+// reach its module is its own.
 //
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
 // loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward), the forward
 // trace's (the photon passes', __raygen__forward), the gathers' (mode M's camera side, __raygen__gather, and
-// mode S's, __raygen__sppmVisible and __raygen__sppmGather) and BDPT's (mode D's, __raygen__bdpt). FT_OT_DC_LIST is
-// the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose dispatchers the device code still declares
-// (never called there).
+// mode S's, __raygen__sppmVisible and __raygen__sppmGather) and BDPT's (modes D's and J's, __raygen__bdpt).
+// FT_OT_DC_LIST is the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose dispatchers the device code
+// still declares (never called there).
 #pragma once
+
+// What a render may reach that the stack holds only for a render that can (a mask: DOtCommon::reach; the host's
+// optixrender::kReach*, the device's gpu::kOtReach*, take these values): the split loops of a render that splits at
+// dispersion (-herosplit), the hair code, the forward trace's camera splats, BDPT's deep vertex stacks and mode J's
+// merges. A list entry's reach is one of these, MERGE_DEEP both of its bits.
+#define FT_OT_REACH_NONE 0
+#define FT_OT_REACH_SPLIT 1
+#define FT_OT_REACH_HAIR 2
+#define FT_OT_REACH_CAMERAS 8
+#define FT_OT_REACH_DEEP 16
+#define FT_OT_REACH_MERGE 32
+#define FT_OT_REACH_MERGE_DEEP 48
 
 #define FT_OT_FAMILY_BACKWARD 0
 #define FT_OT_FAMILY_FORWARD 1
@@ -39,13 +53,13 @@
 #endif
 
 #define FT_OT_DC_LIST_BACKWARD(X)                                                         \
-    X(bkRadianceHeroLoop, (bkRadianceHeroLoop_otdc<false, 0>))                           \
-    X(bkRadianceHeroLoopSplit, (bkRadianceHeroLoop_otdc<true, 0>))                       \
-    X(bkRadiance, (bkRadiance_otdc<0>))                                                  \
-    X(bkInteractHair, (bkInteractHair_otdc))                                             \
-    X(bkGiGather, (bkGiGather_otdc))                                                     \
-    X(bkGiGatherHero, (bkGiGatherHero_otdc))                                             \
-    X(bkHairHeroStep, (bkHairHeroStep_otdc))
+    X(bkRadianceHeroLoop, (bkRadianceHeroLoop_otdc<false, 0>), NONE)                     \
+    X(bkRadianceHeroLoopSplit, (bkRadianceHeroLoop_otdc<true, 0>), SPLIT)                \
+    X(bkRadiance, (bkRadiance_otdc<0>), NONE)                                            \
+    X(bkInteractHair, (bkInteractHair_otdc), HAIR)                                       \
+    X(bkGiGather, (bkGiGather_otdc), NONE)                                               \
+    X(bkGiGatherHero, (bkGiGatherHero_otdc), NONE)                                       \
+    X(bkHairHeroStep, (bkHairHeroStep_otdc), HAIR)
 
 // The forward trace's: a photon's walk, the single-wavelength one and the hero bundle's, each a program as the
 // backward walks are (shadeStep, which each calls at every bounce, inlined into it); and the splats to the
@@ -54,13 +68,13 @@
 // specular splat (fwCamSpecular) queues its connections for kSphConnect (dSpecAsk): its connectors, compiled in,
 // took OptiX over a quarter of an hour.
 #define FT_OT_DC_LIST_FORWARD(X)                                                          \
-    X(fwPhoton, (fwPhoton_otdc))                                                         \
-    X(fwPhotonHero, (traceHeroPhoton_otdc))                                              \
-    X(fwSplatSurface, (splatSurfaceAll_otdc))                                            \
-    X(fwSplatSurfaceHero, (splatSurfaceAllHero_otdc))                                    \
-    X(fwSplatSurfaceHair, (splatSurfaceAllHair_otdc))                                    \
-    X(fwSplatVolume, (splatVolumeAll_otdc))                                              \
-    X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc))
+    X(fwPhoton, (fwPhoton_otdc), NONE)                                                   \
+    X(fwPhotonHero, (traceHeroPhoton_otdc), NONE)                                        \
+    X(fwSplatSurface, (splatSurfaceAll_otdc), CAMERAS)                                   \
+    X(fwSplatSurfaceHero, (splatSurfaceAllHero_otdc), CAMERAS)                           \
+    X(fwSplatSurfaceHair, (splatSurfaceAllHair_otdc), CAMERAS)                           \
+    X(fwSplatVolume, (splatVolumeAll_otdc), CAMERAS)                                     \
+    X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc), CAMERAS)
 
 // The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are; and
 // the footprint's coverage, which the walk calls from four sites -- inlined, each copied the footprint's walks
@@ -68,25 +82,26 @@
 // Mode S's visible points (sppmVisibleSamples) are one too: in their raygen their frame was the continuation's,
 // which every launch of the family reserves on top of the deepest chain.
 #define FT_OT_DC_LIST_GATHER(X)                                                           \
-    X(gaGather, (dPhotonGather_otdc))                                                    \
-    X(gaCoverage, (dGatherCoverage_otdc))                                                \
-    X(gaSppmVisible, (sppmVisibleSamples_otdc))
+    X(gaGather, (dPhotonGather_otdc), NONE)                                              \
+    X(gaCoverage, (dGatherCoverage_otdc), NONE)                                          \
+    X(gaSppmVisible, (sppmVisibleSamples_otdc), NONE)
 
 // BDPT's (modes D and J): a sample of each instantiation (bdSample, render_cuda_bdpt.cuh; mode D's scalar and hero
 // bundle and mode J's merges, each at the default stack and at the deep one), each a program whose frame holds its
-// vertex stacks -- the deep ones' only in a deep render's stack (kReachDeep), the merges' only in mode J's
-// (kReachMerge) -- with the connections it makes, which it calls a hundred times a sample, inlined into it; the
+// vertex stacks -- the deep ones' only in a deep render's stack (DEEP), the merges' only in mode J's (MERGE), each
+// in a module of its own (FT_OT_FAMILY_SPLITS) -- with the connections it makes, which it calls a hundred times a
+// sample, inlined into it; the
 // subpaths' walk (dRandomWalk), which each subpath calls once or twice, a program rather than a copy in each; and the
 // point merges' footprint (dSurfFootprint: its probes' crossing queries), as the gather's coverage is.
 #define FT_OT_DC_LIST_BDPT(X)                                                             \
-    X(bdWalk, (dRandomWalk_otdc))                                                        \
-    X(bdSample, (bdSample_otdc<0, BDPT_MAXDEPTH, false>))                                \
-    X(bdSampleHero, (bdSample_otdc<BDPT_NSEC, BDPT_MAXDEPTH, false>))                    \
-    X(bdSampleDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, false>))                           \
-    X(bdSampleHeroDeep, (bdSample_otdc<BDPT_NSEC, BDPT_DEEPDEPTH, false>))               \
-    X(bdSampleJ, (bdSample_otdc<0, BDPT_MAXDEPTH, true>))                                \
-    X(bdSampleJDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, true>))                           \
-    X(bdFootprint, (dSurfFootprint_otdc))
+    X(bdWalk, (dRandomWalk_otdc), NONE)                                                  \
+    X(bdSample, (bdSample_otdc<0, BDPT_MAXDEPTH, false>), NONE)                          \
+    X(bdSampleHero, (bdSample_otdc<BDPT_NSEC, BDPT_MAXDEPTH, false>), NONE)              \
+    X(bdSampleDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, false>), DEEP)                     \
+    X(bdSampleHeroDeep, (bdSample_otdc<BDPT_NSEC, BDPT_DEEPDEPTH, false>), DEEP)         \
+    X(bdSampleJ, (bdSample_otdc<0, BDPT_MAXDEPTH, true>), MERGE)                         \
+    X(bdSampleJDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, true>), MERGE_DEEP)               \
+    X(bdFootprint, (dSurfFootprint_otdc), MERGE)
 
 // Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
 // FT_OT_CROSSINGS, the host's FamilyDesc::triAnyHit): every family whose code reaches the footprint
@@ -98,6 +113,12 @@
 // Another family's occludedGeometry traps on one. Either kind of family puts the any-hit program
 // (__anyhit__filter) on its plain triangles' hit group.
 #define FT_OT_FAMILY_PASS_STRAIGHT(f) ((f) == FT_OT_FAMILY_FORWARD)
+// Whether family `f`'s module is split by reach: a module a reach among its callables' (optix_render_dev.cu's
+// FT_OT_PART), the base's (FT_OT_REACH_NONE) also holding its raygens and its hit, miss and exception programs, so
+// a render's pipeline links -- and its launches reserve the largest frame of -- only the callables it can reach.
+// A launch reserves its modules' largest frame beside its stack, linked or not: BDPT's are mode J's deep samples'
+// 55.4 KB against mode D's 14.7. The others' reach-only frames are no larger than their base's, or nearly.
+#define FT_OT_FAMILY_SPLITS(f) ((f) == FT_OT_FAMILY_BDPT)
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD
