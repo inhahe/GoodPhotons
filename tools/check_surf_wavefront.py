@@ -24,13 +24,17 @@ the film's atomic sums differs, which moves a float32 pixel by a rounding at mos
     queue carried past a warp (the point-merge line's count), and the inline gather's image.
 
 These render one light-side epoch (`-beamepochs 1`): the point-merge line reports the frame's
-first. And they render on the CUDA kernels (-rtcores off): on the RT cores the inline gather is the
-OptiX programs' compile, whose roundings part from kWfSurfGather's by more than a sum's order (0.00045
-of a pixel on the fog), which check_rtcores' J_box and J_inline hold as they hold every RT route.
+first. The images are compared on the CUDA kernels (-rtcores off): on the RT cores the inline
+gather is the OptiX programs' compile, whose roundings part from kWfSurfGather's by more than a
+sum's order (0.00045 of a pixel on the fog), which check_rtcores' J_box and J_inline hold as they
+hold every RT route. The queue's own checks (every site through it, sites turned away, the waves)
+run on both routes (-rtcores off and on), the queue being the same CUDA kernel's beside either.
 And the waves' sizes (renderBdptCuda's surfWave): with the queue shrunk to 2048 requests
 and FTRACE_WAVE_DEBUG's line a wave, over two epochs, the chunks split into several waves, and no
 wave past the first chunk turns a site away -- each is sized by the band profile the chunk before
 left, the next epoch's first chunk by the last epoch's. Only the first chunk, with no profile, may.
+The two epochs share the frame's queue (CudaBdptBuffers), so the second renders through the queue
+the first made.
 
 Exits 1 on any failure.
 """
@@ -72,12 +76,12 @@ def main():
     check = fogbox.Checks(62)
     logs = []
 
-    def run(tag, args, env, epochs=1):
+    def run(tag, args, env, epochs=1, rt="off"):
         png = os.path.join(d, tag + ".png")
         for stale in (png, png[:-4] + ".pfm"):
             if os.path.exists(stale):
                 os.remove(stale)
-        cmd = [exe, "-in"] + args + ["-mode", "J", "-device", "gpu", "-rtcores", "off", "-seed", "3",
+        cmd = [exe, "-in"] + args + ["-mode", "J", "-device", "gpu", "-rtcores", rt, "-seed", "3",
                                      "-beamepochs", str(epochs), "-hdr", "-no-meter",
                                      "-window-min", "-o", png]
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
@@ -87,53 +91,60 @@ def main():
         pfm = png[:-4] + ".pfm"
         return p.returncode, log, (read_pfm(pfm, top_down=False) if os.path.exists(pfm) else None)
 
-    def pair(name, args, carries=False):
-        """The inline gather's image and the queue's; checks both ran as asked, and with `carries` that
-        some site's queue held more than a warp's photons and carried the rest. Returns the inline image."""
-        rc0, log0, inline = run(name + "_inline", args, {"FTRACE_NOSURFWF": "1"})
-        rc1, log1, queued = run(name + "_queued", args, {})
-        m = LINE.search(log1)
+    def through_queue(name, rc, log, img, carries):
+        """Checks a queued run rendered, every site through the queue, and with `carries` that some
+        site's queue held more than a warp's photons and carried the rest."""
+        m = LINE.search(log)
         if carries:
-            c = CARRIED.search(log1)
+            c = CARRIED.search(log)
             check(name + ": some site's queue carries past a warp", c is not None and int(c.group(1)) > 0,
                   ("%s sites" % c.group(1)) if c else "no count in the point-merge line")
+        check(name + ": the queue renders, every site through it",
+              rc == 0 and img is not None and m is not None and int(m.group(1)) > 0 and m.group(3) == "0",
+              ("%s sites, %s a path, %s inline" % m.groups()) if m else "rc %d, no point-merge line" % rc)
+
+    def pair(name, args, carries=False):
+        """The inline gather's image and the queue's on the CUDA kernels; checks both ran as asked, and
+        the queue on the RT cores too. Returns the inline image."""
+        rc0, log0, inline = run(name + "_inline", args, {"FTRACE_NOSURFWF": "1"})
+        rc1, log1, queued = run(name + "_queued", args, {})
         check(name + ": the inline gather renders, bypassing the queue",
               rc0 == 0 and inline is not None and LINE.search(log0) is None,
               "rc %d%s" % (rc0, ", a point-merge line" if LINE.search(log0) else ""))
-        check(name + ": the queue renders, every site through it",
-              rc1 == 0 and queued is not None and m is not None and int(m.group(1)) > 0
-              and m.group(3) == "0",
-              ("%s sites, %s a path, %s inline" % m.groups()) if m else "rc %d, no point-merge line" % rc1)
+        through_queue(name, rc1, log1, queued, carries)
         if inline is not None and queued is not None:
             r, n = image_diff(inline, queued)
             check(name + ": ...the image the inline gather's", r < ORDER_TOL,
                   "largest change %.2g of the pixel, %d values differ" % (r, n))
+        through_queue(name + " on the RT cores", *run(name + "_queued_rt", args, {}, rt="on"), carries)
         return inline
 
     inline = pair("fog", FOG)
-    rc2, log2, tiny = run("fog_tiny", FOG, {"FTRACE_SURFWFCAP": "32"})
-    m2 = LINE.search(log2)
-    check("fog: a 32-request queue turns sites away inline",
-          rc2 == 0 and m2 is not None and int(m2.group(3)) > 0,
-          ("%s sites, %s inline" % (m2.group(1), m2.group(3))) if m2 else "rc %d" % rc2)
-    if inline is not None and tiny is not None:
-        r, n = image_diff(inline, tiny)
-        check("fog: ...and renders the same image", r < ORDER_TOL,
-              "largest change %.2g of the pixel, %d values differ" % (r, n))
+    for rt in ("off", "on"):
+        where, sfx = (" on the RT cores", "_rt") if rt == "on" else ("", "")
+        rc2, log2, tiny = run("fog_tiny" + sfx, FOG, {"FTRACE_SURFWFCAP": "32"}, rt=rt)
+        m2 = LINE.search(log2)
+        check("fog%s: a 32-request queue turns sites away inline" % where,
+              rc2 == 0 and m2 is not None and int(m2.group(3)) > 0,
+              ("%s sites, %s inline" % (m2.group(1), m2.group(3))) if m2 else "rc %d" % rc2)
+        if rt == "off" and inline is not None and tiny is not None:
+            r, n = image_diff(inline, tiny)
+            check("fog: ...and renders the same image", r < ORDER_TOL,
+                  "largest change %.2g of the pixel, %d values differ" % (r, n))
 
-    rc3, log3, _ = run("fog_sized", FOG, {"FTRACE_SURFWFCAP": "2048", "FTRACE_WAVE_DEBUG": "1"},
-                       epochs=2)
-    waves = [tuple(int(g) for g in m.groups()) for m in WAVE.finditer(log3)]
-    starts = [i for i, w in enumerate(waves) if w[0] == 0]   # a chunk's first wave
-    later = waves[starts[1]:] if len(starts) > 1 else []
-    check("fog: a 2048-request queue splits the chunks into waves",
-          rc3 == 0 and len(starts) >= 2 and len(waves) >= 2 * len(starts),
-          "rc %d, %d waves in %d chunks" % (rc3, len(waves), len(starts)))
-    away = sum(w[3] for w in later)
-    check("...none past the first chunk turning a site away",
-          len(later) > 0 and away == 0,
-          "%d sites turned away in %d waves (the first chunk: %d)"
-          % (away, len(later), sum(w[3] for w in waves[:len(waves) - len(later)])))
+        rc3, log3, _ = run("fog_sized" + sfx, FOG,
+                           {"FTRACE_SURFWFCAP": "2048", "FTRACE_WAVE_DEBUG": "1"}, epochs=2, rt=rt)
+        waves = [tuple(int(g) for g in m.groups()) for m in WAVE.finditer(log3)]
+        starts = [i for i, w in enumerate(waves) if w[0] == 0]   # a chunk's first wave
+        later = waves[starts[1]:] if len(starts) > 1 else []
+        check("fog%s: a 2048-request queue splits the chunks into waves" % where,
+              rc3 == 0 and len(starts) >= 2 and len(waves) >= 2 * len(starts),
+              "rc %d, %d waves in %d chunks" % (rc3, len(waves), len(starts)))
+        away = sum(w[3] for w in later)
+        check("...none past the first chunk turning a site away",
+              len(later) > 0 and away == 0,
+              "%d sites turned away in %d waves (the first chunk: %d)"
+              % (away, len(later), sum(w[3] for w in waves[:len(waves) - len(later)])))
 
     pair("chroma", CHROMA)
     pair("wide", WIDE, carries=True)

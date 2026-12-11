@@ -1,6 +1,8 @@
 // The GPU backend's host side and the kernels without launch bounds. The device code it shares
 // with the register-capped units is in render_cuda_dev.cuh and render_cuda_dev2.cuh, whose
 // opening comment says why it is split; the account of the backend begins there.
+#include <optional>
+
 #include "render_cuda_dev.cuh"
 
 namespace gpu {
@@ -734,13 +736,6 @@ public:
         frees_.push_back([&p] {
             if (p) cudaFree((void*)p);
             p = nullptr;
-        });
-    }
-    // An event, destroyed likewise.
-    void addEvent(cudaEvent_t& e) {
-        frees_.push_back([&e] {
-            if (e) cudaEventDestroy(e);
-            e = nullptr;
         });
     }
     ~DeviceFrees() {
@@ -3524,7 +3519,21 @@ static void gpuSppChunks(long long spp, const SppProgress& prog, Film& out,
 struct ThrustArena {
     struct Block { char* p; size_t cap, off; };
     std::vector<Block> blocks;
-    void reset() { for (Block& b : blocks) b.off = 0; }
+    // Each build carves from the start again, out of one block: blocks the last build added beside the first (each
+    // one carve too large for any block's rest) become one of their total size. So the arena holds about what one
+    // build carves however many it serves, where first-fit kept every size it had outgrown beside the larger.
+    void reset() {
+        if (blocks.size() > 1) {
+            size_t total = 0;
+            for (Block& b : blocks) {
+                total += b.cap;
+                cudaFree(b.p);
+            }
+            blocks.assign(1, Block{nullptr, total, 0});
+            CUDA_CHECK(cudaMalloc(&blocks[0].p, total));
+        }
+        for (Block& b : blocks) b.off = 0;
+    }
     char* alloc(size_t n) {
         n = (n + 255) & ~(size_t)255;                    // 256-byte aligned carves
         for (Block& b : blocks)
@@ -3693,7 +3702,7 @@ struct JSurfDev {
         ptsCap = misCap = cellKeyCap = orderCap = cellStartCap = tagCap = 0;
         arena.release();
     }
-    // Of a call's buffers (CudaBdptBuffers), released with them: seven device buffers, one of
+    // Of a frame's buffers (CudaBdptBuffers), released with them: seven device buffers, one of
     // them the photon slab.
     ~JSurfDev() { release(); }
     JSurfDev() = default;
@@ -3701,32 +3710,55 @@ struct JSurfDev {
     JSurfDev& operator=(const JSurfDev&) = delete;
 };
 
-// What mode J's calls of one frame keep from each to the next (cudaBdptBuffersMake): the films, the surface map's
-// buffers (grown, not remade), and the beam and point-merge queues with their counters and the waves' timing events,
-// each queue made by the first call that wants it and kept as that call sized it. A frame of short epochs made and
-// freed them every call: 919 allocations and 2263 frees over a 64-epoch render of the glass box, 0.5 s of its 3.3
-// (J-EPOCH-HOST). A call given none keeps its own, released on every way out (a launch that fails on the RT cores
-// under -rtcores on throws).
+// What mode J's calls of one frame keep from each to the next (cudaBdptBuffersMake): the films, the surface map's and
+// the beam tree's buffers (grown, not remade), and the beam and point-merge queues with their counters and the waves'
+// timing events, each queue made by the first call that wants it. The point-merge queue, sized from the room a call
+// leaves beside everything it allocates before it, is made again where that room may have moved (renderBdptCuda,
+// releaseSq). A call given none keeps its own, released on every way out (a launch that fails on the RT cores under
+// -rtcores on throws).
 struct CudaBdptBuffers {
     double* cam = nullptr;
     double* splat = nullptr;
     size_t npix = 0;   // the films' pixels
     JSurfDev jdev;
+    JBeamDev jbvh;
     gpu::DWfQueue wq{};   // the beam queue, where made (wq.segs)
     int* wfCounters = nullptr;
     cudaEvent_t wfEv[4] = {};
     gpu::DSurfQueue sq{};   // the point-merge queue, where made (sq.reqs)
     int* sqCounters = nullptr;
     cudaEvent_t sqEv[2] = {};
-    // its sizing done, so the frame's calls keep what it made: a queue, or none for want of room
+    // Its sizing done, so later calls keep what it made (a queue, or none for want of room); and what it was sized
+    // beside: whether the room limited it (`sqTight`), the beam map's sub-beams and the surface map's photon slots
+    // (jDevCapOf).
     bool sqSized = false;
     bool sqShrunk = false;   // FTRACE_SURFWFCAP took effect
+    bool sqTight = false;
+    size_t sqBeams = 0;
+    long long sqPhotonCap = 0;
+    // The point-merge queue released, for the next call to size again.
+    void releaseSq() {
+        for (cudaEvent_t& e : sqEv) {
+            if (e) cudaEventDestroy(e);
+            e = nullptr;
+        }
+        cudaFree(sq.reqs);
+        cudaFree(sq.spec);
+        cudaFree(sq.chroma);
+        cudaFree(sqCounters);
+        sq = gpu::DSurfQueue{};
+        sqCounters = nullptr;
+        sqSized = sqShrunk = sqTight = false;
+        sqBeams = 0;
+        sqPhotonCap = 0;
+    }
     void release() {
         cudaFree(cam);
         cudaFree(splat);
         cam = splat = nullptr;
         npix = 0;
         jdev.release();
+        jbvh.release();
         for (cudaEvent_t& e : wfEv) {
             if (e) cudaEventDestroy(e);
             e = nullptr;
@@ -3738,17 +3770,7 @@ struct CudaBdptBuffers {
         cudaFree(wfCounters);
         wq = gpu::DWfQueue{};
         wfCounters = nullptr;
-        for (cudaEvent_t& e : sqEv) {
-            if (e) cudaEventDestroy(e);
-            e = nullptr;
-        }
-        cudaFree(sq.reqs);
-        cudaFree(sq.spec);
-        cudaFree(sq.chroma);
-        cudaFree(sqCounters);
-        sq = gpu::DSurfQueue{};
-        sqCounters = nullptr;
-        sqSized = sqShrunk = false;
+        releaseSq();
     }
     CudaBdptBuffers() = default;
     CudaBdptBuffers(const CudaBdptBuffers&) = delete;
@@ -3772,6 +3794,12 @@ static int jDevLightLevel() {
     int level = g_jHostLight ? 0 : 3;
     if (const char* e = std::getenv("FTRACE_JDEVLIGHT")) level = std::atoi(e);
     return level;
+}
+// The photon slots the device reserves for mode J's surface map `smap` (renderBdptCuda): what the host sized for a
+// device-drawn map whose host pass traced only the beams' subpaths (SurfMap::devCap, mode J's fixed map), else twice
+// the host map's photons; 0 without a map.
+static long long jDevCapOf(const bdpt::SurfMap* smap) {
+    return smap ? (smap->devCap > 0 ? smap->devCap : (long long)smap->pts.size() * 2 + 1024) : 0;
 }
 bool cudaJSurfOnDevice() { return jDevLightLevel() != 0; }
 bool cudaJSurfHostless() { const int l = jDevLightLevel(); return l == 1 || l == 3; }
@@ -4433,9 +4461,16 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
               (const void*)kWfSurfGather});
 
     const size_t npix = (size_t)resX * resY;
-    // The call's films, queues and surface map: its frame's (`bufs`), else its own, released on every way out.
-    CudaBdptBuffers ownBufs;
-    CudaBdptBuffers& B = bufs ? *bufs : ownBufs;
+    // The call's films, queues and maps' buffers: its frame's (`bufs`), else its own, released on every way out.
+    std::optional<CudaBdptBuffers> ownBufs;
+    if (!bufs) ownBufs.emplace();
+    CudaBdptBuffers& B = bufs ? *bufs : *ownBufs;
+    // The frame's point-merge queue is sized from the room left beside what a call allocates before it (an eighth of
+    // it), and kept while that holds. It is made again, after this call's own allocations, where the room limited it
+    // -- the room moves from call to call: the camera pass's reservation held or not, the maps' sizes -- or where
+    // this call's maps outgrow those it was sized beside; and where the beam queue is made after it (below).
+    if (B.sqSized && (B.sqTight || (bmap ? bmap->beams.size() : 0) > B.sqBeams || jDevCapOf(smap) > B.sqPhotonCap))
+        B.releaseSq();
     if (B.npix != npix) {
         cudaFree(B.cam);
         cudaFree(B.splat);
@@ -4451,8 +4486,9 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     CUDA_CHECK(cudaMemset(d_splat, 0, npix * 3 * sizeof(double)));
     // A CHUNKED render (gpuSppChunks) stops part-way: its kernels honour the device stop flag
     // (DeviceStopScope), and a chunk the stop cut short is dropped. Its partial sums in d_cam /
-    // d_splat need no undoing: gpuSppChunks downloads nothing after a dropped chunk, and the films
-    // are freed unread. A single-shot render honours no stop and runs whole.
+    // d_splat need no undoing: gpuSppChunks downloads nothing after a dropped chunk, and the next
+    // call to render into the films clears them first (above). A single-shot render honours no
+    // stop and runs whole.
     const bool abortable = prog && prog->report;
     std::unique_ptr<DeviceStopScope> stopScope;
     if (abortable) stopScope = std::make_unique<DeviceStopScope>();
@@ -4499,7 +4535,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // FTRACE_JLBVH=1: rebuild the NODES on the device over the very same sub-beams. Same beams,
     // same gather, a different tree -- so an image difference is a traversal-acceptance
     // difference and a time difference is tree quality, with no third variable to blame.
-    JBeamDev jbvh;
+    JBeamDev& jbvh = B.jbvh;
     if (dbm.beams && bmap && !bmap->beams.empty() && wantLbvh) {
         const int nb = (int)bmap->beams.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -4555,11 +4591,10 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // path every byte `uploadSurfMapCuda` converts and ships is overwritten a few lines later.
     const int jdevLevel = jDevLightLevel();
     // The subpaths the device draws its surface map from, and the photon slots it reserves: the
-    // host map's own count and twice its size, or what the host sized for a device-drawn map
-    // whose host pass traced only the beams' subpaths (SurfMap::devPaths, mode J's fixed map).
+    // host map's own count, or what the host sized for a device-drawn map whose host pass traced
+    // only the beams' subpaths (SurfMap::devPaths, mode J's fixed map); jDevCapOf.
     const long long jDevPaths = smap ? (smap->devPaths > 0 ? smap->devPaths : smap->nEmitted) : 0;
-    const long long jDevCap   = smap ? (smap->devCap > 0 ? smap->devCap
-                                                         : (long long)smap->pts.size() * 2 + 1024) : 0;
+    const long long jDevCap   = jDevCapOf(smap);
     const bool jDevLight = smap && jDevPaths > 0 && jdevLevel != 0;
 
     DSurfMap dsm{};
@@ -4694,6 +4729,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     const bool wantWq = dbm.gathers() &&
                         !(std::getenv("FTRACE_NOWAVEFRONT") && std::atoi(std::getenv("FTRACE_NOWAVEFRONT")) != 0);
     if (wantWq && !B.wq.segs) {
+        if (B.sqSized) B.releaseSq();   // sized without this queue beside it: made again after it (below)
         DWfQueue& wq = B.wq;
         int*& d_wfCounters = B.wfCounters;
         const int segCap = kWfSegCap;        // 408 B each (~428 MB), 104 of them JSPEC's
@@ -4710,32 +4746,33 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         CUDA_CHECK(cudaMalloc(&wq.segs, (size_t)segCap * sizeof(DWfSeg)));
         CUDA_CHECK(cudaMalloc(&wq.hits, (size_t)hitCap * sizeof(DWfHit)));
         CUDA_CHECK(cudaMalloc(&wq.resume, (size_t)segCap * sizeof(int)));
-        // ...and, where the merge weights read their camera half at the beam's wavelength
-        // (UPBP-W-CHROMATIC), that half's two bin tables per slot: 384 B each (~400 MB). Only
-        // with room to spare: without the table a chromatic segment is gathered inline in the
-        // camera kernel (the queue test there), which is slower but the same estimator, where a
-        // failed or paged-out allocation would abort the render or crawl it.
-        if (g_jTrSpecHost && g_jChromaHost) {
-            const size_t want = (size_t)segCap * 2 * DCHROMA_K * sizeof(double);
-            size_t freeB = 0, totalB = 0;
-            const bool room = cudaMemGetInfo(&freeB, &totalB) == cudaSuccess &&
-                              freeB > want + ((size_t)512 << 20);
-            if (!room || cudaMalloc(&wq.chroma, want) != cudaSuccess) {
-                (void)cudaGetLastError();   // a failed cudaMalloc leaves its error behind
-                wq.chroma = nullptr;
-                static bool said = false;
-                if (!said) {
-                    said = true;
-                    std::printf("[jchroma] no room on the device for the wavefront queue's chroma "
-                                "table (%.0f MB): chromatic segments are gathered inline -- "
-                                "slower, the same estimator\n", want / 1048576.0);
-                }
-            }
-        }
         CUDA_CHECK(cudaMalloc(&d_wfCounters, 4 * sizeof(int)));
         wq.nSegs = d_wfCounters; wq.nHits = d_wfCounters + 1; wq.overflow = d_wfCounters + 2;
         wq.segCap = segCap; wq.hitCap = hitCap;
         for (auto& e : B.wfEv) CUDA_CHECK(cudaEventCreate(&e));
+    }
+    // ...and, where the merge weights read their camera half at the beam's wavelength
+    // (UPBP-W-CHROMATIC), that half's two bin tables per slot: 384 B each (~400 MB). Only
+    // with room to spare: without the table a chromatic segment is gathered inline in the
+    // camera kernel (the queue test there), which is slower but the same estimator, where a
+    // failed or paged-out allocation would abort the render or crawl it. Asked again by each
+    // call that finds it missing, as the room moves.
+    if (wantWq && B.wq.segs && !B.wq.chroma && g_jTrSpecHost && g_jChromaHost) {
+        const size_t want = (size_t)B.wq.segCap * 2 * DCHROMA_K * sizeof(double);
+        size_t freeB = 0, totalB = 0;
+        const bool room = cudaMemGetInfo(&freeB, &totalB) == cudaSuccess &&
+                          freeB > want + ((size_t)512 << 20);
+        if (!room || cudaMalloc(&B.wq.chroma, want) != cudaSuccess) {
+            (void)cudaGetLastError();   // a failed cudaMalloc leaves its error behind
+            B.wq.chroma = nullptr;
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::printf("[jchroma] no room on the device for the wavefront queue's chroma "
+                            "table (%.0f MB): chromatic segments are gathered inline -- "
+                            "slower, the same estimator\n", want / 1048576.0);
+            }
+        }
     }
     DWfQueue wq = wantWq ? B.wq : DWfQueue{};
     int* const d_wfCounters = wantWq ? B.wfCounters : nullptr;
@@ -4770,11 +4807,13 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // kSurfReqCap requests (surfReqBytes each), or what an eighth of the memory left beside the
     // camera kernel's local memory holds. Its waves are sized by surfWave, below; a site past the
     // requests is gathered inline.
-    // It is the frame's (B) too, sized by the first call that wants it -- the room it leaves read then -- and kept, or
-    // its absence where there was no room.
+    // It is the frame's (B) too, sized by a call that wants it and finds none sized -- the room it leaves read then --
+    // and kept, or its absence where there was no room, while that room holds (the rule at the call's top).
     const bool wantSq = dsm.kappaS > 0.0 && surfGatherQueued();
     if (wantSq && !B.sqSized) {
         B.sqSized = true;
+        B.sqBeams = bmap ? bmap->beams.size() : 0;
+        B.sqPhotonCap = jDevCapOf(smap);
         DSurfQueue& sq = B.sq;
         int*& d_sqCounters = B.sqCounters;
         bool& sqShrunk = B.sqShrunk;
@@ -4797,14 +4836,14 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         // small frame takes several waves, or with a tiny n turns sites away every wave:
         // tools/check_surf_wavefront.py requires the waves' sizes and the same image.
         const long long cap = mergeQueueCap(room, surfReqBytes(), kSurfReqCap, "FTRACE_SURFWFCAP", sqShrunk);
+        B.sqTight = !sqShrunk && cap < kSurfReqCap;   // the room limited it: none, or fewer than the most
         if (cap > 0) {
             sq.cap = (int)cap;
             CUDA_CHECK(cudaMalloc(&sq.reqs, (size_t)cap * sizeof(DSurfReq)));
             if (g_jSpecHost) CUDA_CHECK(cudaMalloc(&sq.spec, (size_t)cap * sizeof(DJSpec)));
             if (g_jTrSpecHost && g_jChromaHost)
                 CUDA_CHECK(cudaMalloc(&sq.chroma, (size_t)cap * 2 * DCHROMA_K * sizeof(double)));
-            CUDA_CHECK(cudaMalloc(&d_sqCounters, 3 * sizeof(int)));
-            CUDA_CHECK(cudaMemset(d_sqCounters, 0, 3 * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_sqCounters, 3 * sizeof(int)));   // zeroed by each call (below)
             sq.nReqs = d_sqCounters; sq.overflow = d_sqCounters + 1; sq.carried = d_sqCounters + 2;
             for (auto& e : B.sqEv) CUDA_CHECK(cudaEventCreate(&e));
         } else {

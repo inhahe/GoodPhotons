@@ -4,8 +4,9 @@
 
 Under -rtcores on a failed launch throws out of the render (otRouteFailed), which -serve catches before the next
 frame. Mode J's beam queue (some 0.9 GB: its segments, hits and resume slots) and point-merge queue, their counters
-and events, are freed by a guard on every way out (renderBdptCuda's jFrees); freed only at the render's end, as they
-once were, a failed frame left them on the card for the rest of the session. One -serve process renders check_rtcores'
+and events, are the frame's buffers (CudaBdptBuffers), freed on every way out by their owner (the epoch loop's, or
+the call's own); freed only at the render's end, as they once were, a failed frame left them on the card for the
+rest of the session. One -serve process renders check_rtcores'
 fog box three times in mode J at one sample (two launches a frame), the second frame's first launch made to fail
 (FTRACE_RTCORES_FAIL_BDPT_LAUNCH=3), and the VRAM preflight's free memory before the third frame must be what it was
 before the second -- within 0.1 GB, where a leaked beam queue takes 0.9.

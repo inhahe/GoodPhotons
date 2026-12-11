@@ -492,6 +492,13 @@ long long cudaLastBdptSetupWork();
 // callbacks, between chunks: mode J's epoch 0 prices a sample on its first chunk. 0 outside one.
 long long cudaBdptCallWork();
 
+// What mode J's renderBdptCuda calls of one frame keep from each to the next -- the films, the maps' device buffers,
+// the beam and point-merge queues (render_cuda.cu): made by the frame's epoch loop, handed to each of its calls,
+// released with the frame. Null where no device is available; cudaBdptBuffersRelease(null) is a no-op.
+struct CudaBdptBuffers;
+CudaBdptBuffers* cudaBdptBuffersMake();
+void cudaBdptBuffersRelease(CudaBdptBuffers* b);
+
 // GPU bidirectional path trace (mode D). Renders `spp` samples per pixel at the given
 // resolution and returns the film accumulated as a SUM over spp (display divides by
 // spp: writeFilm(film, spp)). maxDepth is the maximum path length in edges (clamped to
@@ -521,13 +528,9 @@ long long cudaBdptCallWork();
 // it instead of uploading the scene itself.
 // The samples take the RT cores where they can (-rtcores; cudaBdptRtRoute weighs the same route),
 // mode J's queues and its device light pass staying on their CUDA kernels.
-// What mode J's calls of one frame keep from each to the next -- the films, the surface map's buffers, the beam and
-// point-merge queues -- rather than make and free every call (render_cuda.cu, J-EPOCH-HOST): made by the frame's
-// epoch loop, handed to each of its calls, released with the frame. Null where no device is available;
-// cudaBdptBuffersRelease(null) is a no-op.
-struct CudaBdptBuffers;
-CudaBdptBuffers* cudaBdptBuffersMake();
-void cudaBdptBuffersRelease(CudaBdptBuffers* b);
+// `bufs`, when non-null, is the frame's CudaBdptBuffers, which the call renders with and leaves for the frame's next:
+// every call handed one renders one frame of one render (its camera, resolution and mode J's switches); null, the
+// call makes its own and releases them.
 Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                     long long spp, int maxDepth, bool diffraction,
                     const SppProgress* prog = nullptr, int heroC = 1,

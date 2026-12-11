@@ -2728,10 +2728,14 @@ realization draws the same transmittances in every frame. What an epoch still co
 that frame in 194 s, K = 8 in 161 s (173 s before the hold). The wall-clock refresh paces its
 epochs by this same overhead, so it refreshes more often too: a 60 s `gallery_rain` still at
 640x360 now averages 14 realizations, against 6 before. The frame's epochs share their device buffers the same way
-(0.467.5, J-EPOCH-HOST): the films, the surface map's (`JSurfDev`, grown, not remade) and the beam and point-merge
-queues with their counters and events (`CudaBdptBuffers`, `cudaBdptBuffersMake`), each queue made by the first call
-that wants it and kept as that call sized it -- the point-merge queue's room read then -- where every call made and
-freed them, the queue alone some hundreds of MB.
+(0.467.5, J-EPOCH-HOST): the films, the surface map's and the device beam tree's (`JSurfDev`, `JBeamDev`: grown, not
+remade) and the beam and point-merge queues with their counters and events (`CudaBdptBuffers`,
+`cudaBdptBuffersMake`), each queue made by the first call that wants it, where every call made and freed them, the
+point-merge queue alone some hundreds of MB. That queue takes an eighth of the room a call leaves beside everything
+it allocates first (its maps, the beam queue, the camera pass's reservation), so a call makes it again where that
+room may have moved: where the room limited it (it may be larger now: on the frame's first call the camera pass's
+reservation is still to come), where the call's maps outgrow those it was sized beside, and where the beam queue is
+made after it. A frame's calls with room to spare keep it; on a full card each sizes its own, as before.
 
 **And a batch keeps them (0.393.0).** Under fixed epochs every frame of a flyby renders the same K
 realizations, so `BatchCache` (main.cpp; `-beamfreeze`'s one realization lived there before) keeps
@@ -14190,7 +14194,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   queue's kernels (`kWfBeamHits`, `kWfBeamEval`), the queued surface gather (`kWfSurfGather`) and the light pass
   (`kJSurfLightT`) stay CUDA's, running between the launches, so a launch with merges holds the programs' stack
   first (`otHoldStack`); the VRAM preflight and the meter weigh the route with them (`cudaBdptRtRoute`). A launch
-  that fails under `-rtcores on` throws through the render, whose queues a guard frees on every way out (`jFrees`:
+  that fails under `-rtcores on` throws through the render, whose queues are freed with the frame's buffers on every
+  way out (`CudaBdptBuffers`, owned by the epoch loop or the call:
   `tools/check_rt_fail_frees.py` holds a `-serve` session's free memory across such a frame). Images
   agree as mode D's do, with the epochs fixed (check_rtcores' mode-J cases pass `-beamepochs`: otherwise the
   camera pass's work, which a rounding moves, places the light side's maps). Measured (0.467.0, RTX 4090, 64 spp at
@@ -14230,7 +14235,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   its own frame beyond the runtime's limit, so holding the whole made each kernel between the launches reserve more
   (mode B through mirrors 1.30 s against 1.05, mode J on the box 1.80 against 1.30). The debug line warns where a
   launch takes more than it is weighed at, which fails check_rtcores. Mode J's point-merge queue is sized beside
-  the call's own route (`otBdptLocal`: the RT cores' reservation where its launches take them). So mode J at
+  the route of the call that sizes it (`otBdptLocal`: the RT cores' reservation where its launches take them). So mode J at
   `-max-bounce 12` (a 63.6 KB stack and `bdSampleJDeep`'s 55.5 KB frame: 24 GB) steps down to its CUDA kernel on a
   24 GB card; weighed at its stack alone it paged to system memory, 7x slower. Since BDPT's modules are split by
   reach (0.467.3, RT-STACK-BASE), a render reserves the largest frame of only those it reaches: mode D on the glass
