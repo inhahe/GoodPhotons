@@ -20911,9 +20911,8 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
     // Memory this process already holds, which `freeB` below is short of and which must not
     // be blamed on another program: the local reservation its context keeps from whatever
     // kernel of ours ran before (cudaLocalReservedBytes, measured), and what OIDN may hold
-    // on the same GPU. A launch reuses the reservation and needs anew only what it adds: the
-    // driver replaces it with the larger (measured: a mode-D launch on the RT cores after a
-    // mode-B one grew the card's take by the difference, 33.9 KB a thread, with no paging).
+    // on the same GPU. A launch reuses the reservation and needs anew only what it adds
+    // (cudaLocalReusableBytes): the driver replaces it with the larger.
     const size_t held   = cudaLocalReservedBytes();
     const size_t ours   = held + oidnrt::deviceMemoryAllowance() + heldScene;
     size_t freeB = 0, totalB = 0;
@@ -20921,7 +20920,7 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
     // Headroom on top of the local-memory reservation and the buffers for the scene upload and
     // the driver's own context: 256 MB covers them with room to spare.
     const auto needAllOf = [&](size_t local) {
-        return local - std::min(held, local) + buffers + kVramHeadroomBytes;
+        return local - cudaLocalReusableBytes(local) + buffers + kVramHeadroomBytes;
     };
     const double toGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
     // The RT cores' programs reserve more than some CUDA kernels' local memory (mode D's launches 46 KB a thread
@@ -20941,7 +20940,7 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
             cudaSetRtStepDown(false);
         }
     }
-    const size_t reused = std::min(held, needLocal);
+    const size_t reused = cudaLocalReusableBytes(needLocal);
     const size_t needAll = needAllOf(needLocal);
     // Always say what the card looks like. This one line is what turns "the render
     // is mysteriously hung" into "something else is holding 20 of my 24 GB", which

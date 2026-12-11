@@ -11,7 +11,7 @@
 // Built only with OptiX's headers (HAVE_OPTIX).
 #pragma once
 
-#include "optix_render_dc.h"   // the reach bits' values (FT_OT_REACH_*)
+#include "optix_reach.h"   // the reach bits' values (FT_OT_REACH_*)
 
 #include <cstddef>
 #include <string>
@@ -89,12 +89,16 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, s
 // that failed or none was): what the VRAM preflight weighs for a route that asked just before.
 size_t reserveBytesPerThread(Family family);
 
-// What the context's local memory holds a thread at least of the programs' (render_cuda.cu cudaLocalReservedBytes),
-// which OptiX keeps out of the CUDA runtime's stack limit (holdStack): the most any launch reserved since the limit
-// last changed (Prepared::reserveBytes) less kStackBaseMargin, the most that figure overstates it by; 0 before one or
-// where the limit has changed since. A change of the limit -- a CUDA kernel's launch raising it to its own need, a
-// hold -- remakes that memory at the limit's size.
-size_t launchedReserveBytes();
+// What the context's local memory holds a thread at least, by this process's account (render_cuda.cu
+// cudaLocalReservedBytes): the larger of the CUDA runtime's stack limit and the most any launch reserved since the
+// limit last changed (Prepared::reserveBytes) less kStackBaseMargin, the most that figure overstates it by. OptiX
+// keeps its programs' reservation out of the limit (holdStack); a change of the limit -- a CUDA kernel's launch
+// raising it to its own need, a hold -- remakes the memory at the limit's size.
+size_t heldBytesPerThread();
+
+// Whether a launch since the CUDA runtime's stack limit last changed reserved exactly `reserveBytes` a thread
+// (Prepared::reserveBytes): a route at that reservation finds it held whole, where heldBytesPerThread is a bound.
+bool reservationHeld(size_t reserveBytes);
 
 // Queue raygen `raygen` (its name, e.g. "__raygen__backward") of programs `p` over `width` launch indices on
 // the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct), their

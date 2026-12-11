@@ -14136,8 +14136,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `c_jDispAll` (the walk's, behind its carrier), `c_jDeltaMerge`, `c_jHalf`, `c_dbgOnlyS`/`T` -- the launch carries
   (`DBdptKnobs`, the sun's targets in device memory), which the programs read through `dOtBdptKnobs` (an OptiX
   module's globals are its own). The bdpt family's alone, which defines it (`FT_OT_BDPT_KNOBS`): the other families'
-  code that reads one -- the gather's beam code reads `c_jSpecOn` and `c_route*` -- keeps the module's own global at
-  its default, so their modules link whatever the optimizer leaves out. Mode
+  code that reads one -- the gather's beam code reads `c_jSpecOn` and `c_route*` -- reads its module's own, static,
+  at its default (`FT_OT_DEFAULTED`; the OptiX unit only declares `FT_DEVGLOBAL`'s), so their modules link whatever
+  the optimizer leaves in. Mode
   J's merges are the same family's (*Mode J's samples*, below); mode U keeps its CUDA kernels.
   OptiX will not link a function a direct callable calls out of line that reads the launch index (the path's
   time, `dMotionU`) and makes no OptiX call: the programs for motion failed with an unresolved copy of it in each
@@ -14184,7 +14185,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   without (an epoch whose maps drew empty, `-nojsurf` without media, the meter's frames) asks mode D's. The beam
   queue's kernels (`kWfBeamHits`, `kWfBeamEval`), the queued surface gather (`kWfSurfGather`) and the light pass
   (`kJSurfLightT`) stay CUDA's, running between the launches, so a launch with merges holds the programs' stack
-  first (`otHoldStack`); the VRAM preflight and the meter weigh the route with them (`cudaBdptRtRoute`). Images
+  first (`otHoldStack`); the VRAM preflight and the meter weigh the route with them (`cudaBdptRtRoute`). A launch
+  that fails under `-rtcores on` throws through the render, whose queues a guard frees on every way out (`jFrees`:
+  `tools/check_rt_fail_frees.py` holds a `-serve` session's free memory across such a frame). Images
   agree as mode D's do, with the epochs fixed (check_rtcores' mode-J cases pass `-beamepochs`: otherwise the
   camera pass's work, which a rounding moves, places the light side's maps). Measured (0.467.0, RTX 4090, 64 spp at
   320x180, Nsight Systems): the camera samples 2.55x the CUDA kernel's on the glass box (0.44 s of GPU time against
@@ -14203,19 +14206,23 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   preflight and the launches that follow, which clears the verdict, so a render that asks none (the viewer's
   preview) never takes another's. The step down is said once the render's device is settled: a render the
   preflight sends to the CPU steps down to nothing. Under `-rtcores on` there is no step down.
-  This process's own reservation (`cudaLocalReservedBytes`, what a preflight counts as reusable) holds the most an
-  OptiX launch reserved a thread (`optixrender::launchedReserveBytes`) beside the runtime's limit: OptiX keeps its
-  programs' reservation out of the limit. Only while the limit is what it was at that launch: a change of it (a
-  CUDA kernel's launch raising it to its own need, a hold) remakes the memory at the limit's size.
+  This process's own reservation (`cudaLocalReservedBytes`) holds at least the most an OptiX launch reserved a
+  thread less the margin its figure overstates it by (`optixrender::heldBytesPerThread`), beside the runtime's
+  limit: OptiX keeps its programs' reservation out of the limit. Only while the limit is what it was at that
+  launch: a change of it (a CUDA kernel's launch raising it to its own need, a hold) remakes the memory at the
+  limit's size. A launch replaces the reservation with its own, the larger (measured: a mode-D launch after a
+  mode-B one took the difference, with no paging), so a render needs anew only what it adds
+  (`cudaLocalReusableBytes`, the preflight's and every session budget's rule, `pendingLocalBytes`), and nothing
+  where a launch since reserved exactly its figure (`optixrender::reservationHeld`: a render's pipeline again).
 - **What a launch reserves** (0.467.0, RT-STACK-BASE). For every thread the card holds, a launch reserves the stack
   its pipeline is set to (the heaviest chain its reach allows) and beside it the largest direct-callable frame in its
   module, linked or not, and a little more. Measured as falls in free memory (FTRACE_RTCORES_DEBUG prints a launch's
   and a hold's): a launch replaces the context's local memory with its own -- a fresh context's holds 2.65 KB a
   thread, the runtime's at a raised limit the limit's worth -- which comes to 3.75-5.6 KB past the stack and the
-  largest frame for any stack (mode J's merges the most). `Prepared::reserveBytes` is that whole (`Programs::base`:
+  largest frame for any stack (mode J's merges the most). `Prepared::reserveBytes` is that whole (`Pipeline::base`:
   the module's largest frame and `kStackBaseMargin`, 8 KB), and everything that weighs a route
   reads it: the VRAM preflight and a flight's room (`mostLocalOf`, `otRouteLocal`) and this process's own
-  reservation (`launchedReserveBytes`). The stack hold (`holdStack`) holds the stack alone: a CUDA kernel reserves
+  reservation (`heldBytesPerThread`). The stack hold (`holdStack`) holds the stack alone: a CUDA kernel reserves
   its own frame beyond the runtime's limit, so holding the whole made each kernel between the launches reserve more
   (mode B through mirrors 1.30 s against 1.05, mode J on the box 1.80 against 1.30). The debug line warns where a
   launch takes more than it is weighed at, which fails check_rtcores. Mode J's point-merge queue is sized beside
@@ -14285,7 +14292,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   memory over PCIe -- a render 6x slower than CUDA's, its warps waiting thousands of cycles on local memory.
   The pipeline takes the heaviest chain of frames the direct-call graph allows: the build reads the graph
   from the unit's PTX (`tools/optix_dc_graph.py`, a direct call being a constant program index; it refuses
-  a cycle) into `optix_render_<family>_graph.h`, and `makePipeline` sums each chain's frames as OptiX reports
+  a cycle) into `optix_render_<family>_graph.h`, and `linkPipeline` sums each chain's frames as OptiX reports
   them. What is compiled out (above) and the inlining (above) leave a chain of three programs: the raygen,
   the split loop, the hero loop (tools/optix_dc_graph.py prints the graph). A program's frame
   (`optixProgramGroupGetStackSize`) holds its own and the deepest chain of the plain functions it calls out
@@ -14298,7 +14305,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   -- 4.0 GB over the card's threads, under the CUDA kernel's 23 KB; inlining the walks' callees (above) took
   it to 12.8 KB. Two things only some renders reach would set every render's stack: the split loop
   (`-herosplit`), which runs the hero loop for each wavelength it splits off inside its own frame, and the
-  hair code (`bkInteractHair`, `bkHairHeroStep`: 12.8 KB became 19.4 with them). So `makePipeline` works out
+  hair code (`bkInteractHair`, `bkHairHeroStep`: 12.8 KB became 19.4 with them). So `linkPipeline` works out
   the chain for each mask of the two (`optixrender::kReachSplit`, `kReachHair`; 0.455.0: 12.9, with hair
   19.4, with the split loops 29.8, with both 36.2 KB) and `prepare(reach)` sets the pipeline's: the decision
   passes `reachOf(scene, -herosplit)` (the most a render can need, which the VRAM preflight weighs), and
@@ -14376,7 +14383,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   hidden (`dOtRayFlags`), so a scene without pays nothing. An instance's triangles are never hidden, as in
   the CUDA walk. The custom primitives honour `kOtCamHide` in their intersection program. The records'
   layout is `optixtrace`'s (`kHitTri`, `kHitTriFiltered`, `kHitCustom`, `kHitMover`), which `Accel::build`
-  places the geometry on and `makePipeline` lays out.
+  places the geometry on and `linkPipeline` lays out.
 - **Light-passing materials** (a gel, a half mirror) need nothing of their own in mode R: its walks meet
   them as any material, and they block an occlusion query in both walks. Only the forward modes' camera legs
   walk through them (`dLegThrough`, `skipPassThrough`), and the OptiX `occludedGeometry` traps if asked to.

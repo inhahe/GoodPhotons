@@ -143,7 +143,7 @@ constexpr unsigned kMaxRegistersBdptMotion = 160;
 // free memory: a launch replaces the context's local memory with its own (a fresh context's holds 2.65 KB a thread,
 // by a stack hold's fall from the runtime's 1 KB limit), which comes to 3.75 KB past the stack and the largest frame
 // for the render programs, 4.45-4.55 for the photon programs, 5.15 for the gather's, 5.05 for BDPT's and 5.6 with
-// mode J's merges, for any stack set. This margin over the largest frame is what Programs::base adds.
+// mode J's merges, for any stack set. This margin over the largest frame is what Pipeline::base adds.
 constexpr unsigned kStackBaseMargin = 8192;
 // Every reach mask is a subset of this.
 constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge;
@@ -194,16 +194,29 @@ const Part kForwardParts[] = {
 const Part kGatherParts[] = {
     {FT_OT_REACH_NONE, "", {ftraceOptixGatherIr, ftraceOptixGatherMotionIr},
      {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize}}};
+// BDPT's parts' reaches, in kBdptParts' order -- each one CMakeLists.txt compiles a module for (FT_OT_PART), which
+// optix_render_dev.cu checks against these -- and every BDPT callable's reach one of them.
+constexpr unsigned kBdptPartReaches[] = {FT_OT_REACH_NONE, FT_OT_REACH_DEEP, FT_OT_REACH_MERGE, FT_OT_REACH_MERGE_DEEP};
+constexpr bool bdptNeedsParted() {
+    for (unsigned need : kBdptNeeds) {
+        bool found = false;
+        for (unsigned r : kBdptPartReaches) found = found || r == need;
+        if (!found) return false;
+    }
+    return true;
+}
+static_assert(bdptNeedsParted(), "a BDPT callable's reach has no module (kBdptPartReaches, CMakeLists.txt)");
 const Part kBdptParts[] = {
-    {FT_OT_REACH_NONE, "", {ftraceOptixBdptIr, ftraceOptixBdptMotionIr},
+    {kBdptPartReaches[0], "", {ftraceOptixBdptIr, ftraceOptixBdptMotionIr},
      {&ftraceOptixBdptIrSize, &ftraceOptixBdptMotionIrSize}},
-    {FT_OT_REACH_DEEP, " (the deep samples)", {ftraceOptixBdptDeepIr, ftraceOptixBdptMotionDeepIr},
+    {kBdptPartReaches[1], " (the deep samples)", {ftraceOptixBdptDeepIr, ftraceOptixBdptMotionDeepIr},
      {&ftraceOptixBdptDeepIrSize, &ftraceOptixBdptMotionDeepIrSize}},
-    {FT_OT_REACH_MERGE, " (the merges)", {ftraceOptixBdptMergeIr, ftraceOptixBdptMotionMergeIr},
+    {kBdptPartReaches[2], " (the merges)", {ftraceOptixBdptMergeIr, ftraceOptixBdptMotionMergeIr},
      {&ftraceOptixBdptMergeIrSize, &ftraceOptixBdptMotionMergeIrSize}},
-    {FT_OT_REACH_MERGE_DEEP, " (the deep merges)", {ftraceOptixBdptMergeDeepIr, ftraceOptixBdptMotionMergeDeepIr},
+    {kBdptPartReaches[3], " (the deep merges)", {ftraceOptixBdptMergeDeepIr, ftraceOptixBdptMotionMergeDeepIr},
      {&ftraceOptixBdptMergeDeepIrSize, &ftraceOptixBdptMotionMergeDeepIrSize}}};
-static_assert(std::size(kBdptParts) <= kMaxParts, "more parts than a pipeline's mask holds");
+static_assert(std::size(kBdptParts) == std::size(kBdptPartReaches) && std::size(kBdptParts) <= kMaxParts,
+              "a part a reach, and no more than a pipeline's mask holds");
 // A family of programs (optix_render_dc.h): what ftrace calls them, its raygens, its direct callables, what each
 // calls and what each needs a render to reach, and its modules -- one, or one a reach among its callables' where it
 // is split (FT_OT_FAMILY_SPLITS).
@@ -263,6 +276,7 @@ struct Pipeline {
     unsigned dcTrav = 0, cont = 0, dcState[kChainReaches + 1] = {};
     int reach = -1;
     size_t stackBytes = 0, base = 0, reserveBytes = 0;
+    std::string linkError;   // a link that failed, kept: it is not tried again
 
     void release() {
         if (pipe) optixPipelineDestroy(pipe);
@@ -289,7 +303,9 @@ struct Programs {
     Pipeline pipes[1u << kMaxParts];            // by the parts linked
     size_t paramsBytes = 0;                     // the launch parameters' size the modules were compiled for
     DevBuf params;
-    std::string loadError;                      // a load that failed, kept: it is not tried again
+    // A load that failed, kept: it is not tried again -- the base's for every render of the family, another part's
+    // for those that reach it alone.
+    std::string loadError, partError[kMaxParts];
 
     void release() {
         for (Pipeline& p : pipes) p.release();
@@ -321,8 +337,10 @@ struct State {
     OptixDeviceContext ctx = nullptr;
     Programs programs[kNumFamilies][2];      // by Family and Variant, each loaded when a render first wants it
     size_t lastReserve[kNumFamilies] = {};   // by Family, what prepare() last readied reserves (reserveBytesPerThread)
-    // The most a launch reserved a thread since the CUDA runtime's stack limit was last changed, and the limit then
-    // (launchedReserveBytes): a change remakes the context's local memory at the limit's size.
+    // What the launches since the CUDA runtime's stack limit last changed reserved a thread (Prepared::reserveBytes:
+    // each figure, and the most), and the limit then (heldBytesPerThread, reservationHeld): a change remakes the
+    // context's local memory at the limit's size.
+    std::vector<size_t> launchedReserves;
     size_t launchedReserve = 0, limitAtLaunch = 0;
     // The acceleration structures, and the scene they were built for (address, generation, build).
     optixtrace::Accel accel;
@@ -871,14 +889,39 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, s
     unsigned parts = 0;
     for (unsigned p = 0; p < fd.numParts; ++p)
         if ((fd.parts[p].reach & reach) == fd.parts[p].reach) parts |= 1u << p;
-    bool ok = true;
-    for (unsigned p = 0; p < fd.numParts && ok; ++p)
-        if ((parts >> p) & 1u) ok = loadPart(st.ctx, s, family, v, p, paramsBytes, err);
-    Pipeline& pl = s.pipes[parts];
-    if (ok && !pl.pipe) ok = linkPipeline(st.ctx, s, family, v, parts, err);
-    if (!ok) {
+    // A part that fails is let go alone, and a pipeline that fails to link, so the renders that reach neither go on;
+    // the base's failure is every render's.
+    if (!loadPart(st.ctx, s, family, v, 0, paramsBytes, err)) {
         s.release();
         s.loadError = err;
+        return false;
+    }
+    for (unsigned p = 1; p < fd.numParts; ++p) {
+        if (!((parts >> p) & 1u)) continue;
+        if (!s.partError[p].empty()) {
+            err = s.partError[p];
+            return false;
+        }
+        if (!loadPart(st.ctx, s, family, v, p, paramsBytes, err)) {
+            for (unsigned k = 0; k < fd.numCallables; ++k)
+                if (partOf(fd, k, FT_OT_FAMILY_SPLITS((int)family)) == (int)p && s.callables[k]) {
+                    optixProgramGroupDestroy(s.callables[k]);
+                    s.callables[k] = nullptr;
+                }
+            if (s.modules[p]) optixModuleDestroy(s.modules[p]);
+            s.modules[p] = nullptr;
+            s.partError[p] = err;
+            return false;
+        }
+    }
+    Pipeline& pl = s.pipes[parts];
+    if (!pl.linkError.empty()) {
+        err = pl.linkError;
+        return false;
+    }
+    if (!pl.pipe && !linkPipeline(st.ctx, s, family, v, parts, err)) {
+        pl.release();
+        pl.linkError = err;
         return false;
     }
     if (!sizeStack(pl, family, v, reach, err)) return false;
@@ -896,25 +939,28 @@ size_t reserveBytesPerThread(Family family) {
     return g_state && family >= 0 && family < kNumFamilies ? g_state->lastReserve[family] : 0;
 }
 
-// What the context's local memory holds a thread by this process's account: the larger of the CUDA runtime's stack
-// limit and what the last launches reserved (launchedReserveBytes).
-static size_t heldBytesPerThread() {
+// The CUDA runtime's stack limit, 0 where it cannot say (its error cleared: it is this call's own).
+static size_t runtimeStackLimit() {
     size_t limit = 0;
     if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) {
         cudaGetLastError();
-        limit = 0;
-    }
-    return std::max(limit, launchedReserveBytes());
-}
-
-size_t launchedReserveBytes() {
-    size_t limit = 0;
-    if (!g_state || cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) {
-        cudaGetLastError();
         return 0;
     }
-    if (limit != g_state->limitAtLaunch) return 0;
-    return g_state->launchedReserve > kStackBaseMargin ? g_state->launchedReserve - kStackBaseMargin : 0;
+    return limit;
+}
+
+size_t heldBytesPerThread() {
+    const size_t limit = runtimeStackLimit();
+    if (!g_state || limit != g_state->limitAtLaunch) return limit;
+    const size_t launched =
+        g_state->launchedReserve > kStackBaseMargin ? g_state->launchedReserve - kStackBaseMargin : 0;
+    return std::max(limit, launched);
+}
+
+bool reservationHeld(size_t reserveBytes) {
+    if (!g_state || !reserveBytes || runtimeStackLimit() != g_state->limitAtLaunch) return false;
+    const std::vector<size_t>& v = g_state->launchedReserves;
+    return std::find(v.begin(), v.end(), reserveBytes) != v.end();
 }
 
 bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
@@ -926,7 +972,11 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     const Family family = (Family)p.family;
     const FamilyDesc& fd = kFamilies[family];
     Programs& s = g_state->programs[family][p.variant];
-    Pipeline& pl = s.pipes[p.parts % std::size(s.pipes)];
+    if (p.parts == 0 || p.parts >= std::size(s.pipes)) {
+        err = "the OptiX render programs are not prepared (no such set of their parts)";
+        return false;
+    }
+    Pipeline& pl = s.pipes[p.parts];
     if (!pl.pipe) {
         err = std::string("the ") + programsName(family, (Variant)p.variant) + " are not loaded";
         return false;
@@ -943,11 +993,12 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     }
     if (!sizeStack(pl, family, (Variant)p.variant, p.reach, err)) return false;   // another prepare() may have moved it
     pl.sbt.raygenRecord = pl.records.p + rg * sizeof(SbtRecord);
-    // The card's memory a launch reserving more than the context holds takes (FTRACE_RTCORES_DEBUG): its local memory,
-    // which no allocation shows, beyond what the context held -- by this process's account the larger of the
-    // runtime's limit and the last launch's reservation (heldBytesPerThread), all of it where the context held none.
-    const size_t held = heldBytesPerThread();
-    const bool weigh = debugging() && pl.reserveBytes > held;
+    // The card's memory a launch takes that reserves more than any launch since the runtime's limit last changed
+    // (FTRACE_RTCORES_DEBUG): its local memory, which no allocation shows, beyond what the context held -- at least
+    // the larger of the limit and those launches' reservation (heldBytesPerThread), all of it where it held none.
+    const bool weigh = debugging() && (pl.reserveBytes > g_state->launchedReserve ||
+                                       runtimeStackLimit() != g_state->limitAtLaunch);
+    const size_t held = weigh ? heldBytesPerThread() : 0;
     size_t freeBefore = 0, total = 0;
     if (weigh && (cudaDeviceSynchronize() != cudaSuccess || cudaMemGetInfo(&freeBefore, &total) != cudaSuccess))
         freeBefore = 0;
@@ -968,16 +1019,22 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
                     "GB of the card's memory: %.1f KB a resident thread, of %d\n",
                     programsName(family, (Variant)p.variant).c_str(), pl.reserveBytes / 1024.0, pl.stackBytes / 1024.0,
                     held / 1024.0, took / (1024.0 * 1024.0 * 1024.0), perThread / 1024.0, sms * perSm);   // [vram]'s GB
-        if (perThread > (double)(pl.reserveBytes - held))
+        const size_t adds = pl.reserveBytes > held ? pl.reserveBytes - held : 0;   // the most it is weighed to add
+        if (perThread > (double)adds)
             std::printf("[rtcores] warning: the launch took more than the %.1f KB a thread it is weighed to add "
-                        "(kStackBaseMargin)\n", (pl.reserveBytes - held) / 1024.0);
+                        "(kStackBaseMargin)\n", adds / 1024.0);
         std::fflush(stdout);
     }
-    size_t limit = 0;
-    if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) cudaGetLastError();
-    g_state->launchedReserve =
-        limit == g_state->limitAtLaunch ? std::max(g_state->launchedReserve, pl.reserveBytes) : pl.reserveBytes;
-    g_state->limitAtLaunch = limit;
+    const size_t limit = runtimeStackLimit();
+    std::vector<size_t>& launched = g_state->launchedReserves;
+    if (limit != g_state->limitAtLaunch) {
+        launched.clear();
+        g_state->launchedReserve = 0;
+        g_state->limitAtLaunch = limit;
+    }
+    if (std::find(launched.begin(), launched.end(), pl.reserveBytes) == launched.end())
+        launched.push_back(pl.reserveBytes);
+    g_state->launchedReserve = std::max(g_state->launchedReserve, pl.reserveBytes);
     return true;
 }
 

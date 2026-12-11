@@ -88,8 +88,8 @@ __device__ static inline OptixVisibilityMask dOtRayMask(unsigned flags) {
     return OptixVisibilityMask((flags & kOtTimed) ? optixtrace::kRayMaskTimed : optixtrace::kRayMaskInstant);
 }
 
-__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                  unsigned flags, float curveTmin, int skipSph) {
+__device__ static DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                         unsigned flags, float curveTmin, int skipSph) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags), dOtRayFlags(flags), 0,
                   1, 0, p0, p1, p2);
@@ -119,8 +119,8 @@ __device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d,
     return r;
 }
 
-__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
-                            float curveTmin, int skipSph, unsigned* flagsOut) {
+__device__ static bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
+                                   float curveTmin, int skipSph, unsigned* flagsOut) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
                   dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
@@ -131,8 +131,8 @@ __device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float
 #if FT_OT_CROSSINGS
 // Every face the ray crosses with t in [tmin, tmax], by kind (dFaceKindsAt's): an any-hit program counts each in the
 // last two payload values (8 bits a kind) and lets the ray on, the faces light passes and the curves unseen.
-__device__ FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                        unsigned flags) {
+__device__ static FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                               unsigned flags) {
     static_assert(kFaceKinds == 5, "four kinds in one payload value, the fifth in the next");
     flags |= kOtCrossing | kOtCountFaces;
     unsigned p0 = flags, p1 = __float_as_uint(0.0f), p2 = (unsigned)-1, p3 = 0, p4 = 0;
@@ -145,8 +145,8 @@ __device__ FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, flo
 }
 #endif
 
-__device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                 unsigned flags, float curveTmin, double& T) {
+__device__ static bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                        unsigned flags, float curveTmin, double& T) {
     unsigned p0 = kOtAnyHit | kOtSoftFibers | flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)-1;
     unsigned p3 = (unsigned)__double2loint(T), p4 = (unsigned)__double2hiint(T);
     // Any-hit on (__anyhit__softFibre): only the curves' and the movers' build inputs run it, and the filtered
@@ -163,6 +163,10 @@ __device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, 
 // reach of the callables it holds, the base's (FT_OT_REACH_NONE) also holding the raygens and the hit, miss and
 // exception programs. Unset (an unsplit family's one module, the call graph's PTX): every program.
 #if defined(FT_OT_PART) && FT_OT_FAMILY_SPLITS(FT_OT_FAMILY)
+#if FT_OT_PART != FT_OT_REACH_NONE && FT_OT_PART != FT_OT_REACH_DEEP && FT_OT_PART != FT_OT_REACH_MERGE && \
+    FT_OT_PART != FT_OT_REACH_MERGE_DEEP
+#error "FT_OT_PART is not one of BDPT's parts' reaches (optix_render.cpp kBdptPartReaches)"
+#endif
 #define FT_OT_IN_PART(reach) (FT_OT_PART == (reach))
 #else
 #define FT_OT_IN_PART(reach) 1

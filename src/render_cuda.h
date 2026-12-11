@@ -101,10 +101,17 @@ GpuRoute cudaVcmRoute(int heroC);
 // (The point merges' queue sizes itself to the room left, or stays off.)
 size_t cudaModeJBeamQueueBytes();
 
-// The local-memory reservation this process's context holds now: its per-thread stack limit
-// (which the driver raises to the largest kernel launched so far) times the threads the card
+// The local-memory reservation this process's context holds now, at least: its per-thread stack
+// limit (which the driver raises to the largest kernel launched so far) or what the RT cores'
+// launches reserved (optixrender::heldBytesPerThread), the larger, times the threads the card
 // holds resident. A kernel launched later reuses it. 0 if unknown.
 size_t cudaLocalReservedBytes();
+// Of `local` bytes of local memory a launch reserves (a route's: cudaRouteLocalBytes), what this
+// process holds already: all of it where its RT cores' programs launched at that very reservation
+// (optixrender::reservationHeld); else what it holds at least, up to `local` -- a launch replaces
+// the context's reservation with its own, the larger (measured: a mode-D launch after a mode-B one
+// took the difference). vramPreflight's rule, and the session budgets'.
+size_t cudaLocalReusableBytes(size_t local);
 // The device memory a mode-S session keeps a pixel (sppmSessionBegin), for the VRAM preflight, the
 // scene's carrier holding `cells` cells (Scene::specCells.n).
 size_t cudaSppmPixelBytes(int cells);
@@ -425,14 +432,16 @@ bool cudaRtCoresAuto();   // -rtcores auto
 // render takes the CUDA kernels, saying why (main.cpp vramPreflight).
 void cudaSetRtStepDown(bool on);
 bool cudaRtStepDown();
-// Clears that verdict at its scope's end. Each site that asks the preflight holds one over the preflight and the
-// launches that follow it, so a later render that asks none -- the viewer's preview, a site yet to come -- does not
-// take the RT cores' step down from an unrelated one.
+// Puts that verdict back as it found it at its scope's end. Each site that asks the preflight holds one over the
+// preflight and the launches that follow it, so a later render that asks none -- the viewer's preview, a site yet to
+// come -- does not take the RT cores' step down from an unrelated one, and a scope within another (the meter's
+// mode-M frame inside its frame's) leaves the outer one's verdict as it was.
 struct RtStepDownScope {
-    RtStepDownScope() = default;
+    RtStepDownScope() : was(cudaRtStepDown()) {}
     RtStepDownScope(const RtStepDownScope&) = delete;
     RtStepDownScope& operator=(const RtStepDownScope&) = delete;
-    ~RtStepDownScope() { cudaSetRtStepDown(false); }
+    ~RtStepDownScope() { cudaSetRtStepDown(was); }
+    const bool was;
 };
 // Whether route `r` takes the RT cores (an OptiX family's entry among its kernels).
 bool cudaRouteOnRtCores(const GpuRoute& r);

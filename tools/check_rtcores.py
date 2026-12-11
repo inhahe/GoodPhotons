@@ -168,8 +168,8 @@ path went on differently: a few pixels, never the image's level.
             them: FTRACE_SPHQCAP) is finished by the CUDA kernel, the image a clean render's. Mode D's
             (FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>): its first or second launch failing under auto sends the
             render's launches from there to kBdptT, the image the clean render's; under -rtcores on the first fails
-            it. Mode J's the same, its queues' kernels between the launches (the failure under -rtcores on thrown
-            through the queues the render holds).
+            it. Mode J's the same, its queues' kernels between the launches (that its failure under -rtcores on frees
+            them is tools/check_rt_fail_frees.py's to show).
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -389,8 +389,8 @@ CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
 
 
-# The renders whose first launch on the RT cores took more of the card's memory than ftrace weighs it at (a run under
-# FTRACE_RTCORES_DEBUG says so): the VRAM preflight then underestimates every route of that family.
+# The renders one of whose launches on the RT cores, growing the context's memory, took more of it than ftrace weighs
+# it to add (a run under FTRACE_RTCORES_DEBUG says so): the VRAM preflight then underestimates that family's routes.
 RESERVE_MISSES = []
 
 
@@ -1131,8 +1131,8 @@ def main():
         if not cleanD:
             print("  the clean mode-D render (exit %d) did not trace on the RT cores:%s%s" % (rcD0, NL, tD0[-600:]))
         rows += rowsD
-        # Mode J's the same (its queues' kernels between the launches): under -rtcores on the failure throws through
-        # the render's queues, which its guards free.
+        # Mode J's the same (its queues' kernels between the launches). Under -rtcores on the failure throws through
+        # the render's queues, whose freeing a one-shot process cannot show: tools/check_rt_fail_frees.py holds it.
         jA = ["-spp", "8", "-beamepochs", "2"]
         rcJ0, tJ0 = failing("J0", 0, "on", "J", jA)
         cleanJ = rcJ0 == 0 and "[rtcores] mode-J samples trace on the RT cores" in tJ0

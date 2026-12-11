@@ -110,15 +110,11 @@ __global__ void kMergeCellProbe(MergeLattice lat, const float* pts, int n, unsig
 // ============================ host: bake + launch ============================
 
 // Of `local` bytes of per-thread local memory a family of kernels reserves at its first launch, what
-// is still to be reserved: all of it until a launch of ours has reserved as much, then none
-// (cudaLocalReservedBytes). A buffer allocated before that launch leaves this much free beside it.
-// All of it, not the growth past a smaller reservation held: nothing says the driver frees the old
-// block before taking the new one rather than holding both while it swaps (vramPreflight's rule
-// too). The one rule for every session budget: the store, the queues, the photon buffers, the
-// cell table.
-static size_t pendingLocalBytes(size_t local) {
-    return (cudaLocalReservedBytes() >= local) ? 0 : local;
-}
+// is still to be reserved: what this process does not hold of it already (cudaLocalReusableBytes: a
+// launch replaces the context's reservation with its own, the larger). A buffer allocated before
+// that launch leaves this much free beside it. The one rule for every session budget -- the store,
+// the queues, the photon buffers, the cell table -- and vramPreflight's.
+static size_t pendingLocalBytes(size_t local) { return local - cudaLocalReusableBytes(local); }
 
 // THE DEVICE'S VIEW OF `-stop`. A kernel cannot ask ft::stopRequested(), and the thread that
 // launched it is parked in a synchronize and can issue no CUDA call, so the device keeps its own
@@ -5199,17 +5195,27 @@ static size_t residentThreads() {
 
 size_t cudaLocalReservedBytes() {
     if (!cudaAvailable()) return 0;
+#ifdef HAVE_OPTIX_RENDER
+    // OptiX takes what its programs reserve from the same local memory without the limit (optixrender::holdStack):
+    // the most a launch reserved is held too, until the limit changes and the memory is made over at its size.
+    return optixrender::heldBytesPerThread() * residentThreads();
+#else
     size_t perThread = 0;
     if (cudaDeviceGetLimit(&perThread, cudaLimitStackSize) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
-#ifdef HAVE_OPTIX_RENDER
-    // OptiX takes what its programs reserve from the same local memory without the limit (optixrender::holdStack):
-    // the most a launch reserved is held too, until the limit changes and the memory is made over at its size.
-    perThread = std::max(perThread, optixrender::launchedReserveBytes());
-#endif
     return perThread * residentThreads();
+#endif
+}
+
+size_t cudaLocalReusableBytes(size_t local) {
+    if (!cudaAvailable()) return 0;
+#ifdef HAVE_OPTIX_RENDER
+    const size_t n = residentThreads();
+    if (n && local % n == 0 && optixrender::reservationHeld(local / n)) return local;
+#endif
+    return std::min(cudaLocalReservedBytes(), local);
 }
 
 bool cudaMemInfo(size_t* freeB, size_t* totalB) {

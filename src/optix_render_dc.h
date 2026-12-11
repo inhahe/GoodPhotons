@@ -21,7 +21,7 @@
 //
 // X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
-// (FT_OT_REACH_<reach>, below): a render that cannot has a stack that leaves its frames out, and in a family split by
+// (FT_OT_REACH_<reach>, optix_reach.h): a render that cannot has a stack that leaves its frames out, and in a family split by
 // reach its module is its own.
 //
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
@@ -32,17 +32,7 @@
 // still declares (never called there).
 #pragma once
 
-// What a render may reach that the stack holds only for a render that can (a mask: DOtCommon::reach; the host's
-// optixrender::kReach*, the device's gpu::kOtReach*, take these values): the split loops of a render that splits at
-// dispersion (-herosplit), the hair code, the forward trace's camera splats, BDPT's deep vertex stacks and mode J's
-// merges. A list entry's reach is one of these, MERGE_DEEP both of its bits.
-#define FT_OT_REACH_NONE 0
-#define FT_OT_REACH_SPLIT 1
-#define FT_OT_REACH_HAIR 2
-#define FT_OT_REACH_CAMERAS 8
-#define FT_OT_REACH_DEEP 16
-#define FT_OT_REACH_MERGE 32
-#define FT_OT_REACH_MERGE_DEEP 48
+#include "optix_reach.h"   // a list entry's reach: FT_OT_REACH_<reach>
 
 #define FT_OT_FAMILY_BACKWARD 0
 #define FT_OT_FAMILY_FORWARD 1

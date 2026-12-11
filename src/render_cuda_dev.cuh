@@ -115,10 +115,11 @@
 #endif
 
 #include "render_cuda.h"
-#include "optix_render_dc.h"   // the OptiX build's lists, and the reach bits' values (FT_OT_REACH_*)
+#include "optix_reach.h"   // the reach bits' values (gpu::kOtReach*)
 #ifdef FT_OPTIX
 #include <cuda/std/tuple>
 #include <cuda/std/type_traits>
+#include "optix_render_dc.h"
 #endif
 #include "render_progress.h"
 #include "pattern_device.cuh"   // DPattern / DPatEnvT / dPatternEval — shared with raster_cuda.cu
@@ -234,6 +235,14 @@ inline Vec3 reflToRgb(const Spectrum& s) {
 #define FT_DEVGLOBAL(decl, ...) extern decl
 #else
 #define FT_DEVGLOBAL(decl, ...) decl __VA_ARGS__
+#endif
+// One the OptiX programs may read but no launch carries -- the BDPT kernels' constants and work count in the other
+// families, whose code reads some (the gather's beam code reads c_jSpecOn and c_route*): the module's own, holding
+// its default (static: a pipeline's modules may not define a symbol twice). The CUDA build's are FT_DEVGLOBAL's.
+#ifdef FT_OPTIX
+#define FT_OT_DEFAULTED(decl, ...) static decl __VA_ARGS__
+#else
+#define FT_OT_DEFAULTED(decl, ...) FT_DEVGLOBAL(decl, __VA_ARGS__)
 #endif
 
 namespace gpu {
@@ -5991,18 +6000,25 @@ constexpr unsigned kOtSoftHit = 0x40u;
 constexpr unsigned kOtFaceHit = 0x20u;
 constexpr unsigned kOtFaceShift = 2u;
 // The faces the ray (o, d) crosses with t in [tmin, tmax), by kind (kOtCountFaces; `flags` kOtTimed or 0): the
-// gather family's alone (optix_render_dev.cu).
-__device__ FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                        unsigned flags);
-__device__ DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+// families' that answer crossing queries alone (FT_OT_FAMILY_CROSSINGS, optix_render_dev.cu), elsewhere declared
+// and never defined, so a family that reaches it unnamed fails when its module is created. These queries are each
+// module's own (static), as a pipeline's modules may not define a symbol twice.
+#if FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY)
+#define FT_OT_FACE_KINDS_LINKAGE static
+#else
+#define FT_OT_FACE_KINDS_LINKAGE
+#endif
+__device__ FT_OT_FACE_KINDS_LINKAGE FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3 o, float3 d,
+                                                                 float tmin, float tmax, unsigned flags);
+__device__ static DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                   unsigned flags, float curveTmin, int skipSph);
 // `flagsOut`, where given: the query's flags as its programs left them (kOtMetStraight).
-__device__ bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
-                            float curveTmin, int skipSph, unsigned* flagsOut = nullptr);
+__device__ static bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                   unsigned flags, float curveTmin, int skipSph, unsigned* flagsOut = nullptr);
 // An occlusion query that multiplies `T` by what each soft fibre it crosses lets through (kOtSoftFibers); true if
 // something opaque blocks it, or T falls to nothing. `flags` kOtTimed or 0.
-__device__ bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
-                                 unsigned flags, float curveTmin, double& T);
+__device__ static bool dOtTraceTransmit(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                        unsigned flags, float curveTmin, double& T);
 // The launch index's custom hit slot (DOtSlot).
 __device__ static DOtSlot& dOtSlot();
 // The flags a query at the path's time adds (kOtTimed where dTimed), and at the time `tu` a caller read.
@@ -10033,8 +10049,8 @@ struct DBdptKnobs {
     unsigned long long* work;
 };
 // Whether this compile reads them from its launch: the OptiX BDPT family's alone, which defines dOtBdptKnobs. Every
-// other compile -- the CUDA kernels', the other OptiX families' (the gather's beam code reads c_jSpecOn and
-// c_route*) -- keeps them module globals, the other families' programs reading their defaults.
+// other compile keeps them device globals (FT_OT_DEFAULTED): the CUDA kernels' the host sets, the other OptiX
+// families' their modules' own at their defaults.
 #if defined(FT_OPTIX) && FT_OT_FAMILY == FT_OT_FAMILY_BDPT
 #define FT_OT_BDPT_KNOBS 1
 #else
@@ -10053,20 +10069,20 @@ __device__ static DBdptKnobs dOtBdptKnobs();
 #define c_sunAimW (::gpu::dOtBdptKnobs().sunAim->w)
 #define c_sunAimR (::gpu::dOtBdptKnobs().sunAim->r)
 #else
-FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
-FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
-FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
-FT_DEVGLOBAL(__constant__ int c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
+FT_OT_DEFAULTED(__constant__ int c_jSpecOn, = 0);
+FT_OT_DEFAULTED(__constant__ int c_jChroma, = 1);
+FT_OT_DEFAULTED(__constant__ int c_jTrSpec, = 0);
+FT_OT_DEFAULTED(__constant__ int c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
 // Merges after a specular bounce read the light-side density's 0 as 1 (host bdpt::g_jDeltaMerge,
 // MODE-J-SDS, 0.387.0). 0 = the pre-0.387.0 reading, for A/B runs (FTRACE_JDELTA=0).
-FT_DEVGLOBAL(__constant__ int    c_jDeltaMerge, = 1);
+FT_OT_DEFAULTED(__constant__ int    c_jDeltaMerge, = 1);
 // THE SUN'S DISC AND THE AIMED SUN (host bdpt.h SunAim, MODE-J-SDS, 0.387.0). c_sunAimN == 0: the
 // uniform disc.
-FT_DEVGLOBAL(__constant__ int    c_sunAimN, = 0);
-FT_DEVGLOBAL(__constant__ double c_sunAimF, = 0.0);
-FT_DEVGLOBAL(__constant__ double c_sunAimSumR2, = 0.0);
-FT_DEVGLOBAL(__constant__ Real   c_sunAimW[SUNAIM_MAX * 3]);   // target centres relative to the scene centre
-FT_DEVGLOBAL(__constant__ double c_sunAimR[SUNAIM_MAX]);
+FT_OT_DEFAULTED(__constant__ int    c_sunAimN, = 0);
+FT_OT_DEFAULTED(__constant__ double c_sunAimF, = 0.0);
+FT_OT_DEFAULTED(__constant__ double c_sunAimSumR2, = 0.0);
+FT_OT_DEFAULTED(__constant__ Real   c_sunAimW[SUNAIM_MAX * 3]);   // target centres relative to the scene centre
+FT_OT_DEFAULTED(__constant__ double c_sunAimR[SUNAIM_MAX]);
 #endif
 __device__ static inline bool dSunAimOn() {
     return c_sunAimN > 0 && c_sunAimF > 0.0 && c_sunAimSumR2 > 0.0;
@@ -10712,7 +10728,7 @@ __device__ __forceinline__ void dAddWork(unsigned long long n) {
     if (n) atomicAdd(&::gpu::dOtBdptKnobs().work[threadIdx.x & (kDWorkSlots - 1)], n);
 }
 #else
-FT_DEVGLOBAL(__device__ unsigned long long g_dWork[kDWorkSlots]);
+FT_OT_DEFAULTED(__device__ unsigned long long g_dWork[kDWorkSlots]);
 __device__ __forceinline__ void dAddWork(unsigned long long n) {
     if (n) atomicAdd(&g_dWork[blockIdx.x & (kDWorkSlots - 1)], n);
 }
@@ -11110,9 +11126,9 @@ __device__ static void dVolCacheMarch(const DScene& sc, const DBeamMap& bm,
 #define c_routeSppD (::gpu::dOtBdptKnobs().routeSppD)
 #define c_routeSppJ (::gpu::dOtBdptKnobs().routeSppJ)
 #else
-FT_DEVGLOBAL(__constant__ int c_routeOn, = 0);
-FT_DEVGLOBAL(__constant__ int c_routeDefault, = 1);   // the camera's mode: 0 = D, 1 = J
-FT_DEVGLOBAL(__constant__ int c_routeAnyMedJ, = 0);   // does any medium route J? (else a merge off the chain cannot)
+FT_OT_DEFAULTED(__constant__ int c_routeOn, = 0);
+FT_OT_DEFAULTED(__constant__ int c_routeDefault, = 1);   // the camera's mode: 0 = D, 1 = J
+FT_OT_DEFAULTED(__constant__ int c_routeAnyMedJ, = 0);   // does any medium route J? (else a merge off the chain cannot)
 #endif
 // PER-MODE SAMPLE COUNTS (0.386.0, `mode_spp D=.. J=..` / `-mode-spp`). A route with multiplier m
 // takes floor(m) sub-samples per base sample, plus one more with probability frac(m), and weights
@@ -11122,8 +11138,8 @@ FT_DEVGLOBAL(__constant__ int c_routeAnyMedJ, = 0);   // does any medium route J
 // merge in a D-only one. Both 1 (the default) is one sub-sample of weight 1 -- bit-identical.
 // Base samples are what -spp, -time, -noise and the checkpoint count. Read only when c_routeOn.
 #if !FT_OT_BDPT_KNOBS
-FT_DEVGLOBAL(__constant__ double c_routeSppD, = 1.0);
-FT_DEVGLOBAL(__constant__ double c_routeSppJ, = 1.0);
+FT_OT_DEFAULTED(__constant__ double c_routeSppD, = 1.0);
+FT_OT_DEFAULTED(__constant__ double c_routeSppJ, = 1.0);
 #endif
 // How many sub-samples base sample `g` draws for a route with multiplier m (see c_routeSppD). The
 // fractional draw hashes the base sample's own index, so it is reproducible and independent of
@@ -11255,9 +11271,9 @@ __device__ static void dGatherPhotonBeams(const DScene& sc, const DBeamMap& bm,
 #define c_dbgOnlyS (::gpu::dOtBdptKnobs().dbgOnlyS)
 #define c_dbgOnlyT (::gpu::dOtBdptKnobs().dbgOnlyT)
 #else
-FT_DEVGLOBAL(__constant__ int c_jHalf, = 0);
-FT_DEVGLOBAL(__constant__ int c_dbgOnlyS, = -1);
-FT_DEVGLOBAL(__constant__ int c_dbgOnlyT, = -1);
+FT_OT_DEFAULTED(__constant__ int c_jHalf, = 0);
+FT_OT_DEFAULTED(__constant__ int c_dbgOnlyS, = -1);
+FT_OT_DEFAULTED(__constant__ int c_dbgOnlyT, = -1);
 #endif
 
 struct DSurfPhoton {
@@ -23191,7 +23207,7 @@ struct DSurfTap {
 #if FT_OT_BDPT_KNOBS
 #define c_surfTap (*::gpu::dOtBdptKnobs().surfTap)   // the launch's copy (DBdptKnobs)
 #else
-FT_DEVGLOBAL(__constant__ DSurfTap c_surfTap, = {0, 0, nullptr, nullptr, nullptr, nullptr});
+FT_OT_DEFAULTED(__constant__ DSurfTap c_surfTap, = {0, 0, nullptr, nullptr, nullptr, nullptr});
 #endif
 static_assert(kJSurfTapK == DCHROMA_K, "the tap's bins are the chromatic MIS tables'");
 static_assert(kJSurfTapMaxV == BDPT_MAXV_OF(BDPT_DEEPDEPTH), "the tap keeps a deep walk whole");

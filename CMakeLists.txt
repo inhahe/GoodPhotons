@@ -271,10 +271,12 @@ if(CMAKE_CUDA_COMPILER)
                     set(family_flags -DFT_OT_FAMILY=0)
                 endif()
                 # A family split by reach (FT_OT_FAMILY_SPLITS, optix_render_dc.h) is a module a part: Name=reach
-                # (FT_OT_PART, an FT_OT_REACH_* value), the base's embedded under the family's own name. Any other
-                # is one module, every program in it.
+                # (FT_OT_PART, an FT_OT_REACH_* name, which optix_reach.h gives its value; optix_render.cpp's
+                # kBdptPartReaches lists the same), the base's embedded under the family's own name. Any other is one
+                # module, every program in it.
                 if(family STREQUAL "bdpt")
-                    set(family_parts "Base=0" "Deep=16" "Merge=32" "MergeDeep=48")
+                    set(family_parts "Base=FT_OT_REACH_NONE" "Deep=FT_OT_REACH_DEEP" "Merge=FT_OT_REACH_MERGE"
+                                     "MergeDeep=FT_OT_REACH_MERGE_DEEP")
                 else()
                     set(family_parts "Base")
                 endif()
