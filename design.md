@@ -2601,10 +2601,11 @@ camera pass counts its own work into device counters (`g_dWork`, spread over 64 
 against contention, summed per call: `cudaLastBdptWork`): kBdptT a vertex and a connection it
 could evaluate, the point merges a photon in a site's cells (queued or inline), the device
 surface-light pass a vertex, and the host a beam hit its waves evaluate -- integer sums, the same
-in any order. A device unit weighs `kJWorkDeviceUnit` (2.0) of the CPU's and each call
-`kJWorkDeviceCall` (5e5) on the light side, both fitted with `FTRACE_JWORK=1`
-(`scraps/_jwork_fit.py`, whose scenes spread them 0.93-6.8 and 0.8-15e5: a heterogeneous
-medium's vertex costs more than its count). The flight cap (`jAutoEpochs`) counts on the device
+in any order. A device unit weighs `kJWorkDeviceUnit` (0.9) of the CPU's and each call
+`kJWorkDeviceCall` (1.8e5) on the light side, both fitted with `FTRACE_JWORK=1`
+(`scraps/_jwork_fit.py`, whose scenes spread them 0.58-1.14 and 1.7e4-5.3e5). They were 2.0 and
+5e5 until 0.468.1, fitted before the RT cores took the samples and the light pass and a frame kept
+its buffers across its epochs, which made both cheaper. The flight cap (`jAutoEpochs`) counts on the device
 too, and the device's tree is charged as built there (`jWorkBeamBuildDevice`, a unit a beam),
 not as the host's SAH. Under `-jsurf` each device surface realization covers a block of the
 call's samples (`surfBlock`, salted by its first sample's absolute index alone), as many as keep
