@@ -1,5 +1,6 @@
 // The BDPT sample of modes D and J: kBdptT's work (render_cuda_bdpt.cu, a unit of its own for its register cap),
-// and the OptiX build's BDPT family's (optix_render_dev.cu, __raygen__bdpt), which traces it on the RT cores.
+// and the OptiX build's BDPT family's (optix_render_dev.cu, __raygen__bdpt), which traces it on the RT cores; and
+// mode J's surface light pass, kJSurfLightT's (render_cuda_jsurf.cu) and the family's __raygen__jsLight.
 // Included after render_cuda_dev.cuh.
 #pragma once
 
@@ -609,6 +610,165 @@ __device__ __forceinline__ static void bdSamples(const DScene& sc, const DCamera
         }
     }
     if (MERGE) dAddWork(work);
+}
+
+// ================ MODE J'S SURFACE-PHOTON LIGHT PASS, ON THE DEVICE ====================
+//
+// Device twin of the deposit inside bdpt.h's traceLightBeamPass (~line 2080) -- the SURFACE
+// half only; the beam half needs a BVH rather than a grid and comes second. One subpath at a
+// time: sample a wavelength, walk the subpath with the SAME dGenLightSubpath the connection
+// half already uses, and append a DSurfPhoton + its DSurfMis partials at every vertex the host
+// would have stored one at.
+//
+// THE THREE THINGS THAT MUST MATCH THE HOST EXACTLY, because each failure is silent:
+//
+//  * THE SITE PREDICATE. `dSurfMergeSite` is the device twin of `surfMergeSite`, and the
+//    gather and the MIS weight both ask it too. A site the weight counts but the map never
+//    fills under-weights every competing technique; one the map fills but the weight ignores
+//    double-counts. Three call sites, one predicate.
+//  * THE ACCUMULATOR INDEX. `sumC/sumMb/sumMs` are the recurrence's value at u-1, NOT at u: a
+//    point merge's reference connection splits after y_{u-1}. The host keeps three arrays and
+//    indexes back; here they are three scalars read before they are advanced, which is the
+//    same thing and cheaper. Getting this off by one produces a plausible image with a wrong
+//    denominator.
+//  * `nEmitted` COUNTS ATTEMPTS, NOT SUCCESSES. The host increments `done` before the
+//    `pdfLam <= 0` continue, so its n_m is the subpath count it was asked for. Counting only
+//    the subpaths that emitted would inflate kappaS and darken every merge.
+//
+// Vertices beyond `out.cap` are DROPPED rather than wrapped, and the overflow is reported so the
+// caller can raise the cap: a wrapped write would corrupt a photon another thread is about to
+// gather from, which is a data race that reads as fireflies.
+
+// Light subpath `i` of the pass (its stream: `i` and `seedBase`, the realization's salt), at most `maxDepth`
+// bounces (clamped to MAXD), its photons appended to `out`; `cam` the render's camera, `diffraction` kBdptT's.
+// Returns the vertices it traced, mode J's camera-side work count (g_dWork). The CUDA kernel (kJSurfLightT) runs
+// it inline; the OptiX build as a direct callable (FT_OT_DC), whose frame holds the vertex stack.
+template <int MAXD>
+__device__ __forceinline__ static int FT_OT_DC(jsLightPath)(const DScene& sc, const DCamera& cam, int diffraction,
+                                                            int maxDepth, long long i, unsigned long long seedBase,
+                                                            const DJSurfOut& out) {
+    enum { MAXV = BDPT_MAXV_OF(MAXD) };
+    const DPatEnv& env = dPatEnvOf(sc);
+    // Seeded by ABSOLUTE subpath index, exactly as the host pass is ("so the map is
+    // identical for any thread count"), so the realization depends on (index, salt) and
+    // not on the launch geometry.
+    DRng rng; rng.seedUnit((unsigned long long)i, seedBase);
+    DHeroBundle hb;
+    double pdfLam = 0.0;
+    hb.lam[0] = dSampleSceneLambda(sc, rng, pdfLam);
+    if (pdfLam <= 0.0) return 0;
+    hb.invPdf[0] = dInvPdfLambda(sc, hb.lam[0]);
+    hb.C = 1;                       // single-lambda always: the host pass is too
+    const Real lambda = hb.lam[0];
+    DVertex path[MAXV];
+    double   pathSec[1];            // secStride 0: never written, never read
+    float    compoundMergeW[MAXV];  // a compound's merge vertex's share, 0 elsewhere (COMPOUND-MERGE-PICK)
+    for (int k = 0; k < MAXV; ++k) compoundMergeW[k] = 0.0f;
+    const int np = dGenLightSubpath(sc, cam, diffraction, hb, maxDepth + 1, rng,
+                                    path, pathSec, 0, MAXV, compoundMergeW);
+    if (np <= 0) return 0;
+    const Real cx = cieX(lambda), cy = cieY(lambda), cz = cieZ(lambda);
+    // The recurrence, carried as scalars at index u-1 (see the note above).
+    double accC = 0.0, accMb = 0.0, accMs = 0.0;
+    for (int u = 0; u < np; ++u) {
+        const bool dPrev = (u > 0) ? (path[u - 1].delta != 0)
+                                   : (dIsDeltaLightVertex(sc, path[0]) != 0);
+        const double gate = (!path[u].delta && !dPrev) ? 1.0 : 0.0;
+        if (u == 0) { accC = gate; continue; }
+        const double rL = dMisRevDensity(path[u - 1].pdfRev, path[u].delta != 0) /
+                          dMisRemap0(path[u - 1].pdfFwd);
+        // The merge AT y_{u-1}, which the recurrence would not fold in until the next
+        // iteration but which this vertex's stored partials need now. Both kinds, because
+        // a denominator that carries one is not a partition of unity; at most one is
+        // non-zero (a vertex is in a medium or on a surface, never both).
+        double eBeam = 0.0, eSurf = 0.0;
+        if (u >= 2) {
+            const double plP = dMergeLightDensity((double)path[u - 1].pdfFwd, path[u - 2].delta != 0);
+            eBeam = dMergeEtaPrime(sc, path[u - 2].p, path[u - 1], path[u].p, plP, lambda, env);
+            eSurf = dMergeEtaSurf(dSurfMergeSite(sc, path[u - 1]), plP);
+        }
+        // A photon that arrived through glass (pdfFwd 0 after a delta y_{u-1}) is stored too
+        // since 0.387.0, with that 0 read as 1 (host: traceLightBeamPass's store; MODE-J-SDS).
+        const double plU = dMergeLightDensity((double)path[u].pdfFwd, path[u - 1].delta != 0);
+        // A compound's merge vertex is a photon whatever lobe the pick took (host twin).
+        const bool compoundSite = compoundMergeW[u] > 0.0f && path[u].type == BV_SURFACE &&
+                                  !(path[u].fiberR > (Real)0);
+        if ((dSurfMergeSite(sc, path[u]) || compoundSite) && plU > 0.0 && path[u].beta > 0.0) {
+            DVec3 dp = path[u - 1].p - path[u].p;
+            const double rho2 = ddot(dp, dp);
+            if (rho2 > 0.0) {
+                const double rho = sqrt(rho2);
+                dp = dp * (Real)(1.0 / rho);
+                // The cosine of pdfRev*(y_{u-1}), at y_{u-1}, facing back along this same
+                // edge; 1 at a medium vertex, which has no normal.
+                const bool prevOnSurf = (path[u - 1].type == BV_SURFACE ||
+                                         path[u - 1].type == BV_LIGHT);
+                const double cosPrev = prevOnSurf ? fabs(ddot(path[u - 1].ns, dp)) : 1.0;
+                const int slot = atomicAdd(out.count, 1);
+                if (slot < out.cap) {
+                    DSurfPhoton& ph = out.pts[slot];
+                    ph.p      = path[u].p;
+                    ph.wo     = dp;                 // unit, toward the previous vertex
+                    ph.lambda = (float)lambda;
+                    ph.beta   = (float)(path[u].beta * (compoundSite ? (double)compoundMergeW[u] : 1.0));
+                    ph.cx = (float)cx; ph.cy = (float)cy; ph.cz = (float)cz;
+                    ph.misIdx = (unsigned)slot;     // appended 1:1, so index == slot
+                    {   // its surface's true normal, to its light's side (host twin vertexGeoN)
+                        const DVec3 pn = path[u].back ? path[u].ng * (Real)-1 : path[u].ng;
+                        ph.nx = (float)pn.x; ph.ny = (float)pn.y; ph.nz = (float)pn.z;
+                    }
+                    DSurfMis& sm = out.mis[slot];
+                    sm.sumC    = accC;
+                    sm.sumMb   = accMb + eBeam;
+                    sm.sumMs   = accMs + eSurf;
+                    sm.pdfFwdA = plU;                 // a delta y_{u-1}'s 0 reads 1
+                    sm.rCoef   = (float)(cosPrev /
+                                         (rho2 * dMisRemap0(path[u - 1].pdfFwd)));
+                    // The merged path scatters at y_u through the camera's lobe (host twin).
+                    sm.gateC1  = (unsigned char)(dPrev ? 0 : 1);
+                    sm.vert    = (unsigned short)u;
+                }
+            }
+        }
+        const double cPrev = accC, mbPrev = accMb, msPrev = accMs;
+        // A ratio of 0 (dMisRevDensity) carries nothing: tested, not multiplied (no inf * 0).
+        accC  = gate + (rL != 0.0 ? rL * cPrev : 0.0);
+        accMb = rL != 0.0 ? rL * (mbPrev + eBeam) : 0.0;
+        accMs = rL != 0.0 ? rL * (msPrev + eSurf) : 0.0;
+    }
+    return np;
+}
+#ifdef FT_OPTIX
+// jsLightPath's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h), a program a
+// depth, each only in mode J's stack (MERGE).
+template <int MAXD>
+__device__ static int jsLightPath(const DScene& sc, const DCamera& cam, int diffraction, int maxDepth, long long i,
+                                  unsigned long long seedBase, const DJSurfOut& out) {
+    static_assert(cuda::std::is_same<decltype(&jsLightPath<MAXD>), decltype(&jsLightPath_otdc<MAXD>)>::value,
+                  "the dispatcher's signature is its body's");
+    static_assert(MAXD == BDPT_MAXDEPTH || MAXD == BDPT_DEEPDEPTH, "a depth the BDPT family has programs for");
+    constexpr bool deep = MAXD == BDPT_DEEPDEPTH;
+    // Its frame is in mode J's stack alone, and the deep one's in a deep render's: a launch without must never get
+    // here.
+    if ((deep && !dOtReaches(kOtReachDeep)) || !dOtReaches(kOtReachMerge)) __trap();
+    return dOtCall(deep ? kOtDc_jsLightDeep : kOtDc_jsLight, &jsLightPath_otdc<MAXD>, sc, cam, diffraction, maxDepth,
+                   i, seedBase, out);
+}
+#endif
+
+// The light pass's work for thread `g` of `G`: a grid-stride walk over the pass's `nPaths` subpaths (jsLightPath,
+// whose arguments the rest are) -- kJSurfLightT's (render_cuda_jsurf.cu), and the OptiX build's raygen's
+// (optix_render_dev.cu, __raygen__jsLight), which traces on the RT cores. The caller has set the thread's time
+// (D_MOTION_CLEAR).
+template <int MAXD>
+__device__ __forceinline__ static void jsLightSamples(const DScene& sc, const DCamera& cam, int diffraction,
+                                                      int maxDepth, long long nPaths, unsigned long long seedBase,
+                                                      const DJSurfOut& out, long long g, long long G) {
+    if (maxDepth > MAXD) maxDepth = MAXD;
+    unsigned long long work = 0;   // the vertices traced, mode J's camera-side count (g_dWork)
+    for (long long i = g; i < nPaths; i += G)
+        work += (unsigned long long)jsLightPath<MAXD>(sc, cam, diffraction, maxDepth, i, seedBase, out);
+    dAddWork(work);
 }
 
 }  // namespace gpu

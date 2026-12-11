@@ -10622,8 +10622,9 @@ as the one at fault.
 - **`render_cuda.cu`** (~7000) — the whole GPU backend: megakernel + wavefront
   forward paths, GPU R and BDPT, M deposit/gather, device twins of hero sampling.
   **Since 0.450.9 it is five files** (Build & release, "launch-bounded kernels"): the device code
-  in `render_cuda_dev.cuh` (up to kBdptT) and `render_cuda_dev2.cuh` (to kJSurfLightT), kBdptT in
-  `render_cuda_bdpt.cu`, kJSurfLightT in `render_cuda_jsurf.cu`, and the host side with every
+  in `render_cuda_dev.cuh` (up to kBdptT) and `render_cuda_dev2.cuh` (after it), kBdptT in
+  `render_cuda_bdpt.cu`, kJSurfLightT in `render_cuda_jsurf.cu` (their work in
+  `render_cuda_bdpt.cuh`, which the OptiX BDPT family shares), and the host side with every
   other kernel in `render_cuda.cu`. This file's older passages say `render_cuda.cu` for any of
   them.
   GPU backward (`bkRadiance`) supports **participating media** natively since
@@ -14191,9 +14192,21 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   behind the launch's pointers (`OtBdpt`'s copies, written at each launch): their default member initializers
   bar them from a `__constant__`. A call with maps asks the route with the merges (`otBdptRoute`'s `merge`); one
   without (an epoch whose maps drew empty, `-nojsurf` without media, the meter's frames) asks mode D's. The beam
-  queue's kernels (`kWfBeamHits`, `kWfBeamEval`), the queued surface gather (`kWfSurfGather`) and the light pass
-  (`kJSurfLightT`) stay CUDA's, running between the launches, so a launch with merges holds the programs' stack
-  first (`otHoldStack`); the VRAM preflight and the meter weigh the route with them (`cudaBdptRtRoute`). A launch
+  queue's kernels (`kWfBeamHits`, `kWfBeamEval`) and the queued surface gather (`kWfSurfGather`) stay CUDA's,
+  running between the launches, so a launch with merges holds the programs' stack first (`otHoldStack`); the VRAM
+  preflight and the meter weigh the route with them (`cudaBdptRtRoute`). The device's surface light pass is the
+  family's second raygen since 0.467.7 (RT-MODES 7b3; `__raygen__jsLight`, `otJsLightLaunch`): kJSurfLightT's
+  loop is `jsLightSamples` and a subpath's work `jsLightPath` (render_cuda_bdpt.cuh), a callable at each depth
+  (`jsLight`, `jsLightDeep`) whose frame holds the vertex stack, so it reaches mode J's stack alone (MERGE,
+  MERGE_DEEP); its launch reads the subpaths' count and output (`DOtBdptLaunch::nPaths`, `jsOut`), and is as many
+  indices as the kernel's threads. `buildJSurfMapDevice` takes it where the call's route does (`JsLightRt`), the
+  map's grid and sort staying CUDA's after it. FTRACE_RTCORES_FAIL_BDPT_LAUNCH counts it among the family's
+  launches. A subpath only a rounding turns differs between the routes, so their first maps agree to a few
+  photons at one seed (check_rtcores holds them within 0.1 %, from `[jdevlight]`'s photons and power), but a
+  merge near a singularity that a turned photon feeds moves its block by tens of percents: the samples' routes are
+  compared over one map (`FTRACE_RTCORES_JLIGHT=0` keeps the pass on kJSurfLightT). Measured (0.467.7, 64 spp at
+  320x180): the glass box 2.01 s against 2.21 with the pass on kJSurfLightT, rtbench_meshes 7.77 against 8.02.
+  A launch
   that fails under `-rtcores on` throws through the render, whose queues are freed with the frame's buffers on every
   way out (`CudaBdptBuffers`, owned by the epoch loop or the call:
   `tools/check_rt_fail_frees.py` holds a `-serve` session's free memory across such a frame). Images
@@ -14490,8 +14503,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `dReflectPatMul` at 238, and nvlink refused the build. kBdptT is now `render_cuda_bdpt.cu` and
   kJSurfLightT (`(128, 4)`, 128) `render_cuda_jsurf.cu`, each under `-maxrregcount` at its bounds
   (CMakeLists.txt), so every function ptxas compiles there fits them; `render_cuda.cu` keeps the
-  host side and the kernels without bounds, uncapped. The device code they share is two headers,
-  `render_cuda_dev.cuh` (up to kBdptT) and `render_cuda_dev2.cuh` (to kJSurfLightT), which keep
+  host side and the kernels without bounds, uncapped. The device code they share is in headers,
+  `render_cuda_dev.cuh` (up to kBdptT; every unit's), `render_cuda_bdpt.cuh` (kBdptT's and
+  kJSurfLightT's work) and `render_cuda_dev2.cuh` (after kBdptT: render_cuda.cu's), which keep
   three constraints: a `__device__` function ptxas may keep out of line has internal linkage
   (`static`) -- one with external linkage, a plain `inline` function, a template or a class's
   member, that a capped unit and another unit both keep out of line is a weak definition in each

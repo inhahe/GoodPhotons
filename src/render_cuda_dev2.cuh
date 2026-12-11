@@ -1,5 +1,6 @@
-// THE DEVICE CODE SHARED BY render_cuda.cu AND render_cuda_jsurf.cu, between kBdptT and
-// kJSurfLightT: see render_cuda_dev.cuh, whose constraints it keeps, for why it is a header.
+// THE DEVICE CODE AFTER kBdptT: render_cuda.cu's, and the OptiX gather family's (optix_render_dev.cu),
+// which traces it on the RT cores. See render_cuda_dev.cuh, whose constraints it keeps, for why
+// it is a header.
 #pragma once
 #include "render_cuda_dev.cuh"
 
@@ -3317,6 +3318,10 @@ struct JSurfToBboxF {
                      (float)p.p.x, (float)p.p.y, (float)p.p.z};
     }
 };
+// A surface photon's power by luminance (its throughput at its wavelength's CIE Y), which the map's sum reports.
+struct JSurfPowerF {
+    HD double operator()(const DSurfPhoton& p) const { return (double)p.beta * (double)p.cy; }
+};
 struct BboxMergeF {
     HD BboxF operator()(const BboxF& a, const BboxF& b) const {
         return BboxF{fminf(a.mnx, b.mnx), fminf(a.mny, b.mny), fminf(a.mnz, b.mnz),
@@ -3668,38 +3673,5 @@ __global__ static void kTraceBenchFill(const __grid_constant__ DScene sc, const 
     outMat[i] = h.matId;
 }
 #endif
-
-// ================ MODE J'S SURFACE-PHOTON LIGHT PASS, ON THE DEVICE ====================
-//
-// Device twin of the deposit inside bdpt.h's traceLightBeamPass (~line 2080) -- the SURFACE
-// half only; the beam half needs a BVH rather than a grid and comes second. One thread per
-// light subpath: sample a wavelength, walk the subpath with the SAME dGenLightSubpath the
-// connection half already uses, and append a DSurfPhoton + its DSurfMis partials at every
-// vertex the host would have stored one at.
-//
-// THE THREE THINGS THAT MUST MATCH THE HOST EXACTLY, because each failure is silent:
-//
-//  * THE SITE PREDICATE. `dSurfMergeSite` is the device twin of `surfMergeSite`, and the
-//    gather and the MIS weight both ask it too. A site the weight counts but the map never
-//    fills under-weights every competing technique; one the map fills but the weight ignores
-//    double-counts. Three call sites, one predicate.
-//  * THE ACCUMULATOR INDEX. `sumC/sumMb/sumMs` are the recurrence's value at u-1, NOT at u: a
-//    point merge's reference connection splits after y_{u-1}. The host keeps three arrays and
-//    indexes back; here they are three scalars read before they are advanced, which is the
-//    same thing and cheaper. Getting this off by one produces a plausible image with a wrong
-//    denominator.
-//  * `nEmitted` COUNTS ATTEMPTS, NOT SUCCESSES. The host increments `done` before the
-//    `pdfLam <= 0` continue, so its n_m is the subpath count it was asked for. Counting only
-//    the subpaths that emitted would inflate kappaS and darken every merge.
-//
-// Vertices beyond `cap` are DROPPED rather than wrapped, and the overflow is reported so the
-// caller can raise the cap: a wrapped write would corrupt a photon another thread is about to
-// gather from, which is a data race that reads as fireflies.
-struct DJSurfOut {
-    DSurfPhoton* pts;
-    DSurfMis*    mis;
-    int*         count;      // [0] photons appended (may exceed cap -- see overflow), [1] unused
-    int          cap;
-};
 
 }  // namespace gpu

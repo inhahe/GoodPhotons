@@ -7,9 +7,10 @@ frame. Mode J's beam queue (some 0.9 GB: its segments, hits and resume slots) an
 and events, are the frame's buffers (CudaBdptBuffers), freed on every way out by their owner (the epoch loop's, or
 the call's own); freed only at the render's end, as they once were, a failed frame left them on the card for the
 rest of the session. One -serve process renders check_rtcores'
-fog box three times in mode J at one sample (two launches a frame), the second frame's first launch made to fail
-(FTRACE_RTCORES_FAIL_BDPT_LAUNCH=3), and the VRAM preflight's free memory before the third frame must be what it was
-before the second -- within 0.1 GB, where a leaked beam queue takes 0.9.
+fog box three times in mode J at one sample (three launches a frame: its surface map's light pass, then two of its
+samples'), the second frame's first samples' launch -- its queues made by then -- made to fail
+(FTRACE_RTCORES_FAIL_BDPT_LAUNCH=5, which counts the light passes too), and the VRAM preflight's free memory before
+the third frame must be what it was before the second -- within 0.1 GB, where a leaked beam queue takes 0.9.
 
 Needs a CUDA device and an ftrace built with the OptiX render build; says so and passes where either is missing.
 Exits 1 on any failure.
@@ -41,7 +42,7 @@ def main():
            os.path.join(out, "frame.png")]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", cwd=ROOT,
-                         env=dict(os.environ, FTRACE_RTCORES_FAIL_BDPT_LAUNCH="3"))
+                         env=dict(os.environ, FTRACE_RTCORES_FAIL_BDPT_LAUNCH="5"))
     frees, failed, text = [], [], []
     try:
         for k in range(3):
@@ -51,7 +52,7 @@ def main():
                 m = re.search(r"\[vram\] ([\d.]+) GB free of", line)
                 if m and got_free is None:
                     got_free = float(m.group(1))
-                if "a mode-J launch failed on the RT cores" in line:
+                if "a mode-J launch failed on the RT cores: its launch:" in line:   # its samples', not its light pass
                     frame_failed = True
                 if line.startswith("[serve] done"):
                     break

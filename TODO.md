@@ -998,12 +998,13 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      its module's largest frame beside its stack, which nothing weighed (known-issues RT-STACK-BASE: counted now;
      deep mode J steps down to CUDA on a 24 GB card).
      7b2 done (0.467.3): BDPT's modules split by reach (RT-STACK-BASE): mode D on the box 7.5 GB, not 15.1.
-     7b3. kJSurfLightT as a raygen of its own (its loop body shared with the CUDA kernel; dGenLightSubpath's walk
-     is bdWalk already). Measured (0.467.0, 64 spp at 320x180): 0.2-0.3 s of GPU time a render, where the camera
-     samples on the RT cores take 0.44-0.74 s -- so it buys ~0.2 s. Mode J's larger costs are not the RT cores':
-     the queued surface gather (kWfSurfGather, 4.1 s of rtbench_meshes' render on either route; a hash-grid walk,
-     no rays) and the host's work between the epochs (~1.7 s of the glass box's 3.2 s, 64 epochs), of which the
-     buffers each epoch made and freed are gone (J-EPOCH-HOST, 0.467.5: the box 2.30 s against 3.04).
+     7b3 done (0.467.7; design.md, *Mode J's samples*): kJSurfLightT's loop shared with `__raygen__jsLight`
+     (jsLightSamples, jsLightPath a callable at each depth, its frame the vertex stack); the routes' first maps
+     agree to a few photons at one seed (check_rtcores). 64 spp at 320x180 on an RTX 4090: the glass box 2.01 s
+     against 2.21, rtbench_meshes 7.77 against 8.02. Mode J's larger costs are not the RT cores': the queued
+     surface gather (kWfSurfGather, 4.1 s of rtbench_meshes' render on either route; a hash-grid walk, no rays)
+     and the host's work between the epochs, of which the buffers each epoch made and freed are gone
+     (J-EPOCH-HOST, 0.467.5-0.467.6: the box 2.30 s against 3.04).
      7c. Mode U: kVcmLightT, kVcmCameraT and the merge gathers.
      Each its check_rtcores cases (the box, fog, glass, motion) and timings.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W

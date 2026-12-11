@@ -308,6 +308,20 @@ extern "C" __global__ void __raygen__bdpt() {
     }
 #undef FT_OT_BDPT_RUN
 }
+// Mode J's surface light pass (kJSurfLightT, its depth the launch's `deep`): the same subpaths as the CUDA kernel's
+// thread g of G, the launch's index of its width. Its output's pointers are copied out of the launch parameters,
+// whose address is none to hand on.
+extern "C" __global__ void __raygen__jsLight() {
+    const gpu::DOtBdptLaunch& p = params;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
+    const long long g = (long long)optixGetLaunchIndex().x, G = (long long)optixGetLaunchDimensions().x;
+    const gpu::DJSurfOut out = p.jsOut;
+    if (p.deep)
+        gpu::jsLightSamples<BDPT_DEEPDEPTH>(sc, *p.cam, p.diffraction, p.maxDepth, p.nPaths, p.seedBase, out, g, G);
+    else
+        gpu::jsLightSamples<BDPT_MAXDEPTH>(sc, *p.cam, p.diffraction, p.maxDepth, p.nPaths, p.seedBase, out, g, G);
+}
 #else
 // Mode R (kBackward): the same samples as the CUDA kernel's thread g of G, the launch's index of its width.
 extern "C" __global__ void __raygen__backward() {

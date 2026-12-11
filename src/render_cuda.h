@@ -526,8 +526,8 @@ void cudaBdptBuffersRelease(CudaBdptBuffers* b);
 // null or empty leaves the estimator exactly two-technique, which is validation gate 1's premise.
 // `held`, when non-null, is cudaHoldScene's copy of this same `scene`: the call renders against
 // it instead of uploading the scene itself.
-// The samples take the RT cores where they can (-rtcores; cudaBdptRtRoute weighs the same route),
-// mode J's queues and its device light pass staying on their CUDA kernels.
+// The samples, and mode J's device light pass, take the RT cores where they can (-rtcores;
+// cudaBdptRtRoute weighs the same route), mode J's queues staying on their CUDA kernels.
 // `bufs`, when non-null, is the frame's CudaBdptBuffers, which the call renders with and leaves for the frame's next:
 // every call handed one renders one frame of one render (its camera, resolution and mode J's switches); null, the
 // call makes its own and releases them.

@@ -118,7 +118,12 @@ path went on differently: a few pixels, never the image's level.
             the pixels off by >5 %, the 8x8 blocks as mode B's). The BDPT programs are compiled by a warm-up run
             of each variant first. Mode J's cases (8 spp, two epochs fixed by -beamepochs, so the camera pass's
             work, which a rounding moves, does not place the light side's maps) the same, their stack with the
-            merges where their calls carry maps:
+            merges where their calls carry maps. Their surface map is drawn on the RT cores too (__raygen__jsLight),
+            so the routes would merge each against its own: the samples are compared with the light pass kept on
+            its CUDA kernel (FTRACE_RTCORES_JLIGHT=0), over one map; and a run with it on the RT cores must launch
+            it there, draw a first map of the CUDA kernel's photons and power at the same seed (within 0.1 %: only
+            a subpath a rounding turns differs), and agree in light and pixels (bdpt_agree without the blocks, which
+            a firefly from a turned photon moves):
               D_box, D_box1  the box with -heroc 4 (the hero bundle's sample) and 1 (the single wavelength's)
               D_fog     the fog box (a medium: one wavelength)
               D_deep, D_deep1  -max-bounce 12: the deep stacks (BDPT_DEEPDEPTH), the hero's and the single one's
@@ -168,8 +173,10 @@ path went on differently: a few pixels, never the image's level.
             them: FTRACE_SPHQCAP) is finished by the CUDA kernel, the image a clean render's. Mode D's
             (FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>): its first or second launch failing under auto sends the
             render's launches from there to kBdptT, the image the clean render's; under -rtcores on the first fails
-            it. Mode J's the same, its queues' kernels between the launches (that its failure under -rtcores on frees
-            them is tools/check_rt_fail_frees.py's to show).
+            it. Mode J's the same, its queues' kernels between the launches and its first launch its first surface
+            map's light pass, the image the clean render's in light and pixels (its maps drawn from there on the
+            CUDA kernel, the clean render's on the RT cores; that its failure under -rtcores on frees its queues is
+            tools/check_rt_fail_frees.py's to show).
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -508,7 +515,11 @@ def compare_blocks(x, y, k=8):
     return total, float((rel > 0.01).mean()), float(rel.max())
 
 
-def bdpt_agree(x, y):
+# Mode J's first surface map of a render, as the device drew it: its photons and their power (luminance).
+JMAP = re.compile(r"\[jdevlight\] device light pass: \d+ subpaths -> (\d+) surface photons of power ([0-9.eE+-]+)")
+
+
+def bdpt_agree(x, y, blocks=True):
     """Whether mode D's images `x` (-rtcores off) and `y` (on) agree, and a line saying how. A sample whose path a
     rounding turned changes its pixel, as mode R's does, and moves the splats of its light subpath to the camera
     (t = 1), a pixel's few among them, as a photon's in mode B: so the image's light within 0.01 %, at most 0.1 % of
@@ -518,7 +529,10 @@ def bdpt_agree(x, y):
     round apart by percents -- J_motion at seed 7, a firefly of 0.68 % of the light 2 % apart, its block 1.6 % -- so
     it is held by its block, as any pixel is, and the light by the rest. Measured 2026-12-10 (0.466.0, 32 spp): at
     most 0.0034 % of the light, 0.035 % of the pixels by 5 %, no block by 1 %; rtbench_meshes 2.7 % of its pixels
-    by 1 %, symmetric about none, over the whole frame."""
+    by 1 %, symmetric about none, over the whole frame.
+    Without `blocks`, the light and the pixels alone: mode J's images whose surface maps the routes drew each its
+    own, where a photon a rounding turned moves what it merges, a block's few among them -- J_motion at seed 7, a
+    firefly of 0.68 % of the light 2.5x apart, its block 47 %."""
     _, frac1, frac5 = compare(x, y)
     a, b = x.sum(axis=-1), y.sum(axis=-1)
     p = np.pad(a, 1)   # past the border, nothing
@@ -528,7 +542,7 @@ def bdpt_agree(x, y):
     calm = ~((a > 1e-3 * max(float(a.sum()), 1e-30)) & (a > 10.0 * near))
     total = (b[calm].sum() - a[calm].sum()) / max(abs(float(a[calm].sum())), 1e-30)
     _, bfrac, bworst = compare_blocks(x, y)
-    good = abs(total) <= 1e-4 and frac5 <= 1e-3 and bfrac <= 0.02 and bworst <= 0.03
+    good = abs(total) <= 1e-4 and frac5 <= 1e-3 and (not blocks or (bfrac <= 0.02 and bworst <= 0.03))
     return good, ("light %+.4f%% (%d fireflies apart), pixels off by >1%% %.3f%%, by >5%% %.3f%%; 8x8 blocks by "
                   ">1%% %.2f%%, the worst %.2f%%" % (100.0 * total, int((~calm).sum()), 100.0 * frac1, 100.0 * frac5,
                                                      100.0 * bfrac, 100.0 * bworst))
@@ -817,34 +831,63 @@ def main():
         env = case[4] if len(case) > 4 else {}
         mode = name[0]
         what = "mode-J samples" if merges else "mode-D samples"
-        imgs, times = {}, {}
-        for rt in ("on", "off"):
+        imgs, times, maps = {}, {}, {}
+        # A call with maps draws its surface map on the RT cores too, so the routes merge each against its own:
+        # "on" keeps the light pass on its CUDA kernel (FTRACE_RTCORES_JLIGHT=0), its samples compared with the CUDA
+        # kernel's over one map; "light" takes it to the RT cores, its map held to the CUDA kernel's at one seed.
+        runs = ("on", "light", "off") if merges else ("on", "off")
+        for rt in runs:
             png = os.path.join(a.out, "%s_%s.png" % (name, rt))
-            r = run(exe, scene, png, extra + ["-rtcores", rt],
-                    dict(env, **({"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else {})), mode=mode)
+            renv = dict(env)
+            if rt != "off":
+                renv["FTRACE_RTCORES_DEBUG"] = "1"
+            if rt == "on" and merges:
+                renv["FTRACE_RTCORES_JLIGHT"] = "0"
+            r = run(exe, scene, png, extra + ["-rtcores", "off" if rt == "off" else "on"], renv, mode=mode)
             out = r.stdout + r.stderr
             if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
                 print("  %-11s -rtcores %s failed (exit %d)%s%s" % (name, rt, r.returncode, NL, out[-600:]))
                 ok = False
                 break
-            if rt == "on":
+            if rt != "off":
                 n = [int(x) for x in re.findall(r"\[rtcores\] " + what + r": (\d+) launches on the RT cores", out)]
                 if ("[rtcores] %s trace on the RT cores" % what) not in out or not (n and min(n) > 0):
                     print("  %-11s -rtcores on did not trace on the RT cores (launches: %s):%s%s"
                           % (name, n or "none", NL, out[-600:]))
                     ok = False
+                nl = [int(x) for x in re.findall(r"\[rtcores\] mode-J light pass: (\d+) launches on the RT cores", out)]
+                if rt == "light" and not (nl and min(nl) > 0):
+                    print("  %-11s -rtcores on did not trace its light pass on the RT cores (launches: %s)"
+                          % (name, nl or "none"))
+                    ok = False
+                if rt == "on" and nl:
+                    print("  %-11s FTRACE_RTCORES_JLIGHT=0 traced its light pass on the RT cores (%s)" % (name, nl))
+                    ok = False
                 if not sized_for(name, out, "without", "without", "with" if name.endswith("_motion") else "without",
                                  family="BDPT", deep="with" if deep else "without",
                                  merges="with" if merges else "without"):
                     ok = False
+            m = JMAP.search(out)
+            if m:
+                maps[rt] = (int(m.group(1)), float(m.group(2)))
             imgs[rt] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[rt] = seconds(out)
-        if len(imgs) < 2:
+        if len(imgs) < len(runs):
             continue
         good, line = bdpt_agree(imgs["off"], imgs["on"])
         ok &= good
         print("  %-11s %s   CUDA %.2f s, RT cores %.2f s   %s"
-              % (name, line, times["off"], times["on"], "ok" if good else "FAIL"))
+              % (name, line, times["off"], times["light" if merges else "on"], "ok" if good else "FAIL"))
+        if merges:
+            # The first surface map: a subpath only a rounding turns differs between the routes.
+            mo, ml = maps.get("off"), maps.get("light")
+            same = bool(mo and ml and abs(ml[0] - mo[0]) <= 1e-3 * mo[0] and abs(ml[1] - mo[1]) <= 1e-3 * abs(mo[1]))
+            good, line = bdpt_agree(imgs["off"], imgs["light"], blocks=False)
+            ok &= good and same
+            print("  %-11s its light pass on the RT cores: the first map %s against %s photons, power %s; %s   %s"
+                  % ("", "%d" % ml[0] if ml else "?", "%d" % mo[0] if mo else "?",
+                     "%+.4f%%" % (100.0 * (ml[1] - mo[1]) / max(abs(mo[1]), 1e-30)) if ml and mo else "?",
+                     line.split(";")[0], "ok" if good and same else "FAIL"))
 
     fur = {}
     for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
@@ -1131,8 +1174,11 @@ def main():
         if not cleanD:
             print("  the clean mode-D render (exit %d) did not trace on the RT cores:%s%s" % (rcD0, NL, tD0[-600:]))
         rows += rowsD
-        # Mode J's the same (its queues' kernels between the launches). Under -rtcores on the failure throws through
-        # the render's queues, whose freeing a one-shot process cannot show: tools/check_rt_fail_frees.py holds it.
+        # Mode J's the same (its queues' kernels between the launches), its first launch its first surface map's light
+        # pass: what falls back draws its later maps on the CUDA kernel, the clean render on the RT cores, so the
+        # images agree as a run whose light pass took the RT cores does (bdpt_agree without the blocks). Under
+        # -rtcores on the failure throws through the render's queues, whose freeing a one-shot process cannot show:
+        # tools/check_rt_fail_frees.py holds it.
         jA = ["-spp", "8", "-beamepochs", "2"]
         rcJ0, tJ0 = failing("J0", 0, "on", "J", jA)
         cleanJ = rcJ0 == 0 and "[rtcores] mode-J samples trace on the RT cores" in tJ0
@@ -1144,7 +1190,8 @@ def main():
             if fell and cleanJ:
                 agree, _ = bdpt_agree(
                     read_pfm(os.path.join(a.out, "fail_J0.pfm"), top_down=False).astype(np.float64),
-                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64))
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64),
+                    blocks=False)
             rowsJ.append((bool(fell and agree), rc, t, "fell back" if fell else "DID NOT FALL BACK",
                           "" if agree is None else (", the image the clean render's" if agree
                                                     else ", THE IMAGE NOT THE CLEAN RENDER'S")))

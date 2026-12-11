@@ -11289,6 +11289,14 @@ struct DSurfMis {                             // the light-side half of the merg
     unsigned char  pad_;                      // explicit: no implicit padding (see the upload)
     unsigned short vert;                      // j, for the depth cap (merge depth = j + k - 1)
 };
+// Where mode J's surface light pass (jsLightPath, render_cuda_bdpt.cuh) appends its photons: `pts[k]` and `mis[k]`
+// one photon's, for k below `cap`.
+struct DJSurfOut {
+    DSurfPhoton* pts;
+    DSurfMis*    mis;
+    int*         count;      // [0] photons appended (may exceed cap: the writes past it are dropped), [1] unused
+    int          cap;
+};
 struct DSurfMap {
     const DSurfPhoton* pts;
     const DSurfMis*    mis;
@@ -23295,7 +23303,9 @@ struct DSurfQueue {
 // part, the camera and mode J's maps and queues in device memory (empty for mode D; their default member initializers
 // are no launch parameters' -- a __constant__ takes no dynamic initialization), what the CUDA kernel reads from device
 // globals (knobs), and kBdptT's arguments (bdSamples); `hero`, `deep`, `merge` and `strat` pick the instantiation
-// (bdptPick, bdptKernelFor).
+// (bdptPick, bdptKernelFor). Mode J's surface light pass (__raygen__jsLight) reads the common part, `cam`, `knobs`,
+// `seedBase` (its realization's salt), `maxDepth`, `diffraction` and `deep` as kBdptT's are, and its own `nPaths` and
+// `jsOut` (kJSurfLightT's arguments, jsLightSamples).
 struct DOtBdptLaunch {
     DOtCommon c;
     const DCamera* cam;
@@ -23309,6 +23319,8 @@ struct DOtBdptLaunch {
     long long chunkSpp, sppTotal, sampleBase, idxBegin, idxEnd;
     unsigned long long seedBase;
     int resX, maxDepth, diffraction, heroC, hero, deep, merge, strat;
+    DJSurfOut jsOut;
+    long long nPaths;
 };
 #endif
 

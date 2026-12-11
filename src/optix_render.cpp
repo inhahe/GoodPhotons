@@ -120,12 +120,14 @@ const int kGatherRaygenCalls[] = FT_OT_RG_CALLS_gather;
 const int kSppmVisibleRaygenCalls[] = FT_OT_RG_CALLS_sppmVisible;
 const int kSppmGatherRaygenCalls[] = FT_OT_RG_CALLS_sppmGather;
 const int kBdptRaygenCalls[] = FT_OT_RG_CALLS_bdpt;
+const int kJsLightRaygenCalls[] = FT_OT_RG_CALLS_jsLight;
 // The deepest chain of direct calls a pipeline is linked for, with room to spare (tools/optix_dc_graph.py
 // prints each family's). Its stack is sized from the frames along the heaviest chain (linkPipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_DEPTH_forward &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_gather && kMaxDcDepth >= FT_OT_RG_DEPTH_sppmVisible &&
-                  kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather && kMaxDcDepth >= FT_OT_RG_DEPTH_bdpt,
+                  kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather && kMaxDcDepth >= FT_OT_RG_DEPTH_bdpt &&
+                  kMaxDcDepth >= FT_OT_RG_DEPTH_jsLight,
               "the direct-call graph is deeper than the pipeline is linked for");
 // The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The
 // shading's time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
@@ -174,7 +176,9 @@ const Raygen kGatherRaygens[] = {
     {"__raygen__gather", kGatherRaygenCalls, std::size(kGatherRaygenCalls)},
     {"__raygen__sppmVisible", kSppmVisibleRaygenCalls, std::size(kSppmVisibleRaygenCalls)},
     {"__raygen__sppmGather", kSppmGatherRaygenCalls, std::size(kSppmGatherRaygenCalls)}};
-const Raygen kBdptRaygens[] = {{"__raygen__bdpt", kBdptRaygenCalls, std::size(kBdptRaygenCalls)}};
+// BDPT's: modes D's and J's samples, and mode J's surface light pass.
+const Raygen kBdptRaygens[] = {{"__raygen__bdpt", kBdptRaygenCalls, std::size(kBdptRaygenCalls)},
+                               {"__raygen__jsLight", kJsLightRaygenCalls, std::size(kJsLightRaygenCalls)}};
 // A module of a family's (optix_render_dc.h, FT_OT_FAMILY_SPLITS): the reach its callables need (FT_OT_REACH_*: what
 // a render must reach for its pipeline to link it; the base's none, which also holds the raygens and the hit, miss
 // and exception programs), what ftrace calls it beside the family, and its OptiX-IR in each variant.

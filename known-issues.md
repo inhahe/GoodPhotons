@@ -550,6 +550,18 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
+## DONE (2026-12-11, 0.467.7): J-SWITCH-ORDER — a render's first device light pass read mode J's switches before the render set them
+
+renderBdptCuda drew its first surface map on the device (buildJSurfMapDevice, kJSurfLightT) before it uploaded mode
+J's switches (`c_jDeltaMerge`, `c_jSpecOn`, the routes' `c_route*` ...), which the light pass reads:
+`dMergeLightDensity` reads `c_jDeltaMerge`. So the process's first mode-J map took the constants' initial values and
+every later call's first map took the previous call's. A render's switches are the same in every call, so this
+mattered only where they differ from the initial values: under `FTRACE_JDELTA=0` (the A/B of MODE-J-SDS's delta
+reading), the first map of a process was drawn with the delta reading on. Found while carrying the light pass to the
+RT cores (RT-MODES 7b3), whose launch reads them from its knobs: the switches, and the knobs, are now set before the
+first light pass. `tools/check_jswitch_order.py` holds it: on check_rtcores' glass box, on each route, the first
+map stores fewer photons under `FTRACE_JDELTA=0` (102 989 against 112 430; 0.467.6 stored 112 430 either way).
+
 ## DONE (2026-12-11, 0.467.5): J-EPOCH-HOST — mode J's epochs spent much of a short render on the host
 
 The glass box (check_rtcores' `box.ftsl`) in mode J at 64 spp and 320x180 renders 64 epochs, each redrawing the

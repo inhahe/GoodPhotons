@@ -38,7 +38,8 @@ const int* movers(unsigned& n);
 // backward walk's (mode R: __raygen__backward, launched with a gpu::DOtLaunch), the forward trace's (a photon
 // pass: __raygen__forward, with a gpu::DOtForwardLaunch), the gathers' (mode M's camera side,
 // __raygen__gather, and mode S's, __raygen__sppmVisible and __raygen__sppmGather, with a gpu::DOtGatherLaunch)
-// and BDPT's (mode D: __raygen__bdpt, with a gpu::DOtBdptLaunch).
+// and BDPT's (modes D and J: __raygen__bdpt, and mode J's surface light pass, __raygen__jsLight, each with a
+// gpu::DOtBdptLaunch).
 enum Family : int { kBackward = 0, kForward = 1, kMapGather = 2, kBdpt = 3, kNumFamilies = 4 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
