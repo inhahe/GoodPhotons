@@ -3336,6 +3336,7 @@ struct SppmRMaxF {
 // Plain max functor (thrust::maximum is deprecated in CCCL 3.x, and naming it makes nvcc
 // echo cub source context that MSBuild's canonical-error regex misparses as an error).
 struct MaxD { HD double operator()(double a, double b) const { return a < b ? b : a; } };
+struct SumD { HD double operator()(double a, double b) const { return a + b; } };
 
 // Scatter each light path's stored slab vertices into the compact array at its scanned
 // offset (device twin of the old host compaction loop; per-path order preserved). The hero

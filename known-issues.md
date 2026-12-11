@@ -558,8 +558,9 @@ J's switches (`c_jDeltaMerge`, `c_jSpecOn`, the routes' `c_route*` ...), which t
 every later call's first map took the previous call's. A render's switches are the same in every call, so this
 mattered only where they differ from the initial values: under `FTRACE_JDELTA=0` (the A/B of MODE-J-SDS's delta
 reading), the first map of a process was drawn with the delta reading on. Found while carrying the light pass to the
-RT cores (RT-MODES 7b3), whose launch reads them from its knobs: the switches, and the knobs, are now set before the
-first light pass. `tools/check_jswitch_order.py` holds it: on check_rtcores' glass box, on each route, the first
+RT cores (RT-MODES 7b3), whose launch reads them from its knobs: the switches, and the knobs, are now set at the
+call's top, beside the aimed sun, before its maps and samples (0.467.8; 0.467.7 set them just before the first
+light pass, after the beam map's own kernels). `tools/check_jswitch_order.py` holds it: on check_rtcores' glass box, on each route, the first
 map stores fewer photons under `FTRACE_JDELTA=0` (102 989 against 112 430; 0.467.6 stored 112 430 either way).
 
 ## DONE (2026-12-11, 0.467.5): J-EPOCH-HOST — mode J's epochs spent much of a short render on the host

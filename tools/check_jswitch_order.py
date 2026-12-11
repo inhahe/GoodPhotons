@@ -6,24 +6,22 @@ renderBdptCuda draws mode J's first surface map on the device (kJSurfLightT, or 
 which reads mode J's switches -- c_jDeltaMerge among them (dMergeLightDensity), which FTRACE_JDELTA=0 turns off:
 a photon that arrived through glass (pdfFwd 0 after a delta bounce) is then not stored. Drawn before the render set
 the switches, as it once was, a process's first map read their initial values, the delta reading on whatever the
-render asked. So check_rtcores' glass box (two glass spheres) is rendered in mode J on the GPU at one sample with
-FTRACE_JDELTA=0 and without, on each route, and the first map's photons ([jdevlight]) must be fewer under
-FTRACE_JDELTA=0.
+render asked. So check_rtcores' glass box (its glass torus) is rendered in mode J on the GPU at one sample with
+FTRACE_JDELTA=0 and without, on each route -- the RT cores' run drawing its maps there (FTRACE_RTCORES_DEBUG's
+count) -- and the first map's photons ([jdevlight]) must be fewer under FTRACE_JDELTA=0.
 
-Needs a CUDA device; says so and passes without one. Exits 1 on any failure.
+Needs a CUDA device (and the OptiX render build for the RT cores' route); says so and skips what it cannot run.
+Exits 1 on any failure.
 """
 import argparse
 import os
-import re
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NL = chr(10)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import check_rtcores  # noqa: E402  (its scenes)
-
-MAP = re.compile(r"\[jdevlight\] device light pass: \d+ subpaths -> (\d+) surface photons")
+import check_rtcores  # noqa: E402  (its scenes, and the [jdevlight] and light-pass lines' patterns)
 
 
 def main():
@@ -37,6 +35,7 @@ def main():
     with open(scene, "w", encoding="utf-8", newline="") as f:
         f.write(check_rtcores.BOX.format(torus=torus, medium=""))
     exe = os.path.abspath(a.exe)
+    env = {k: v for k, v in os.environ.items() if k != "FTRACE_RTCORES_JLIGHT"}
     ok = True
     for rt in ("off", "on"):
         got = {}
@@ -44,15 +43,23 @@ def main():
             cmd = [exe, "-in", scene, "-mode", "J", "-device", "gpu", "-spp", "1", "-beamepochs", "1", "-hdr",
                    "-no-meter", "-seed", "7", "-rtcores", rt, "-o", os.path.join(out, "delta%s_%s.png" % (delta, rt))]
             r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
-                               env=dict(os.environ, FTRACE_JDELTA=delta))
+                               env=dict(env, FTRACE_JDELTA=delta, FTRACE_RTCORES_DEBUG="1"))
             text = r.stdout + r.stderr
-            if "no cuda" in text.lower() or "without the OptiX render build" in text:
-                print("skipped: no CUDA device, or an ftrace built without OptiX" + NL + "PASS")
+            if "no cuda" in text.lower():
+                print("skipped: no CUDA device" + NL + "PASS")
                 return 0
-            m = MAP.search(text)
-            if r.returncode != 0 or not m:
-                print("-rtcores %s, FTRACE_JDELTA=%s: exit %d, %s%s%s"
-                      % (rt, delta, r.returncode, "no first map" if not m else "", NL, text[-600:]))
+            if rt == "on" and "without the OptiX render build" in text:
+                print("-rtcores on skipped: an ftrace built without OptiX")
+                got = {}
+                break
+            m = check_rtcores.JMAP.search(text)
+            light = [(int(x), int(y)) for x, y in check_rtcores.JLIGHT.findall(text)]
+            on_rt = bool(light) and all(y == 0 for _, y in light) and sum(x for x, _ in light) > 0
+            if r.returncode != 0 or not m or (rt == "on" and not on_rt):
+                print("-rtcores %s, FTRACE_JDELTA=%s: exit %d%s%s%s%s"
+                      % (rt, delta, r.returncode, ", no first map" if not m else "",
+                         ", its light passes not on the RT cores (%s)" % (light or "none")
+                         if rt == "on" and not on_rt else "", NL, text[-600:]))
                 ok = False
                 break
             got[delta] = int(m.group(1))

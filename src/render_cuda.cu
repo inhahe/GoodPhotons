@@ -3868,8 +3868,8 @@ static unsigned long long jSurfBlockSalt(long long first) {
 }
 
 // Mode J's surface light pass on the RT cores (otJsLightLaunch, its route and the render's upload and knobs bound):
-// its `maxDepth`, `diffraction`, `nPaths`, `seedBase`, `out` and launch `width` kJSurfLightT's; whether it launched.
-// Empty where the render's samples take the CUDA kernels.
+// its `maxDepth`, `diffraction`, `nPaths`, `seedBase`, `out` and launch `width` kJSurfLightT's; whether it launched
+// (false where the route is the CUDA kernels', a launch failed, or FTRACE_RTCORES_JLIGHT=0). Empty without a route.
 using JsLightRt = std::function<bool(int maxDepth, int diffraction, long long nPaths, unsigned long long seedBase,
                                      const gpu::DJSurfOut& out, unsigned width)>;
 // Mode J's surface map, drawn on the device into `d` and described by `dsm`: `nPaths` light subpaths of the scene `sc`
@@ -4400,6 +4400,16 @@ static bool wfStratOn() {
     const char* e = std::getenv("FTRACE_WFSTRAT");
     return e && std::atoi(e) != 0;
 }
+// Whether mode J's light pass takes the RT cores where its samples do (otJsLightLaunch): FTRACE_RTCORES_JLIGHT=0 (a
+// diagnostic) keeps it on kJSurfLightT, so check_rtcores compares the samples' routes over one map. The route the
+// VRAM preflight weighs (cudaBdptRtRoute) and the one a call sizes its queue beside ask it too.
+static bool jLightOnRt() {
+    static const bool on = [] {
+        const char* e = std::getenv("FTRACE_RTCORES_JLIGHT");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return on;
+}
 // Whether -jsurf's point merges queue for kWfSurfGather (the default) rather than all merging inline
 // (FTRACE_NOSURFWF=1, a diagnostic).
 static bool surfGatherQueued() {
@@ -4467,6 +4477,53 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // The aimed sun (MODE-J-SDS, 0.387.0): before the first light subpath of this render, which
     // in mode J is the device light pass below.
     uploadSunAim();
+    // Mode J's switches, as the host settled them for this render (cudaSetJSwitches): before the call's maps and
+    // samples, whose kernels read them (the first light subpath: c_jDeltaMerge, dMergeLightDensity).
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jHalf, &g_jHalfHost, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jSpecOn, &g_jSpecHost, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jTrSpec, &g_jTrSpecHost, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jChroma, &g_jChromaHost, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jDeltaMerge, &g_jDeltaMergeHost, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jDispAll, &g_jDispAllHost, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeOn, &g_routeOn, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeDefault, &g_routeDefault, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeAnyMedJ, &g_routeAnyMedJ, sizeof(int)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppD, &g_routeSppD, sizeof(double)));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppJ, &g_routeSppJ, sizeof(double)));
+    // What the kernels read from the constants just set, as the RT cores' launches carry it (its aimed sun the
+    // route's copy of uploadSunAim's).
+    DBdptKnobs knobs{};
+    knobs.jSpecOn = g_jSpecHost;
+    knobs.jChroma = g_jChromaHost;
+    knobs.jTrSpec = g_jTrSpecHost;
+    knobs.jDispAll = g_jDispAllHost;
+    knobs.jDeltaMerge = g_jDeltaMergeHost;
+    knobs.jHalf = g_jHalfHost;
+    knobs.dbgOnlyS = knobs.dbgOnlyT = -1;
+    knobs.routeOn = g_routeOn;
+    knobs.routeDefault = g_routeDefault;
+    knobs.routeAnyMedJ = g_routeAnyMedJ;
+    knobs.routeSppD = g_routeSppD;
+    knobs.routeSppJ = g_routeSppJ;
+    CUDA_CHECK(cudaGetSymbolAddress((void**)&knobs.work, gpu::g_dWork));
+    {   // FTRACE_ONLY_ST="s,t" (see c_dbgOnlyS)
+        int& os = knobs.dbgOnlyS;
+        int& ot = knobs.dbgOnlyT;
+        if (const char* e = std::getenv("FTRACE_ONLY_ST")) std::sscanf(e, "%d,%d", &os, &ot);
+        CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_dbgOnlyS, &os, sizeof(int)));
+        CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_dbgOnlyT, &ot, sizeof(int)));
+        if (os >= 0 || ot >= 0) std::printf("[diag] FTRACE_ONLY_ST: strategy s=%d t=%d only\n", os, ot);
+    }
+    // Mode J's light pass on the RT cores where its samples take them (otJsLightLaunch: kJSurfLightT where it says
+    // false), for buildJSurfMapDevice; empty without a route. Only a call with a surface map draws one, and such a
+    // call's route has the merges' programs (otBdptRoute's `merge`).
+    JsLightRt jsLightRt;
+#ifdef HAVE_OPTIX_RENDER
+    if (ob)
+        jsLightRt = [&](int md, int dif, long long n, unsigned long long seed, const gpu::DJSurfOut& o, unsigned w) {
+            return otJsLightLaunch(*ob, up, knobs, md, dif, n, seed, o, w);
+        };
+#endif
 
     // Every kernel the launches below may take (preferL1).
     preferL1({(const void*)bdptKernelFor(pick, false, false), (const void*)bdptKernelFor(pick, true, false),
@@ -4573,58 +4630,6 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         std::fflush(stderr);
         std::exit(EXIT_FAILURE);
     }
-    // Mode J's switches, as the host settled them for this render (cudaSetJSwitches): before its first light subpath
-    // (the device light pass below), which reads some (c_jDeltaMerge: dMergeLightDensity).
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jHalf, &g_jHalfHost, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jSpecOn, &g_jSpecHost, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jTrSpec, &g_jTrSpecHost, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jChroma, &g_jChromaHost, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jDeltaMerge, &g_jDeltaMergeHost, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_jDispAll, &g_jDispAllHost, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeOn, &g_routeOn, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeDefault, &g_routeDefault, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeAnyMedJ, &g_routeAnyMedJ, sizeof(int)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppD, &g_routeSppD, sizeof(double)));
-    CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppJ, &g_routeSppJ, sizeof(double)));
-    // What the kernels read from the constants just set, as the RT cores' launches carry it (its aimed sun the
-    // route's copy of uploadSunAim's).
-    DBdptKnobs knobs{};
-    knobs.jSpecOn = g_jSpecHost;
-    knobs.jChroma = g_jChromaHost;
-    knobs.jTrSpec = g_jTrSpecHost;
-    knobs.jDispAll = g_jDispAllHost;
-    knobs.jDeltaMerge = g_jDeltaMergeHost;
-    knobs.jHalf = g_jHalfHost;
-    knobs.dbgOnlyS = knobs.dbgOnlyT = -1;
-    knobs.routeOn = g_routeOn;
-    knobs.routeDefault = g_routeDefault;
-    knobs.routeAnyMedJ = g_routeAnyMedJ;
-    knobs.routeSppD = g_routeSppD;
-    knobs.routeSppJ = g_routeSppJ;
-    CUDA_CHECK(cudaGetSymbolAddress((void**)&knobs.work, gpu::g_dWork));
-    {   // FTRACE_ONLY_ST="s,t" (see c_dbgOnlyS)
-        int& os = knobs.dbgOnlyS;
-        int& ot = knobs.dbgOnlyT;
-        if (const char* e = std::getenv("FTRACE_ONLY_ST")) std::sscanf(e, "%d,%d", &os, &ot);
-        CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_dbgOnlyS, &os, sizeof(int)));
-        CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_dbgOnlyT, &ot, sizeof(int)));
-        if (os >= 0 || ot >= 0) std::printf("[diag] FTRACE_ONLY_ST: strategy s=%d t=%d only\n", os, ot);
-    }
-    // Mode J's light pass on the RT cores where its samples take them (otJsLightLaunch), else kJSurfLightT. Only a
-    // call with a surface map draws one, and such a call's route has the merges' programs (otBdptRoute's `merge`).
-    // FTRACE_RTCORES_JLIGHT=0 (a diagnostic) keeps it on kJSurfLightT: check_rtcores compares the samples' routes
-    // over one map.
-    JsLightRt jsLightRt;
-#ifdef HAVE_OPTIX_RENDER
-    static const bool jLightRt = [] {
-        const char* e = std::getenv("FTRACE_RTCORES_JLIGHT");
-        return !(e && std::atoi(e) == 0);
-    }();
-    if (ob && jLightRt)
-        jsLightRt = [&](int md, int dif, long long n, unsigned long long seed, const gpu::DJSurfOut& o, unsigned w) {
-            return otJsLightLaunch(*ob, up, knobs, md, dif, n, seed, o, w);
-        };
-#endif
     // `-jsurf`'s map. (The "increment 1: ... an uploaded map changes nothing yet" this comment
     // used to carry was true for one version. The gather landed in 0.263.1 -- see `mergeAny`
     // below, which launches the MERGE kernel for a surface map with no beams, and
@@ -4693,7 +4698,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                 auto pol = FT_THRUST_PAR(tal);
                 power = thrust::transform_reduce(pol, thrust::device_pointer_cast(jdev.pts),
                                                  thrust::device_pointer_cast(jdev.pts + jdev.stored),
-                                                 gpu::JSurfPowerF{}, 0.0, thrust::plus<double>());
+                                                 gpu::JSurfPowerF{}, 0.0, gpu::SumD{});
             }
             std::printf("[jdevlight] device light pass: %lld subpaths -> %lld surface photons of power %.6g "
                         "(host traced %zu)%s\n", jDevPaths, jdev.stored, power,
@@ -4867,7 +4872,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         if (ob) rtLocal = otBdptLocal(*ob);
 #endif
         GpuRoute route;
-        if (rtLocal) appendJQueueKernels(route, pick, wq.segs != nullptr, true, /*lightOnRt=*/true);
+        if (rtLocal) appendJQueueKernels(route, pick, wq.segs != nullptr, true, jLightOnRt());
         else route = cudaBdptRoute(scene, cam.hasLens(), maxDepth, 1, true, wq.segs != nullptr, true);
         const size_t local = std::max(rtLocal, cudaRouteLocalBytes(route));
         const size_t pending = pendingLocalBytes(local);
@@ -5624,17 +5629,19 @@ struct OtBdpt : OtRoute {
         if (pick.deep) reachMore |= optixrender::kReachDeep;
         if (merge) reachMore |= optixrender::kReachMerge;
     }
-    // Under FTRACE_RTCORES_DEBUG it says how many of mode J's light passes took the RT cores (`taken` counts the
-    // samples' launches), which check_rtcores reads.
+    // Under FTRACE_RTCORES_DEBUG it says where mode J's light passes went (`taken` counts the samples' launches),
+    // which check_rtcores reads: a pass that took the CUDA kernel through a route on the RT cores shows.
     ~OtBdpt() override {
         static const bool debug = std::getenv("FTRACE_RTCORES_DEBUG") != nullptr;
-        if (debug && lightTaken > 0)
-            std::printf("[rtcores] mode-J light pass: %lld launches on the RT cores\n", lightTaken);
+        if (debug && (lightTaken > 0 || lightCuda > 0))
+            std::printf("[rtcores] mode-J light passes: %lld on the RT cores, %lld on the CUDA kernel\n", lightTaken,
+                        lightCuda);
         release();
     }
     const BdptPick pick;
     const bool merge;
     long long lightTaken = 0;   // mode J's light passes on the RT cores (otJsLightLaunch)
+    long long lightCuda = 0;    // ... and on kJSurfLightT, through this route
     // What a launch reads through pointers, copied in whole at each launch (the launch parameters hold no address
     // of their own to hand on, and mode J's maps and queues take no __constant__).
     struct Args {
@@ -5967,108 +5974,105 @@ static std::shared_ptr<OtBdpt> otBdptRoute(const Scene& scene, const BdptPick& p
     return b;
 }
 static void otBdptMake(OtBdpt& b, const DUpload& up) { otRouteMake(b, up); }
-// One BDPT launch through route `b` (its instantiation the route's; `merge` and `strat` the call's, mode J's merges
-// and the beam queue's stratified waves), its arguments kBdptT's (`knobs` what it reads from device globals, its
-// aimed sun and -checkjsurfw's tap copied in here; mode J's maps and queues `bm`, `sm`, `wq`, `sq`, empty for mode D),
-// over the samples [idxBegin, idxEnd): the same samples, the launch's index of its width the kernel's thread of its
-// grid. The device's view of -stop is the render's (`stopDev`: deviceStopFlag's where the render honours a stop, else
-// null), the launch's record that it saw a stop the route's (otBdptSeen). A launch with merges holds the programs'
-// stack first: the queues' CUDA kernels run between its launches (otHoldStack). False, having launched
-// nothing, where the route is the CUDA kernel's or the launch fails -- the render's later launches then take the CUDA
-// kernel (a launch's samples are its own, so the routes may part between launches), said on stderr; under -rtcores on
-// a failure fails the render (thrown: its owner's guards free what it holds).
-static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, double* camFilm,
-                         double* splatFilm, long long chunkSpp, long long sppTotal, long long sampleBase,
-                         long long idxBegin, long long idxEnd, int resX, int maxDepth, int diffraction,
-                         unsigned long long seedBase, int heroC, bool merge, bool strat, const gpu::DBeamMap& bm,
-                         const gpu::DSurfMap& sm, const gpu::DWfQueue& wq, const gpu::DSurfQueue& sq, int* stopDev) {
+// One launch of the BDPT family through route `b`, raygen `raygen` (`label` its kernel check's, `what` the launch a
+// failure names): the scene and the launch's device copies (`args`: the camera, the aimed sun, -checkjsurfw's tap,
+// mode J's maps and queues) in, the programs' stack held first where CUDA kernels run between its launches (`hold`:
+// mode J's queues, its map's grid), the common part and what the kernels read from device globals (`knobs`) set, the
+// raygen's own arguments `fill`'s, over `width` indices (at most the route's, the size of its per-index state;
+// `needsMerge`: a launch that reaches the merges' frames, which a route decided without them leaves out of its
+// stack). False, having launched nothing, where the route is the CUDA kernel's or the launch fails -- the render's
+// later launches then take the CUDA kernels (a launch's work is its own, so the routes may part between launches),
+// said on stderr; under -rtcores on a failure fails the render (thrown: its owner frees what it holds). `taken`
+// counts it where it launched.
+template <class Fill>
+static bool otBdptRun(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, const OtBdpt::Args& args,
+                      bool needsMerge, bool hold, const char* raygen, const char* label, const char* what,
+                      unsigned width, long long& taken, Fill fill) {
     if (!b.on) return false;
     std::string why;
-    const OtBdpt::Args args{up.dc, sunAimHost(), g_surfTapHost, bm, sm, wq, sq};
-    if (!b.common->setScene(up.sc) || cudaMemcpy(b.args, &args, sizeof args, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemset(b.seen, 0, sizeof *b.seen) != cudaSuccess) {
-        why = "its launch's copies";
-    } else if (merge && !b.merge) {   // its stack would leave the merges' frames out: the device would trap
+    if (needsMerge && !b.merge) {   // its stack would leave the merges' frames out: the device would trap
         why = "mode J's merges through a route decided without them";
+    } else if (!b.common->setScene(up.sc) ||
+               cudaMemcpy(b.args, &args, sizeof args, cudaMemcpyHostToDevice) != cudaSuccess ||
+               cudaMemset(b.seen, 0, sizeof *b.seen) != cudaSuccess) {
+        why = "its launch's copies";
     } else {
-        if (merge) otHoldStack(b.prog);   // the queues' CUDA kernels run between its launches
+        if (hold) otHoldStack(b.prog);
         gpu::DOtBdptLaunch p{};
         p.c = b.common->common(b.prog.reach);
-        p.c.stopFlag = stopDev;
         p.c.stopSeen = b.seen;
         p.cam = &b.args->cam;
         p.knobs = knobs;
         p.knobs.sunAim = &b.args->sunAim;
         p.knobs.surfTap = &b.args->surfTap;
-        p.camFilm = camFilm;
-        p.splatFilm = splatFilm;
-        p.chunkSpp = chunkSpp;
-        p.sppTotal = sppTotal;
-        p.sampleBase = sampleBase;
-        p.idxBegin = idxBegin;
-        p.idxEnd = idxEnd;
-        p.seedBase = seedBase;
-        p.resX = resX;
-        p.maxDepth = maxDepth;
-        p.diffraction = diffraction;
-        p.heroC = heroC;
-        p.hero = b.pick.hero ? 1 : 0;
         p.deep = b.pick.deep ? 1 : 0;
-        p.merge = merge ? 1 : 0;
-        p.strat = strat ? 1 : 0;
         p.bm = &b.args->bm;
         p.sm = &b.args->sm;
         p.wq = &b.args->wq;
         p.sq = &b.args->sq;
+        fill(p);
         if (otFailAsked("FTRACE_RTCORES_FAIL_BDPT_LAUNCH", g_failBdptAt, g_bdptFamilyLaunches, why)) {
-        } else if (optixrender::launch(b.prog, "__raygen__bdpt", &p, sizeof p, b.width, why)) {
-            cudaCheckKernel("bdpt (OptiX)");
-            ++b.taken;
+        } else if (optixrender::launch(b.prog, raygen, &p, sizeof p, std::min(width, b.width), why)) {
+            cudaCheckKernel(label);
+            ++taken;
             return true;
         }
-        why = "its launch: " + why;
+        why = std::string(what) + ": " + why;
     }
     otRouteFailed(b, why);
     return false;
 }
-// Mode J's surface light pass through route `b` (kJSurfLightT's launch: its subpaths `nPaths`, salted `seedBase`, their
-// photons into `out`; `knobs`, `maxDepth` and `diffraction` the render's, as its samples' launches take them), `width`
-// launch indices as the CUDA kernel's threads. False, having launched nothing, where the route is the CUDA kernel's
-// or the launch fails (otBdptLaunch says how the render goes on).
+// One BDPT launch through route `b` (otBdptRun; its instantiation the route's, `merge` and `strat` the call's, mode
+// J's merges and the beam queue's stratified waves), its arguments kBdptT's (`knobs` what it reads from device
+// globals, its aimed sun and -checkjsurfw's tap copied in; mode J's maps and queues `bm`, `sm`, `wq`, `sq`, empty for
+// mode D), over the samples [idxBegin, idxEnd): the same samples, the launch's index of its width the kernel's thread
+// of its grid. The device's view of -stop is the render's (`stopDev`: deviceStopFlag's where the render honours a
+// stop, else null), the launch's record that it saw a stop the route's (otBdptSeen). A launch with merges holds the
+// programs' stack first: the queues' CUDA kernels run between its launches.
+static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, double* camFilm,
+                         double* splatFilm, long long chunkSpp, long long sppTotal, long long sampleBase,
+                         long long idxBegin, long long idxEnd, int resX, int maxDepth, int diffraction,
+                         unsigned long long seedBase, int heroC, bool merge, bool strat, const gpu::DBeamMap& bm,
+                         const gpu::DSurfMap& sm, const gpu::DWfQueue& wq, const gpu::DSurfQueue& sq, int* stopDev) {
+    const OtBdpt::Args args{up.dc, sunAimHost(), g_surfTapHost, bm, sm, wq, sq};
+    return otBdptRun(b, up, knobs, args, merge, merge, "__raygen__bdpt", "bdpt (OptiX)", "its launch", b.width,
+                     b.taken, [&](gpu::DOtBdptLaunch& p) {
+                         p.c.stopFlag = stopDev;
+                         p.camFilm = camFilm;
+                         p.splatFilm = splatFilm;
+                         p.chunkSpp = chunkSpp;
+                         p.sppTotal = sppTotal;
+                         p.sampleBase = sampleBase;
+                         p.idxBegin = idxBegin;
+                         p.idxEnd = idxEnd;
+                         p.seedBase = seedBase;
+                         p.resX = resX;
+                         p.maxDepth = maxDepth;
+                         p.diffraction = diffraction;
+                         p.heroC = heroC;
+                         p.hero = b.pick.hero ? 1 : 0;
+                         p.merge = merge ? 1 : 0;
+                         p.strat = strat ? 1 : 0;
+                     });
+}
+// Mode J's surface light pass through route `b` (otBdptRun; kJSurfLightT's launch: its subpaths `nPaths`, salted
+// `seedBase`, their photons into `out`; `knobs`, `maxDepth` and `diffraction` the render's, as its samples' launches
+// take them), `width` launch indices as the CUDA kernel's threads. Counted either way (OtBdpt::lightTaken, lightCuda):
+// false where it takes the CUDA kernel -- the route the CUDA kernels', a failed launch, or FTRACE_RTCORES_JLIGHT=0.
 static bool otJsLightLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, int maxDepth, int diffraction,
                             long long nPaths, unsigned long long seedBase, const gpu::DJSurfOut& out, unsigned width) {
-    if (!b.on) return false;
-    std::string why;
     const OtBdpt::Args args{up.dc, sunAimHost(), g_surfTapHost, {}, {}, {}, {}};
-    if (!b.merge) {   // its stack would leave the pass's frames out: the device would trap
-        why = "mode J's light pass through a route decided without the merges";
-    } else if (!b.common->setScene(up.sc) ||
-               cudaMemcpy(b.args, &args, sizeof args, cudaMemcpyHostToDevice) != cudaSuccess) {
-        why = "its launch's copies";
-    } else {
-        otHoldStack(b.prog);   // the map's CUDA kernels follow it
-        gpu::DOtBdptLaunch p{};
-        p.c = b.common->common(b.prog.reach);
-        p.cam = &b.args->cam;
-        p.knobs = knobs;
-        p.knobs.sunAim = &b.args->sunAim;
-        p.knobs.surfTap = &b.args->surfTap;
-        p.seedBase = seedBase;
-        p.maxDepth = maxDepth;
-        p.diffraction = diffraction;
-        p.deep = b.pick.deep ? 1 : 0;
-        p.jsOut = out;
-        p.nPaths = nPaths;
-        if (otFailAsked("FTRACE_RTCORES_FAIL_BDPT_LAUNCH", g_failBdptAt, g_bdptFamilyLaunches, why)) {
-        } else if (optixrender::launch(b.prog, "__raygen__jsLight", &p, sizeof p, width, why)) {
-            cudaCheckKernel("jsurf-light (OptiX)");
-            ++b.lightTaken;
-            return true;
-        }
-        why = "its light pass's launch: " + why;
-    }
-    otRouteFailed(b, why);
-    return false;
+    const bool rt = jLightOnRt() &&
+                    otBdptRun(b, up, knobs, args, true, true, "__raygen__jsLight", "jsurf-light (OptiX)",
+                              "its light pass's launch", width, b.lightTaken, [&](gpu::DOtBdptLaunch& p) {
+                                  p.seedBase = seedBase;
+                                  p.maxDepth = maxDepth;
+                                  p.diffraction = diffraction;
+                                  p.jsOut = out;
+                                  p.nPaths = nPaths;
+                              });
+    if (!rt) ++b.lightCuda;
+    return rt;
 }
 // renderBdptCuda's otRouteSeen: it reads the route before OtBdpt is complete, where an OtBdpt is no OtRoute yet.
 static bool otBdptSeen(const OtBdpt& b) { return otRouteSeen(b); }
@@ -6297,9 +6301,9 @@ GpuRoute cudaBdptRtRoute(const Scene& scene, const Camera& cam, int maxDepth, in
         const unsigned more = (p.deep ? optixrender::kReachDeep : 0u) | (merging ? optixrender::kReachMerge : 0u);
         if (familyOnRtCores(OtBdpt::kFamily, OtBdpt::kParamsBytes, scene, cudaCameraTimed(scene, cam), more, prog,
                             why)) {
-            // The samples and mode J's light pass on the RT cores; its queues keep their CUDA kernels.
+            // The samples and mode J's light pass (jLightOnRt) on the RT cores; its queues keep their CUDA kernels.
             GpuRoute r{(const void*)&g_rtCoresRoute[optixrender::kBdpt]};
-            if (merging) appendJQueueKernels(r, p, beamQueue, surfMerge, /*lightOnRt=*/true);
+            if (merging) appendJQueueKernels(r, p, beamQueue, surfMerge, jLightOnRt());
             return r;
         }
     }

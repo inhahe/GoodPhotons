@@ -86,9 +86,9 @@ GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, b
 // BDPT's samples through camera `cam` (modes D and J, the meter's frames): the OptiX render build's
 // programs where they take them, as renderBdptCuda's route decides (-rtcores; render_cuda.cu
 // otBdptRoute: the scene, the paths' time, and the VRAM preflight's verdict), what their launches
-// reserve then what the route weighs -- with mode J's merges where `merging`, beside its queues' and
-// light pass's CUDA kernels (`beamQueue`, `surfMerge` as cudaBdptRoute's); else cudaBdptRoute's
-// kernels.
+// reserve then what the route weighs -- with mode J's merges and light pass where `merging`, beside
+// its queues' CUDA kernels (`beamQueue`, `surfMerge` as cudaBdptRoute's; the light pass's too under
+// FTRACE_RTCORES_JLIGHT=0); else cudaBdptRoute's kernels.
 GpuRoute cudaBdptRtRoute(const Scene& scene, const Camera& cam, int maxDepth, int heroC, bool merging = false,
                          bool beamQueue = false, bool surfMerge = false);
 // Mode M: the photon walk and the gather. Mode S: the walk, the visible points and the gather.
