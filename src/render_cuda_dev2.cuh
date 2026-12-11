@@ -2044,19 +2044,16 @@ __device__ static void dVcmScatter(const DScene& sc, const DMaterial& m, const D
 // Templated on the number of SECONDARY hero slots exactly like kBdptT: the scalar
 // instantiation kVcmLightT<0> sizes every per-λ array at 1, so a `-heroc 1` run pays zero extra
 // registers/local memory and stays bit-identical to the pre-hero kernel.
-#ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmLightT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, DVcmCtx ctx,
-                           DVcmLV* lvSlab, DVcmSec* lvSec, int secStride, int heroC,
-                           int* lvCount, double* splat,
-                           Real* lamBuf, double* invLamBuf, int resX, int resY, int vcmCap,
-                           long long nPaths, unsigned long long seedBase, long long passIdx,
-                           DVertHitState* lvHs) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+__device__ __forceinline__ static void vcmLightSamples(const DScene& sc, const DCamera& cam, int diffraction,
+                                                       DVcmCtx ctx, DVcmLV* lvSlab, DVcmSec* lvSec, int secStride,
+                                                       int heroC, int* lvCount, double* splat, Real* lamBuf,
+                                                       double* invLamBuf, int resX, int resY, int vcmCap,
+                                                       long long nPaths, unsigned long long seedBase,
+                                                       long long passIdx, DVertHitState* lvHs, long long g,
+                                                       long long G) {
     constexpr int SECN = (NS > 0) ? NS : 1;
     const int C = (NS > 0) ? heroC : 1;
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
     for (long long i = g; i < nPaths; i += G) {
         lvCount[i] = 0;
         unsigned long long s = (unsigned long long)i * 0x9E3779B97F4A7C15ULL
@@ -2424,6 +2421,20 @@ __global__ void kVcmLightT(const __grid_constant__ DScene sc, const __grid_const
         lvCount[i] = stored;
     }
 }
+#ifndef FT_FAMILY_TU
+// The light pass's kernel: its work is vcmLightSamples', for thread g of G.
+template <int NS>
+__global__ void kVcmLightT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, DVcmCtx ctx,
+                           DVcmLV* lvSlab, DVcmSec* lvSec, int secStride, int heroC,
+                           int* lvCount, double* splat,
+                           Real* lamBuf, double* invLamBuf, int resX, int resY, int vcmCap,
+                           long long nPaths, unsigned long long seedBase, long long passIdx,
+                           DVertHitState* lvHs) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    vcmLightSamples<NS>(sc, cam, diffraction, ctx, lvSlab, lvSec, secStride, heroC, lvCount, splat, lamBuf,
+                        invLamBuf, resX, resY, vcmCap, nPaths, seedBase, passIdx, lvHs,
+                        (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
+}
 #endif
 
 // MODE U'S MERGES, QUEUED (VCM-WAVEFRONT). A merge weighs every light vertex within the radius,
@@ -2644,20 +2655,18 @@ __global__ void kVcmMergeGather(const __grid_constant__ DScene sc, DVcmCtx ctx, 
 // pass's per-pixel radiance (camera result + the light splat) into the persistent `accum` sum.
 // Device twin of vcm.h traceCameraSubpath. `grid.lv` is the compact light-vertex array, `lvHs` its
 // vertices' hit states (null where the session keeps none: no motion, no cavity).
-#ifndef FT_FAMILY_TU
 template <int NS>
-__global__ void kVcmCameraT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, DVcmCtx ctx, DVcmGrid grid,
-                            const DVcmSec* lvSec, int secStride, int heroC,
-                            const int* pathBegin, const int* pathEnd, const double* splat,
-                            double* accum, const Real* lamBuf, const double* invLamBuf,
-                            int resX, int resY, long long nLight, unsigned long long seedBase,
-                            long long passIdx, DVcmMergeQueue mq, long long pixBegin, long long pixEnd,
-                            const DVertHitState* lvHs) {
-    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+__device__ __forceinline__ static void vcmCameraSamples(const DScene& sc, const DCamera& cam, int diffraction,
+                                                        DVcmCtx ctx, DVcmGrid grid, const DVcmSec* lvSec,
+                                                        int secStride, int heroC, const int* pathBegin,
+                                                        const int* pathEnd, const double* splat, double* accum,
+                                                        const Real* lamBuf, const double* invLamBuf, int resX,
+                                                        int resY, long long nLight, unsigned long long seedBase,
+                                                        long long passIdx, DVcmMergeQueue mq, long long pixBegin,
+                                                        long long pixEnd, const DVertHitState* lvHs, long long g,
+                                                        long long G) {
     constexpr int SECN = (NS > 0) ? NS : 1;
     const int C = (NS > 0) ? heroC : 1;
-    long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long G = (long long)gridDim.x * blockDim.x;
     for (long long i = pixBegin + g; i < pixEnd; i += G) {
         // The light subpath this camera path is paired with -- its own index, unless a pass
         // traces fewer light subpaths than pixels (vcmSessionBegin), when several camera paths
@@ -3262,6 +3271,21 @@ __global__ void kVcmCameraT(const __grid_constant__ DScene sc, const __grid_cons
         accum[i * 3 + 1] += ry + syl;
         accum[i * 3 + 2] += rz + szl;
     }
+}
+#ifndef FT_FAMILY_TU
+// The camera pass's kernel: its work is vcmCameraSamples', for thread g of G.
+template <int NS>
+__global__ void kVcmCameraT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, int diffraction, DVcmCtx ctx, DVcmGrid grid,
+                            const DVcmSec* lvSec, int secStride, int heroC,
+                            const int* pathBegin, const int* pathEnd, const double* splat,
+                            double* accum, const Real* lamBuf, const double* invLamBuf,
+                            int resX, int resY, long long nLight, unsigned long long seedBase,
+                            long long passIdx, DVcmMergeQueue mq, long long pixBegin, long long pixEnd,
+                            const DVertHitState* lvHs) {
+    D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
+    vcmCameraSamples<NS>(sc, cam, diffraction, ctx, grid, lvSec, secStride, heroC, pathBegin, pathEnd, splat, accum,
+                         lamBuf, invLamBuf, resX, resY, nLight, seedBase, passIdx, mq, pixBegin, pixEnd, lvHs,
+                         (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
 }
 #endif
 
