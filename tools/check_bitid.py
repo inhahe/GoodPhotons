@@ -36,7 +36,7 @@ And scenes with modes of their own (SCENE_MODES):
   motion   under a shutter: a moving group that grows as it goes (a glossy sphere, a quad under a pattern,
            an instance, an area light, whose area -- and so its light density -- changes with the time) and
            a deforming mesh under a pattern, in MODES and in mode R's single-wavelength walk (R1, -heroc 1),
-           mode R on the GPU by the CUDA walk (-rtcores off: the RT cores' is check_rtcores'). Every motion
+           every GPU mode by its CUDA kernels (-rtcores off: the RT cores' is check_rtcores'). Every motion
            path the renderer has: the movers' trees, the hits' times the patterns read, the lights carried
            to the path's time, the glossy MIS weight's light density at the bounce's time.
 
@@ -83,8 +83,9 @@ MODES = [  # (tag, ftrace arguments)
 ]
 # Scenes rendered in modes of their own rather than in MODES.
 SCENE_MODES = {
-    # Mode R on the GPU by the CUDA walk: whether the RT cores take a moving scene depends on the build.
-    "motion": [(t, a + ["-rtcores", "off"] if t == "R_gpu" else a) for t, a in MODES] +
+    # Every GPU mode by its CUDA kernels: whether the RT cores take a moving scene depends on the build
+    # (mode R's from 0.457.0, mode D's from 0.466.0), and check_rtcores compares the two routes.
+    "motion": [(t, a + ["-rtcores", "off"] if t.endswith("_gpu") else a) for t, a in MODES] +
               [("R1_gpu", ["-mode", "R", "-spp", "16", "-device", "gpu", "-heroc", "1", "-rtcores", "off"])],
     "coated": MODES + [("W_cpu", ["-mode", "W", "-spp", "4", "-device", "cpu"]),
                        ("W_gpu", ["-mode", "W", "-spp", "4", "-device", "gpu"])],

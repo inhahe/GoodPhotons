@@ -14123,10 +14123,13 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   (a hundred calls a sample, each a direct call's spills); the subpaths' walk, `dRandomWalk`, is one more
   (`bdWalk`), called once or twice a subpath, rather than a copy in each of the four. The deep instantiations'
   frames are in a render's stack only where its depth takes them (`kReachDeep`, as `kReachSplit` is mode R's).
-  What the kernel reads from constants the host sets by symbol -- the aimed sun (`c_sunAim*`), `c_jDeltaMerge`,
-  `c_jHalf`, `c_dbgOnlyS`/`T` -- the launch carries (`DBdptKnobs`, the sun's targets in device memory), which the
-  programs read through `dOtBdptKnobs` (an OptiX module's globals are its own). Mode J's merges are not in the
-  family (`bdSample`'s dispatcher asserts MERGE off): a call with maps keeps the CUDA kernel, and so does mode U.
+  What the kernel reads from constants the host sets by symbol -- the aimed sun (`c_sunAim*`), `c_jTrSpec`,
+  `c_jDispAll` (the walk's, behind its carrier), `c_jDeltaMerge`, `c_jHalf`, `c_dbgOnlyS`/`T` -- the launch carries
+  (`DBdptKnobs`, the sun's targets in device memory), which the programs read through `dOtBdptKnobs` (an OptiX
+  module's globals are its own; every OptiX family's code reads them so, the bdpt family's alone defines it). Mode
+  J's merges are not in the family (`bdSample`'s dispatcher asserts MERGE off): mode J's calls keep the CUDA
+  kernel, its maps or none (an epoch whose maps drew empty, its meter's frames), and so does mode U; only mode D's
+  render and its meter's frames ask for the route (`renderBdptCuda`'s `rtCores`).
   OptiX will not link a function a direct callable calls out of line that reads the launch index (the path's
   time, `dMotionU`) and makes no OptiX call: the programs for motion failed with an unresolved copy of it in each
   program. BDPT's lobe, densities, emission and weights read the time (the hit state's `dVertHit`, the light's
@@ -14140,10 +14143,13 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   pixel and its light subpath's splats to the camera, so rtbench_meshes has 2.7 % of its pixels off by >1 %,
   symmetric about none and over the whole frame, where no 8x8 block is.
   `renderBdptCuda` decides its route before it uploads anything (`otBdptRoute`: `otRouteDecide` through
-  `familyOnRtCores`, the paths' time `cudaCameraTimed`'s), readies it once the scene is up (`otBdptMake`), and
-  each launch takes it (`otBdptLaunch`, the stop flag the render's, its record of a stop the route's: `otBdptSeen`);
-  a launch that fails sends the render's later launches to `kBdptT`, which draws the same samples. The VRAM
-  preflight weighs the route at its stack (`cudaBdptRoute`, told the time). The render's upload and films are
+  `familyOnRtCores`, the paths' time `cudaCameraTimed`'s, and `OtRoute::stackFits`: the programs' stack reserves
+  more than `kBdptT`'s local memory, so where the card holds the kernel's reservation and not theirs, `localFits`
+  by `vramPreflight`'s rule, the CUDA kernel takes the render), readies it once the scene is up (`otBdptMake`), and
+  each launch takes it (`otBdptLaunch`, the stop flag the render's, its record of a stop the route's:
+  `OtRoute::seen`, `otRouteSeen`, which the gathers' route reads too); a launch that fails sends the render's later
+  launches to `kBdptT`, which draws the same samples. The VRAM preflight weighs the same route at its stack
+  (`cudaBdptDRoute`, given the camera; the meter's frames too, each by its own camera). The render's upload and films are
   freed on every way out (`UploadGuard`, `DeviceFrees`), `-rtcores on`'s throw too.
   The frames (FTRACE_RTCORES_DEBUG): the sample's 13.8 KB (the hero's 14.7, the deep stacks' 31.2 and 37.5), the
   walk's 8.0: a 22.8 KB stack a thread (29.6 KB in the programs for motion, 45.5 with the deep stacks), against

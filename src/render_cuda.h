@@ -28,9 +28,12 @@ bool cudaAvailable();
 // Human-readable name of the primary CUDA device (or "none").
 const char* cudaDeviceName();
 
-// Free / total device memory, in bytes. False (leaving the outputs untouched) if there is
-// no device or the query fails. Note `free` is the WHOLE card's free pool, i.e. it moves
-// with every other process on the machine, not just this one.
+// Free / total device memory, in bytes (`totalB` may be null). False (leaving the outputs untouched)
+// if there is no device or the query fails. Note `free` is the WHOLE card's free pool, i.e. it
+// moves with every other process on the machine, not just this one. FTRACE_VRAMFREE=<GB> (a check's
+// knob) makes the card read as having no more than that free, so every mode's fallback can be
+// exercised without another program filling it: the VRAM preflight's, and the routes' that weigh a
+// reservation against the room (render_cuda.cu localFits).
 bool cudaMemInfo(size_t* freeB, size_t* totalB);
 
 // THE KERNELS A GPU RENDER LAUNCHES, for the VRAM preflight to weigh. A route lists them as its
@@ -73,16 +76,20 @@ GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene = nullptr, bool whitted 
 // Whether a camera's render (modes R, W and D, mode P's camera side) of `scene` through `cam` carries times of its
 // own (the camera sees motion, or a pass takes one): what picks the OptiX render build's programs for motion.
 bool cudaCameraTimed(const Scene& scene, const Camera& cam);
-// BDPT (modes D and J, the meter's D and J frames): renderBdptCuda's plain instantiation for
+// BDPT on the CUDA kernels (mode J, its meter's frames): renderBdptCuda's plain instantiation for
 // `maxDepth` and `heroC` (the bundle off through a medium, GRIN or a camera `lens`: bdptPick), which
-// mode J renders where its maps come out empty -- or the OptiX render build where that takes it
-// instead (-rtcores, render_cuda.cu bdptOnRtCores; `timed`, its paths carry a time: cudaCameraTimed),
-// whose pipeline's stack is then what the route weighs; and where mode J merges (`merging`) the merge
+// mode J renders where its maps come out empty; and where mode J merges (`merging`) the merge
 // instantiation too -- in the beam queue's stratified order as well under FTRACE_WFSTRAT, with the
 // queue's two kernels where the beams queue (`beamQueue`), and -jsurf's light pass where the device
 // runs it and its surface gather where it queues (`surfMerge`).
-GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool timed, bool merging = false,
+GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool merging = false,
                        bool beamQueue = false, bool surfMerge = false);
+// Mode D's samples through camera `cam` (its render, its meter's frames): the OptiX render build's
+// programs where they take them, as renderBdptCuda's route decides (-rtcores; render_cuda.cu
+// otBdptRoute: the scene, the paths' time, and the room for their stack where it is larger than the
+// CUDA kernel's local memory), their pipeline's stack then what the route weighs; else cudaBdptRoute's
+// kernel.
+GpuRoute cudaBdptDRoute(const Scene& scene, const Camera& cam, int maxDepth, int heroC);
 // Mode M: the photon walk and the gather. Mode S: the walk, the visible points and the gather.
 GpuRoute cudaPhotonMapRoute(const Scene& scene, bool timed);
 GpuRoute cudaSppmRoute(const Scene& scene, bool timed);
@@ -484,11 +491,15 @@ long long cudaBdptCallWork();
 // null or empty leaves the estimator exactly two-technique, which is validation gate 1's premise.
 // `held`, when non-null, is cudaHoldScene's copy of this same `scene`: the call renders against
 // it instead of uploading the scene itself.
+// `rtCores`: mode D's render or its meter frame, whose samples take the RT cores where they can
+// (-rtcores; cudaBdptDRoute weighs the same route). A mode-J call keeps the CUDA kernel, its maps
+// or none: the OptiX build's BDPT is mode D's.
 Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                     long long spp, int maxDepth, bool diffraction,
                     const SppProgress* prog = nullptr, int heroC = 1,
                     const BeamMap* bmap = nullptr, const StageProgress* stage = nullptr,
-                    const bdpt::SurfMap* smap = nullptr, const CudaSceneHold* held = nullptr);
+                    const bdpt::SurfMap* smap = nullptr, const CudaSceneHold* held = nullptr,
+                    bool rtCores = false);
 
 // True if this scene + camera can be rendered by the GPU backward reference megakernel
 // (mode R), including the physical (mesh-lens) camera as a ray-generation front-end.
