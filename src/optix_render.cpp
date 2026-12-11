@@ -118,10 +118,12 @@ static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_
 constexpr unsigned kMaxRegisters = 176;
 constexpr unsigned kMaxRegistersBdptMotion = 160;
 // What a launch reserves a thread beside the stack it is set to: the module's largest direct-callable frame, whether
-// or not the pipeline links it, and a little more -- measured on an RTX 4090 (driver 617.70, OptiX 9.1) as a first
-// launch's fall in free memory: the render programs 1.1 KB past their largest frame, the photon programs 1.8, the
-// BDPT programs 2.4, for any stack set. This margin over the largest frame is what Programs::base adds.
-constexpr unsigned kStackBaseMargin = 4096;
+// or not the pipeline links it, and a little more. Measured on an RTX 4090 (driver 617.70, OptiX 9.1) as falls in
+// free memory: a launch replaces the context's local memory with its own (a fresh context's holds 2.65 KB a thread,
+// by a stack hold's fall from the runtime's 1 KB limit), which comes to 3.75 KB past the stack and the largest frame
+// for the render programs, 4.45-4.55 for the photon programs, 5.15 for the gather's, 5.05 for BDPT's and 5.6 with
+// mode J's merges, for any stack set. This margin over the largest frame is what Programs::base adds.
+constexpr unsigned kStackBaseMargin = 8192;
 // The direct callables only some renders reach (prepare's `reach`): the split loop of a render that splits at
 // dispersion (-herosplit: bkRadianceHero's, which runs the single-wavelength loop inside its own frame), and the
 // hair code of a scene with a hair material -- the backward walk's alone. A render that cannot reach one has a
@@ -289,7 +291,9 @@ struct State {
     OptixDeviceContext ctx = nullptr;
     Programs programs[kNumFamilies][2];      // by Family and Variant, each loaded when a render first wants it
     size_t lastReserve[kNumFamilies] = {};   // by Family, what prepare() last readied reserves (reserveBytesPerThread)
-    size_t launchedReserve = 0;              // the most a launch reserved a thread (launchedReserveBytes)
+    // The most a launch reserved a thread since the CUDA runtime's stack limit was last changed, and the limit then
+    // (launchedReserveBytes): a change remakes the context's local memory at the limit's size.
+    size_t launchedReserve = 0, limitAtLaunch = 0;
     // The acceleration structures, and the scene they were built for (address, generation, build).
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
@@ -798,7 +802,26 @@ size_t reserveBytesPerThread(Family family) {
     return g_state && family >= 0 && family < kNumFamilies ? g_state->lastReserve[family] : 0;
 }
 
-size_t launchedReserveBytes() { return g_state ? g_state->launchedReserve : 0; }
+// What the context's local memory holds a thread by this process's account: the larger of the CUDA runtime's stack
+// limit and what the last launches reserved (launchedReserveBytes).
+static size_t heldBytesPerThread() {
+    size_t limit = 0;
+    if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) {
+        cudaGetLastError();
+        limit = 0;
+    }
+    return std::max(limit, launchedReserveBytes());
+}
+
+size_t launchedReserveBytes() {
+    size_t limit = 0;
+    if (!g_state || cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (limit != g_state->limitAtLaunch) return 0;
+    return g_state->launchedReserve > kStackBaseMargin ? g_state->launchedReserve - kStackBaseMargin : 0;
+}
 
 bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
             std::string& err) {
@@ -825,9 +848,11 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     }
     if (!sizeStack(s, family, (Variant)p.variant, p.reach, err)) return false;   // another prepare() may have moved it
     s.sbt.raygenRecord = s.records.p + rg * sizeof(SbtRecord);
-    // The card's memory a launch reserving more than any before takes (FTRACE_RTCORES_DEBUG): its local memory, which
-    // no allocation shows, beyond what the context held -- all of it where the context held none.
-    const bool weigh = debugging() && s.reserveBytes > g_state->launchedReserve;
+    // The card's memory a launch reserving more than the context holds takes (FTRACE_RTCORES_DEBUG): its local memory,
+    // which no allocation shows, beyond what the context held -- by this process's account the larger of the
+    // runtime's limit and the last launch's reservation (heldBytesPerThread), all of it where the context held none.
+    const size_t held = heldBytesPerThread();
+    const bool weigh = debugging() && s.reserveBytes > held;
     size_t freeBefore = 0, total = 0;
     if (weigh && (cudaDeviceSynchronize() != cudaSuccess || cudaMemGetInfo(&freeBefore, &total) != cudaSuccess))
         freeBefore = 0;
@@ -844,24 +869,38 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
         cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxThreadsPerMultiProcessor, dev);
         const double took = freeBefore > freeAfter ? (double)(freeBefore - freeAfter) : 0.0;
         const double perThread = took / std::max(1, sms * perSm);
-        std::printf("[rtcores] %s' first launch reserving %.1f KB a thread (a %.1f KB stack) took %.2f GB of the "
-                    "card's memory: %.1f KB a resident thread, of %d\n",
+        std::printf("[rtcores] %s' launch reserving %.1f KB a thread (a %.1f KB stack) beside %.1f KB held took %.2f "
+                    "GB of the card's memory: %.1f KB a resident thread, of %d\n",
                     programsName(family, (Variant)p.variant).c_str(), s.reserveBytes / 1024.0, s.stackBytes / 1024.0,
-                    took / (1024.0 * 1024.0 * 1024.0), perThread / 1024.0, sms * perSm);   // GB as [vram]'s
-        if (perThread > (double)s.reserveBytes)
-            std::printf("[rtcores] warning: the launch took more than the %.1f KB a thread it is weighed at "
-                        "(kStackBaseMargin)\n", s.reserveBytes / 1024.0);
+                    held / 1024.0, took / (1024.0 * 1024.0 * 1024.0), perThread / 1024.0, sms * perSm);   // [vram]'s GB
+        if (perThread > (double)(s.reserveBytes - held))
+            std::printf("[rtcores] warning: the launch took more than the %.1f KB a thread it is weighed to add "
+                        "(kStackBaseMargin)\n", (s.reserveBytes - held) / 1024.0);
         std::fflush(stdout);
     }
-    g_state->launchedReserve = std::max(g_state->launchedReserve, s.reserveBytes);
+    size_t limit = 0;
+    if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) cudaGetLastError();
+    g_state->launchedReserve =
+        limit == g_state->limitAtLaunch ? std::max(g_state->launchedReserve, s.reserveBytes) : s.reserveBytes;
+    g_state->limitAtLaunch = limit;
     return true;
 }
 
 bool holdStack(const Prepared& p, std::string& err) {
     size_t limit = 0;
     if (!check(cudaDeviceGetLimit(&limit, cudaLimitStackSize), "cudaDeviceGetLimit", err)) return false;
-    return limit >= p.stackBytes ||
-           check(cudaDeviceSetLimit(cudaLimitStackSize, p.stackBytes), "cudaDeviceSetLimit", err);
+    if (limit >= p.stackBytes) return true;
+    size_t freeBefore = 0, freeAfter = 0, total = 0;   // what the hold takes (FTRACE_RTCORES_DEBUG)
+    if (debugging() && (cudaDeviceSynchronize() != cudaSuccess || cudaMemGetInfo(&freeBefore, &total) != cudaSuccess))
+        freeBefore = 0;
+    if (!check(cudaDeviceSetLimit(cudaLimitStackSize, p.stackBytes), "cudaDeviceSetLimit", err)) return false;
+    if (freeBefore && cudaDeviceSynchronize() == cudaSuccess && cudaMemGetInfo(&freeAfter, &total) == cudaSuccess) {
+        std::printf("[rtcores] the stack hold at %.1f KB a thread (from %.1f) took %.2f GB of the card's memory\n",
+                    p.stackBytes / 1024.0, limit / 1024.0,
+                    freeBefore > freeAfter ? (freeBefore - freeAfter) / (1024.0 * 1024.0 * 1024.0) : 0.0);
+        std::fflush(stdout);
+    }
+    return true;
 }
 
 void shutdown() {

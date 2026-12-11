@@ -740,6 +740,13 @@ public:
             p = nullptr;
         });
     }
+    // An event, destroyed likewise.
+    void addEvent(cudaEvent_t& e) {
+        frees_.push_back([&e] {
+            if (e) cudaEventDestroy(e);
+            e = nullptr;
+        });
+    }
     ~DeviceFrees() {
         for (auto it = frees_.rbegin(); it != frees_.rend(); ++it) (*it)();
     }
@@ -4277,9 +4284,10 @@ static BdptKernelFn bdptKernelFor(const BdptPick& p, bool merge, bool strat) {
 // kBdptT's launch: blocks of its launch bounds' threads, and the OptiX route's launch indices (OtBdpt) as many.
 constexpr unsigned kBdptGrid = 2048, kBdptBlock = 128;
 #ifdef HAVE_OPTIX_RENDER
-// Mode D's route to the RT cores (RT-MODES; defined with OtRoute below): decided before a render uploads anything
-// (otBdptRoute: otRouteDecide), readied once the scene is uploaded (otBdptMake: otRouteMake), and taken by each
-// launch (otBdptLaunch, which says whether it launched; otBdptSeen, whether that launch saw a stop: otRouteSeen).
+// The BDPT samples' route to the RT cores (RT-MODES; defined with OtRoute below): decided before a render uploads
+// anything (otBdptRoute: otRouteDecide), readied once the scene is uploaded (otBdptMake: otRouteMake), and taken by
+// each launch (otBdptLaunch, which says whether it launched; otBdptSeen, whether that launch saw a stop:
+// otRouteSeen); otBdptLocal, what its launches reserve, 0 where the route is the CUDA kernel's.
 struct OtBdpt;
 static std::shared_ptr<OtBdpt> otBdptRoute(const Scene& scene, const BdptPick& pick, bool timed, bool merge);
 static void otBdptMake(OtBdpt& b, const DUpload& up);
@@ -4289,7 +4297,9 @@ static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& kn
                          unsigned long long seedBase, int heroC, bool merge, bool strat, const gpu::DBeamMap& bm,
                          const gpu::DSurfMap& sm, const gpu::DWfQueue& wq, const gpu::DSurfQueue& sq, int* stopDev);
 static bool otBdptSeen(const OtBdpt& b);
+static size_t otBdptLocal(const OtBdpt& b);
 #endif
+static void appendJQueueKernels(GpuRoute& r, const BdptPick& p, bool beamQueue, bool surfMerge);
 // Whether mode J's beam queue takes its waves in stratified order (FTRACE_WFSTRAT=1, a diagnostic;
 // bands by default), which the STRAT instantiation runs.
 static bool wfStratOn() {
@@ -4618,6 +4628,24 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // as consecutive waves. FTRACE_NOWAVEFRONT=1 forces the inline gather (the A/B control).
     DWfQueue wq{};
     int* d_wfCounters = nullptr;
+    // The point merges' queue (below), and the waves' timing events: with the beam queue's, freed on every way out
+    // (a launch that fails on the RT cores under -rtcores on throws), whatever each holds then.
+    DSurfQueue sq{};
+    int* d_sqCounters = nullptr;
+    cudaEvent_t sqEv[2] = {nullptr, nullptr};
+    cudaEvent_t wfEv[4] = {nullptr, nullptr, nullptr, nullptr};
+    DeviceFrees jFrees;
+    jFrees.add(wq.segs);
+    jFrees.add(wq.hits);
+    jFrees.add(wq.resume);
+    jFrees.add(wq.chroma);
+    jFrees.add(d_wfCounters);
+    jFrees.add(sq.reqs);
+    jFrees.add(sq.spec);
+    jFrees.add(sq.chroma);
+    jFrees.add(d_sqCounters);
+    for (auto& e : sqEv) jFrees.addEvent(e);
+    for (auto& e : wfEv) jFrees.addEvent(e);
     long long waveSamples = 0;
     if (dbm.gathers() &&
         !(std::getenv("FTRACE_NOWAVEFRONT") && std::atoi(std::getenv("FTRACE_NOWAVEFRONT")) != 0)) {
@@ -4688,17 +4716,21 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // kSurfReqCap requests (surfReqBytes each), or what an eighth of the memory left beside the
     // camera kernel's local memory holds. Its waves are sized by surfWave, below; a site past the
     // requests is gathered inline.
-    DSurfQueue sq{};
-    int* d_sqCounters = nullptr;
-    cudaEvent_t sqEv[2] = {nullptr, nullptr};
     bool sqShrunk = false;   // FTRACE_SURFWFCAP took effect
     if (dsm.kappaS > 0.0 && surfGatherQueued()) {
         size_t freeB = 0, totalB = 0;
         (void)cudaMemGetInfo(&freeB, &totalB);
-        // The camera kernel's first launch reserves its local memory after this, unless an
-        // earlier launch's reservation already holds it.
-        const size_t local = cudaRouteLocalBytes(cudaBdptRtRoute(scene, cam, maxDepth, 1, true, wq.segs != nullptr,
-                                                                 true));
+        // The camera pass's first launch reserves its local memory after this, unless an earlier
+        // launch's reservation already holds it: this call's own route's (`ob`), the RT cores' with the
+        // queues' kernels, or the CUDA kernels'.
+        size_t rtLocal = 0;
+#ifdef HAVE_OPTIX_RENDER
+        if (ob) rtLocal = otBdptLocal(*ob);
+#endif
+        GpuRoute route;
+        if (rtLocal) appendJQueueKernels(route, pick, wq.segs != nullptr, true);
+        else route = cudaBdptRoute(scene, cam.hasLens(), maxDepth, 1, true, wq.segs != nullptr, true);
+        const size_t local = std::max(rtLocal, cudaRouteLocalBytes(route));
         const size_t pending = pendingLocalBytes(local);
         const size_t room = (freeB > pending) ? freeB - pending : 0;
         // FTRACE_SURFWFCAP=<n> (diagnostic) shrinks the queue to n requests (at least 16), so a
@@ -4732,7 +4764,6 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // Where a mode-J render's seconds go: CUDA-event time of the three wave kernels and the wall
     // time around each wave (the wave already syncs on the counter copy, so the elapsed-time
     // queries are free). Reported with the queue use at the end of the render.
-    cudaEvent_t wfEv[4] = {nullptr, nullptr, nullptr, nullptr};
     double wfMsWalk = 0.0, wfMsHits = 0.0, wfMsEval = 0.0, wfMsWall = 0.0;
     if (wq.segs) for (auto& e : wfEv) CUDA_CHECK(cudaEventCreate(&e));
     // The PROFILE: what every band of the previous chunk produced, in hits, segments and
@@ -4980,7 +5011,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                 const bool onRtJ = ob && otBdptLaunch(*ob, up, knobs, d_cam, d_splat, c, sppTotal, base, b0, b1, resX,
                                                       maxDepth, diffraction ? 1 : 0, seed, 1, true, wq.runMul != 0u,
                                                       dbm, dsm, wq, sq, abortable ? deviceStopFlag().dev : nullptr);
-                rtSeen = rtSeen || (onRtJ && otBdptSeen(*ob));
+                rtSeen = rtSeen || (onRtJ && abortable && otBdptSeen(*ob));   // a stop only where one is heard
 #else
                 const bool onRtJ = false;
 #endif
@@ -5059,10 +5090,10 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                 b0 = b1;
             }
             // This chunk's bands size the next -- unless a stop cut its waves short, by leaving
-            // some unlaunched or by ending a launched one's kernels early (the chunk is dropped
-            // either way, and its bands are an under-count).
+            // some unlaunched or by ending a launched one's kernels early, the RT cores' launches
+            // among them (rtSeen: the chunk is dropped either way, and its bands are an under-count).
             if ((wq.segs || sq.reqs) && !wfProfileCur.empty() && !leftEarly &&
-                !(abortable && DeviceStopScope::seen()))
+                !(abortable && (DeviceStopScope::seen() || rtSeen)))
                 g_wfProfile.swap(wfProfileCur);
         }
         else {
@@ -5071,7 +5102,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                                                  resX, maxDepth, diffraction ? 1 : 0, seed, pick.hero ? C : 1, false,
                                                  false, dbm, dsm, DWfQueue{}, DSurfQueue{},
                                                  abortable ? deviceStopFlag().dev : nullptr);
-            rtSeen = rtSeen || (onRt && otBdptSeen(*ob));
+            rtSeen = rtSeen || (onRt && abortable && otBdptSeen(*ob));   // a stop only where one is heard
 #else
             const bool onRt = false;
 #endif
@@ -5106,9 +5137,6 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                      wfWaves, waveSamples, wfLastSegs, wfLastHits, wfInlineSegs, wfResumes, wfDeferred,
                      wfMsWalk / 1e3, wfMsHits / 1e3, wfMsEval / 1e3, sqMsGather / 1e3, wfMsWall / 1e3,
                      (wfMsWall - wfMsWalk - wfMsHits - wfMsEval - sqMsGather) / 1e3);
-        for (auto& e : wfEv) cudaEventDestroy(e);
-        cudaFree(wq.segs); cudaFree(wq.hits); cudaFree(wq.resume); cudaFree(d_wfCounters);
-        if (wq.chroma) cudaFree(wq.chroma);
     }
     if (sq.reqs) {
         int inl = 0, carried = 0;
@@ -5119,10 +5147,6 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                                  "(%.2f a path) in %.1f s of GPU time, %d inline with the queue "
                                  "full, %d past a warp (FTRACE_NOSURFWF=1 gathers every one inline)\n",
                          sqSites, (double)sqSites / (double)sqPaths, sqMsGather / 1e3, inl, carried);
-        for (auto& e : sqEv) cudaEventDestroy(e);
-        cudaFree(sq.reqs); cudaFree(d_sqCounters);
-        if (sq.spec) cudaFree(sq.spec);
-        if (sq.chroma) cudaFree(sq.chroma);
     }
     g_lastBdptWork = workSoFar();
     g_lastBdptOverheadSec =
@@ -5182,8 +5206,7 @@ size_t cudaLocalReservedBytes() {
     }
 #ifdef HAVE_OPTIX_RENDER
     // OptiX takes what its programs reserve from the same local memory without the limit (optixrender::holdStack):
-    // the most a launch reserved is held too, unless a CUDA kernel's launch made the memory over since at a smaller
-    // size, which the routes prevent where they launch one between the programs' (holdStack).
+    // the most a launch reserved is held too, until the limit changes and the memory is made over at its size.
     perThread = std::max(perThread, optixrender::launchedReserveBytes());
 #endif
     return perThread * residentThreads();
@@ -5259,7 +5282,8 @@ static const char g_rtCoresRoute[optixrender::kNumFamilies] = {};
 static_assert((unsigned)optixrender::kReachSplit == (unsigned)gpu::kOtReachSplit &&
                   (unsigned)optixrender::kReachHair == (unsigned)gpu::kOtReachHair &&
                   (unsigned)optixrender::kReachCameras == (unsigned)gpu::kOtReachCameras &&
-                  (unsigned)optixrender::kReachDeep == (unsigned)gpu::kOtReachDeep,
+                  (unsigned)optixrender::kReachDeep == (unsigned)gpu::kOtReachDeep &&
+                  (unsigned)optixrender::kReachMerge == (unsigned)gpu::kOtReachMerge,
               "the host's reach bits are not the device's (DOtCommon::reach)");
 
 // What every OptiX render launch carries in device memory (gpu::DOtCommon), held for a render's launches: the
@@ -5456,34 +5480,22 @@ struct OtBdpt : OtRoute {
     ~OtBdpt() override { release(); }
     const BdptPick pick;
     const bool merge;
-    gpu::DCamera* cam = nullptr;
-    gpu::DSunAim* sunAim = nullptr;
-    gpu::DSurfTap* surfTap = nullptr;
-    gpu::DBeamMap* bm = nullptr;
-    gpu::DSurfMap* sm = nullptr;
-    gpu::DWfQueue* wq = nullptr;
-    gpu::DSurfQueue* sq = nullptr;
-    bool makeOwn() override {
-        return cudaMalloc(&cam, sizeof *cam) == cudaSuccess && cudaMalloc(&sunAim, sizeof *sunAim) == cudaSuccess &&
-               cudaMalloc(&surfTap, sizeof *surfTap) == cudaSuccess && cudaMalloc(&bm, sizeof *bm) == cudaSuccess &&
-               cudaMalloc(&sm, sizeof *sm) == cudaSuccess && cudaMalloc(&wq, sizeof *wq) == cudaSuccess &&
-               cudaMalloc(&sq, sizeof *sq) == cudaSuccess;
-    }
+    // What a launch reads through pointers, copied in whole at each launch (the launch parameters hold no address
+    // of their own to hand on, and mode J's maps and queues take no __constant__).
+    struct Args {
+        gpu::DCamera cam;
+        gpu::DSunAim sunAim;
+        gpu::DSurfTap surfTap;
+        gpu::DBeamMap bm;
+        gpu::DSurfMap sm;
+        gpu::DWfQueue wq;
+        gpu::DSurfQueue sq;
+    };
+    Args* args = nullptr;   // device memory
+    bool makeOwn() override { return cudaMalloc(&args, sizeof *args) == cudaSuccess; }
     void releaseOwn() override {
-        cudaFree(cam);
-        cudaFree(sunAim);
-        cudaFree(surfTap);
-        cudaFree(bm);
-        cudaFree(sm);
-        cudaFree(wq);
-        cudaFree(sq);
-        cam = nullptr;
-        sunAim = nullptr;
-        surfTap = nullptr;
-        bm = nullptr;
-        sm = nullptr;
-        wq = nullptr;
-        sq = nullptr;
+        cudaFree(args);
+        args = nullptr;
     }
 };
 // Programs `prog`'s stack held before a launch between whose launches a CUDA kernel runs (optixrender::holdStack).
@@ -5814,14 +5826,8 @@ static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& kn
                          const gpu::DSurfMap& sm, const gpu::DWfQueue& wq, const gpu::DSurfQueue& sq, int* stopDev) {
     if (!b.on) return false;
     std::string why;
-    const gpu::DSunAim aim = sunAimHost();
-    if (!b.common->setScene(up.sc) || cudaMemcpy(b.cam, &up.dc, sizeof up.dc, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(b.sunAim, &aim, sizeof aim, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(b.surfTap, &g_surfTapHost, sizeof g_surfTapHost, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(b.bm, &bm, sizeof bm, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(b.sm, &sm, sizeof sm, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(b.wq, &wq, sizeof wq, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(b.sq, &sq, sizeof sq, cudaMemcpyHostToDevice) != cudaSuccess ||
+    const OtBdpt::Args args{up.dc, sunAimHost(), g_surfTapHost, bm, sm, wq, sq};
+    if (!b.common->setScene(up.sc) || cudaMemcpy(b.args, &args, sizeof args, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemset(b.seen, 0, sizeof *b.seen) != cudaSuccess) {
         why = "its launch's copies";
     } else if (merge && !b.merge) {   // its stack would leave the merges' frames out: the device would trap
@@ -5832,10 +5838,10 @@ static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& kn
         p.c = b.common->common(b.prog.reach);
         p.c.stopFlag = stopDev;
         p.c.stopSeen = b.seen;
-        p.cam = b.cam;
+        p.cam = &b.args->cam;
         p.knobs = knobs;
-        p.knobs.sunAim = b.sunAim;
-        p.knobs.surfTap = b.surfTap;
+        p.knobs.sunAim = &b.args->sunAim;
+        p.knobs.surfTap = &b.args->surfTap;
         p.camFilm = camFilm;
         p.splatFilm = splatFilm;
         p.chunkSpp = chunkSpp;
@@ -5852,10 +5858,10 @@ static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& kn
         p.deep = b.pick.deep ? 1 : 0;
         p.merge = merge ? 1 : 0;
         p.strat = strat ? 1 : 0;
-        p.bm = b.bm;
-        p.sm = b.sm;
-        p.wq = b.wq;
-        p.sq = b.sq;
+        p.bm = &b.args->bm;
+        p.sm = &b.args->sm;
+        p.wq = &b.args->wq;
+        p.sq = &b.args->sq;
         static long long launches = 0;
         static const long long failAt = otFailAt("FTRACE_RTCORES_FAIL_BDPT_LAUNCH");
         if (otFailAsked("FTRACE_RTCORES_FAIL_BDPT_LAUNCH", failAt, launches, why)) {
@@ -5892,6 +5898,14 @@ static size_t mostLocalOf(const std::vector<const void*>& ks);
 // What route `r`'s launches reserve on the RT cores: what its programs reserve a thread (Prepared::reserveBytes) for
 // every thread the card holds (the VRAM preflight's and a flight's room check's one rule).
 static size_t otRouteLocal(const OtRoute& r) { return r.prog.reserveBytes * residentThreads(); }
+static size_t otBdptLocal(const OtBdpt& b) { return b.on ? otRouteLocal(b) : 0; }
+// The OptiX family whose programs a route's entry `k` stands for (g_rtCoresRoute), -1 where it is a CUDA kernel.
+// (Equality: an order between pointers to unrelated objects is not defined.)
+static int rtFamilyOf(const void* k) {
+    for (int f = 0; f < optixrender::kNumFamilies; ++f)
+        if (k == (const void*)&g_rtCoresRoute[f]) return f;
+    return -1;
+}
 #endif
 // A render's kernel, and the OptiX route that takes its launches over where the render has one (null: none).
 struct RoutedKernel {
@@ -5937,10 +5951,8 @@ static size_t mostLocalOf(const std::vector<const void*>& ks) {
         if (!k) continue;
 #ifdef HAVE_OPTIX_RENDER
         // OptiX reserves what a pipeline needs a thread (its stack and its module's base) for every thread the card
-        // holds, as CUDA does. (Equality: an order between pointers to unrelated objects is not defined.)
-        int family = -1;
-        for (int f = 0; f < optixrender::kNumFamilies; ++f)
-            if (k == (const void*)&g_rtCoresRoute[f]) family = f;
+        // holds, as CUDA does.
+        const int family = rtFamilyOf(k);
         if (family >= 0) {
             most = std::max(most, optixrender::reserveBytesPerThread((optixrender::Family)family));
             continue;
@@ -5989,8 +6001,7 @@ size_t cudaRouteLocalBytes(const GpuRoute& r) { return mostLocalOf(r); }
 bool cudaRouteOnRtCores(const GpuRoute& r) {
 #ifdef HAVE_OPTIX_RENDER
     for (const void* k : r)
-        for (int f = 0; f < optixrender::kNumFamilies; ++f)
-            if (k == (const void*)&g_rtCoresRoute[f]) return true;
+        if (rtFamilyOf(k) >= 0) return true;
 #else
     (void)r;
 #endif
@@ -6049,6 +6060,20 @@ GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene, bool whitted, bool time
     return GpuRoute{(const void*)kBackward};
 }
 
+// Mode J's kernels besides its samples', CUDA's on either route, appended to `r` for instantiation `p`: the beam
+// queue's two where the beams queue (`beamQueue`), -jsurf's light pass where the device runs it and its surface
+// gather where it queues (`surfMerge`).
+static void appendJQueueKernels(GpuRoute& r, const BdptPick& p, bool beamQueue, bool surfMerge) {
+    using namespace gpu;
+    if (beamQueue) {
+        r.push_back((const void*)kWfBeamHits);
+        r.push_back((const void*)kWfBeamEval);
+    }
+    if (surfMerge && cudaJSurfOnDevice())
+        r.push_back(p.deep ? (const void*)kJSurfLightT<BDPT_DEEPDEPTH> : (const void*)kJSurfLightT<BDPT_MAXDEPTH>);
+    if (surfMerge && surfGatherQueued()) r.push_back((const void*)kWfSurfGather);
+}
+
 GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool merging, bool beamQueue,
                        bool surfMerge) {
     using namespace gpu;
@@ -6059,17 +6084,10 @@ GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, b
     if (!merging) return r;
     // Mode J's merges: the merge instantiation -- and its stratified variant too where the beam queue
     // may take that order (the launcher falls back to the first wherever the queue is not built) --
-    // with the queue's two kernels where the beams queue; -jsurf's light pass where the device runs
-    // it, and its surface gather where it queues.
+    // and its queues' kernels and light pass.
     r.push_back((const void*)bdptKernelFor(p, true, false));
     if (beamQueue && wfStratOn()) r.push_back((const void*)bdptKernelFor(p, true, true));
-    if (beamQueue) {
-        r.push_back((const void*)kWfBeamHits);
-        r.push_back((const void*)kWfBeamEval);
-    }
-    if (surfMerge && cudaJSurfOnDevice())
-        r.push_back(p.deep ? (const void*)kJSurfLightT<BDPT_DEEPDEPTH> : (const void*)kJSurfLightT<BDPT_MAXDEPTH>);
-    if (surfMerge && surfGatherQueued()) r.push_back((const void*)kWfSurfGather);
+    appendJQueueKernels(r, p, beamQueue, surfMerge);
     return r;
 }
 
@@ -6083,16 +6101,9 @@ GpuRoute cudaBdptRtRoute(const Scene& scene, const Camera& cam, int maxDepth, in
         const unsigned more = (p.deep ? optixrender::kReachDeep : 0u) | (merging ? optixrender::kReachMerge : 0u);
         if (familyOnRtCores(OtBdpt::kFamily, OtBdpt::kParamsBytes, scene, cudaCameraTimed(scene, cam), more, prog,
                             why)) {
-            // The camera pass on the RT cores; mode J's queues and light pass keep their CUDA kernels (cudaBdptRoute).
+            // The samples on the RT cores; mode J's queues and light pass keep their CUDA kernels.
             GpuRoute r{(const void*)&g_rtCoresRoute[optixrender::kBdpt]};
-            if (beamQueue) {
-                r.push_back((const void*)gpu::kWfBeamHits);
-                r.push_back((const void*)gpu::kWfBeamEval);
-            }
-            if (surfMerge && cudaJSurfOnDevice())
-                r.push_back(p.deep ? (const void*)gpu::kJSurfLightT<BDPT_DEEPDEPTH>
-                                   : (const void*)gpu::kJSurfLightT<BDPT_MAXDEPTH>);
-            if (surfMerge && surfGatherQueued()) r.push_back((const void*)gpu::kWfSurfGather);
+            if (merging) appendJQueueKernels(r, p, beamQueue, surfMerge);
             return r;
         }
     }

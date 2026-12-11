@@ -85,10 +85,10 @@ GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, b
                        bool beamQueue = false, bool surfMerge = false);
 // BDPT's samples through camera `cam` (modes D and J, the meter's frames): the OptiX render build's
 // programs where they take them, as renderBdptCuda's route decides (-rtcores; render_cuda.cu
-// otBdptRoute: the scene, the paths' time, and the room for their stack where it is larger than the
-// CUDA kernel's local memory), their pipeline's stack then what the route weighs -- with mode J's
-// merges where `merging`, beside its queues' and light pass's CUDA kernels (`beamQueue`, `surfMerge`
-// as cudaBdptRoute's); else cudaBdptRoute's kernels.
+// otBdptRoute: the scene, the paths' time, and the VRAM preflight's verdict), what their launches
+// reserve then what the route weighs -- with mode J's merges where `merging`, beside its queues' and
+// light pass's CUDA kernels (`beamQueue`, `surfMerge` as cudaBdptRoute's); else cudaBdptRoute's
+// kernels.
 GpuRoute cudaBdptRtRoute(const Scene& scene, const Camera& cam, int maxDepth, int heroC, bool merging = false,
                          bool beamQueue = false, bool surfMerge = false);
 // Mode M: the photon walk and the gather. Mode S: the walk, the visible points and the gather.
@@ -420,11 +420,20 @@ void cudaSetSunAim(const double* wxyz, const double* r, int n, double sumR2, dou
 // fallback).
 void cudaSetRtCores(int mode);
 bool cudaRtCoresAuto();   // -rtcores auto
-// The VRAM preflight's verdict on the render it weighs, which the render's launches follow until the next: under
-// -rtcores auto, `on` where the card holds the render's CUDA kernels beside it and not the RT cores' larger stack,
-// so the render takes the CUDA kernels, saying why (main.cpp vramPreflight).
+// The VRAM preflight's verdict on the render it weighs, which the render's launches follow: under -rtcores auto,
+// `on` where the card holds the render's CUDA kernels beside it and not the RT cores' larger reservation, so the
+// render takes the CUDA kernels, saying why (main.cpp vramPreflight).
 void cudaSetRtStepDown(bool on);
 bool cudaRtStepDown();
+// Clears that verdict at its scope's end. Each site that asks the preflight holds one over the preflight and the
+// launches that follow it, so a later render that asks none -- the viewer's preview, a site yet to come -- does not
+// take the RT cores' step down from an unrelated one.
+struct RtStepDownScope {
+    RtStepDownScope() = default;
+    RtStepDownScope(const RtStepDownScope&) = delete;
+    RtStepDownScope& operator=(const RtStepDownScope&) = delete;
+    ~RtStepDownScope() { cudaSetRtStepDown(false); }
+};
 // Whether route `r` takes the RT cores (an OptiX family's entry among its kernels).
 bool cudaRouteOnRtCores(const GpuRoute& r);
 

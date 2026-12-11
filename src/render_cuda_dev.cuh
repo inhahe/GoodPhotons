@@ -10032,7 +10032,15 @@ struct DBdptKnobs {
     const DSurfTap* surfTap;
     unsigned long long* work;
 };
-#ifdef FT_OPTIX
+// Whether this compile reads them from its launch: the OptiX BDPT family's alone, which defines dOtBdptKnobs. Every
+// other compile -- the CUDA kernels', the other OptiX families' (the gather's beam code reads c_jSpecOn and
+// c_route*) -- keeps them module globals, the other families' programs reading their defaults.
+#if defined(FT_OPTIX) && FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+#define FT_OT_BDPT_KNOBS 1
+#else
+#define FT_OT_BDPT_KNOBS 0
+#endif
+#if FT_OT_BDPT_KNOBS
 __device__ DBdptKnobs dOtBdptKnobs();
 #define c_jSpecOn (::gpu::dOtBdptKnobs().jSpecOn)
 #define c_jChroma (::gpu::dOtBdptKnobs().jChroma)
@@ -10697,7 +10705,7 @@ __device__ __forceinline__ void dGatherRetire() {
 // is the same in any order. Spread over kDWorkSlots counters by block, against contention;
 // renderBdptCuda zeroes them per call and sums them after.
 constexpr int kDWorkSlots = 64;
-#ifdef FT_OPTIX
+#if FT_OT_BDPT_KNOBS
 // The OptiX build's go to the CUDA module's counters, which its launch carries (DBdptKnobs::work), spread by the
 // launch index (threadIdx.x there: no block is a program's).
 __device__ __forceinline__ void dAddWork(unsigned long long n) {
@@ -11094,8 +11102,8 @@ __device__ static void dVolCacheMarch(const DScene& sc, const DBeamMap& bm,
 // is never merged; a J-routed one gets mode J's whole estimator. Each part of path space is then
 // covered by one unbiased estimator, so the sum is unbiased.
 // c_routeOn == 0 (any scene without a `mode` tag) computes no route: every weight is the full one.
-// The OptiX build's c_route* are its launch's (DBdptKnobs).
-#ifdef FT_OPTIX
+// The OptiX BDPT programs' c_route* are their launch's (DBdptKnobs).
+#if FT_OT_BDPT_KNOBS
 #define c_routeOn (::gpu::dOtBdptKnobs().routeOn)
 #define c_routeDefault (::gpu::dOtBdptKnobs().routeDefault)
 #define c_routeAnyMedJ (::gpu::dOtBdptKnobs().routeAnyMedJ)
@@ -11113,7 +11121,7 @@ FT_DEVGLOBAL(__constant__ int c_routeAnyMedJ, = 0);   // does any medium route J
 // not drawn skips that route's work: a D-routed subpath's connections in a J-only sub-sample, every
 // merge in a D-only one. Both 1 (the default) is one sub-sample of weight 1 -- bit-identical.
 // Base samples are what -spp, -time, -noise and the checkpoint count. Read only when c_routeOn.
-#ifndef FT_OPTIX
+#if !FT_OT_BDPT_KNOBS
 FT_DEVGLOBAL(__constant__ double c_routeSppD, = 1.0);
 FT_DEVGLOBAL(__constant__ double c_routeSppJ, = 1.0);
 #endif
@@ -11241,8 +11249,8 @@ __device__ static void dGatherPhotonBeams(const DScene& sc, const DBeamMap& bm,
 // DIAGNOSTIC (FTRACE_ONLY_ST="s,t"): accumulate only the one BDPT connection strategy (s,t) --
 // its MIS-WEIGHTED contribution, so two builds or backends can be compared strategy by strategy.
 // -1 = every strategy (the default; a normal render never reads anything else). c_dbgOnlyS, c_dbgOnlyT.
-// The OptiX build's are its launch's (DBdptKnobs).
-#ifdef FT_OPTIX
+// The OptiX BDPT programs' are their launch's (DBdptKnobs).
+#if FT_OT_BDPT_KNOBS
 #define c_jHalf (::gpu::dOtBdptKnobs().jHalf)
 #define c_dbgOnlyS (::gpu::dOtBdptKnobs().dbgOnlyS)
 #define c_dbgOnlyT (::gpu::dOtBdptKnobs().dbgOnlyT)
@@ -23180,7 +23188,7 @@ struct DSurfTap {
     double* lam;             // [n]: the camera wavelength
     JSurfTapHalf* halves;    // [n * stride], by camera vertex
 };
-#ifdef FT_OPTIX
+#if FT_OT_BDPT_KNOBS
 #define c_surfTap (*::gpu::dOtBdptKnobs().surfTap)   // the launch's copy (DBdptKnobs)
 #else
 FT_DEVGLOBAL(__constant__ DSurfTap c_surfTap, = {0, 0, nullptr, nullptr, nullptr, nullptr});

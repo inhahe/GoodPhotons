@@ -1826,7 +1826,8 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   changes the compiled code. `FTRACE_RTCORES_NOCACHE=1` skips the driver's disk cache (a compile timed, and
   OptiX's log then holds each program's own frame and spills); `FTRACE_RTCORES_ONETHREAD=1` runs the compile's
   tasks on one thread. `FTRACE_RTCORES_MAXREG=<n>` compiles the programs to `n` registers a thread (`0`:
-  OptiX's own 128) in place of the budget, 176 (measured on an RTX 4090), to measure another card: the
+  OptiX's own 128) in place of the budget, 176 (160 for the BDPT programs for motion; measured on an RTX 4090),
+  to measure another card: the
   render's time steps sharply with it (on the 4090, 128 took 20 % more time than 176 on
   `scenes/rtbench_meshes.ftsl`, 160 12 %, 192 the same). A new budget compiles anew (about two minutes),
   once. `FTRACE_RTCORES_MOTION=1` renders any scene with the programs for motion, which a moving scene alone

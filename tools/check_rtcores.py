@@ -168,7 +168,8 @@ path went on differently: a few pixels, never the image's level.
             them: FTRACE_SPHQCAP) is finished by the CUDA kernel, the image a clean render's. Mode D's
             (FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>): its first or second launch failing under auto sends the
             render's launches from there to kBdptT, the image the clean render's; under -rtcores on the first fails
-            it.
+            it. Mode J's the same, its queues' kernels between the launches (the failure under -rtcores on thrown
+            through the queues the render holds).
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -398,7 +399,7 @@ def run(exe, scene, png, extra, env=None, seed=7, mode="R"):
            + extra)
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
                        env=dict(os.environ, **(env or {})))
-    took = [ln for ln in (r.stdout + r.stderr).splitlines() if "first launch reserving" in ln]
+    took = [ln for ln in (r.stdout + r.stderr).splitlines() if "launch reserving" in ln]
     if any("warning: the launch took more than" in ln for ln in (r.stdout + r.stderr).splitlines()):
         RESERVE_MISSES.append("%s %s: %s" % (os.path.basename(scene), " ".join(extra), "; ".join(took)))
     return r
@@ -1130,17 +1131,41 @@ def main():
         if not cleanD:
             print("  the clean mode-D render (exit %d) did not trace on the RT cores:%s%s" % (rcD0, NL, tD0[-600:]))
         rows += rowsD
+        # Mode J's the same (its queues' kernels between the launches): under -rtcores on the failure throws through
+        # the render's queues, which its guards free.
+        jA = ["-spp", "8", "-beamepochs", "2"]
+        rcJ0, tJ0 = failing("J0", 0, "on", "J", jA)
+        cleanJ = rcJ0 == 0 and "[rtcores] mode-J samples trace on the RT cores" in tJ0
+        rowsJ = []
+        for tag, n in (("J1", 1), ("J2", 2)):
+            rc, t = failing(tag, n, "auto", "J", jA, "BDPT")
+            fell = rc == 0 and "warning: a mode-J launch failed on the RT cores" in t
+            agree = None
+            if fell and cleanJ:
+                agree, _ = bdpt_agree(
+                    read_pfm(os.path.join(a.out, "fail_J0.pfm"), top_down=False).astype(np.float64),
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64))
+            rowsJ.append((bool(fell and agree), rc, t, "fell back" if fell else "DID NOT FALL BACK",
+                          "" if agree is None else (", the image the clean render's" if agree
+                                                    else ", THE IMAGE NOT THE CLEAN RENDER'S")))
+        rcJon, tJon = failing("Jon", 1, "on", "J", jA, "BDPT")
+        failedJ = rcJon != 0 and "-rtcores on: a mode-J launch failed on the RT cores" in tJon
+        print("         mode J: the first launch under auto %s%s; the second %s%s; the first under -rtcores on %s"
+              % (rowsJ[0][3], rowsJ[0][4], rowsJ[1][3], rowsJ[1][4], "failed it" if failedJ else "DID NOT FAIL IT"))
+        if not cleanJ:
+            print("  the clean mode-J render (exit %d) did not trace on the RT cores:%s%s" % (rcJ0, NL, tJ0[-600:]))
+        rows += rowsJ
         if not cleanB:
             print("  the clean mode-B render (exit %d) did not trace on the RT cores:%s%s" % (rcB0, NL, tB0[-600:]))
         if not clean:
             print("  the clean render (exit %d) did not gather on the RT cores:%s%s" % (rc0, NL, t0[-600:]))
         checks = [(fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)]
         checks += [(r[0], r[1], r[2]) for r in rows] + [(failed5, rc5, t5), (failedS, rcS1, tS1),
-                                                         (failedD, rcDon, tDon)]
+                                                         (failedD, rcDon, tDon), (failedJ, rcJon, tJon)]
         for good, rc, text in checks:
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-        ok &= bool(clean and cleanS and cleanB and cleanD and all(c[0] for c in checks))
+        ok &= bool(clean and cleanS and cleanB and cleanD and cleanJ and all(c[0] for c in checks))
     for miss in RESERVE_MISSES:
         print("reserved more than weighed: " + miss)
     ok &= not RESERVE_MISSES

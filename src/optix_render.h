@@ -82,9 +82,11 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, s
 // that failed or none was): what the VRAM preflight weighs for a route that asked just before.
 size_t reserveBytesPerThread(Family family);
 
-// The most a thread any launch of this process reserved (Prepared::reserveBytes), 0 before one: what the context's
-// local memory holds of the programs' (render_cuda.cu cudaLocalReservedBytes), which OptiX keeps out of the CUDA
-// runtime's stack limit (holdStack).
+// What the context's local memory holds a thread at least of the programs' (render_cuda.cu cudaLocalReservedBytes),
+// which OptiX keeps out of the CUDA runtime's stack limit (holdStack): the most any launch reserved since the limit
+// last changed (Prepared::reserveBytes) less kStackBaseMargin, the most that figure overstates it by; 0 before one or
+// where the limit has changed since. A change of the limit -- a CUDA kernel's launch raising it to its own need, a
+// hold -- remakes that memory at the limit's size.
 size_t launchedReserveBytes();
 
 // Queue raygen `raygen` (its name, e.g. "__raygen__backward") of programs `p` over `width` launch indices on
@@ -98,9 +100,9 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
 // programs' stack, where it is below. OptiX takes its reservation from the context's local memory without the limit,
 // which a CUDA kernel's launch then raises to its own need, remaking that memory -- the whole card's reservation, and
 // the programs' next launch makes theirs again. Held first, neither is remade. The stack, not the whole reservation
-// (Prepared::reserveBytes): a CUDA kernel reserves its own frame beyond the limit, so holding the whole made each
-// kernel between the launches reserve more (mode B through mirrors 1.30 s against 1.05). Programs that launch alone
-// are not held: it costs their first launch a second reservation. False, with why, where the runtime refuses.
+// (Prepared::reserveBytes): a CUDA kernel reserves its own frame beyond the limit, so holding the whole would make
+// each kernel between the launches reserve more. Programs that launch alone are not held: it costs their first
+// launch a second reservation. False, with why, where the runtime refuses.
 bool holdStack(const Prepared& p, std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the

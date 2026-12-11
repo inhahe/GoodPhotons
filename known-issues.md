@@ -574,7 +574,8 @@ the watcher's end under 50 ms in each of eight runs; with the sleep put back it 
 
 Measured with FTRACE_RTCORES_DEBUG's first-launch line (the card's free memory around the launch): for every
 resident thread a launch reserves the stack its pipeline is set to, and beside it the largest direct-callable frame
-in its *module* and 1.1-2.4 KB more -- whatever the stack set, and whether or not the pipeline links that callable
+in its *module* and some 4-6 KB more (a launch replaces the context's own 2.65 KB a thread: 1.1-2.4 KB more than the
+fall a fresh context's first launch shows) -- whatever the stack set, and whether or not the pipeline links that callable
 (a pipeline linked without the reach-only callables reserved the same 16.24 GB). On an RTX 4090 (196 608 resident
 threads): mode D on the glass box 80.6 KB a thread (its 22.8 KB stack, `bdSampleJDeep`'s 55.4, 2.4), 15.1 GB where
 its CUDA kernel takes 2.8; mode R 30.3 KB (12.6, `bkRadianceHeroLoopSplit`'s 16.6, 1.1); mode B 46.7 (25.2,

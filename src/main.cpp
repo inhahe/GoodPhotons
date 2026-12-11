@@ -17937,8 +17937,8 @@ static void onInterrupt(int sig) {
 static std::atomic<bool>     g_extStopRequested{false};  // also breaks the -keepwindow hold
 static std::atomic<bool>     g_stopWatchQuit{false};
 static std::thread           g_stopWatchThread;
-// The watcher waits between its looks on this, so its end (stopChannelEnd) wakes it at once rather than after the
-// rest of a sleep: every process paid up to a look's interval at its exit.
+// The watcher waits between its looks on this, so its end (stopChannelEnd) wakes it at once: a process's end must
+// not wait out the interval between looks.
 static std::mutex              g_stopWatchMu;
 static std::condition_variable g_stopWatchCv;
 static std::filesystem::path g_stopRunFile, g_stopSentinelFile, g_stopAckFile;
@@ -20911,9 +20911,9 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
     // Memory this process already holds, which `freeB` below is short of and which must not
     // be blamed on another program: the local reservation its context keeps from whatever
     // kernel of ours ran before (cudaLocalReservedBytes, measured), and what OIDN may hold
-    // on the same GPU. A launch that fits in the reservation reuses it and needs none of
-    // `needLocal` anew; one that does not is counted as needing all of it, since nothing
-    // says the driver grows the old block in place rather than holding both while it swaps.
+    // on the same GPU. A launch reuses the reservation and needs anew only what it adds: the
+    // driver replaces it with the larger (measured: a mode-D launch on the RT cores after a
+    // mode-B one grew the card's take by the difference, 33.9 KB a thread, with no paging).
     const size_t held   = cudaLocalReservedBytes();
     const size_t ours   = held + oidnrt::deviceMemoryAllowance() + heldScene;
     size_t freeB = 0, totalB = 0;
@@ -20921,27 +20921,27 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
     // Headroom on top of the local-memory reservation and the buffers for the scene upload and
     // the driver's own context: 256 MB covers them with room to spare.
     const auto needAllOf = [&](size_t local) {
-        return local - ((held >= local) ? local : 0) + buffers + kVramHeadroomBytes;
+        return local - std::min(held, local) + buffers + kVramHeadroomBytes;
     };
     const double toGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
-    // The RT cores' programs reserve a larger stack than some CUDA kernels' local memory (mode D's 22.7 KB a
-    // thread against kBdptT's 15.1): where the card cannot hold it beside the render, the CUDA kernels take the
-    // render if they need less, whether or not the card then holds them (forced past the test below, they spill
-    // less).
+    // The RT cores' programs reserve more than some CUDA kernels' local memory (mode D's launches 82 KB a thread
+    // against kBdptT's 15): where the card cannot hold them beside the render, the CUDA kernels take the render if
+    // they need less, whether or not the card then holds them (forced past the test below, they spill less). Said
+    // once the render's device is settled: a render the test below sends to the CPU steps down to nothing.
+    size_t rtLocal = 0;   // the RT cores' need, where the render stepped down from it
     if (cudaRtCoresAuto() && cudaRouteOnRtCores(route) && freeB + heldScene < needAllOf(needLocal)) {
         cudaSetRtStepDown(true);
         const GpuRoute cuda = routeOf();
         const size_t cudaLocal = cudaRouteLocalBytes(cuda);
         if (cudaLocal < needLocal) {
-            std::printf("[vram] the RT cores' stack (%.2f GB) does not fit beside this render: its CUDA kernels' "
-                        "local memory (%.2f GB) takes it\n", needLocal * toGB, cudaLocal * toGB);
+            rtLocal = needLocal;
             route = cuda;
             needLocal = cudaLocal;
         } else {
             cudaSetRtStepDown(false);
         }
     }
-    const size_t reused = (held >= needLocal) ? needLocal : 0;
+    const size_t reused = std::min(held, needLocal);
     const size_t needAll = needAllOf(needLocal);
     // Always say what the card looks like. This one line is what turns "the render
     // is mysteriously hung" into "something else is holding 20 of my 24 GB", which
@@ -20987,7 +20987,10 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
             ownTooBig ? "This render alone needs more than the whole card holds (its films, a "
                         "flight's cameras, the kernels' stacks): no other program is to blame."
                       : "Some other process on this machine is holding the card.");
-        if (!forced) return false;        // `auto`: fall back, which is the whole point
+        if (!forced) {   // `auto`: fall back, which is the whole point
+            cudaSetRtStepDown(false);
+            return false;
+        }
         std::fprintf(stderr, ownTooBig
             ? "[device] -device gpu given explicitly; proceeding anyway, though the card cannot "
               "hold it: the render will likely stop where a buffer cannot be allocated, or page "
@@ -20995,6 +20998,9 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
             : "[device] -device gpu given explicitly; proceeding anyway. Expect the render to "
               "appear hung.\n");
     }
+    if (rtLocal)
+        std::printf("[vram] the RT cores' stack (%.2f GB) does not fit beside this render: its CUDA kernels' "
+                    "local memory (%.2f GB) takes it\n", rtLocal * toGB, needLocal * toGB);
     return true;
 }
 #endif
@@ -21310,6 +21316,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     }
 
 #ifdef HAVE_CUDA
+    const RtStepDownScope stepDownScope;   // this render's verdict ends with it
     // Whether the card can afford mode `m`'s kernels and this render's films (vramPreflight). Modes S
     // and U resolve their device in their own dispatch below and ask there.
     const auto vramAffords = [&](char m) -> bool {
@@ -30263,6 +30270,7 @@ static int run(int argc, char** argv) {
     bool mStepDown = false;   // ...and its verdict on the RT cores (cudaSetRtStepDown), set again at each M render
 #ifdef HAVE_CUDA
     if (meterGpu && cudaPhotonMapSupported(scene)) {
+        const RtStepDownScope stepDownScope;   // kept as mStepDown, which mode M's renders set again
         size_t mFilm = 0;
         bool mTimed = false;   // a mode-M camera blurs a moving scene: its epochs' passes each at a time
         for (const RenderCam& rc : toRender)
@@ -30314,6 +30322,9 @@ static int run(int argc, char** argv) {
     };
 #endif
     auto meterAnchor = [&](const MeterCam& mc) -> double {
+#ifdef HAVE_CUDA
+        const RtStepDownScope stepDownScope;   // the frame's verdict (meterAffords) ends with it
+#endif
         const int W = mc.res, H = mc.resY;
         // Reduced budgets: enough coverage for a clean p99 without paying for a full render.
         const long long meterN   = std::clamp((long long)W * H * 40LL, 500000LL, 4000000LL);
@@ -30542,6 +30553,7 @@ static int run(int argc, char** argv) {
                         volCachePrepareForGather(scene, bm);   // VOLCACHE: split + grids for the device
                     };
                 }
+                const RtStepDownScope stepDownScope;   // the verdict ends with this render
                 cudaSetRtStepDown(mStepDown);   // mGpuOk's verdict, which a later preflight may have replaced
                 renderPhotonMapSharedCuda(scene, mcams, rxs, rys, meterN, radius, e,
                                           diffraction, meterSpp, nullptr, &onFrame,
@@ -30879,6 +30891,7 @@ static int run(int argc, char** argv) {
                                            [&](const Camera& c) { return c.seesMotion(scene); });
         bool groupGpu = false;
 #ifdef HAVE_CUDA
+        const RtStepDownScope stepDownScope;   // the flight's verdict ends with its group
         groupGpu = useGpuForward;
         if (groupGpu && blurGroup) {
             if (const char* why = cudaBlurUnsupported(scene, cams[0], groupMode)) {
@@ -31581,6 +31594,7 @@ static int run(int argc, char** argv) {
                         pin = &pinScaled;
                     }
                     const long long nAimedP = epochShareOf(nP, N, nAimedGpu);
+                    const RtStepDownScope stepDownScope;   // the verdict ends with this pass
                     cudaSetRtStepDown(mStepDown);   // mGpuOk's verdict, which a later preflight may have replaced
                     renderPhotonMapSharedCuda(scene, cams, rxs, rys, nP, radius, e,
                                               diffraction, sppWant, p, onF,

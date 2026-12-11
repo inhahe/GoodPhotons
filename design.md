@@ -14128,7 +14128,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   What the kernel reads from constants the host sets by symbol -- the aimed sun (`c_sunAim*`), `c_jTrSpec`,
   `c_jDispAll` (the walk's, behind its carrier), `c_jDeltaMerge`, `c_jHalf`, `c_dbgOnlyS`/`T` -- the launch carries
   (`DBdptKnobs`, the sun's targets in device memory), which the programs read through `dOtBdptKnobs` (an OptiX
-  module's globals are its own; every OptiX family's code reads them so, the bdpt family's alone defines it). Mode
+  module's globals are its own). The bdpt family's alone, which defines it (`FT_OT_BDPT_KNOBS`): the other families'
+  code that reads one -- the gather's beam code reads `c_jSpecOn` and `c_route*` -- keeps the module's own global at
+  its default, so their modules link whatever the optimizer leaves out. Mode
   J's merges are the same family's (*Mode J's samples*, below); mode U keeps its CUDA kernels.
   OptiX will not link a function a direct callable calls out of line that reads the launch index (the path's
   time, `dMotionU`) and makes no OptiX call: the programs for motion failed with an unresolved copy of it in each
@@ -14190,20 +14192,27 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   spill under `-device gpu` -- saying so (`[vram] the RT cores' stack ... does not fit beside this render`). The
   render's route deciders (`familyOnRtCores`, `backwardOnRtCores`) read the verdict as they read `-rtcores off`
   (`rtCoresBarred`), each render's from its own preflight: mode M's, asked early in run(), is set again before each
-  of its renders (`mStepDown`), the meter's cached with its verdict. Under `-rtcores on` there is no step down.
+  of its renders (`mStepDown`), the meter's cached with its verdict. Each site holds an `RtStepDownScope` over its
+  preflight and the launches that follow, which clears the verdict, so a render that asks none (the viewer's
+  preview) never takes another's. The step down is said once the render's device is settled: a render the
+  preflight sends to the CPU steps down to nothing. Under `-rtcores on` there is no step down.
   This process's own reservation (`cudaLocalReservedBytes`, what a preflight counts as reusable) holds the most an
   OptiX launch reserved a thread (`optixrender::launchedReserveBytes`) beside the runtime's limit: OptiX keeps its
-  programs' reservation out of the limit.
+  programs' reservation out of the limit. Only while the limit is what it was at that launch: a change of it (a
+  CUDA kernel's launch raising it to its own need, a hold) remakes the memory at the limit's size.
 - **What a launch reserves** (0.467.0, RT-STACK-BASE). For every thread the card holds, a launch reserves the stack
   its pipeline is set to (the heaviest chain its reach allows) and beside it the largest direct-callable frame in its
-  module, linked or not, and a little more: measured as a first launch's fall in free memory (FTRACE_RTCORES_DEBUG
-  prints it), 1.1-2.4 KB past the largest frame for any stack. `Prepared::reserveBytes` is that whole
-  (`Programs::base`: the module's largest frame and `kStackBaseMargin`, 4 KB), and everything that weighs a route
+  module, linked or not, and a little more. Measured as falls in free memory (FTRACE_RTCORES_DEBUG prints a launch's
+  and a hold's): a launch replaces the context's local memory with its own -- a fresh context's holds 2.65 KB a
+  thread, the runtime's at a raised limit the limit's worth -- which comes to 3.75-5.6 KB past the stack and the
+  largest frame for any stack (mode J's merges the most). `Prepared::reserveBytes` is that whole (`Programs::base`:
+  the module's largest frame and `kStackBaseMargin`, 8 KB), and everything that weighs a route
   reads it: the VRAM preflight and a flight's room (`mostLocalOf`, `otRouteLocal`) and this process's own
   reservation (`launchedReserveBytes`). The stack hold (`holdStack`) holds the stack alone: a CUDA kernel reserves
   its own frame beyond the runtime's limit, so holding the whole made each kernel between the launches reserve more
-  (mode B through mirrors 1.30 s against 1.05, mode J on the box 1.80 against 1.30). The debug line warns where a launch takes more than it is weighed at, which fails
-  check_rtcores. So mode J at `-max-bounce 12` (a 63.4 KB stack and `bdSampleJDeep`'s 55.4 KB frame: 23 GB) steps
+  (mode B through mirrors 1.30 s against 1.05, mode J on the box 1.80 against 1.30). The debug line warns where a
+  launch takes more than it is weighed at, which fails check_rtcores. Mode J's point-merge queue is sized beside
+  the call's own route (`otBdptLocal`: the RT cores' reservation where its launches take them). So mode J at `-max-bounce 12` (a 63.4 KB stack and `bdSampleJDeep`'s 55.4 KB frame: 23 GB) steps
   down to its CUDA kernel on a 24 GB card; weighed at its stack alone it paged to system memory, 7x slower. Every
   BDPT render carries mode J's deep frame (mode D on the glass box 16 GB against 0.466.4's 12.3), until the modules
   are split by reach (known-issues, RT-STACK-BASE).
@@ -14299,10 +14308,10 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
   one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>`, `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>` and
-  `FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>` fail the process's n-th photon, gather or mode-D launch as a failed launch
-  does (`otFailAsked`; the failure paths, `otRouteFailed`, which check_rtcores takes). The VRAM preflight weighs that
-  stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
-  route's OptiX entry), as it weighs a CUDA kernel's local memory -- the route's alone: a launch that fails
+  `FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>` fail the process's n-th photon, gather or BDPT launch as a failed launch
+  does (`otFailAsked`; the failure paths, `otRouteFailed`, which check_rtcores takes). The VRAM preflight weighs
+  what a launch reserves -- that stack and its module's base (*What a launch reserves*) -- for every thread the card
+  holds (`mostLocalOf` reads `optixrender::reserveBytesPerThread` for the route's OptiX entry), as it weighs a CUDA kernel's local memory -- the route's alone: a launch that fails
   after the render's buffers are sized falls back to a CUDA kernel whose local memory may be more (kBackward 23
   KB a thread against 12.8), and on a full card that fails the render (QUESTIONS.md 8, whether to set room
   aside for it) -- and `optix_render.cpp` asserts each

@@ -27,7 +27,7 @@
 #include "render_cuda_bdpt.cuh"   // BDPT's sample (bdSamples, bdSample)
 #endif
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
-// face, dFaceKindsAt's count): the gather's, whose footprint walk they are. The others' programs are as before.
+// face, dFaceKindsAt's count): those whose code walks a footprint, the gather's and BDPT's (mode J's point merges).
 #define FT_OT_CROSSINGS FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY)
 // Whether they answer a camera leg's occlusion query through the faces light passes straight on (kOtPassStraight):
 // the forward trace's, whose camera splats walk those legs.
