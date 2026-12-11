@@ -550,6 +550,40 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
+## OPEN (2026-12-11): RT-MOTION-LIGHTS — the photon passes on the RT cores run 20-27x slower where the lights move
+
+check_motion's `lights_sharp.ftsl` (two quads, and a group of lights -- an area light, a sphere, a cylinder --
+whose keys translate, scale, rotate and shear it over the shutter) on an RTX 4090, 0.468.2:
+
+| render | -rtcores off | -rtcores on |
+|---|---|---|
+| mode M, `-spp 2 -n 8000000` | 5.0 s | 136.9 s |
+| mode B, `-n 4000000` | 1.0 s | 23.1 s |
+| mode M, the same scene with the group's motion removed | 1.2 s | 1.5 s |
+
+Nsight Systems (mode M, `-spp 1 -n 2000000`): the time is the OptiX launches' own -- the two photon passes 4.35 s
+and 3.99 s (some 230 k photons a second), the gather 0.54 s -- not the host's. So the forward family's programs
+for motion are slow where the lights move; the energy balance matches the CUDA kernel's exactly (absorbed 0.2587),
+so it is speed, not a wrong path. `-rtcores auto` takes the RT cores for such a scene, so every mode-M, -S and
+-B render of moving lights runs this slowly by default: check_motion takes hours (one mode-M render over 70
+minutes).
+
+Narrowed (mode B, `-n 2000000`, `scraps/_motion_variants.py` and `scraps/_motion_lights.py`): it is the sphere
+light alone -- each light alone in the group under the full keys: the area light 0.4 s off / 0.6 s on, the
+cylinder 0.5 / 0.8, the sphere 1.1 / 10.3. And only where it emits under non-rigid keys: the group moved by
+translation alone runs at par (0.4 / 0.7), and a moving white sphere (and quad) under the very same keys beside
+still lights runs at par too (0.4 / 0.7). So the cost is the photons' emission from a sphere light that scales,
+turns and shears at the photon's time (dEmitterSamplePointAt's sphere, its area scale, the carrying), not the
+movers' intersection program, and it is the OptiX programs' alone -- the CUDA kernel pays 2.5x for that sphere
+against the area light, the programs 17x. And only under keys that do not keep its shape: the sphere light
+moving rigidly (translate and rotate) runs at par (0.44 / 0.64), and held still in the programs for motion
+(FTRACE_RTCORES_MOTION=1) too (0.63). Its emission under such keys is cheap to compute (dLightSampleNowOut: one
+pose, a point on the moved sphere of radius r times the pose's scale, the area scale), and the same sphere not
+emitting is fast, so the cost is likely in what the photons then do -- where they start against the sphere the
+movers' test sees under a pose that is no similarity (inside it, say) -- and only the RT walk pays for it.
+Next: Nsight Compute's source view of the photon program on scraps/_mv/only_sphere.ftsl, and where the
+photons start against the sphere's surface at their time.
+
 ## DONE (2026-12-11, 0.467.7): J-SWITCH-ORDER — a render's first device light pass read mode J's switches before the render set them
 
 renderBdptCuda drew its first surface map on the device (buildJSurfMapDevice, kJSurfLightT) before it uploaded mode
