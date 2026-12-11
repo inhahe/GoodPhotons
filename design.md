@@ -14108,7 +14108,11 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   against kTrace's 517 (4.9x). The images agree block by block, not pixel by pixel (check_rtcores' A, B and C
   cases, `compare_blocks`): a photon whose path a rounding turned moves each of its splats, a pixel's few among
   them, so pixels differ by percents where 8x8 blocks agree within ~1 % -- two seeds of one route differ by up to
-  30 %.
+  30 %. A pass whose connections kSphConnect makes holds the programs' stack first (`optixrender::holdStack`, the
+  CUDA runtime's stack limit raised to it): OptiX takes the stack from the context's local memory without the
+  limit, so kSphConnect's first launch raised the limit to its own 15 KB and remade that memory, and the next pass
+  made its 25.8 KB again -- 94 and 204 ms, the whole card's reservation each (0.466.1, RT-SPEC-SLOW). Only there:
+  programs that launch alone (mode D's) lost 0.13 s at their first launch to it.
 - **Mode D's samples** (RT-MODES stage 7a, 0.466.0). `kBdptT`'s work is `render_cuda_bdpt.cuh`'s: `bdSamples`,
   thread g of G over the chunk's samples (the stop poll, the stratified waves' slots, the per-mode sample counts),
   calls `bdSample` for each sub-sample -- its two subpaths, every connection between them and, under MERGE, every

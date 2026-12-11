@@ -5549,9 +5549,13 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
                             int perPhotonSeed, long long photonBase) {
     if (!otForwardTakes(&f, cs.nCam)) return false;   // a pass with cameras, through a route not made for them
     std::string why;
-    // The scene again: a pass's time may differ from the last (mode S's passes).
+    // The scene again: a pass's time may differ from the last (mode S's passes). A pass whose connections kSphConnect
+    // makes after it (cs.sphReqs) holds the programs' stack, which that kernel's launch would otherwise make over
+    // (optixrender::holdStack).
     if (!f.common->setScene(up.sc) || cudaMemcpy(f.cs, &cs, sizeof cs, cudaMemcpyHostToDevice) != cudaSuccess) {
         why = "its launch's copies";
+    } else if (cs.sphReqs && !optixrender::holdStack(f.prog, why)) {
+        why = "its stack: " + why;
     } else {
         gpu::DOtForwardLaunch p{};
         p.c = f.common->common(f.prog.reach);

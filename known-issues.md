@@ -550,16 +550,28 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
-## OPEN (2026-12-10): RT-SPEC-SLOW — mode B through glass spheres or mirrors runs slower on the RT cores than on the CUDA kernel
+## DONE (0.466.1): RT-SPEC-SLOW — mode B through glass spheres or mirrors ran slower on the RT cores than on the CUDA kernel
 
 check_rtcores' whole runs (2 M photons at 192x192, the scene's load included), 0.465.2 and 0.466.0 alike:
 B_mirrors (a mirror sphere and a mirror plane) 1.30 s on the RT cores against 0.78 s with -rtcores off, B_sphere
-(two glass spheres) 3.9-4.1 s against 3.3; B_specmotion 5.4 against 5.1. Every other mode-B case runs as fast or
-faster on the RT cores (B_box 0.80 against 1.57). Their connections are queued for kSphConnect after each launch
-on both routes (0.465.0), so the difference is in what the RT route adds: the queue's waves and replays
-(FTRACE_WAVE_DEBUG counts them), the programs' first launch in the process (~0.17 s, the open item under
-GPU-RT-CORES), or kSphConnect's share. Next: Nsight Systems on both routes of B_mirrors, the kernels' own time
-against the run's.
+(two glass spheres) 3.9-4.1 s against 3.3, while every other mode-B case ran as fast or faster on the RT cores.
+Nsight Systems on B_mirrors: the kernels' own time 188 ms on the RT cores against 312, but ~0.4 s more of an idle
+GPU. The first photon pass waited ~210 ms, kSphConnect's first launch ~90 ms, and the second photon pass another
+~200 ms, the launches after it none. The CUDA runtime's stack limit (cudaLimitStackSize) read 1 KB through the
+first pass and 15 KB after kSphConnect: OptiX takes the programs' stack from the context's local memory without
+touching the limit, so kSphConnect's launch resized that memory to its own 15 KB, and the next pass reserved its
+25.8 KB again -- each the whole card's reservation (~40 ms a GB: a stack for each of 196,608 resident threads).
+Fixed: before a photon pass whose connections kSphConnect makes, the limit is raised to the programs' stack
+(optixrender::holdStack), so one reservation serves both: kSphConnect's first launch 2 ms, the second pass 7 ms,
+B_mirrors 1.33 -> 1.07 s. Raised before every launch it cost mode D, whose programs launch alone, 0.13 s at the
+first (raised after a launch, it helped neither), so it is the connecting passes' alone. What
+is left is the RT route's own setup, once a process: the programs loaded from the driver's cache (43 ms), the
+acceleration structures (18 ms), and a first reservation the size of its stack (25.8 KB against kTrace's 14.5:
+~210 ms against ~70), so B_mirrors at 2 M photons still takes 1.08 s against 0.81. B_sphere's time is 92 %
+kSphConnect, a CUDA kernel on both routes (2.39 s; its passes 205 ms on the RT cores against 348), so it breaks
+even (8 M photons: 11.4 s both). Its connections' rays on the RT cores would be the lever (kSphConnect as a
+program: its connectors compiled into the forward family took OptiX over a quarter of an hour, 0.465.0), and a
+smaller stack the lever for the setup (RT-SHADE).
 
 ## OPEN (2026-11-27): GPU-RT-CORES — the GPU's ray traversal runs on the CUDA cores; an RTX card's RT cores sit idle
 
@@ -702,6 +714,8 @@ hit group gained. The size of the code: the queries' OptiX calls had OptiX inlin
 each of the gather's four `dGatherCoverage` call sites, 220 k instructions in the programs (OptiX's pipeline
 statistics) against 0.459.0's 169 k. With `dGatherCoverage` a direct callable they are 170 k, and the first
 chunk takes what the others do.
+
+**The first launch in a process waits for the local memory's reservation (0.466.1):** a stack for each of the card's resident threads, ~40 ms a GB -- 25.8 KB, the photon programs', ~210 ms; the BDPT programs' 22.8-29.6 KB ~300 ms; kTrace's 14.5 KB ~70 ms. Measured through the CUDA runtime's stack limit (RT-SPEC-SLOW, above), which also showed a CUDA kernel launched between the programs' launches remaking it (fixed: holdStack). So the code's size, below, was likely the stack's: 0.460.1's direct callable took the footprint's frames out of the gather's chain too. The lever is the stack (RT-SHADE). What follows is the account as it stood.
 
 **Open: the photon programs' first launch in a process waits ~0.17 s the same way** (14 ms in `optixLaunch`,
 ~160 ms of an idle GPU; 0.458.0 on), at 198 k instructions. A guess that fits all four programs measured --

@@ -84,6 +84,16 @@ size_t stackBytesPerThread(Family family);
 bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
             std::string& err);
 
+// Before the first launch of programs `p` between whose launches CUDA kernels run (mode B's photon passes, whose
+// connections kSphConnect makes after each): the CUDA runtime's stack limit (cudaLimitStackSize) raised to the
+// programs' stack, where it is below. OptiX takes the programs' stack from the context's local memory without the
+// limit, which a CUDA kernel's launch then raises to its own need, remaking that memory: kSphConnect's first launch
+// waited 94 ms, and the photon pass after it 204 ms, its reservation made again (RTX 4090, mode B through a
+// mirror sphere: the whole card's, a 25.8 KB stack for each of 196,608 resident threads). Held first, the two
+// take 2 and 7 ms. Not for programs that launch alone: mode D's first launch took 0.13 s more with it. False, with
+// why, where the runtime refuses.
+bool holdStack(const Prepared& p, std::string& err);
+
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the
 // CUDA context is torn down (cudaGracefulShutdown); a no-op when nothing was loaded.
 void shutdown();

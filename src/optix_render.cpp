@@ -653,6 +653,10 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     s.sbt.callablesRecordCount = numCallables;
     if (!s.params.alloc(bytes, err)) return false;
     s.paramsBytes = bytes;
+    if (debugging())
+        std::printf("[rtcores] %s loaded in %.0f ms (the module, its programs and pipeline)\n",
+                    programsName(family, v).c_str(),
+                    1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
 
@@ -675,7 +679,11 @@ unsigned long long traversable(const Scene& scene, std::string& err, unsigned lo
           s.sceneBuild == scene.buildCount)) {
         s.scene = nullptr;
         ++s.accelSerial;   // the old build is gone, whatever comes of this one
+        const auto t0 = std::chrono::steady_clock::now();
         if (!s.accel.build(s.ctx, scene, err, /*renderBuild=*/true)) return 0;
+        if (debugging())
+            std::printf("[rtcores] acceleration structures built in %.0f ms\n",
+                        1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         s.scene = &scene;
         s.sceneGen = scene.generation;
         s.sceneBuild = scene.buildCount;
@@ -799,6 +807,12 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     // A synchronous copy: the default stream's earlier launch has read the last parameters by then.
     return check(cudaMemcpy(s.params.as<void>(), params, bytes, cudaMemcpyHostToDevice), "cudaMemcpy", err) &&
            check(optixLaunch(s.pipe, nullptr, s.params.p, bytes, &s.sbt, width, 1, 1), "optixLaunch", err);
+}
+
+bool holdStack(const Prepared& p, std::string& err) {
+    size_t limit = 0;
+    if (!check(cudaDeviceGetLimit(&limit, cudaLimitStackSize), "cudaDeviceGetLimit", err)) return false;
+    return limit >= p.stackBytes || check(cudaDeviceSetLimit(cudaLimitStackSize, p.stackBytes), "cudaDeviceSetLimit", err);
 }
 
 void shutdown() {
