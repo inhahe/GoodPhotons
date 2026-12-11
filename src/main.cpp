@@ -21331,9 +21331,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene,
                                                               m == 'W' || g_whitted,   // mode W runs as R
                                                               cudaCameraTimed(scene, cam)); break;
-                case 'D': route = cudaBdptDRoute(scene, cam, depth, g_heroC); break;
-                case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
-                                                g_jSurf); break;
+                case 'D': route = cudaBdptRtRoute(scene, cam, depth, g_heroC); break;
+                case 'J': route = cudaBdptRtRoute(scene, cam, depth, g_heroC, jBeams || g_jSurf, jBeams, g_jSurf);
+                    break;
                 case 'S': route = cudaSppmRoute(scene, cam.timed() && scene.hasMotion()); break;   // sppmSessionPass
                 case 'U': route = cudaVcmRoute(g_heroC); break;
                 case 'P':
@@ -21523,7 +21523,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             // applies the media/GRIN/lens gate itself (matching the CPU BdptRenderer).
             if (useGpu) return renderBdptCuda(scene, cam, res, resY, sppTarget, maxDepth, diffraction, p, g_heroC,
                                               nullptr, nullptr, nullptr,
-                                              batch ? batch->sceneHold(scene) : nullptr, /*rtCores=*/true);
+                                              batch ? batch->sceneHold(scene) : nullptr);
 #endif
             return cpuSppChunks(sppTarget, p, res, resY,
                 [&](long long c, unsigned long long off) {
@@ -30267,10 +30267,9 @@ static int run(int argc, char** argv) {
 #ifdef HAVE_CUDA
     // Whether a W x H meter frame may run its kernels on the device: the card's room for them beside a
     // frame's film pair (vramPreflight), as the frame launches them through camera `cam` (its paths'
-    // time and its lens pick the programs and the instantiation) -- `k` 'D' mode D's samples at
-    // kMeterBdptDepth with kMeterBdptHeroC (meterAnchor's renderBdptCuda call: the RT cores where
-    // they take them), 'J' the same on kBdptT (a J frame's, which keeps the CUDA kernel), 'R' the
-    // spectral backward walk, 'P' that and the forward walk (a mode-P frame's two layers), any other
+    // time and its lens pick the programs and the instantiation) -- `k` 'D' BDPT's samples at
+    // kMeterBdptDepth with kMeterBdptHeroC (meterAnchor's renderBdptCuda call, a J frame's too: the
+    // RT cores where they take them), 'R' the spectral backward walk, 'P' that and the forward walk (a mode-P frame's two layers), any other
     // the forward walk, which the meter's renderForward runs on the megakernel. `extra`: device bytes
     // the frame takes beside its films (a blurred forward frame's posed cameras). Asked once a kernel
     // set, frame size, extra, time and lens, and only by a frame its own tests have already sent to
@@ -30282,8 +30281,7 @@ static int run(int argc, char** argv) {
         auto it = meterRoom.find(key);
         if (it == meterRoom.end()) {
             const auto routeOf = [&]() -> GpuRoute {
-                GpuRoute route = (k == 'D') ? cudaBdptDRoute(scene, cam, kMeterBdptDepth, kMeterBdptHeroC)
-                               : (k == 'J') ? cudaBdptRoute(scene, lens, kMeterBdptDepth, kMeterBdptHeroC)
+                GpuRoute route = (k == 'D') ? cudaBdptRtRoute(scene, cam, kMeterBdptDepth, kMeterBdptHeroC)
                                : (k == 'R') ? cudaBackwardRoute(false, &scene, false, timed)
                                :              cudaForwardRoute(scene, false, g_heroC);   // the meter: no route
                 if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, timed));
@@ -30356,10 +30354,9 @@ static int run(int argc, char** argv) {
             case 'D': case 'J': {
                 bool onGpu = false;
 #ifdef HAVE_CUDA
-                if (onDevice && cudaBdptSupported(scene) && meterAffords(mode, W, H, mc.cam)) {
+                if (onDevice && cudaBdptSupported(scene) && meterAffords('D', W, H, mc.cam)) {
                     mf = renderBdptCuda(scene, mc.cam, W, H, meterSpp, kMeterBdptDepth, diffraction,
-                                        nullptr, kMeterBdptHeroC, nullptr, nullptr, nullptr, nullptr,
-                                        /*rtCores=*/mode == 'D');
+                                        nullptr, kMeterBdptHeroC);
                     onGpu = true;
                 }
 #endif

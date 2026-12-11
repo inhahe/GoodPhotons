@@ -220,27 +220,35 @@ extern "C" __global__ void __raygen__forward() {
                    p.perPhotonSeed, p.photonBase, g, (long long)optixGetLaunchDimensions().x);
 }
 #elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
-// Mode D (kBdptT, its instantiation the launch's: `hero`, `deep`): the same samples as the CUDA kernel's thread g of
-// G, the launch's index of its width. Mode J's merges are not in the build, so its maps are none.
+// Modes D and J (kBdptT, its instantiation the launch's: `hero`, `deep`, `merge`, `strat`): the same samples as the
+// CUDA kernel's thread g of G, the launch's index of its width. Mode J's maps and queues are in device memory.
 extern "C" __global__ void __raygen__bdpt() {
     const gpu::DOtBdptLaunch& p = params;
     const gpu::DScene& sc = gpu::otScene();
     D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
     const long long g = (long long)optixGetLaunchIndex().x, G = (long long)optixGetLaunchDimensions().x;
-    const gpu::DBeamMap bm{};
-    const gpu::DSurfMap sm{};
-    const gpu::DWfQueue wq{};
-    const gpu::DSurfQueue sq{};
-#define FT_OT_BDPT_RUN(NS, MAXD)                                                                                \
-    gpu::bdSamples<NS, MAXD, false, false>(sc, *p.cam, p.camFilm, p.splatFilm, p.chunkSpp, p.sppTotal,           \
+    const gpu::DBeamMap& bm = *p.bm;
+    const gpu::DSurfMap& sm = *p.sm;
+    const gpu::DWfQueue& wq = *p.wq;
+    const gpu::DSurfQueue& sq = *p.sq;
+#define FT_OT_BDPT_RUN(NS, MAXD, MERGE, STRAT)                                                                    \
+    gpu::bdSamples<NS, MAXD, MERGE, STRAT>(sc, *p.cam, p.camFilm, p.splatFilm, p.chunkSpp, p.sppTotal,           \
                                            p.sampleBase, p.resX, p.maxDepth, p.diffraction, p.seedBase, p.heroC, \
                                            bm, sm, wq, p.idxBegin, p.idxEnd, sq, g, G)
-    if (p.hero) {
-        if (p.deep) FT_OT_BDPT_RUN(BDPT_NSEC, BDPT_DEEPDEPTH);
-        else FT_OT_BDPT_RUN(BDPT_NSEC, BDPT_MAXDEPTH);
+    if (p.merge) {
+        if (p.deep) {
+            if (p.strat) FT_OT_BDPT_RUN(0, BDPT_DEEPDEPTH, true, true);
+            else FT_OT_BDPT_RUN(0, BDPT_DEEPDEPTH, true, false);
+        } else {
+            if (p.strat) FT_OT_BDPT_RUN(0, BDPT_MAXDEPTH, true, true);
+            else FT_OT_BDPT_RUN(0, BDPT_MAXDEPTH, true, false);
+        }
+    } else if (p.hero) {
+        if (p.deep) FT_OT_BDPT_RUN(BDPT_NSEC, BDPT_DEEPDEPTH, false, false);
+        else FT_OT_BDPT_RUN(BDPT_NSEC, BDPT_MAXDEPTH, false, false);
     } else {
-        if (p.deep) FT_OT_BDPT_RUN(0, BDPT_DEEPDEPTH);
-        else FT_OT_BDPT_RUN(0, BDPT_MAXDEPTH);
+        if (p.deep) FT_OT_BDPT_RUN(0, BDPT_DEEPDEPTH, false, false);
+        else FT_OT_BDPT_RUN(0, BDPT_MAXDEPTH, false, false);
     }
 #undef FT_OT_BDPT_RUN
 }

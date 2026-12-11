@@ -532,7 +532,7 @@ __device__ __forceinline__ static void FT_OT_DC(bdSample)(const DScene& sc, cons
 }
 #ifdef FT_OPTIX
 // bdSample's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h), a program a
-// variant. The build's BDPT is mode D's: mode J's merges are not in it.
+// variant -- mode D's four, mode J's two (MERGE: one wavelength, both depths).
 template <int NS, int MAXD, bool MERGE>
 __device__ static void bdSample(const DScene& sc, const DCamera& cam, double* camFilm, double* splatFilm,
                                 long long gidx, int px, int py, int sub, bool allowD, bool allowJ, int resX,
@@ -542,13 +542,14 @@ __device__ static void bdSample(const DScene& sc, const DCamera& cam, double* ca
     static_assert(cuda::std::is_same<decltype(&bdSample<NS, MAXD, MERGE>),
                                      decltype(&bdSample_otdc<NS, MAXD, MERGE>)>::value,
                   "the dispatcher's signature is its body's");
-    static_assert(!MERGE, "mode J's merges: the OptiX build's BDPT is mode D's");
+    static_assert(!MERGE || NS == 0, "mode J's merges carry one wavelength (kBdptT's note)");
     static_assert(MAXD == BDPT_MAXDEPTH || MAXD == BDPT_DEEPDEPTH, "a depth the BDPT family has programs for");
     constexpr bool deep = MAXD == BDPT_DEEPDEPTH;
-    // The deep stacks' frames: a launch whose stack leaves them out must never get here.
-    if (deep && !dOtReaches(kOtReachDeep)) __trap();
-    dOtCall(NS > 0 ? (deep ? kOtDc_bdSampleHeroDeep : kOtDc_bdSampleHero)
-                   : (deep ? kOtDc_bdSampleDeep : kOtDc_bdSample),
+    // The deep stacks' frames and the merges': a launch whose stack leaves them out must never get here.
+    if ((deep && !dOtReaches(kOtReachDeep)) || (MERGE && !dOtReaches(kOtReachMerge))) __trap();
+    dOtCall(MERGE    ? (deep ? kOtDc_bdSampleJDeep : kOtDc_bdSampleJ)
+            : NS > 0 ? (deep ? kOtDc_bdSampleHeroDeep : kOtDc_bdSampleHero)
+                     : (deep ? kOtDc_bdSampleDeep : kOtDc_bdSample),
             &bdSample_otdc<NS, MAXD, MERGE>, sc, cam, camFilm, splatFilm, gidx, px, py, sub, allowD, allowJ, resX,
             maxDepth, diffraction, seedBase, heroC, bm, sm, wq, sq, work);
 }

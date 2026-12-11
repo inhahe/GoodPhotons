@@ -72,23 +72,27 @@
     X(gaCoverage, (dGatherCoverage_otdc))                                                \
     X(gaSppmVisible, (sppmVisibleSamples_otdc))
 
-// BDPT's (mode D's): a sample of each instantiation (bdSample, render_cuda_bdpt.cuh; the scalar and the hero bundle
-// at the default stack and at the deep one), each a program whose frame holds its vertex stacks -- the deep ones'
-// only in a deep render's stack (kReachDeep) -- with the connections it makes, which it calls a hundred times a
-// sample, inlined into it; and the subpaths' walk (dRandomWalk), which each subpath calls once or twice, a program
-// rather than a copy in each of the four.
+// BDPT's (modes D and J): a sample of each instantiation (bdSample, render_cuda_bdpt.cuh; mode D's scalar and hero
+// bundle and mode J's merges, each at the default stack and at the deep one), each a program whose frame holds its
+// vertex stacks -- the deep ones' only in a deep render's stack (kReachDeep), the merges' only in mode J's
+// (kReachMerge) -- with the connections it makes, which it calls a hundred times a sample, inlined into it; the
+// subpaths' walk (dRandomWalk), which each subpath calls once or twice, a program rather than a copy in each; and the
+// point merges' footprint (dSurfFootprint: its probes' crossing queries), as the gather's coverage is.
 #define FT_OT_DC_LIST_BDPT(X)                                                             \
     X(bdWalk, (dRandomWalk_otdc))                                                        \
     X(bdSample, (bdSample_otdc<0, BDPT_MAXDEPTH, false>))                                \
     X(bdSampleHero, (bdSample_otdc<BDPT_NSEC, BDPT_MAXDEPTH, false>))                    \
     X(bdSampleDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, false>))                           \
-    X(bdSampleHeroDeep, (bdSample_otdc<BDPT_NSEC, BDPT_DEEPDEPTH, false>))
+    X(bdSampleHeroDeep, (bdSample_otdc<BDPT_NSEC, BDPT_DEEPDEPTH, false>))               \
+    X(bdSampleJ, (bdSample_otdc<0, BDPT_MAXDEPTH, true>))                                \
+    X(bdSampleJDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, true>))                           \
+    X(bdFootprint, (dSurfFootprint_otdc))
 
 // Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
 // FT_OT_CROSSINGS, the host's FamilyDesc::triAnyHit): every family whose code reaches the footprint
-// (dWalkSegment, dFaceKindsAt), the gather's. A family that reaches it unnamed here fails when its module is
-// created, on the unresolved dOtTraceFaceKinds.
-#define FT_OT_FAMILY_CROSSINGS(f) ((f) == FT_OT_FAMILY_GATHER)
+// (dWalkSegment, dFaceKindsAt): the gather's, and BDPT's (mode J's point merges' footprint, dSurfFootprint). A
+// family that reaches it unnamed here fails when its module is created, on the unresolved dOtTraceFaceKinds.
+#define FT_OT_FAMILY_CROSSINGS(f) ((f) == FT_OT_FAMILY_GATHER || (f) == FT_OT_FAMILY_BDPT)
 // Whether family `f`'s programs answer a camera leg's occlusion query through the faces light passes straight on
 // (kOtPassStraight; occludedGeometry's skipPassThrough): the forward trace's, whose camera splats walk such legs.
 // Another family's occludedGeometry traps on one. Either kind of family puts the any-hit program

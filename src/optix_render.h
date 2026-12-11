@@ -40,8 +40,8 @@ const int* movers(unsigned& n);
 enum Family : int { kBackward = 0, kForward = 1, kMapGather = 2, kBdpt = 3, kNumFamilies = 4 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
-// `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair, kOtReachCameras and kOtReachDeep
-// (render_cuda.cu asserts they agree); kReachMotion is the host's alone: it picks the programs for motion
+// `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair, kOtReachCameras, kOtReachDeep and
+// kOtReachMerge (render_cuda.cu asserts they agree); kReachMotion is the host's alone: it picks the programs for motion
 // (prepare), whose time is live.
 enum : unsigned {
     kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
@@ -49,6 +49,7 @@ enum : unsigned {
     kReachMotion = 4u,   // the programs for motion: something moves, at its paths' times (reachOf)
     kReachCameras = 8u,  // the camera splats: a forward pass with a camera (modes A, B and C)
     kReachDeep = 16u,    // BDPT's deep vertex stacks: a depth past the default stack's (BDPT_MAXDEPTH)
+    kReachMerge = 32u,   // BDPT's merges: mode J's samples
 };
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and
@@ -63,7 +64,10 @@ struct Prepared {
     int family = -1;        // optixrender::Family; -1: none prepared
     int variant = -1;       // 1: the programs for motion; 0: those that hold the time still
     unsigned reach = 0;     // what the stack holds (DOtCommon::reach)
-    size_t stackBytes = 0;  // the stack it reserves a thread, which OptiX reserves for every thread the card holds
+    size_t stackBytes = 0;  // the stack a thread OptiX is set to: the heaviest chain of frames `reach` allows
+    // What a launch reserves a thread, for every thread the card holds: the stack, and beside it the module's largest
+    // frame and a little more (kStackBaseMargin), which the driver reserves whatever the stack.
+    size_t reserveBytes = 0;
 };
 
 // Load family `family`'s programs and make their pipeline for launch parameters of `paramsBytes` bytes (its
@@ -74,14 +78,14 @@ struct Prepared {
 // none, if it cannot -- a failed load kept, and returned again.
 bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, std::string& err);
 
-// The stack family `family`'s programs reserve a thread as prepare() last readied them (Prepared::stackBytes;
-// 0 where that failed or none was): what the VRAM preflight weighs for a route that asked just before.
-size_t stackBytesPerThread(Family family);
+// What family `family`'s programs reserve a thread as prepare() last readied them (Prepared::reserveBytes; 0 where
+// that failed or none was): what the VRAM preflight weighs for a route that asked just before.
+size_t reserveBytesPerThread(Family family);
 
-// The largest stack a thread any launch of this process ran with (Prepared::stackBytes), 0 before one: what the
-// context's local memory holds of the programs' (render_cuda.cu cudaLocalReservedBytes), which OptiX keeps out of the
-// CUDA runtime's stack limit (holdStack).
-size_t launchedStackBytes();
+// The most a thread any launch of this process reserved (Prepared::reserveBytes), 0 before one: what the context's
+// local memory holds of the programs' (render_cuda.cu cudaLocalReservedBytes), which OptiX keeps out of the CUDA
+// runtime's stack limit (holdStack).
+size_t launchedReserveBytes();
 
 // Queue raygen `raygen` (its name, e.g. "__raygen__backward") of programs `p` over `width` launch indices on
 // the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct), their
@@ -91,10 +95,12 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
 
 // Before the first launch of programs `p` between whose launches CUDA kernels run (mode B's photon passes, whose
 // connections kSphConnect makes after each): the CUDA runtime's stack limit (cudaLimitStackSize) raised to the
-// programs' stack, where it is below. OptiX takes the programs' stack from the context's local memory without the
-// limit, which a CUDA kernel's launch then raises to its own need, remaking that memory -- the whole card's
-// reservation, and the programs' next launch makes theirs again. Held first, neither is remade. Programs that launch
-// alone are not held: it costs their first launch a second reservation. False, with why, where the runtime refuses.
+// programs' stack, where it is below. OptiX takes its reservation from the context's local memory without the limit,
+// which a CUDA kernel's launch then raises to its own need, remaking that memory -- the whole card's reservation, and
+// the programs' next launch makes theirs again. Held first, neither is remade. The stack, not the whole reservation
+// (Prepared::reserveBytes): a CUDA kernel reserves its own frame beyond the limit, so holding the whole made each
+// kernel between the launches reserve more (mode B through mirrors 1.30 s against 1.05). Programs that launch alone
+// are not held: it costs their first launch a second reservation. False, with why, where the runtime refuses.
 bool holdStack(const Prepared& p, std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the

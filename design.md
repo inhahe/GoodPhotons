@@ -14109,10 +14109,10 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   cases, `compare_blocks`): a photon whose path a rounding turned moves each of its splats, a pixel's few among
   them, so pixels differ by percents where 8x8 blocks agree within ~1 % -- two seeds of one route differ by up to
   30 %. A pass whose connections kSphConnect makes holds the programs' stack first (`optixrender::holdStack`, the
-  CUDA runtime's stack limit raised to it): OptiX takes the stack from the context's local memory without the
+  CUDA runtime's stack limit raised to it): OptiX takes its reservation from the context's local memory without the
   limit, so kSphConnect's first launch raised the limit to its own 15 KB and remade that memory, and the next pass
-  made its 25.8 KB again -- 94 and 204 ms, the whole card's reservation each (0.466.1, RT-SPEC-SLOW). Only there:
-  programs that launch alone (mode D's) lost 0.13 s at their first launch to it.
+  made the programs' again -- 94 and 204 ms, the whole card's reservation each (0.466.1, RT-SPEC-SLOW). Only there
+  and in mode J: programs that launch alone (mode D's) lost 0.13 s at their first launch to it.
 - **Mode D's samples** (RT-MODES stage 7a, 0.466.0). `kBdptT`'s work is `render_cuda_bdpt.cuh`'s: `bdSamples`,
   thread g of G over the chunk's samples (the stop poll, the stratified waves' slots, the per-mode sample counts),
   calls `bdSample` for each sub-sample -- its two subpaths, every connection between them and, under MERGE, every
@@ -14127,15 +14127,15 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `c_jDispAll` (the walk's, behind its carrier), `c_jDeltaMerge`, `c_jHalf`, `c_dbgOnlyS`/`T` -- the launch carries
   (`DBdptKnobs`, the sun's targets in device memory), which the programs read through `dOtBdptKnobs` (an OptiX
   module's globals are its own; every OptiX family's code reads them so, the bdpt family's alone defines it). Mode
-  J's merges are not in the family (`bdSample`'s dispatcher asserts MERGE off): mode J's calls keep the CUDA
-  kernel, its maps or none (an epoch whose maps drew empty, its meter's frames), and so does mode U; only mode D's
-  render and its meter's frames ask for the route (`renderBdptCuda`'s `rtCores`).
+  J's merges are the same family's (*Mode J's samples*, below); mode U keeps its CUDA kernels.
   OptiX will not link a function a direct callable calls out of line that reads the launch index (the path's
   time, `dMotionU`) and makes no OptiX call: the programs for motion failed with an unresolved copy of it in each
   program. BDPT's lobe, densities, emission and weights read the time (the hit state's `dVertHit`, the light's
   radius, an aimed quad), so the programs for motion inline them (`FT_OT_INLINE`: `DVertexLobeT`'s `prepare`, `f`,
   `pdf`, `dBsdfF`, `dBsdfPdf`, `dBsdfFAdjoint`, `dVertexPdfF`, `dVertexPdfLightF`, `dVertexLe`, `dSunOriginPdf`,
-  `dMisWeight`), the CUDA kernels and the programs that hold the time still as before (there they read a constant,
+  `dMisWeight`; mode J's merges add `DVertexLobeT::at`, `dSurfMergeWeigh` and `dSurfMergeAt`, which walks its
+  list itself, a lambda's body being one nvcc will not inline on request), the CUDA kernels and the programs that
+  hold the time still as before (there they read a constant,
   and inlined their frames grew from 22.8 KB a thread to 28.7, 0.466.3); `tools/optix_dc_graph.py` fails the build
   on such a function
   (`launch_index_readers`: reached from a direct callable, reading `%tid`, no OptiX call), where before it showed
@@ -14149,21 +14149,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   each launch takes it (`otBdptLaunch`, the stop flag the render's, its record of a stop the route's:
   `OtRoute::seen`, `otRouteSeen`, which the gathers' route reads too; a route whose launches honour no stop makes
   none); a launch that fails sends the render's later launches to `kBdptT`, which draws the same samples. The VRAM
-  preflight weighs the same route at its stack (`cudaBdptDRoute`, given the camera; the meter's frames too, each by
+  preflight weighs the same route at its stack (`cudaBdptRtRoute`, given the camera; the meter's frames too, each by
   its own camera). The render's upload and films are freed on every way out (`UploadGuard`, `DeviceFrees`),
   `-rtcores on`'s throw too.
-- **The preflight's step down** (0.466.4). The RT cores' programs can reserve more than a route's CUDA kernels (mode
-  D's stack 22.7 KB a thread against kBdptT's 15.1; mode B's photon programs' 4.72 GB on an RTX 4090 against
-  kTrace's 3.28). `vramPreflight` (main.cpp) takes the route as a function: where, under `-rtcores auto`, the card
-  cannot hold the route on the RT cores beside the render's buffers, it bars them (`cudaSetRtStepDown`) and asks
-  again, and keeps the CUDA kernels where they need less -- whether or not the card then holds them, the smaller
-  spill under `-device gpu` -- saying so (`[vram] the RT cores' stack ... does not fit beside this render`). The
-  render's route deciders (`familyOnRtCores`, `backwardOnRtCores`) read the verdict as they read `-rtcores off`
-  (`rtCoresBarred`), each render's from its own preflight: mode M's, asked early in run(), is set again before each
-  of its renders (`mStepDown`), the meter's cached with its verdict. Under `-rtcores on` there is no step down.
-  This process's own reservation (`cudaLocalReservedBytes`, what a preflight counts as reusable) holds the largest
-  stack an OptiX launch ran with (`optixrender::launchedStackBytes`) beside the runtime's limit: OptiX keeps its
-  programs' stack out of the limit.
   The frames (FTRACE_RTCORES_DEBUG): the sample's 13.7 KB (the hero's 14.7, the deep stacks' 31.2 and 37.5), the
   walk's 8.0: a 22.7 KB stack a thread (45.5 with the deep stacks; in the programs for motion, which inline the
   lobe and the weights, 29.5 and 52.2), against the CUDA kernel's 15.1 KB of local memory. The programs for motion
@@ -14172,6 +14160,51 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   against 7.09 (3.6x), rtbench_meshes 4.99 against 12.9 (2.6x), sunlit glass 1.21 against 2.97 (2.5x); the
   samples alone 3.1-3.8x. The first launch in a process waits ~0.25 s for the local memory's reservation
   (known-issues, the first launch in a process).
+- **Mode J's samples** (RT-MODES stage 7b, 0.467.0). The MERGE instantiations are callables too (`bdSampleJ`,
+  `bdSampleJDeep`: NS 0 at both depths; the stratified waves are `bdSamples`' loop, which the launch picks,
+  `DOtBdptLaunch::strat`), their frames in a render's stack only where it merges (`kReachMerge`), and the point
+  merges' footprint (`dSurfFootprint`: `dCoverageProbe`'s crossing queries) one more (`bdFootprint`), so the family
+  answers crossing queries (`FT_OT_FAMILY_CROSSINGS`). What the merges read from device globals rides in
+  `DBdptKnobs` beside mode D's (`c_jSpecOn`, `c_jChroma`, the routes' `c_route*`, -checkjsurfw's tap `c_surfTap`,
+  in device memory), and the work count (`g_dWork`, `dAddWork`) is reached through its pointer, a slot a lane's
+  `threadIdx.x & 63`. The maps and queues (`DBeamMap`, `DSurfMap`, `DWfQueue`, `DSurfQueue`) are in device memory
+  behind the launch's pointers (`OtBdpt`'s copies, written at each launch): their default member initializers
+  bar them from a `__constant__`. A call with maps asks the route with the merges (`otBdptRoute`'s `merge`); one
+  without (an epoch whose maps drew empty, `-nojsurf` without media, the meter's frames) asks mode D's. The beam
+  queue's kernels (`kWfBeamHits`, `kWfBeamEval`), the queued surface gather (`kWfSurfGather`) and the light pass
+  (`kJSurfLightT`) stay CUDA's, running between the launches, so a launch with merges holds the programs' stack
+  first (`otHoldStack`); the VRAM preflight and the meter weigh the route with them (`cudaBdptRtRoute`). Images
+  agree as mode D's do, with the epochs fixed (check_rtcores' mode-J cases pass `-beamepochs`: otherwise the
+  camera pass's work, which a rounding moves, places the light side's maps). Measured (0.467.0, RTX 4090, 64 spp at
+  320x180, Nsight Systems): the camera samples 2.55x the CUDA kernel's on the glass box (0.44 s of GPU time against
+  1.11), 2.86x in fog, 4.6x on rtbench_meshes; the renders 1.03x, 1.20x and 1.22x, since the rest is the same on
+  both routes -- the queued surface gather (`kWfSurfGather`: 0.75 s on the box, 4.1 s on rtbench_meshes), the light
+  pass (`kJSurfLightT`, 0.2-0.3 s) and the host's work between the epochs (~1.7 s of the box's 3.2).
+- **The preflight's step down** (0.466.4). The RT cores' programs can reserve more than a route's CUDA kernels (mode
+  D's launches 82 KB a thread against kBdptT's 15.1; mode B's photon programs' 9.2 GB on an RTX 4090 against
+  kTrace's 3.28: *What a launch reserves*, below). `vramPreflight` (main.cpp) takes the route as a function: where, under `-rtcores auto`, the card
+  cannot hold the route on the RT cores beside the render's buffers, it bars them (`cudaSetRtStepDown`) and asks
+  again, and keeps the CUDA kernels where they need less -- whether or not the card then holds them, the smaller
+  spill under `-device gpu` -- saying so (`[vram] the RT cores' stack ... does not fit beside this render`). The
+  render's route deciders (`familyOnRtCores`, `backwardOnRtCores`) read the verdict as they read `-rtcores off`
+  (`rtCoresBarred`), each render's from its own preflight: mode M's, asked early in run(), is set again before each
+  of its renders (`mStepDown`), the meter's cached with its verdict. Under `-rtcores on` there is no step down.
+  This process's own reservation (`cudaLocalReservedBytes`, what a preflight counts as reusable) holds the most an
+  OptiX launch reserved a thread (`optixrender::launchedReserveBytes`) beside the runtime's limit: OptiX keeps its
+  programs' reservation out of the limit.
+- **What a launch reserves** (0.467.0, RT-STACK-BASE). For every thread the card holds, a launch reserves the stack
+  its pipeline is set to (the heaviest chain its reach allows) and beside it the largest direct-callable frame in its
+  module, linked or not, and a little more: measured as a first launch's fall in free memory (FTRACE_RTCORES_DEBUG
+  prints it), 1.1-2.4 KB past the largest frame for any stack. `Prepared::reserveBytes` is that whole
+  (`Programs::base`: the module's largest frame and `kStackBaseMargin`, 4 KB), and everything that weighs a route
+  reads it: the VRAM preflight and a flight's room (`mostLocalOf`, `otRouteLocal`) and this process's own
+  reservation (`launchedReserveBytes`). The stack hold (`holdStack`) holds the stack alone: a CUDA kernel reserves
+  its own frame beyond the runtime's limit, so holding the whole made each kernel between the launches reserve more
+  (mode B through mirrors 1.30 s against 1.05, mode J on the box 1.80 against 1.30). The debug line warns where a launch takes more than it is weighed at, which fails
+  check_rtcores. So mode J at `-max-bounce 12` (a 63.4 KB stack and `bdSampleJDeep`'s 55.4 KB frame: 23 GB) steps
+  down to its CUDA kernel on a 24 GB card; weighed at its stack alone it paged to system memory, 7x slower. Every
+  BDPT render carries mode J's deep frame (mode D on the glass box 16 GB against 0.466.4's 12.3), until the modules
+  are split by reach (known-issues, RT-STACK-BASE).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell

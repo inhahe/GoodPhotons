@@ -550,6 +550,48 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
+## OPEN (2026-12-11): J-EPOCH-HOST — mode J's epochs spend much of a short render on the host
+
+The glass box (check_rtcores' `box.ftsl`) in mode J at 64 spp and 320x180 renders 64 epochs, each redrawing the
+light side: 3.2-3.3 s, of which the GPU's kernels are 2.07 s on the CUDA kernels (1.42 on the RT cores, 0.467.0).
+Nsight Systems' API summary over the render: 919 `cudaMalloc` (54 ms) and 2263 `cudaFree` (162 ms) -- some 14 and 35
+an epoch, the epoch's buffers made and freed each time -- and 1345 `cudaMemcpyToSymbol` (492 ms, ~21 an epoch, each
+waiting on the device). The fix it suggests: the epoch's buffers kept across epochs (grown, not remade), and the
+constants that do not change between epochs set once. Not measured yet: how much of the remaining host time is
+the light side's own CPU work (`[jstats]` `setup`).
+
+## OPEN (2026-12-11): EXIT-WAIT — every ftrace process waits up to a quarter second at its exit
+
+`stopChannelEnd()` (main.cpp) joins the thread that watches for a `-stop` request, which sleeps 250 ms between its
+looks at the sentinel file, so the join waits out whatever is left of the sleep. Whole runs' wall times come in
+steps of ~0.25 s for it (mode B through mirrors, 2 M photons: 1.05, 1.30, 1.30 s across runs of one exe), which is
+what check_rtcores' photon cases time, and a batch of short renders pays it once each. The fix: the watcher waits on
+a condition variable that its end notifies, rather than sleeping.
+
+## OPEN (2026-12-10, 0.467.0): RT-STACK-BASE — a launch on the RT cores reserves its module's largest frame beside its stack
+
+Measured with FTRACE_RTCORES_DEBUG's first-launch line (the card's free memory around the launch): for every
+resident thread a launch reserves the stack its pipeline is set to, and beside it the largest direct-callable frame
+in its *module* and 1.1-2.4 KB more -- whatever the stack set, and whether or not the pipeline links that callable
+(a pipeline linked without the reach-only callables reserved the same 16.24 GB). On an RTX 4090 (196 608 resident
+threads): mode D on the glass box 80.6 KB a thread (its 22.8 KB stack, `bdSampleJDeep`'s 55.4, 2.4), 15.1 GB where
+its CUDA kernel takes 2.8; mode R 30.3 KB (12.6, `bkRadianceHeroLoopSplit`'s 16.6, 1.1); mode B 46.7 (25.2,
+`fwPhotonHero`'s 19.7, 1.8). 0.466.4, whose largest BDPT frame was `bdSampleHeroDeep`'s 37.5 KB, reserved 12.3 GB
+for the same mode-D render: mode J's callables cost every BDPT render 3.7 GB more.
+
+Until 0.467.0 counted it (`Prepared::reserveBytes`, `kStackBaseMargin`), the VRAM preflight weighed an RT route at
+its stack alone, so a route it passed could overfill the card: mode J at `-max-bounce 12` (a 63.4 KB stack, 121 KB
+reserved: 23.8 GB of 24) paged to system memory and ran 7x slower than its CUDA kernel. The preflight now weighs it,
+and `-rtcores auto` takes the CUDA kernel for such a render; check_rtcores fails a launch that takes more than it is
+weighed at.
+
+Open: the base itself. The fix is each family's module split by reach -- the callables only some renders reach
+(`ReachOnly`) compiled into modules of their own, and a pipeline for each reach linking those it reaches -- so a
+render's base is the largest frame it can reach: mode D on the box ~40 KB a thread (7.8 GB), mode J ~53 (10.4 GB);
+deep mode J fits a 24 GB card neither way. (A stack set below the chain, down to none, rendered byte for byte the
+same with no overflow reported, so the frames may well be reserved twice; but OptiX's contract is the chain's whole
+stack, and an overflow need not show, so the stack stays the chain's.)
+
 ## DONE (0.466.1): RT-SPEC-SLOW — mode B through glass spheres or mirrors ran slower on the RT cores than on the CUDA kernel
 
 check_rtcores' whole runs (2 M photons at 192x192, the scene's load included), 0.465.2 and 0.466.0 alike:

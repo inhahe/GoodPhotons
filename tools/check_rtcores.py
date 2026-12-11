@@ -110,12 +110,15 @@ path went on differently: a few pixels, never the image's level.
               B_sphover the glass spheres with a queue too small for a wave (FTRACE_SPHQCAP=32768): the RT cores'
                         waves traced again for the connections it turned away (FTRACE_WAVE_DEBUG: replayed in
                         rounds), the CUDA kernel connecting them inline
-  bdpt      mode D on the RT cores (the BDPT programs: kBdptT's sample, each instantiation a program): each case
+  bdpt      modes D and J on the RT cores (the BDPT programs: kBdptT's sample, each instantiation a program): each case
             with -rtcores on and off (same seed). The on run says its samples traced on the RT cores and launched
             there, with the stack its case can reach (the movers' program, the deep stacks), and the images agree
             (bdpt_agree: a turned sample moves its pixel, as mode R's, and its light subpath's splats, as mode B's
-            photons -- the light within 0.01 %, at most 0.1 % of the pixels off by >5 %, the 8x8 blocks as mode
-            B's). The BDPT programs are compiled by a warm-up run of each variant first.
+            photons -- the light within 0.01 % but for the fireflies, which their blocks hold, at most 0.1 % of
+            the pixels off by >5 %, the 8x8 blocks as mode B's). The BDPT programs are compiled by a warm-up run
+            of each variant first. Mode J's cases (8 spp, two epochs fixed by -beamepochs, so the camera pass's
+            work, which a rounding moves, does not place the light side's maps) the same, their stack with the
+            merges where their calls carry maps:
               D_box, D_box1  the box with -heroc 4 (the hero bundle's sample) and 1 (the single wavelength's)
               D_fog     the fog box (a medium: one wavelength)
               D_deep, D_deep1  -max-bounce 12: the deep stacks (BDPT_DEEPDEPTH), the hero's and the single one's
@@ -126,12 +129,25 @@ path went on differently: a few pixels, never the image's level.
               D_lens    the box through a wide thin lens
               D_sun     sunlight through glass on an open floor: the aimed sun (its targets the launch's)
               D_meshes  rtbench_meshes at 320x180: the timing
-  refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
+              J_box     the box: the surface merges, queued for kWfSurfGather
+              J_fog     the fog box with 20 000 beams (-jbeams): the beam queue's kernels between the launches
+              J_inline, J_foginline  the surface merges and the beam merges made inline (FTRACE_NOSURFWF,
+                        FTRACE_NOWAVEFRONT)
+              J_strat   the beam queue's stratified waves (FTRACE_WFSTRAT)
+              J_deep    -max-bounce 12: the deep merges (bdSampleJDeep), under -rtcores on beyond what a 24 GB card
+                        holds (known-issues RT-STACK-BASE; -rtcores auto takes the CUDA kernel)
+              J_nojsurf -nojsurf without media: no maps, so mode D's programs
+              J_motion  the moving box (the programs for motion, which inline the merges' weighing)
+              J_meshes  rtbench_meshes at 320x180
+  reserve   every -rtcores on run under FTRACE_RTCORES_DEBUG: no launch took more of the card's memory than ftrace
+            weighs it at (Prepared::reserveBytes: its stack and its module's largest frame beside it), which the
+            VRAM preflight would otherwise underestimate
+  refuse   a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, in mode M (its photon
-            passes, refused before the render allocates anything) and in mode D -- but mode J, which keeps the
-            CUDA kernel, renders it under -rtcores on. Modes D and B whose stack does not fit beside the render
-            where their CUDA kernels' local memory does (FTRACE_VRAMFREE between the two): -rtcores auto takes the
-            CUDA kernels, saying why, on the GPU. And mode B on the wavefront backend
+            passes, refused before the render allocates anything), in mode D and in mode J. Modes D and B whose
+            stack does not fit beside the render where their CUDA kernels' local memory does (FTRACE_VRAMFREE
+            between the two): -rtcores auto takes the CUDA kernels, saying why, on the GPU. And mode B on the
+            wavefront backend
             (-wavefront at one wavelength), which stays CUDA's: the same, and the reason named. And mode B whose
             connections overflow its queue at every wave (FTRACE_SPHQCAP): -rtcores auto takes the CUDA kernel
             once a wave has measured them, the image the CUDA kernel's.
@@ -372,27 +388,38 @@ CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
 
 
+# The renders whose first launch on the RT cores took more of the card's memory than ftrace weighs it at (a run under
+# FTRACE_RTCORES_DEBUG says so): the VRAM preflight then underestimates every route of that family.
+RESERVE_MISSES = []
+
+
 def run(exe, scene, png, extra, env=None, seed=7, mode="R"):
     cmd = ([exe, "-in", scene, "-device", "gpu", "-mode", mode, "-hdr", "-no-meter", "-seed", str(seed), "-o", png]
            + extra)
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
-                          env=dict(os.environ, **(env or {})))
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT,
+                       env=dict(os.environ, **(env or {})))
+    took = [ln for ln in (r.stdout + r.stderr).splitlines() if "first launch reserving" in ln]
+    if any("warning: the launch took more than" in ln for ln in (r.stdout + r.stderr).splitlines()):
+        RESERVE_MISSES.append("%s %s: %s" % (os.path.basename(scene), " ".join(extra), "; ".join(took)))
+    return r
 
 
-def sized_for(name, out, split, hair, movers="without", family="render", cameras="without", deep="without"):
+def sized_for(name, out, split, hair, movers="without", family="render", cameras="without", deep="without",
+              merges="without"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
-    split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats and `deep` the deep BDPT
-    stacks ("with" or "without"): the last one set (the decision sizes it for -herosplit, the render then for what
-    it can reach) of the `family` programs ("render", mode R's; "photon", a photon pass's; "BDPT", mode D's). Says
-    so where not."""
-    sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB "
-                       r"\((with|without) the split loops, (with|without) hair, (with|without) movers, "
-                       r"(with|without) cameras, (with|without) the deep stacks\)", out)
-    want = (split, hair, movers, cameras, deep)
+    split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats, `deep` the deep BDPT
+    stacks and `merges` mode J's ("with" or "without"): the last one set (the decision sizes it for -herosplit,
+    the render then for what it can reach) of the `family` programs ("render", mode R's; "photon", a photon
+    pass's; "BDPT", modes D's and J's). Says so where not."""
+    sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB, "
+                       r"[\d.]+ KB reserved \((with|without) the split loops, (with|without) hair, "
+                       r"(with|without) movers, (with|without) cameras, (with|without) the deep stacks, "
+                       r"(with|without) the merges\)", out)
+    want = (split, hair, movers, cameras, deep, merges)
     got = sized[-1] if sized else None
     if got == want:
         return True
-    says = "%s the split loops, %s hair, %s movers, %s cameras and %s the deep stacks"
+    says = "%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks and %s the merges"
     print("%-7s rendered with the stack %s, not %s" % (name, says % got if got else "(none printed)", says % want))
     return False
 
@@ -483,15 +510,27 @@ def compare_blocks(x, y, k=8):
 def bdpt_agree(x, y):
     """Whether mode D's images `x` (-rtcores off) and `y` (on) agree, and a line saying how. A sample whose path a
     rounding turned changes its pixel, as mode R's does, and moves the splats of its light subpath to the camera
-    (t = 1), a pixel's few among them, as a photon's in mode B: so the whole image's light within 0.01 %, at most
-    0.1 % of the pixels off by more than 5 %, and the 8x8 blocks as mode B's (compare_blocks: all but 2 % within 1 %,
-    none past 3 %). Measured 2026-12-10 (0.466.0, 32 spp): at most 0.0034 % of the light, 0.035 % of the pixels by
-    5 %, no block by 1 %; rtbench_meshes 2.7 % of its pixels by 1 %, symmetric about none, over the whole frame."""
-    total, frac1, frac5 = compare(x, y)
+    (t = 1), a pixel's few among them, as a photon's in mode B: so the image's light within 0.01 %, at most 0.1 % of
+    the pixels off by more than 5 %, and the 8x8 blocks as mode B's (compare_blocks: all but 2 % within 1 %, none
+    past 3 %). The light is the image's but its fireflies' (a pixel holding over 0.1 % of it, ten times the
+    brightest of its neighbours): a firefly is one sample whose weight is near a singularity, which the two compiles
+    round apart by percents -- J_motion at seed 7, a firefly of 0.68 % of the light 2 % apart, its block 1.6 % -- so
+    it is held by its block, as any pixel is, and the light by the rest. Measured 2026-12-10 (0.466.0, 32 spp): at
+    most 0.0034 % of the light, 0.035 % of the pixels by 5 %, no block by 1 %; rtbench_meshes 2.7 % of its pixels
+    by 1 %, symmetric about none, over the whole frame."""
+    _, frac1, frac5 = compare(x, y)
+    a, b = x.sum(axis=-1), y.sum(axis=-1)
+    p = np.pad(a, 1)   # past the border, nothing
+    H, W = a.shape
+    near = np.max([p[1 + dy:1 + dy + H, 1 + dx:1 + dx + W] for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                   if dy or dx], axis=0)   # the brightest of each pixel's eight neighbours
+    calm = ~((a > 1e-3 * max(float(a.sum()), 1e-30)) & (a > 10.0 * near))
+    total = (b[calm].sum() - a[calm].sum()) / max(abs(float(a[calm].sum())), 1e-30)
     _, bfrac, bworst = compare_blocks(x, y)
     good = abs(total) <= 1e-4 and frac5 <= 1e-3 and bfrac <= 0.02 and bworst <= 0.03
-    return good, ("light %+.4f%%, pixels off by >1%% %.3f%%, by >5%% %.3f%%; 8x8 blocks by >1%% %.2f%%, the worst "
-                  "%.2f%%" % (100.0 * total, 100.0 * frac1, 100.0 * frac5, 100.0 * bfrac, 100.0 * bworst))
+    return good, ("light %+.4f%% (%d fireflies apart), pixels off by >1%% %.3f%%, by >5%% %.3f%%; 8x8 blocks by "
+                  ">1%% %.2f%%, the worst %.2f%%" % (100.0 * total, int((~calm).sum()), 100.0 * frac1, 100.0 * frac5,
+                                                     100.0 * bfrac, 100.0 * bworst))
 
 
 def seconds(out):
@@ -608,6 +647,22 @@ def main():
         "D_sun": (sun, d_args, False),
         "D_meshes": (scenes["meshes"][0], ["-spp", "32", "-r", "320", "180"], False),
     }
+    # Mode J: each case its scene, its arguments, whether deep, the merges' programs in its stack or not (a call with
+    # maps), and its environment (both routes'). Its epochs fixed (-beamepochs), so the light side's maps are drawn
+    # where the camera pass's work would otherwise place them, which a sample a rounding turned would move.
+    j_args = ["-spp", "8", "-beamepochs", "2"]
+    beams = ["-jbeams", "20000"]
+    bdpt.update({
+        "J_box": (scenes["box"][0], j_args, False, True, {}),
+        "J_fog": (scenes["fog"][0], j_args + beams, False, True, {}),
+        "J_inline": (scenes["box"][0], j_args, False, True, {"FTRACE_NOSURFWF": "1"}),
+        "J_foginline": (scenes["fog"][0], j_args + beams, False, True, {"FTRACE_NOWAVEFRONT": "1"}),
+        "J_strat": (scenes["fog"][0], j_args + beams, False, True, {"FTRACE_WFSTRAT": "1"}),
+        "J_deep": (scenes["fog"][0], j_args + beams + ["-max-bounce", "12"], True, True, {}),
+        "J_nojsurf": (scenes["box"][0], j_args + ["-nojsurf"], False, False, {}),
+        "J_motion": (scenes["motion"][0], j_args, False, True, {}),
+        "J_meshes": (scenes["meshes"][0], j_args + ["-r", "320", "180"], False, True, {}),
+    })
     unknown = (only - set(scenes) - set(photon) - set(bdpt) - {h[0] for h in HAIR_CASES} -
                {"refuse", "fail"})
     if unknown:
@@ -755,25 +810,31 @@ def main():
             ok = False
     if bdpt:
         print("bdpt:")
-    for name, (scene, extra, deep) in bdpt.items():
+    for name, case in bdpt.items():
+        scene, extra, deep = case[:3]
+        merges = case[3] if len(case) > 3 else False   # mode J's call with maps: the merges' programs
+        env = case[4] if len(case) > 4 else {}
+        mode = name[0]
+        what = "mode-J samples" if merges else "mode-D samples"
         imgs, times = {}, {}
         for rt in ("on", "off"):
             png = os.path.join(a.out, "%s_%s.png" % (name, rt))
-            r = run(exe, scene, png, extra + ["-rtcores", rt], {"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else None,
-                    mode="D")
+            r = run(exe, scene, png, extra + ["-rtcores", rt],
+                    dict(env, **({"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else {})), mode=mode)
             out = r.stdout + r.stderr
             if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
-                print("  %-10s -rtcores %s failed (exit %d)%s%s" % (name, rt, r.returncode, NL, out[-600:]))
+                print("  %-11s -rtcores %s failed (exit %d)%s%s" % (name, rt, r.returncode, NL, out[-600:]))
                 ok = False
                 break
             if rt == "on":
-                n = [int(x) for x in re.findall(r"\[rtcores\] mode-D samples: (\d+) launches on the RT cores", out)]
-                if "[rtcores] mode-D samples trace on the RT cores" not in out or not (n and min(n) > 0):
-                    print("  %-10s -rtcores on did not trace on the RT cores (launches: %s):%s%s"
+                n = [int(x) for x in re.findall(r"\[rtcores\] " + what + r": (\d+) launches on the RT cores", out)]
+                if ("[rtcores] %s trace on the RT cores" % what) not in out or not (n and min(n) > 0):
+                    print("  %-11s -rtcores on did not trace on the RT cores (launches: %s):%s%s"
                           % (name, n or "none", NL, out[-600:]))
                     ok = False
-                if not sized_for(name, out, "without", "without", "with" if name == "D_motion" else "without",
-                                 family="BDPT", deep="with" if deep else "without"):
+                if not sized_for(name, out, "without", "without", "with" if name.endswith("_motion") else "without",
+                                 family="BDPT", deep="with" if deep else "without",
+                                 merges="with" if merges else "without"):
                     ok = False
             imgs[rt] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[rt] = seconds(out)
@@ -781,7 +842,7 @@ def main():
             continue
         good, line = bdpt_agree(imgs["off"], imgs["on"])
         ok &= good
-        print("  %-10s %s   CUDA %.2f s, RT cores %.2f s   %s"
+        print("  %-11s %s   CUDA %.2f s, RT cores %.2f s   %s"
               % (name, line, times["off"], times["on"], "ok" if good else "FAIL"))
 
     fur = {}
@@ -838,15 +899,18 @@ def main():
             print("  (exit %d / %d)%s%s%s%s" % (d_on.returncode, d_auto.returncode, NL, d_text[-400:], NL,
                                                (d_auto.stdout + d_auto.stderr)[-400:]))
         ok &= refusedD and fellD
-        # Mode J keeps the CUDA kernel: under -rtcores on a scene the RT cores cannot take still renders.
-        j_on = subprocess.run([exe, "-in", cav, "-device", "gpu", "-mode", "J", "-hdr", "-seed", "7", "-spp", "1",
-                               "-rtcores", "on", "-o", os.path.join(a.out, "cavity_J_on.png")],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
-        renderedJ = j_on.returncode == 0
-        print("         mode J: -rtcores on %s" % ("rendered" if renderedJ else "FAILED"))
-        if not renderedJ:
-            print("  (exit %d)%s%s" % (j_on.returncode, NL, (j_on.stdout + j_on.stderr)[-600:]))
-        ok &= renderedJ
+        j_on = run(exe, cav, os.path.join(a.out, "cavity_J_on.png"), ["-spp", "1", "-rtcores", "on"], mode="J")
+        j_auto = run(exe, cav, os.path.join(a.out, "cavity_J_auto.png"), ["-spp", "1", "-rtcores", "auto"], mode="J")
+        j_text = j_on.stdout + j_on.stderr
+        refusedJ = j_on.returncode != 0 and "mode-J samples cannot trace this scene" in j_text and "cavity" in j_text
+        fellJ = (j_auto.returncode == 0 and
+                 "mode-J samples take the CUDA kernel: a pattern reads `cavity`" in (j_auto.stdout + j_auto.stderr))
+        print("         mode J: -rtcores on %s, -rtcores auto %s"
+              % ("refused" if refusedJ else "DID NOT REFUSE", "took the CUDA kernel" if fellJ else "DID NOT FALL BACK"))
+        if not (refusedJ and fellJ):
+            print("  (exit %d / %d)%s%s%s%s" % (j_on.returncode, j_auto.returncode, NL, j_text[-400:], NL,
+                                               (j_auto.stdout + j_auto.stderr)[-400:]))
+        ok &= refusedJ and fellJ
         # A render whose RT cores' stack does not fit beside it where its CUDA kernels' smaller local memory does
         # (vramPreflight's step down): the card made to read as having room between the two (FTRACE_VRAMFREE; each
         # route's reservation off its [vram] line), -rtcores auto takes the CUDA kernels, says why, and renders on the
@@ -1077,6 +1141,9 @@ def main():
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
         ok &= bool(clean and cleanS and cleanB and cleanD and all(c[0] for c in checks))
+    for miss in RESERVE_MISSES:
+        print("reserved more than weighed: " + miss)
+    ok &= not RESERVE_MISSES
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

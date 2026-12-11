@@ -1815,12 +1815,13 @@ struct DOtThread {
     DSphCount sph;
 };
 // What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; the host's twins
-// optixrender::kReachSplit, kReachHair, kReachCameras and kReachDeep): a direct callable outside it is never
-// called under that stack.
+// optixrender::kReachSplit, kReachHair, kReachCameras, kReachDeep and kReachMerge): a direct callable outside it is
+// never called under that stack.
 enum : unsigned { kOtReachSplit = 1u,     // the split loops (-herosplit)
                   kOtReachHair = 2u,      // the hair code
                   kOtReachCameras = 8u,   // the forward trace's camera splats
-                  kOtReachDeep = 16u };   // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
+                  kOtReachDeep = 16u,     // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
+                  kOtReachMerge = 32u };  // the BDPT sample's merges (mode J's)
 #ifdef FT_OPTIX
 __device__ DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
@@ -10009,8 +10010,6 @@ __device__ static inline float dMisRevDensity(float f, bool fromDelta) {
 // sigma_t is chromatic, so a segment folds its transmittance ratio too, and then -- unless
 // `c_jChroma` (bdpt::jChromaEnabled, FTRACE_JCHROMA=0) is off -- every merge weight reads its
 // camera half at the merged light's wavelength (DChromaRun; host twin bdpt.h ChromaMis).
-FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
-FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
 #define SUNAIM_MAX kSunAimMaxTargets
 // The aimed sun as the OptiX build's BDPT launch carries it (c_sunAim* below), in device memory.
 struct DSunAim {
@@ -10019,16 +10018,24 @@ struct DSunAim {
     Real w[SUNAIM_MAX * 3];
     double r[SUNAIM_MAX];
 };
-// What the BDPT kernels read from the constants c_jTrSpec, c_jDispAll, c_jDeltaMerge, c_sunAim*, c_jHalf and
-// c_dbgOnlyS/T, as the OptiX build's BDPT launch carries them (DOtBdptLaunch::knobs): a module's globals are its
+struct DSurfTap;
+// What the BDPT kernels read from device globals the host sets by symbol -- the constants c_jSpecOn, c_jChroma,
+// c_jTrSpec, c_jDispAll, c_jDeltaMerge, c_sunAim*, c_jHalf, c_dbgOnlyS/T, c_route* and c_surfTap, and the work
+// count g_dWork -- as the OptiX build's BDPT launch carries them (DOtBdptLaunch::knobs): a module's globals are its
 // own, which the host cannot set by symbol, so the programs read the launch's (dOtBdptKnobs, optix_render_dev.cu)
-// -- the bdpt family's alone. `sunAim` is never null there.
+// -- the bdpt family's alone. `sunAim`, `surfTap` and `work` (the CUDA module's g_dWork) are never null there.
 struct DBdptKnobs {
-    int jTrSpec, jDispAll, jDeltaMerge, jHalf, dbgOnlyS, dbgOnlyT;
+    int jSpecOn, jChroma, jTrSpec, jDispAll, jDeltaMerge, jHalf, dbgOnlyS, dbgOnlyT;
+    int routeOn, routeDefault, routeAnyMedJ;
+    double routeSppD, routeSppJ;
     const DSunAim* sunAim;
+    const DSurfTap* surfTap;
+    unsigned long long* work;
 };
 #ifdef FT_OPTIX
 __device__ DBdptKnobs dOtBdptKnobs();
+#define c_jSpecOn (::gpu::dOtBdptKnobs().jSpecOn)
+#define c_jChroma (::gpu::dOtBdptKnobs().jChroma)
 #define c_jTrSpec (::gpu::dOtBdptKnobs().jTrSpec)
 #define c_jDispAll (::gpu::dOtBdptKnobs().jDispAll)
 #define c_jDeltaMerge (::gpu::dOtBdptKnobs().jDeltaMerge)
@@ -10038,6 +10045,8 @@ __device__ DBdptKnobs dOtBdptKnobs();
 #define c_sunAimW (::gpu::dOtBdptKnobs().sunAim->w)
 #define c_sunAimR (::gpu::dOtBdptKnobs().sunAim->r)
 #else
+FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
+FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
 FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
 FT_DEVGLOBAL(__constant__ int c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
 // Merges after a specular bounce read the light-side density's 0 as 1 (host bdpt::g_jDeltaMerge,
@@ -10688,10 +10697,18 @@ __device__ __forceinline__ void dGatherRetire() {
 // is the same in any order. Spread over kDWorkSlots counters by block, against contention;
 // renderBdptCuda zeroes them per call and sums them after.
 constexpr int kDWorkSlots = 64;
+#ifdef FT_OPTIX
+// The OptiX build's go to the CUDA module's counters, which its launch carries (DBdptKnobs::work), spread by the
+// launch index (threadIdx.x there: no block is a program's).
+__device__ __forceinline__ void dAddWork(unsigned long long n) {
+    if (n) atomicAdd(&::gpu::dOtBdptKnobs().work[threadIdx.x & (kDWorkSlots - 1)], n);
+}
+#else
 FT_DEVGLOBAL(__device__ unsigned long long g_dWork[kDWorkSlots]);
 __device__ __forceinline__ void dAddWork(unsigned long long n) {
     if (n) atomicAdd(&g_dWork[blockIdx.x & (kDWorkSlots - 1)], n);
 }
+#endif
 
 // --- The merge weight itself (mode J) --------------------------------------------------
 //
@@ -11077,9 +11094,18 @@ __device__ static void dVolCacheMarch(const DScene& sc, const DBeamMap& bm,
 // is never merged; a J-routed one gets mode J's whole estimator. Each part of path space is then
 // covered by one unbiased estimator, so the sum is unbiased.
 // c_routeOn == 0 (any scene without a `mode` tag) computes no route: every weight is the full one.
+// The OptiX build's c_route* are its launch's (DBdptKnobs).
+#ifdef FT_OPTIX
+#define c_routeOn (::gpu::dOtBdptKnobs().routeOn)
+#define c_routeDefault (::gpu::dOtBdptKnobs().routeDefault)
+#define c_routeAnyMedJ (::gpu::dOtBdptKnobs().routeAnyMedJ)
+#define c_routeSppD (::gpu::dOtBdptKnobs().routeSppD)
+#define c_routeSppJ (::gpu::dOtBdptKnobs().routeSppJ)
+#else
 FT_DEVGLOBAL(__constant__ int c_routeOn, = 0);
 FT_DEVGLOBAL(__constant__ int c_routeDefault, = 1);   // the camera's mode: 0 = D, 1 = J
 FT_DEVGLOBAL(__constant__ int c_routeAnyMedJ, = 0);   // does any medium route J? (else a merge off the chain cannot)
+#endif
 // PER-MODE SAMPLE COUNTS (0.386.0, `mode_spp D=.. J=..` / `-mode-spp`). A route with multiplier m
 // takes floor(m) sub-samples per base sample, plus one more with probability frac(m), and weights
 // each of its contributions 1/m, so E[its contribution per base sample] is its integral whatever m
@@ -11087,8 +11113,10 @@ FT_DEVGLOBAL(__constant__ int c_routeAnyMedJ, = 0);   // does any medium route J
 // not drawn skips that route's work: a D-routed subpath's connections in a J-only sub-sample, every
 // merge in a D-only one. Both 1 (the default) is one sub-sample of weight 1 -- bit-identical.
 // Base samples are what -spp, -time, -noise and the checkpoint count. Read only when c_routeOn.
+#ifndef FT_OPTIX
 FT_DEVGLOBAL(__constant__ double c_routeSppD, = 1.0);
 FT_DEVGLOBAL(__constant__ double c_routeSppJ, = 1.0);
+#endif
 // How many sub-samples base sample `g` draws for a route with multiplier m (see c_routeSppD). The
 // fractional draw hashes the base sample's own index, so it is reproducible and independent of
 // every path's random stream.
@@ -17351,7 +17379,7 @@ struct DVertexLobeT {
     // cosWi for every direction, a glossy lobe's (which reads its pair's own) included, and alpha kept
     // double: computed only where read, alpha in the pair's precision, mode U's gather ran 2.6 %
     // slower on the 640x480 bowl at boost clocks (0.450.40's trial, REVIEW-0450O).
-    __device__ void at(const DVec3& wi_) {
+    __device__ FT_OT_INLINE void at(const DVec3& wi_) {
         wi = wi_;
         cosWi = ddot(wi, vt.ns);
         if (m.type == D_GLOSSY) {
@@ -20819,19 +20847,6 @@ struct DOtGatherLaunch {
         DOtSppmArgs s;
     };
 };
-// DOtBdptLaunch is the BDPT family's (__raygen__bdpt), which renderBdptCuda fills for mode D: the common part, the
-// camera in device memory, what the CUDA kernel reads from constants (knobs: its aimed sun in device memory), and
-// kBdptT's arguments (bdSamples); `hero` and `deep` pick the instantiation (bdptPick).
-struct DOtBdptLaunch {
-    DOtCommon c;
-    const DCamera* cam;
-    DBdptKnobs knobs;
-    double* camFilm;
-    double* splatFilm;
-    long long chunkSpp, sppTotal, sampleBase, idxBegin, idxEnd;
-    unsigned long long seedBase;
-    int resX, maxDepth, diffraction, heroC, hero, deep;
-};
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the
 // CUDA kernel's, and the OptiX build's raygen's (optix_render_dev.cu, __raygen__backward), which traces
@@ -23165,7 +23180,11 @@ struct DSurfTap {
     double* lam;             // [n]: the camera wavelength
     JSurfTapHalf* halves;    // [n * stride], by camera vertex
 };
+#ifdef FT_OPTIX
+#define c_surfTap (*::gpu::dOtBdptKnobs().surfTap)   // the launch's copy (DBdptKnobs)
+#else
 FT_DEVGLOBAL(__constant__ DSurfTap c_surfTap, = {0, 0, nullptr, nullptr, nullptr, nullptr});
+#endif
 static_assert(kJSurfTapK == DCHROMA_K, "the tap's bins are the chromatic MIS tables'");
 static_assert(kJSurfTapMaxV == BDPT_MAXV_OF(BDPT_DEEPDEPTH), "the tap keeps a deep walk whole");
 
@@ -23247,6 +23266,27 @@ struct DSurfQueue {
     int*      overflow;      // sites gathered inline, the queue full
     int*      carried;       // sites whose photons passing filled more than a warp (dSiteListWarp)
 };
+#if !defined(FT_FAMILY_TU) || defined(FT_OPTIX)
+// DOtBdptLaunch is the BDPT family's (__raygen__bdpt), which renderBdptCuda fills for modes D and J: the common
+// part, the camera and mode J's maps and queues in device memory (empty for mode D; their default member initializers
+// are no launch parameters' -- a __constant__ takes no dynamic initialization), what the CUDA kernel reads from device
+// globals (knobs), and kBdptT's arguments (bdSamples); `hero`, `deep`, `merge` and `strat` pick the instantiation
+// (bdptPick, bdptKernelFor).
+struct DOtBdptLaunch {
+    DOtCommon c;
+    const DCamera* cam;
+    const DBeamMap* bm;
+    const DSurfMap* sm;
+    const DWfQueue* wq;
+    const DSurfQueue* sq;
+    DBdptKnobs knobs;
+    double* camFilm;
+    double* splatFilm;
+    long long chunkSpp, sppTotal, sampleBase, idxBegin, idxEnd;
+    unsigned long long seedBase;
+    int resX, maxDepth, diffraction, heroC, hero, deep, merge, strat;
+};
+#endif
 
 // The merge footprint (DMergeFootprint) at camera vertex `v` for merge radius `r`, modes J and U:
 // its true normal on the side it was reached from, the band's slack at its strand radius and its
@@ -23288,9 +23328,10 @@ __device__ static inline int dSurfMergePasses(const DSurfMap& sm, const DSurfSit
 // The merge of photon `idx` (sm.pts') at the site, which passed (dSurfMergePasses): its XYZ added to
 // gX, gY, gZ. `lobe` is the site's camera vertex's toward the camera side (DMergeLobe), `coatTh` its
 // coat's film there (dCoatThicknessAt), both read at the first photon weighed.
-__device__ static inline void dSurfMergeWeigh(const DScene& sc, const DSurfMap& sm, DMergeLobe& lobe, Real& coatTh,
-                                              const DSurfSite& site, const DSurfMergeW& sw, int idx,
-                                              double& gX, double& gY, double& gZ, const DJSpec* js) {
+__device__ FT_OT_INLINE static inline void dSurfMergeWeigh(const DScene& sc, const DSurfMap& sm, DMergeLobe& lobe,
+                                                           Real& coatTh, const DSurfSite& site, const DSurfMergeW& sw,
+                                                           int idx, double& gX, double& gY, double& gZ,
+                                                           const DJSpec* js) {
     const DVertex& vk = lobe.vt;
     const DSurfPhoton& ph = sm.pts[idx];
     const DSurfMis& lm = sm.mis[ph.misIdx];
@@ -23326,7 +23367,8 @@ __device__ static inline DRng dMergeProbeRng(unsigned long long seed, int i) {
 }
 // The footprint's scale for a merge at a site whose sum came out nonzero, its probes one after another
 // (the host's MergeFootprint::scale, each probe off its own stream). Modes J and U.
-__device__ static double dSurfFootprint(const DScene& sc, const DMergeFootprint& fp, unsigned long long seed) {
+__device__ static double FT_OT_DC(dSurfFootprint)(const DScene& sc, const DMergeFootprint& fp,
+                                                   unsigned long long seed) {
     if (!fp.on() || !(fp.r > (Real)0)) return 1.0;
     DVec3 t, b; onb(fp.n, t, b);
     const Real pathEps = fmax(fmax((Real)1e-4 * fp.r, (Real)2 * dEpsAt(fp.p)), dReachEps(fp.reach));
@@ -23343,6 +23385,16 @@ __device__ static double dSurfFootprint(const DScene& sc, const DMergeFootprint&
     }
     return dGatherAreaScale(sc.gaBias, dCoverageFinish(sc, fp.M, area, nRej, fp.fiberR));
 }
+#ifdef FT_OPTIX
+// dSurfFootprint's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h), the
+// BDPT family's. A site whose footprint is off makes no call.
+__device__ static double dSurfFootprint(const DScene& sc, const DMergeFootprint& fp, unsigned long long seed) {
+    static_assert(cuda::std::is_same<decltype(&dSurfFootprint), decltype(&dSurfFootprint_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (!fp.on() || !(fp.r > (Real)0)) return 1.0;
+    return dOtCall(kOtDc_bdFootprint, &dSurfFootprint_otdc, sc, fp, seed);
+}
+#endif
 // The same, the warp's lanes taking the probes, lane l probes l, l + 32, ...: every lane of the warp
 // calls it, and every lane gets the scale.
 __device__ static double dSurfFootprintWarp(const DScene& sc, const DMergeFootprint& fp, unsigned long long seed,
@@ -23425,8 +23477,8 @@ struct DSiteCursor {
 // A merge site's whole list on one thread: `body(k, t)` takes each entry, strays and all, and must
 // weigh entry k only if its tag (the map's `tag[k]`, bucket order) is t, as the host's
 // mergeForEachEntry weighs them. The test is the body's own: made here instead, nvcc compiles mode U's
-// merge (dVcmMergeSum) to run its renders a fifth slower. The inline merges of modes J (dSurfMergeAt)
-// and U (dVcmMergeSum); their queued gathers' is dSiteListWarp.
+// merge (dVcmMergeSum) to run its renders a fifth slower. Mode U's inline merge (dVcmMergeSum; mode J's,
+// dSurfMergeAt, walks its list itself); the queued gathers' is dSiteListWarp.
 template <class Cell, class Body>
 __device__ static inline void dSiteListWalk(const Cell& cell, const Body& body) {
     DSiteCursor cur(0);
@@ -23497,22 +23549,27 @@ __device__ static inline void dSurfSiteCell(const DSurfMap& sm, const DSurfSite&
     b = sm.cellStart[c.bucket]; e = sm.cellStart[c.bucket + 1]; t = c.tag;
 }
 // One camera vertex's gather, by the thread that reached it (the inline path; kWfSurfGather is the
-// wavefront's, a warp a site). Returns the photons it weighed, its cells' own (g_dWork's count).
-__device__ static int dSurfMergeAt(const DScene& sc, const DSurfMap& sm, const DVertex& vk,
-                                   const DVec3& woCam, const DSurfMergeW& sw,
-                                   double& gX, double& gY, double& gZ,
-                                   const DJSpec* js = nullptr) {
+// wavefront's, a warp a site). Returns the photons it weighed, its cells' own (g_dWork's count). It walks
+// the list itself rather than through dSiteListWalk: the OptiX programs for motion must inline the weighing
+// (FT_OT_INLINE), which a lambda's body cannot be made to (nvcc ignores an inlining attribute on one).
+__device__ FT_OT_INLINE static int dSurfMergeAt(const DScene& sc, const DSurfMap& sm, const DVertex& vk,
+                                                const DVec3& woCam, const DSurfMergeW& sw,
+                                                double& gX, double& gY, double& gZ,
+                                                const DJSpec* js = nullptr) {
     const DSurfSite site(sc, sm, vk);
     DMergeLobe lobe(sc, vk, woCam, false);
     Real coatTh = (Real)0;   // dSurfMergeWeigh's, with the lobe
     int weighed = 0;
-    dSiteListWalk([&](int n, int& b, int& e, unsigned char& t) { dSurfSiteCell(sm, site, n, b, e, t); },
-                  [&](int q, unsigned char t) {
-                      if (sm.tag[q] != t) return;   // another block's
-                      ++weighed;
-                      const int idx = dSurfMergePasses(sm, site, vk, q);
-                      if (idx >= 0) dSurfMergeWeigh(sc, sm, lobe, coatTh, site, sw, idx, gX, gY, gZ, js);
-                  });
+    const auto cell = [&](int n, int& b, int& e, unsigned char& t) { dSurfSiteCell(sm, site, n, b, e, t); };
+    DSiteCursor cur(0);
+    int q = 0;
+    unsigned char t = 0;
+    while (cur.step(cell, 1, q, t)) {
+        if (sm.tag[q] != t) continue;   // another block's
+        ++weighed;
+        const int idx = dSurfMergePasses(sm, site, vk, q);
+        if (idx >= 0) dSurfMergeWeigh(sc, sm, lobe, coatTh, site, sw, idx, gX, gY, gZ, js);
+    }
     return weighed;
 }
 

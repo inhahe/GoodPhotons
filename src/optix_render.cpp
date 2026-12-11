@@ -117,6 +117,11 @@ static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_
 // step is sharp, so a change to the programs can move it: sweep FTRACE_RTCORES_MAXREG again.
 constexpr unsigned kMaxRegisters = 176;
 constexpr unsigned kMaxRegistersBdptMotion = 160;
+// What a launch reserves a thread beside the stack it is set to: the module's largest direct-callable frame, whether
+// or not the pipeline links it, and a little more -- measured on an RTX 4090 (driver 617.70, OptiX 9.1) as a first
+// launch's fall in free memory: the render programs 1.1 KB past their largest frame, the photon programs 1.8, the
+// BDPT programs 2.4, for any stack set. This margin over the largest frame is what Programs::base adds.
+constexpr unsigned kStackBaseMargin = 4096;
 // The direct callables only some renders reach (prepare's `reach`): the split loop of a render that splits at
 // dispersion (-herosplit: bkRadianceHero's, which runs the single-wavelength loop inside its own frame), and the
 // hair code of a scene with a hair material -- the backward walk's alone. A render that cannot reach one has a
@@ -140,16 +145,19 @@ constexpr ReachOnly kForwardReachOnly[] = {
     {"__direct_callable__fwSplatVolume", kReachCameras},
     {"__direct_callable__fwCamSpecular", kReachCameras},
 };
-// BDPT's samples at the deep stack: a render at the default depth leaves their frames out of its stack.
+// BDPT's samples at the deep stack, and mode J's with the merges: a render at the default depth leaves the deep ones'
+// frames out of its stack, and mode D's the merges'.
 constexpr ReachOnly kBdptReachOnly[] = {
     {"__direct_callable__bdSampleDeep", kReachDeep},
     {"__direct_callable__bdSampleHeroDeep", kReachDeep},
+    {"__direct_callable__bdSampleJ", kReachMerge},
+    {"__direct_callable__bdSampleJDeep", kReachMerge | kReachDeep},
 };
-constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep;   // every mask
-                                                                                                    // is a subset
+// Every mask is a subset.
+constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge;
 // The reaches a direct callable may need (ReachOnly's): the deepest chain is worked out for each mask up to these,
 // kReachMotion choosing the variant (prepare), not a chain.
-constexpr unsigned kChainReaches = kReachSplit | kReachHair | kReachCameras | kReachDeep;
+constexpr unsigned kChainReaches = kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge;
 // The index of `name` among the `n` callables at `list`, or -1.
 constexpr int callableIndex(const char* const* list, size_t n, std::string_view name) {
     for (size_t k = 0; k < n; ++k)
@@ -253,6 +261,8 @@ struct Programs {
     unsigned dcTrav = 0, cont = 0, dcState[kChainReaches + 1] = {};
     int reach = -1;
     size_t stackBytes = 0;
+    // What a launch reserves a thread beyond its stack (kStackBaseMargin), and so in all (Prepared::reserveBytes).
+    size_t base = 0, reserveBytes = 0;
     DevBuf records, params;
     OptixShaderBindingTable sbt{};           // raygenRecord set by each launch
     std::string loadError;                   // a load that failed, kept: it is not tried again
@@ -272,13 +282,14 @@ struct Programs {
         for (unsigned& d : dcState) d = 0;
         reach = -1;
         stackBytes = 0;
+        base = reserveBytes = 0;
     }
 };
 struct State {
     OptixDeviceContext ctx = nullptr;
     Programs programs[kNumFamilies][2];      // by Family and Variant, each loaded when a render first wants it
-    size_t lastStack[kNumFamilies] = {};     // by Family, the stack prepare() last readied (stackBytesPerThread)
-    size_t launchedStack = 0;                // the largest stack a launch ran with (launchedStackBytes)
+    size_t lastReserve[kNumFamilies] = {};   // by Family, what prepare() last readied reserves (reserveBytesPerThread)
+    size_t launchedReserve = 0;              // the most a launch reserved a thread (launchedReserveBytes)
     // The acceleration structures, and the scene they were built for (address, generation, build).
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
@@ -586,6 +597,7 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
         frame[k] = one.dssDC;
         if (debugging()) std::printf("[rtcores]   frame %6.1f KB  %s\n", one.dssDC / 1024.0, fd.callables[k]);
     }
+    s.base = (size_t)ss.dssDC + kStackBaseMargin;
     std::vector<unsigned> needs(numCallables, 0);   // the reach a callable needs (ReachOnly's; 0 for any)
     for (unsigned k = 0; k < fd.numReachOnly; ++k)
         needs[(size_t)callableIndex(fd.callables, numCallables, fd.reachOnly[k].name)] = fd.reachOnly[k].reach;
@@ -610,12 +622,14 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     }
     if (debugging()) {
         std::printf("[rtcores] %s: the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split "
-                    "loops %.1f KB, with both %.1f KB, with the cameras %.1f KB, with the deep stacks %.1f KB (largest "
-                    "frame %.1f KB); continuation %u B, from traversal %u B\n",
+                    "loops %.1f KB, with both %.1f KB, with the cameras %.1f KB, with the deep stacks %.1f KB, with the "
+                    "merges %.1f KB and the deep ones %.1f KB (largest frame %.1f KB); continuation %u B, from traversal "
+                    "%u B\n",
                     programsName(family, v).c_str(), s.dcState[0] / 1024.0, s.dcState[kReachHair] / 1024.0,
                     s.dcState[kReachSplit] / 1024.0, s.dcState[kReachHair | kReachSplit] / 1024.0,
-                    s.dcState[kReachCameras] / 1024.0, s.dcState[kReachDeep] / 1024.0, ss.dssDC / 1024.0, s.cont,
-                    s.dcTrav);
+                    s.dcState[kReachCameras] / 1024.0, s.dcState[kReachDeep] / 1024.0,
+                    s.dcState[kReachMerge] / 1024.0, s.dcState[kReachMerge | kReachDeep] / 1024.0, ss.dssDC / 1024.0,
+                    s.cont, s.dcTrav);
         std::fflush(stdout);
     }
 
@@ -719,17 +733,20 @@ bool sizeStack(Programs& s, Family family, Variant v, unsigned reach, std::strin
     if (!check(optixPipelineSetStackSize(s.pipe, s.dcTrav, s.dcState[chain], s.cont, 2), "optixPipelineSetStackSize",
                err)) {
         s.reach = -1;
-        s.stackBytes = 0;
+        s.stackBytes = s.reserveBytes = 0;
         return false;
     }
     s.reach = (int)reach;
     s.stackBytes = (size_t)s.dcState[chain] + s.cont + s.dcTrav;
+    s.reserveBytes = s.stackBytes + s.base;
     if (debugging()) {
-        std::printf("[rtcores] %s: stack a thread %.1f KB (%s the split loops, %s hair, %s movers, %s cameras, %s the "
-                    "deep stacks)\n",
-                    programsName(family, v).c_str(), s.stackBytes / 1024.0, (reach & kReachSplit) ? "with" : "without",
+        std::printf("[rtcores] %s: stack a thread %.1f KB, %.1f KB reserved (%s the split loops, %s hair, %s movers, "
+                    "%s cameras, %s the deep stacks, %s the merges)\n",
+                    programsName(family, v).c_str(), s.stackBytes / 1024.0, s.reserveBytes / 1024.0,
+                    (reach & kReachSplit) ? "with" : "without",
                     (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
-                    (reach & kReachCameras) ? "with" : "without", (reach & kReachDeep) ? "with" : "without");
+                    (reach & kReachCameras) ? "with" : "without", (reach & kReachDeep) ? "with" : "without",
+                    (reach & kReachMerge) ? "with" : "without");
         std::fflush(stdout);
     }
     return true;
@@ -744,7 +761,7 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, s
         err = "no such family of programs";
         return false;
     }
-    st.lastStack[family] = 0;   // until this reach's are ready (stackBytesPerThread)
+    st.lastReserve[family] = 0;   // until this reach's are ready (reserveBytesPerThread)
     // A scene that moves renders with the programs for motion; any other with those that hold the time still
     // (FTRACE_RTCORES_MOTION=1: every scene with the programs for motion, to measure what they cost one).
     const Variant v = ((reach & kReachMotion) || envSet("FTRACE_RTCORES_MOTION")) ? kMoving : kStill;
@@ -772,15 +789,16 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, s
     out.variant = v;
     out.reach = reach;
     out.stackBytes = s.stackBytes;
-    st.lastStack[family] = s.stackBytes;
+    out.reserveBytes = s.reserveBytes;
+    st.lastReserve[family] = s.reserveBytes;
     return true;
 }
 
-size_t stackBytesPerThread(Family family) {
-    return g_state && family >= 0 && family < kNumFamilies ? g_state->lastStack[family] : 0;
+size_t reserveBytesPerThread(Family family) {
+    return g_state && family >= 0 && family < kNumFamilies ? g_state->lastReserve[family] : 0;
 }
 
-size_t launchedStackBytes() { return g_state ? g_state->launchedStack : 0; }
+size_t launchedReserveBytes() { return g_state ? g_state->launchedReserve : 0; }
 
 bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
             std::string& err) {
@@ -807,18 +825,43 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     }
     if (!sizeStack(s, family, (Variant)p.variant, p.reach, err)) return false;   // another prepare() may have moved it
     s.sbt.raygenRecord = s.records.p + rg * sizeof(SbtRecord);
+    // The card's memory a launch reserving more than any before takes (FTRACE_RTCORES_DEBUG): its local memory, which
+    // no allocation shows, beyond what the context held -- all of it where the context held none.
+    const bool weigh = debugging() && s.reserveBytes > g_state->launchedReserve;
+    size_t freeBefore = 0, total = 0;
+    if (weigh && (cudaDeviceSynchronize() != cudaSuccess || cudaMemGetInfo(&freeBefore, &total) != cudaSuccess))
+        freeBefore = 0;
     // A synchronous copy: the default stream's earlier launch has read the last parameters by then.
     if (!check(cudaMemcpy(s.params.as<void>(), params, bytes, cudaMemcpyHostToDevice), "cudaMemcpy", err) ||
         !check(optixLaunch(s.pipe, nullptr, s.params.p, bytes, &s.sbt, width, 1, 1), "optixLaunch", err))
         return false;
-    g_state->launchedStack = std::max(g_state->launchedStack, s.stackBytes);
+    size_t freeAfter = 0;
+    if (weigh && freeBefore && cudaDeviceSynchronize() == cudaSuccess &&
+        cudaMemGetInfo(&freeAfter, &total) == cudaSuccess) {
+        int dev = 0, sms = 0, perSm = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxThreadsPerMultiProcessor, dev);
+        const double took = freeBefore > freeAfter ? (double)(freeBefore - freeAfter) : 0.0;
+        const double perThread = took / std::max(1, sms * perSm);
+        std::printf("[rtcores] %s' first launch reserving %.1f KB a thread (a %.1f KB stack) took %.2f GB of the "
+                    "card's memory: %.1f KB a resident thread, of %d\n",
+                    programsName(family, (Variant)p.variant).c_str(), s.reserveBytes / 1024.0, s.stackBytes / 1024.0,
+                    took / (1024.0 * 1024.0 * 1024.0), perThread / 1024.0, sms * perSm);   // GB as [vram]'s
+        if (perThread > (double)s.reserveBytes)
+            std::printf("[rtcores] warning: the launch took more than the %.1f KB a thread it is weighed at "
+                        "(kStackBaseMargin)\n", s.reserveBytes / 1024.0);
+        std::fflush(stdout);
+    }
+    g_state->launchedReserve = std::max(g_state->launchedReserve, s.reserveBytes);
     return true;
 }
 
 bool holdStack(const Prepared& p, std::string& err) {
     size_t limit = 0;
     if (!check(cudaDeviceGetLimit(&limit, cudaLimitStackSize), "cudaDeviceGetLimit", err)) return false;
-    return limit >= p.stackBytes || check(cudaDeviceSetLimit(cudaLimitStackSize, p.stackBytes), "cudaDeviceSetLimit", err);
+    return limit >= p.stackBytes ||
+           check(cudaDeviceSetLimit(cudaLimitStackSize, p.stackBytes), "cudaDeviceSetLimit", err);
 }
 
 void shutdown() {
