@@ -129,9 +129,9 @@ path went on differently: a few pixels, never the image's level.
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, in mode M (its photon
             passes, refused before the render allocates anything) and in mode D -- but mode J, which keeps the
-            CUDA kernel, renders it under -rtcores on, its meter's frames too. Mode D whose stack does not fit
-            where the CUDA kernel's local memory does (FTRACE_VRAMFREE between the two): -rtcores auto takes the
-            CUDA kernel, saying why, on the GPU. And mode B on the wavefront backend
+            CUDA kernel, renders it under -rtcores on. Modes D and B whose stack does not fit beside the render
+            where their CUDA kernels' local memory does (FTRACE_VRAMFREE between the two): -rtcores auto takes the
+            CUDA kernels, saying why, on the GPU. And mode B on the wavefront backend
             (-wavefront at one wavelength), which stays CUDA's: the same, and the reason named. And mode B whose
             connections overflow its queue at every wave (FTRACE_SPHQCAP): -rtcores auto takes the CUDA kernel
             once a wave has measured them, the image the CUDA kernel's.
@@ -838,46 +838,52 @@ def main():
             print("  (exit %d / %d)%s%s%s%s" % (d_on.returncode, d_auto.returncode, NL, d_text[-400:], NL,
                                                (d_auto.stdout + d_auto.stderr)[-400:]))
         ok &= refusedD and fellD
-        # Mode J keeps the CUDA kernel, its meter's frames too (they render as mode D's samples): under -rtcores on a
-        # scene the RT cores cannot take still renders (the meter on: run() turns it off).
+        # Mode J keeps the CUDA kernel: under -rtcores on a scene the RT cores cannot take still renders.
         j_on = subprocess.run([exe, "-in", cav, "-device", "gpu", "-mode", "J", "-hdr", "-seed", "7", "-spp", "1",
                                "-rtcores", "on", "-o", os.path.join(a.out, "cavity_J_on.png")],
                               capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
         renderedJ = j_on.returncode == 0
-        print("         mode J and its meter: -rtcores on %s" % ("rendered" if renderedJ else "FAILED"))
+        print("         mode J: -rtcores on %s" % ("rendered" if renderedJ else "FAILED"))
         if not renderedJ:
             print("  (exit %d)%s%s" % (j_on.returncode, NL, (j_on.stdout + j_on.stderr)[-600:]))
         ok &= renderedJ
-        # Mode D whose stack does not fit where the CUDA kernel's local memory does (OtRoute::stackFits): the card
-        # made to read as having room between the two (FTRACE_VRAMFREE; each route's reservation off its [vram]
-        # line), -rtcores auto takes the CUDA kernel, says why, and renders on the GPU.
+        # A render whose RT cores' stack does not fit beside it where its CUDA kernels' smaller local memory does
+        # (vramPreflight's step down): the card made to read as having room between the two (FTRACE_VRAMFREE; each
+        # route's reservation off its [vram] line), -rtcores auto takes the CUDA kernels, says why, and renders on the
+        # GPU. Mode D's and mode B's stacks are larger than their CUDA kernels'.
         box = scenes["box"][0]
-        want = re.compile(r"mode-D kernel wants ([\d.]+) GB local")
-        gb = {}
-        for rt in ("on", "off"):
-            r = run(exe, box, os.path.join(a.out, "fit_D_%s.png" % rt), ["-spp", "1", "-rtcores", rt], mode="D")
-            m = want.search(r.stdout + r.stderr)
-            gb[rt] = float(m.group(1)) if m else None
-        if gb["on"] is None or gb["off"] is None or gb["on"] <= gb["off"] + 0.1:
-            print("         mode D whose stack does not fit: CANNOT TEST (the routes' reservations %s)" % gb)
-            ok = False
-        else:
+        for fmode, fargs, froute in (("D", ["-spp", "1"], "mode-D samples"),
+                                     ("B", ["-n", "100000"], "photon passes")):
+            want = re.compile(r"mode-%s kernel wants ([\d.]+) GB local" % fmode)
+            gb = {}
+            for rt in ("on", "off"):
+                r = run(exe, box, os.path.join(a.out, "fit_%s_%s.png" % (fmode, rt)), fargs + ["-rtcores", rt],
+                        mode=fmode)
+                m = want.search(r.stdout + r.stderr)
+                gb[rt] = float(m.group(1)) if m else None
+            if gb["on"] is None or gb["off"] is None or gb["on"] <= gb["off"] + 0.1:
+                print("         mode %s whose stack does not fit: CANNOT TEST (the routes' reservations %s)"
+                      % (fmode, gb))
+                ok = False
+                continue
             free = (gb["on"] + gb["off"]) / 2.0 + 0.25   # the headroom (kVramHeadroomBytes) beside either
-            r = run(exe, box, os.path.join(a.out, "fit_D.png"), ["-spp", "1", "-rtcores", "auto"],
-                    {"FTRACE_VRAMFREE": "%.3f" % free}, mode="D")
+            r = run(exe, box, os.path.join(a.out, "fit_%s.png" % fmode), fargs + ["-rtcores", "auto"],
+                    {"FTRACE_VRAMFREE": "%.3f" % free}, mode=fmode)
             t = r.stdout + r.stderr
             m = want.search(t)
-            fitD = (r.returncode == 0 and re.search(r"mode-D samples take the CUDA kernel: its stack \([\d.]+ GB\) does "
-                                                    r"not fit on the card, the CUDA kernel's local memory \([\d.]+ GB\) "
-                                                    r"does", t) is not None
-                    and m is not None and abs(float(m.group(1)) - gb["off"]) < 0.01
-                    and "NOT ENOUGH FREE VRAM" not in t)
-            print("         mode D whose stack does not fit (%.2f GB, the CUDA kernel's %.2f, %.2f GB free): -rtcores "
-                  "auto %s" % (gb["on"], gb["off"], free,
-                               "took the CUDA kernel on the GPU" if fitD else "DID NOT TAKE THE CUDA KERNEL"))
-            if not fitD:
+            fit = (r.returncode == 0
+                   and re.search(r"\[vram\] the RT cores' stack \([\d.]+ GB\) does not fit beside this render: its "
+                                 r"CUDA kernels' local memory \([\d.]+ GB\) takes it", t) is not None
+                   and (froute + " take the CUDA kernel: the card holds the CUDA kernels' local memory beside the "
+                        "render, not the RT cores' stack") in t
+                   and m is not None and abs(float(m.group(1)) - gb["off"]) < 0.01
+                   and "NOT ENOUGH FREE VRAM" not in t)
+            print("         mode %s whose stack does not fit (%.2f GB, the CUDA kernels' %.2f, %.2f GB free): -rtcores "
+                  "auto %s" % (fmode, gb["on"], gb["off"], free,
+                               "took the CUDA kernels on the GPU" if fit else "DID NOT TAKE THE CUDA KERNELS"))
+            if not fit:
                 print("  (exit %d)%s%s" % (r.returncode, NL, t[-600:]))
-            ok &= fitD
+            ok &= fit
         # A camera pass on the wavefront backend (-wavefront at one wavelength), which stays CUDA's.
         box = scenes["box"][0]
         wf = ["-n", "100000", "-wavefront", "-heroc", "1"]

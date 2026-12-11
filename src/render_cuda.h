@@ -32,8 +32,7 @@ const char* cudaDeviceName();
 // if there is no device or the query fails. Note `free` is the WHOLE card's free pool, i.e. it
 // moves with every other process on the machine, not just this one. FTRACE_VRAMFREE=<GB> (a check's
 // knob) makes the card read as having no more than that free, so every mode's fallback can be
-// exercised without another program filling it: the VRAM preflight's, and the routes' that weigh a
-// reservation against the room (render_cuda.cu localFits).
+// exercised without another program filling it.
 bool cudaMemInfo(size_t* freeB, size_t* totalB);
 
 // THE KERNELS A GPU RENDER LAUNCHES, for the VRAM preflight to weigh. A route lists them as its
@@ -413,10 +412,19 @@ void cudaSetJSwitches(int jSpec, int trSpec, int deltaMerge, int half, int chrom
 // relative to the scene centre as x,y,z triples, radii), SUM r^2 and the aimed share. n == 0 or
 // f == 0: the uniform disc.
 void cudaSetSunAim(const double* wxyz, const double* r, int n, double sumR2, double f);
-// -rtcores: whether mode R traces on the RT cores through the OptiX render build (optix_render.h; GPU-RT-CORES):
-// 0 off (the CUDA kernel always), 1 auto (OptiX where it renders the scene, the CUDA kernel elsewhere: the
-// default), 2 on (as auto, but a scene it cannot render is an error, not a fallback).
+// -rtcores: whether the GPU modes trace on the RT cores through the OptiX render build (optix_render.h;
+// GPU-RT-CORES): 0 off (the CUDA kernels always), 1 auto (OptiX where it renders the scene and the card holds its
+// stack, the CUDA kernels elsewhere: the default), 2 on (as auto, but a scene it cannot render is an error, not a
+// fallback).
 void cudaSetRtCores(int mode);
+bool cudaRtCoresAuto();   // -rtcores auto
+// The VRAM preflight's verdict on the render it weighs, which the render's launches follow until the next: under
+// -rtcores auto, `on` where the card holds the render's CUDA kernels beside it and not the RT cores' larger stack,
+// so the render takes the CUDA kernels, saying why (main.cpp vramPreflight).
+void cudaSetRtStepDown(bool on);
+bool cudaRtStepDown();
+// Whether route `r` takes the RT cores (an OptiX family's entry among its kernels).
+bool cudaRouteOnRtCores(const GpuRoute& r);
 
 bool cudaBdptSupported(const Scene& scene);
 

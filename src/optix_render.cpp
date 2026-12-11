@@ -106,16 +106,17 @@ static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_
                   kMaxDcDepth >= FT_OT_RG_DEPTH_gather && kMaxDcDepth >= FT_OT_RG_DEPTH_sppmVisible &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather && kMaxDcDepth >= FT_OT_RG_DEPTH_bdpt,
               "the direct-call graph is deeper than the pipeline is linked for");
-// The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The shading's
-// time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
-// outgrow the L2 and stream to DRAM; at 176, ~8, the L2 holding 95 % of reads. Measured on an RTX 4090
-// against 128: 16 % off rtbench_meshes' time, 30 % off a glass box's, 37 % off it at one wavelength, 34 % off
-// the box in fog's; 160 less, 192 the same, 232 and 255 a little less. The BDPT programs' (0.466.3, their
-// samples a second at 320x180): 176 2 % faster than 160 on the glass box, the same on rtbench_meshes and in fog
-// (with BDPT's lobe and weights inlined, 0.466.0, 160 had been 1-4 % faster). Unmeasured on other cards, where
-// the same mechanism holds (the smaller their L2, the more). The step is sharp, so a change to the programs can
-// move it: sweep FTRACE_RTCORES_MAXREG again.
+// The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The
+// shading's time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
+// outgrow the L2 and stream to DRAM; at 176, ~8, the L2 holding 95 % of reads. Measured on an RTX 4090 against
+// 128: 16 % off rtbench_meshes' time, 30 % off a glass box's, 37 % off it at one wavelength, 34 % off the box in
+// fog's; 160 less, 192 the same, 232 and 255 a little less. The BDPT programs at 176 against 160 (their samples a
+// second at 320x180): those that hold the time still 2 % faster on the glass box, the same on rtbench_meshes and in
+// fog; those for motion, which inline the lobe and the weights (FT_OT_INLINE), 4 % slower on the moving box -- so
+// they take 160. Unmeasured on other cards, where the same mechanism holds (the smaller their L2, the more). The
+// step is sharp, so a change to the programs can move it: sweep FTRACE_RTCORES_MAXREG again.
 constexpr unsigned kMaxRegisters = 176;
+constexpr unsigned kMaxRegistersBdptMotion = 160;
 // The direct callables only some renders reach (prepare's `reach`): the split loop of a render that splits at
 // dispersion (-herosplit: bkRadianceHero's, which runs the single-wavelength loop inside its own frame), and the
 // hair code of a scene with a hair material -- the backward walk's alone. A render that cannot reach one has a
@@ -277,6 +278,7 @@ struct State {
     OptixDeviceContext ctx = nullptr;
     Programs programs[kNumFamilies][2];      // by Family and Variant, each loaded when a render first wants it
     size_t lastStack[kNumFamilies] = {};     // by Family, the stack prepare() last readied (stackBytesPerThread)
+    size_t launchedStack = 0;                // the largest stack a launch ran with (launchedStackBytes)
     // The acceleration structures, and the scene they were built for (address, generation, build).
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
@@ -297,7 +299,8 @@ State* g_state = nullptr;
 // by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
 // cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
 // frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
-// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters).
+// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters,
+// kMaxRegistersBdptMotion).
 // FTRACE_RTCORES_MOTION=1: every scene rendered with the programs for motion (prepare), to measure them.
 int debugLevel() {
     static const int level = [] {
@@ -450,7 +453,8 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     const FamilyDesc& fd = kFamilies[family];
     const unsigned numRaygens = fd.numRaygens, numCallables = fd.numCallables;
     OptixModuleCompileOptions mco{};
-    mco.maxRegisterCount = envUInt("FTRACE_RTCORES_MAXREG", kMaxRegisters, 0, 255);
+    mco.maxRegisterCount = envUInt("FTRACE_RTCORES_MAXREG",
+                                   family == kBdpt && v == kMoving ? kMaxRegistersBdptMotion : kMaxRegisters, 0, 255);
     if (debugging()) std::printf("[rtcores] compiling to %u registers a thread (0: OptiX's own)\n", mco.maxRegisterCount);
     mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
@@ -776,6 +780,8 @@ size_t stackBytesPerThread(Family family) {
     return g_state && family >= 0 && family < kNumFamilies ? g_state->lastStack[family] : 0;
 }
 
+size_t launchedStackBytes() { return g_state ? g_state->launchedStack : 0; }
+
 bool launch(const Prepared& p, const char* raygen, const void* params, size_t bytes, unsigned width,
             std::string& err) {
     if (!g_state || p.family < 0 || p.family >= kNumFamilies || (p.variant != kStill && p.variant != kMoving)) {
@@ -802,8 +808,11 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     if (!sizeStack(s, family, (Variant)p.variant, p.reach, err)) return false;   // another prepare() may have moved it
     s.sbt.raygenRecord = s.records.p + rg * sizeof(SbtRecord);
     // A synchronous copy: the default stream's earlier launch has read the last parameters by then.
-    return check(cudaMemcpy(s.params.as<void>(), params, bytes, cudaMemcpyHostToDevice), "cudaMemcpy", err) &&
-           check(optixLaunch(s.pipe, nullptr, s.params.p, bytes, &s.sbt, width, 1, 1), "optixLaunch", err);
+    if (!check(cudaMemcpy(s.params.as<void>(), params, bytes, cudaMemcpyHostToDevice), "cudaMemcpy", err) ||
+        !check(optixLaunch(s.pipe, nullptr, s.params.p, bytes, &s.sbt, width, 1, 1), "optixLaunch", err))
+        return false;
+    g_state->launchedStack = std::max(g_state->launchedStack, s.stackBytes);
+    return true;
 }
 
 bool holdStack(const Prepared& p, std::string& err) {

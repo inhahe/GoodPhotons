@@ -144,6 +144,7 @@
 #include <mutex>               // guards the live-window title (the deposit monitor re-titles)
 #include <filesystem>          // -review: scan a directory of rendered frames
 #include <optional>
+#include <functional>          // vramPreflight's route, asked again where it steps down
 #include <tuple>               // the meter's VRAM verdicts, keyed by kernel set and frame size
 #include <ctime>               // -checkdevhits: a temp file name
 
@@ -20881,8 +20882,14 @@ static bool cameraRunsOnJ(const Scene& scene, char mode, int projection, const c
 // prints the same warning and answers true. Every site that decides a device asks this once for the
 // kernels it will launch: runRender for its own modes (vramAffords), its mode S and U dispatches,
 // run()'s mode-M routes (mGpuOk), the shared forward flight and the meter (meterAffords).
-static bool vramPreflight(char m, const GpuRoute& route, size_t buffers, size_t heldScene, bool forced) {
-    const size_t needLocal = cudaRouteLocalBytes(route);
+// `routeOf` gives the route as its launchers would choose it now: the preflight asks it twice where the
+// RT cores' stack does not fit under -rtcores auto, the second time with them barred (cudaSetRtStepDown),
+// and keeps the CUDA kernels where they need less -- the verdict the render's launches then follow.
+static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size_t buffers, size_t heldScene,
+                          bool forced) {
+    cudaSetRtStepDown(false);   // a verdict is the render's own: none carried from the last
+    GpuRoute route = routeOf();
+    size_t needLocal = cudaRouteLocalBytes(route);
     // Memory this process already holds, which `freeB` below is short of and which must not
     // be blamed on another program: the local reservation its context keeps from whatever
     // kernel of ours ran before (cudaLocalReservedBytes, measured), and what OIDN may hold
@@ -20890,14 +20897,34 @@ static bool vramPreflight(char m, const GpuRoute& route, size_t buffers, size_t 
     // `needLocal` anew; one that does not is counted as needing all of it, since nothing
     // says the driver grows the old block in place rather than holding both while it swaps.
     const size_t held   = cudaLocalReservedBytes();
-    const size_t reused = (held >= needLocal) ? needLocal : 0;
     const size_t ours   = held + oidnrt::deviceMemoryAllowance() + heldScene;
     size_t freeB = 0, totalB = 0;
     if (!cudaMemInfo(&freeB, &totalB)) return true;   // FTRACE_VRAMFREE's free, where set
     // Headroom on top of the local-memory reservation and the buffers for the scene upload and
     // the driver's own context: 256 MB covers them with room to spare.
-    const size_t needAll = needLocal - reused + buffers + kVramHeadroomBytes;
+    const auto needAllOf = [&](size_t local) {
+        return local - ((held >= local) ? local : 0) + buffers + kVramHeadroomBytes;
+    };
     const double toGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
+    // The RT cores' programs reserve a larger stack than some CUDA kernels' local memory (mode D's 22.7 KB a
+    // thread against kBdptT's 15.1): where the card cannot hold it beside the render, the CUDA kernels take the
+    // render if they need less, whether or not the card then holds them (forced past the test below, they spill
+    // less).
+    if (cudaRtCoresAuto() && cudaRouteOnRtCores(route) && freeB + heldScene < needAllOf(needLocal)) {
+        cudaSetRtStepDown(true);
+        const GpuRoute cuda = routeOf();
+        const size_t cudaLocal = cudaRouteLocalBytes(cuda);
+        if (cudaLocal < needLocal) {
+            std::printf("[vram] the RT cores' stack (%.2f GB) does not fit beside this render: its CUDA kernels' "
+                        "local memory (%.2f GB) takes it\n", needLocal * toGB, cudaLocal * toGB);
+            route = cuda;
+            needLocal = cudaLocal;
+        } else {
+            cudaSetRtStepDown(false);
+        }
+    }
+    const size_t reused = (held >= needLocal) ? needLocal : 0;
+    const size_t needAll = needAllOf(needLocal);
     // Always say what the card looks like. This one line is what turns "the render
     // is mysteriously hung" into "something else is holding 20 of my 24 GB", which
     // is otherwise only visible from outside the process (nvidia-smi reports it as
@@ -21295,30 +21322,35 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         // render starts.
         const bool jBeams = m == 'J' && jBeamsChoice().rule != JBeams::Off && !scene.media.empty();
         const size_t queues = jBeams ? cudaModeJBeamQueueBytes() : 0;
-        // The kernels the render's launchers will run, chosen as they choose them (render_cuda.h).
-        GpuRoute route;
+        // The kernels the render's launchers will run, chosen as they choose them (render_cuda.h), the RT cores'
+        // where the preflight's verdict allows them (vramPreflight asks again where it steps down).
         const int depth = (g_maxBounceOverride >= 1) ? g_maxBounceOverride : 8;
-        switch (m) {
-            case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene,
-                                                          m == 'W' || g_whitted,   // mode W runs as R
-                                                          cudaCameraTimed(scene, cam)); break;
-            case 'D': route = cudaBdptDRoute(scene, cam, depth, g_heroC); break;
-            case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
-                                            g_jSurf); break;
-            case 'S': route = cudaSppmRoute(scene, cam.timed() && scene.hasMotion()); break;   // sppmSessionPass
-            case 'U': route = cudaVcmRoute(g_heroC); break;
-            case 'P':
-                route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, /*stableSeed*/true);
-                if (pBackwardOnGpu(scene, cam))
-                    route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, cudaCameraTimed(scene, cam)));
-                break;
-            default:   // A, B, C (their cameras as the render runs them), V
-                route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, false,
-                                         (m == 'A' || m == 'B' || m == 'C') ? m : 0,
-                                         cam.timed() && scene.hasMotion());
-                break;
-        }
-        return vramPreflight(m, route, film + queues, heldScene, wantGpu);
+        const auto routeOf = [&]() -> GpuRoute {
+            GpuRoute route;
+            switch (m) {
+                case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene,
+                                                              m == 'W' || g_whitted,   // mode W runs as R
+                                                              cudaCameraTimed(scene, cam)); break;
+                case 'D': route = cudaBdptDRoute(scene, cam, depth, g_heroC); break;
+                case 'J': route = cudaBdptRoute(scene, cam.hasLens(), depth, g_heroC, jBeams || g_jSurf, jBeams,
+                                                g_jSurf); break;
+                case 'S': route = cudaSppmRoute(scene, cam.timed() && scene.hasMotion()); break;   // sppmSessionPass
+                case 'U': route = cudaVcmRoute(g_heroC); break;
+                case 'P':
+                    route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, /*stableSeed*/true);
+                    if (pBackwardOnGpu(scene, cam))
+                        route = cudaRouteJoin(route,
+                                              cudaBackwardRoute(false, &scene, false, cudaCameraTimed(scene, cam)));
+                    break;
+                default:   // A, B, C (their cameras as the render runs them), V
+                    route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, false,
+                                             (m == 'A' || m == 'B' || m == 'C') ? m : 0,
+                                             cam.timed() && scene.hasMotion());
+                    break;
+            }
+            return route;
+        };
+        return vramPreflight(m, routeOf, film + queues, heldScene, wantGpu);
     };
     if (useGpu && !vramAffords(mode)) useGpu = false;
 #endif
@@ -30210,6 +30242,7 @@ static int run(int argc, char** argv) {
     // device -- the meter, the budget and blur tests, the shared path itself -- so that sites which
     // mirror each other cannot disagree.
     bool mGpuOk = false;
+    bool mStepDown = false;   // ...and its verdict on the RT cores (cudaSetRtStepDown), set again at each M render
 #ifdef HAVE_CUDA
     if (meterGpu && cudaPhotonMapSupported(scene)) {
         size_t mFilm = 0;
@@ -30219,11 +30252,13 @@ static int run(int argc, char** argv) {
                 mFilm = std::max(mFilm, (size_t)rc.res * rc.resY * 64);
                 if (rc.cam.seesMotion(scene) && scene.hasMotion()) mTimed = true;
             }
-        mGpuOk = mFilm > 0 && vramPreflight('M', cudaPhotonMapRoute(scene, mTimed), mFilm, 0,
+        mGpuOk = mFilm > 0 && vramPreflight('M', [&] { return cudaPhotonMapRoute(scene, mTimed); }, mFilm, 0,
                                             !std::strcmp(device, "gpu"));
+        mStepDown = cudaRtStepDown();
     }
 #endif
     (void)mGpuOk;   // read only by the device routes (HAVE_CUDA): keep CPU-only builds warning-clean
+    (void)mStepDown;
     // The instantiation a D or J meter frame launches: kMeterBdptDepth what meterAffords weighs and
     // both its BDPT calls below render, kMeterBdptHeroC the device call's bundle, which meterAffords
     // weighs (the host's renderBdpt carries the render's own, -heroc's).
@@ -30240,22 +30275,26 @@ static int run(int argc, char** argv) {
     // the frame takes beside its films (a blurred forward frame's posed cameras). Asked once a kernel
     // set, frame size, extra, time and lens, and only by a frame its own tests have already sent to
     // the device, so that one bound for the CPU anyway prints no verdict.
-    std::map<std::tuple<char, int, int, size_t, bool, bool>, bool> meterRoom;
+    std::map<std::tuple<char, int, int, size_t, bool, bool>, std::pair<bool, bool>> meterRoom;   // fits, steps down
     const auto meterAffords = [&](char k, int W, int H, const Camera& cam, size_t extra = 0) -> bool {
         const bool timed = cudaCameraTimed(scene, cam), lens = cam.hasLens();
         const auto key = std::make_tuple(k, W, H, extra, timed, lens);
         auto it = meterRoom.find(key);
         if (it == meterRoom.end()) {
-            GpuRoute route = (k == 'D') ? cudaBdptDRoute(scene, cam, kMeterBdptDepth, kMeterBdptHeroC)
-                           : (k == 'J') ? cudaBdptRoute(scene, lens, kMeterBdptDepth, kMeterBdptHeroC)
-                           : (k == 'R') ? cudaBackwardRoute(false, &scene, false, timed)
-                           :              cudaForwardRoute(scene, false, g_heroC);   // the meter: no route
-            if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, timed));
-            it = meterRoom.emplace(key,
-                                   vramPreflight(k, route, (size_t)W * H * 3 * sizeof(double) * 2 + extra, 0,
-                                                 !std::strcmp(device, "gpu"))).first;
+            const auto routeOf = [&]() -> GpuRoute {
+                GpuRoute route = (k == 'D') ? cudaBdptDRoute(scene, cam, kMeterBdptDepth, kMeterBdptHeroC)
+                               : (k == 'J') ? cudaBdptRoute(scene, lens, kMeterBdptDepth, kMeterBdptHeroC)
+                               : (k == 'R') ? cudaBackwardRoute(false, &scene, false, timed)
+                               :              cudaForwardRoute(scene, false, g_heroC);   // the meter: no route
+                if (k == 'P') route = cudaRouteJoin(route, cudaBackwardRoute(false, &scene, false, timed));
+                return route;
+            };
+            const bool fits = vramPreflight(k, routeOf, (size_t)W * H * 3 * sizeof(double) * 2 + extra, 0,
+                                            !std::strcmp(device, "gpu"));
+            it = meterRoom.emplace(key, std::make_pair(fits, cudaRtStepDown())).first;
         }
-        return it->second;
+        cudaSetRtStepDown(it->second.second);   // the verdict this frame's launches follow, as when it was asked
+        return it->second.first;
     };
 #endif
     auto meterAnchor = [&](const MeterCam& mc) -> double {
@@ -30488,6 +30527,7 @@ static int run(int argc, char** argv) {
                         volCachePrepareForGather(scene, bm);   // VOLCACHE: split + grids for the device
                     };
                 }
+                cudaSetRtStepDown(mStepDown);   // mGpuOk's verdict, which a later preflight may have replaced
                 renderPhotonMapSharedCuda(scene, mcams, rxs, rys, meterN, radius, e,
                                           diffraction, meterSpp, nullptr, &onFrame,
                                           nullptr, nullptr, g_heroC, g_pmFinalGather,
@@ -30846,8 +30886,10 @@ static int run(int argc, char** argv) {
             const bool setTimed = scene.hasMotion() &&
                                   std::any_of(cams.begin(), cams.end(), [](const Camera& c) { return c.timed(); });
             groupGpu = vramPreflight(groupMode,
-                                     cudaForwardRoute(scene, wavefront, g_heroC, g_beamGather, nc, false, groupMode,
-                                                      setTimed),
+                                     [&] {
+                                         return cudaForwardRoute(scene, wavefront, g_heroC, g_beamGather, nc, false,
+                                                                 groupMode, setTimed);
+                                     },
                                      films, 0, !std::strcmp(device, "gpu"));
         }
 #endif
@@ -31524,6 +31566,7 @@ static int run(int argc, char** argv) {
                         pin = &pinScaled;
                     }
                     const long long nAimedP = epochShareOf(nP, N, nAimedGpu);
+                    cudaSetRtStepDown(mStepDown);   // mGpuOk's verdict, which a later preflight may have replaced
                     renderPhotonMapSharedCuda(scene, cams, rxs, rys, nP, radius, e,
                                               diffraction, sppWant, p, onF,
                                               g_pmapLoad.empty() ? nullptr : g_pmapLoad.c_str(),

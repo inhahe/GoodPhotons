@@ -78,6 +78,11 @@ bool prepare(Family family, size_t paramsBytes, unsigned reach, Prepared& out, s
 // 0 where that failed or none was): what the VRAM preflight weighs for a route that asked just before.
 size_t stackBytesPerThread(Family family);
 
+// The largest stack a thread any launch of this process ran with (Prepared::stackBytes), 0 before one: what the
+// context's local memory holds of the programs' (render_cuda.cu cudaLocalReservedBytes), which OptiX keeps out of the
+// CUDA runtime's stack limit (holdStack).
+size_t launchedStackBytes();
+
 // Queue raygen `raygen` (its name, e.g. "__raygen__backward") of programs `p` over `width` launch indices on
 // the default stream, with launch parameters `params` (`bytes` of them, the family's launch struct), their
 // stack set to `p`'s first where another prepare() moved it. False, with why in `err`.
@@ -87,11 +92,9 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
 // Before the first launch of programs `p` between whose launches CUDA kernels run (mode B's photon passes, whose
 // connections kSphConnect makes after each): the CUDA runtime's stack limit (cudaLimitStackSize) raised to the
 // programs' stack, where it is below. OptiX takes the programs' stack from the context's local memory without the
-// limit, which a CUDA kernel's launch then raises to its own need, remaking that memory: kSphConnect's first launch
-// waited 94 ms, and the photon pass after it 204 ms, its reservation made again (RTX 4090, mode B through a
-// mirror sphere: the whole card's, a 25.8 KB stack for each of 196,608 resident threads). Held first, the two
-// take 2 and 7 ms. Not for programs that launch alone: mode D's first launch took 0.13 s more with it. False, with
-// why, where the runtime refuses.
+// limit, which a CUDA kernel's launch then raises to its own need, remaking that memory -- the whole card's
+// reservation, and the programs' next launch makes theirs again. Held first, neither is remade. Programs that launch
+// alone are not held: it costs their first launch a second reservation. False, with why, where the runtime refuses.
 bool holdStack(const Prepared& p, std::string& err);
 
 // Everything released: the acceleration structures, the pipeline and the OptiX context. Run before the

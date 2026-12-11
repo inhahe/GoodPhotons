@@ -14145,17 +14145,29 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   pixel and its light subpath's splats to the camera, so rtbench_meshes has 2.7 % of its pixels off by >1 %,
   symmetric about none and over the whole frame, where no 8x8 block is.
   `renderBdptCuda` decides its route before it uploads anything (`otBdptRoute`: `otRouteDecide` through
-  `familyOnRtCores`, the paths' time `cudaCameraTimed`'s, and `OtRoute::stackFits`: the programs' stack reserves
-  more than `kBdptT`'s local memory, so where the card holds the kernel's reservation and not theirs, `localFits`
-  by `vramPreflight`'s rule, the CUDA kernel takes the render), readies it once the scene is up (`otBdptMake`), and
+  `familyOnRtCores`, the paths' time `cudaCameraTimed`'s), readies it once the scene is up (`otBdptMake`), and
   each launch takes it (`otBdptLaunch`, the stop flag the render's, its record of a stop the route's:
-  `OtRoute::seen`, `otRouteSeen`, which the gathers' route reads too); a launch that fails sends the render's later
-  launches to `kBdptT`, which draws the same samples. The VRAM preflight weighs the same route at its stack
-  (`cudaBdptDRoute`, given the camera; the meter's frames too, each by its own camera). The render's upload and films are
-  freed on every way out (`UploadGuard`, `DeviceFrees`), `-rtcores on`'s throw too.
+  `OtRoute::seen`, `otRouteSeen`, which the gathers' route reads too; a route whose launches honour no stop makes
+  none); a launch that fails sends the render's later launches to `kBdptT`, which draws the same samples. The VRAM
+  preflight weighs the same route at its stack (`cudaBdptDRoute`, given the camera; the meter's frames too, each by
+  its own camera). The render's upload and films are freed on every way out (`UploadGuard`, `DeviceFrees`),
+  `-rtcores on`'s throw too.
+- **The preflight's step down** (0.466.4). The RT cores' programs can reserve more than a route's CUDA kernels (mode
+  D's stack 22.7 KB a thread against kBdptT's 15.1; mode B's photon programs' 4.72 GB on an RTX 4090 against
+  kTrace's 3.28). `vramPreflight` (main.cpp) takes the route as a function: where, under `-rtcores auto`, the card
+  cannot hold the route on the RT cores beside the render's buffers, it bars them (`cudaSetRtStepDown`) and asks
+  again, and keeps the CUDA kernels where they need less -- whether or not the card then holds them, the smaller
+  spill under `-device gpu` -- saying so (`[vram] the RT cores' stack ... does not fit beside this render`). The
+  render's route deciders (`familyOnRtCores`, `backwardOnRtCores`) read the verdict as they read `-rtcores off`
+  (`rtCoresBarred`), each render's from its own preflight: mode M's, asked early in run(), is set again before each
+  of its renders (`mStepDown`), the meter's cached with its verdict. Under `-rtcores on` there is no step down.
+  This process's own reservation (`cudaLocalReservedBytes`, what a preflight counts as reusable) holds the largest
+  stack an OptiX launch ran with (`optixrender::launchedStackBytes`) beside the runtime's limit: OptiX keeps its
+  programs' stack out of the limit.
   The frames (FTRACE_RTCORES_DEBUG): the sample's 13.7 KB (the hero's 14.7, the deep stacks' 31.2 and 37.5), the
   walk's 8.0: a 22.7 KB stack a thread (45.5 with the deep stacks; in the programs for motion, which inline the
-  lobe and the weights, 29.5 and 52.2), against the CUDA kernel's 15.1 KB of local memory. Measured (0.466.3,
+  lobe and the weights, 29.5 and 52.2), against the CUDA kernel's 15.1 KB of local memory. The programs for motion
+  compile to 160 registers (`kMaxRegistersBdptMotion`: 4 % faster there than 176), the others to 176. Measured (0.466.3,
   RTX 4090; 256 spp at 320x180, the render's own time): the glass box 1.65 s against 5.02 (3.0x), in fog 1.96
   against 7.09 (3.6x), rtbench_meshes 4.99 against 12.9 (2.6x), sunlit glass 1.21 against 2.97 (2.5x); the
   samples alone 3.1-3.8x. The first launch in a process waits ~0.25 s for the local memory's reservation

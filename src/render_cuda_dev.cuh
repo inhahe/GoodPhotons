@@ -1872,8 +1872,8 @@ constexpr bool kMotionLive = true;
 // OptiX call, which a program's module may not hold out of line -- the programs for motion fail to link, an
 // unresolved copy of the function in each program that calls it (BDPT's lobe, densities and weights: DVertexLobeT,
 // dVertexPdfF, dMisWeight, ...). tools/optix_dc_graph.py fails the build on one. A function that makes an OptiX call
-// is inlined by OptiX itself. The programs that hold the time still read a constant there, and keep them out of line:
-// inlined, their BDPT frames grew from 22.8 KB a thread to 28.7.
+// is inlined by OptiX itself. The programs that hold the time still read a constant there, and keep them out of line,
+// their frames the smaller for it (BDPT's stack by a quarter).
 #if defined(FT_OPTIX) && FT_OT_MOTION
 #define FT_OT_INLINE __forceinline__
 #else

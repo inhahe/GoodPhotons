@@ -2345,6 +2345,20 @@ static void buildUpload(const Scene& scene, const Camera& cam, int resX, int res
 // device pointers) and keeps its own per-call allocations in a DUpload of its own.
 static int g_rtCores = 1;   // -rtcores (cudaSetRtCores): 0 off, 1 auto, 2 on
 void cudaSetRtCores(int mode) { g_rtCores = mode; }
+bool cudaRtCoresAuto() { return g_rtCores == 1; }
+// The VRAM preflight's verdict on the render it weighed last (cudaSetRtStepDown): under -rtcores auto, the card holds
+// the CUDA kernels' local memory beside the render and not the RT cores' stack, so its launches take the CUDA kernels.
+static bool g_rtStepDown = false;
+void cudaSetRtStepDown(bool on) { g_rtStepDown = on; }
+bool cudaRtStepDown() { return g_rtStepDown; }
+// Why no launch takes the RT cores whatever its scene -- -rtcores off, or the preflight's step down -- or null.
+static const char* rtCoresBarred() {
+    if (g_rtCores == 0) return "-rtcores off";
+    if (g_rtCores == 1 && g_rtStepDown)
+        return "the card holds the CUDA kernels' local memory beside the render, not the RT cores' stack (the VRAM "
+               "preflight)";
+    return nullptr;
+}
 // The queue itself: its requests, the device count of those a wave asked for (the turned-away ones too),
 // and the requests it holds (made by makeSphQueue); for the RT cores' route, its replay's notes, an int a photon of
 // a wave (DCamSet::sphDrop, kOtSphWaveMax; makeSphDrop). What launches many times keeps one across its launches,
@@ -4320,9 +4334,8 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         ~WorkSoFarScope() { g_bdptWorkSoFar = nullptr; }
     } workScope{workSoFar};
     // Two kernel variants: the default shallow stack, and a deep one for scenes that need
-    // it. Anything past BDPT_DEEPDEPTH still clamps — going deeper would need another
-    // instantiation, and the local-memory footprint is already ~13 KB/thread there.
-    const bool deep = bdptDeep(maxDepth);   // pick.deep, below, by the same rule
+    // it (pick.deep, below). Anything past BDPT_DEEPDEPTH still clamps — going deeper would need
+    // another instantiation, and the local-memory footprint is already ~13 KB/thread there.
     if (maxDepth > BDPT_DEEPDEPTH) maxDepth = BDPT_DEEPDEPTH;   // device array bound
     // The hero-wavelength gate (bdptPick). (GRIN never reaches here at all -- cudaBdptSupported
     // rejects it outright.) Of the host's scene, which the upload's media and GRIN flag are.
@@ -4743,7 +4756,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         surfLeast = 256;
     } else if (sq.reqs) {
         static long long resident[2] = {-1, -1};   // kBdptT's, at BDPT_MAXDEPTH and DEEPDEPTH
-        long long& t = resident[deep ? 1 : 0];
+        long long& t = resident[pick.deep ? 1 : 0];
         if (t < 0)
             t = residentThreadsOf((const void*)bdptKernelFor(pick, true, false));
         surfLeast = std::max<long long>(surfLeast, t);
@@ -5147,6 +5160,12 @@ size_t cudaLocalReservedBytes() {
         cudaGetLastError();
         return 0;
     }
+#ifdef HAVE_OPTIX_RENDER
+    // OptiX takes its programs' stack from the same local memory without the limit (optixrender::holdStack): the
+    // largest it launched with is held too, unless a CUDA kernel's launch made the memory over since at a smaller
+    // size, which the routes prevent where they launch one between the programs' (holdStack).
+    perThread = std::max(perThread, optixrender::launchedStackBytes());
+#endif
     return perThread * residentThreads();
 }
 
@@ -5164,14 +5183,15 @@ bool cudaMemInfo(size_t* freeB, size_t* totalB) {
 // The local memory a launch of the most demanding of kernels `ks` reserves: its per-thread local size
 // on every resident thread (0 for a kernel the runtime cannot describe; a null entry is skipped).
 #ifdef HAVE_OPTIX_RENDER
-// Whether mode R's walk takes the OptiX render build for `scene` (-rtcores; GPU-RT-CORES): not off, not mode W
-// (`whitted`: its gathers are compiled out of that build), a scene it renders, and its programs prepared --
-// the driver's compile, before any chunk is timed, and a failure the CUDA kernel takes over from -- those for
-// motion where its paths carry a time (`timed`, cudaCameraTimed). False with why. renderBackwardCuda and the
+// Whether mode R's walk takes the OptiX render build for `scene` (-rtcores; GPU-RT-CORES): not barred
+// (rtCoresBarred: off, or the VRAM preflight's step down), not mode W (`whitted`: its gathers are compiled out of
+// that build), a scene it renders, and its programs prepared -- the driver's compile, before any chunk is timed,
+// and a failure the CUDA kernel takes over from -- those for motion where its paths carry a time (`timed`,
+// cudaCameraTimed). False with why. renderBackwardCuda and the
 // VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part.
 static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std::string& why) {
-    if (g_rtCores == 0) {
-        why = "-rtcores off";
+    if (const char* no = rtCoresBarred()) {
+        why = no;
         return false;
     }
     if (whitted) {
@@ -5187,16 +5207,17 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std:
                                 optixrender::reachOf(scene, hero::gSplit, timed), prog, why);
 }
 // Whether launches of OptiX family `family` -- the photon passes' (forward) or the gathers' -- trace on the RT
-// cores (-rtcores; RT-MODES): not off, a scene the build renders, and the family's programs prepared (into `prog`)
-// for launch parameters of `paramsBytes` -- those for motion where its paths carry a time (`timed`: a pass at one
-// time of a scene that moves, a photon at its own under a shutter), their stack holding what the render reaches
-// besides (`more`, kReach bits: the camera splats' frames, for a pass with cameras). What else a pass needs is its
-// caller's to ask (cameraPassMay, for the camera passes of modes A, B and C). False with why. A render's route
+// cores (-rtcores; RT-MODES): not barred (rtCoresBarred), a scene the build renders, and the family's programs
+// prepared (into `prog`) for launch parameters of `paramsBytes` -- those for motion where its paths carry a time
+// (`timed`: a pass at one time of a scene that moves, a photon at its own under a shutter), their stack holding
+// what the render reaches besides (`more`, kReach bits: the camera splats' frames, for a pass with cameras). What
+// else a pass needs is its caller's to ask (cameraPassMay, for the camera passes of modes A, B and C). False with
+// why. A render's route
 // (otRouteDecide) and the VRAM preflight's (routeWeighed, cudaForwardRoute) both ask, so they cannot part.
 static bool familyOnRtCores(optixrender::Family family, size_t paramsBytes, const Scene& scene, bool timed,
                             unsigned more, optixrender::Prepared& prog, std::string& why) {
-    if (g_rtCores == 0) {
-        why = "-rtcores off";
+    if (const char* no = rtCoresBarred()) {
+        why = no;
         return false;
     }
     return optixrender::supports(scene, why) &&
@@ -5282,8 +5303,9 @@ struct OtCommon {
 // and kept by its every launch. A derived route names its family and launch struct (kFamily, kParamsBytes), which
 // the VRAM preflight reads without making one (routeWeighed).
 struct OtRoute {
-    OtRoute(optixrender::Family fam, const char* label, const char* oneLabel, size_t bytes, unsigned indices)
-        : family(fam), what(label), one(oneLabel), paramsBytes(bytes), width(indices) {}
+    OtRoute(optixrender::Family fam, const char* label, const char* oneLabel, size_t bytes, unsigned indices,
+            bool stops = false)
+        : family(fam), what(label), one(oneLabel), paramsBytes(bytes), width(indices), honoursStop(stops) {}
     OtRoute(const OtRoute&) = delete;
     OtRoute& operator=(const OtRoute&) = delete;
     // A family's own copies its destructor frees (release). Under FTRACE_RTCORES_DEBUG it says how many launches
@@ -5306,8 +5328,9 @@ struct OtRoute {
     unsigned reachMore = 0;         // what its stack holds besides the scene's reach (kReach bits; familyOnRtCores)
     std::shared_ptr<OtCommon> common;   // its launch state (otRouteMake), freed with the last route holding it
     long long taken = 0;            // its launches on the RT cores
-    // The record that a launch saw the stop (DOtCommon::stopSeen): cleared before a launch that honours one,
-    // read after it (otRouteSeen). Made with the launch state.
+    // Whether its launches honour a stop, and their record that one saw it (DOtCommon::stopSeen): cleared before
+    // each launch, read after it (otRouteSeen); made with the launch state where honoured.
+    const bool honoursStop;
     int* seen = nullptr;
     // The launch state released; the route then the CUDA kernel's.
     void release() {
@@ -5319,9 +5342,6 @@ struct OtRoute {
     }
     virtual bool makeOwn() { return true; }   // the family's own device copies; false where there is no room
     virtual void releaseOwn() {}
-    // Whether the programs, prepared (prog), may take the launches for their stack: their reservation against the
-    // CUDA kernel's (otRouteDecide asks; false with the reason). Every route but mode D's: yes.
-    virtual bool stackFits(std::string& reason) const { (void)reason; return true; }
 };
 // The photon passes' route: the camera set copied in at each launch -- none (modes M and S), or the cameras of a
 // pass that splats to them (`cameras`: modes A, B and C, whose stack then holds the splats' frames).
@@ -5352,7 +5372,9 @@ struct OtForward : OtRoute {
 struct OtGather : OtRoute {
     static constexpr optixrender::Family kFamily = optixrender::kMapGather;
     static constexpr size_t kParamsBytes = sizeof(gpu::DOtGatherLaunch);
-    OtGather() : OtRoute(kFamily, "gathers", "a gather", kParamsBytes, (unsigned)(gpu::kGatherGrid * gpu::kGatherBlock)) {}
+    OtGather()
+        : OtRoute(kFamily, "gathers", "a gather", kParamsBytes, (unsigned)(gpu::kGatherGrid * gpu::kGatherBlock),
+                  /*stops=*/true) {}
     ~OtGather() override { release(); }
     gpu::DCamera* cam = nullptr;
     gpu::DPhotonMap* pm = nullptr;
@@ -5396,31 +5418,6 @@ struct OtSppm : OtRoute {
         pm = nullptr;
     }
 };
-static size_t mostLocalOf(const std::vector<const void*>& ks);
-// Whether a reservation of `need` bytes of local memory fits on the card: what is free (cudaMemInfo: FTRACE_VRAMFREE's,
-// where set), what this process holds counted as its own where it is enough, beside the headroom -- vramPreflight's
-// rule, before the render's buffers.
-static bool localFits(size_t need) {
-    size_t freeB = 0;
-    if (!cudaMemInfo(&freeB, nullptr)) return true;
-    const size_t reused = (cudaLocalReservedBytes() >= need) ? need : 0;
-    return need - reused + kVramHeadroomBytes <= freeB;
-}
-// Whether mode D's programs, prepared into `prog` for instantiation `pick`, may take its samples for their stack. Their
-// frames are larger than kBdptT's local memory (22.7 KB a thread against 15.1 at the default depth), so where the card
-// holds the CUDA kernel's reservation and not theirs, the CUDA kernel's (`why` says so). Where it holds neither, the
-// VRAM preflight sends the render to the CPU either way.
-static bool bdptStackFits(const optixrender::Prepared& prog, const BdptPick& pick, std::string& why) {
-    const size_t rt = prog.stackBytes * residentThreads();
-    const size_t cuda = mostLocalOf({(const void*)bdptKernelFor(pick, false, false)});
-    if (rt <= cuda || localFits(rt) || !localFits(cuda)) return true;
-    char text[160];
-    std::snprintf(text, sizeof text,
-                  "its stack (%.2f GB) does not fit on the card, the CUDA kernel's local memory (%.2f GB) does",
-                  rt / 1073741824.0, cuda / 1073741824.0);
-    why = text;
-    return false;
-}
 // Mode D's samples' route (the BDPT family's __raygen__bdpt; kBdptT's grid) for instantiation `pick`: the camera and
 // the aimed sun copied in, and the record that a launch saw a stop cleared, at each launch. Its stack holds the deep
 // instantiations' frames where the render's depth takes them (pick.deep).
@@ -5428,7 +5425,8 @@ struct OtBdpt : OtRoute {
     static constexpr optixrender::Family kFamily = optixrender::kBdpt;
     static constexpr size_t kParamsBytes = sizeof(gpu::DOtBdptLaunch);
     explicit OtBdpt(const BdptPick& p)
-        : OtRoute(kFamily, "mode-D samples", "a mode-D launch", kParamsBytes, kBdptGrid * kBdptBlock), pick(p) {
+        : OtRoute(kFamily, "mode-D samples", "a mode-D launch", kParamsBytes, kBdptGrid * kBdptBlock, /*stops=*/true),
+          pick(p) {
         if (pick.deep) reachMore = optixrender::kReachDeep;
     }
     ~OtBdpt() override { release(); }
@@ -5444,8 +5442,21 @@ struct OtBdpt : OtRoute {
         cam = nullptr;
         sunAim = nullptr;
     }
-    bool stackFits(std::string& reason) const override { return bdptStackFits(prog, pick, reason); }
 };
+// Programs `prog`'s stack held before a launch between whose launches a CUDA kernel runs (optixrender::holdStack).
+// It saves remaking the reservation, which the launch does not need: where the runtime refuses it, the launch goes
+// on without, said once.
+static void otHoldStack(const optixrender::Prepared& prog) {
+    std::string why;
+    if (optixrender::holdStack(prog, why)) return;
+    cudaGetLastError();
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "[rtcores] warning: the programs' stack could not be held (%s): a CUDA kernel between "
+                             "their launches may make it over, at the cost of its reservation\n", why.c_str());
+    }
+}
 // FTRACE_RTCORES_FAIL_<...>_LAUNCH=<n>, read once: the process's n-th launch of a family fails (otFailAsked).
 static long long otFailAt(const char* env) {
     const char* e = std::getenv(env);
@@ -5463,14 +5474,14 @@ static void sayRoute(const OtRoute& r, const std::string& now) {
         std::printf("[rtcores] %s\n", now.c_str());
     }
 }
-// Route `r` for scene `scene`, its paths at a time where `timed` (familyOnRtCores, the room for its stack:
-// OtRoute::stackFits, and the traversable), before the caller uploads or allocates anything: under -rtcores on, a
-// scene its launches cannot take is an error, thrown with nothing held.
+// Route `r` for scene `scene`, its paths at a time where `timed` (familyOnRtCores, and the traversable), before the
+// caller uploads or allocates anything: under -rtcores on, a scene its launches cannot take is an error, thrown
+// with nothing held.
 static void otRouteDecide(OtRoute& r, const Scene& scene, bool timed) {
     r.release();
     r.why.clear();
     r.handle = 0;
-    if (familyOnRtCores(r.family, r.paramsBytes, scene, timed, r.reachMore, r.prog, r.why) && r.stackFits(r.why))
+    if (familyOnRtCores(r.family, r.paramsBytes, scene, timed, r.reachMore, r.prog, r.why))
         r.handle = optixrender::traversable(scene, r.why, &r.accelSerial);
     r.on = r.handle != 0;
     if (!r.on && g_rtCores == 2)
@@ -5501,7 +5512,7 @@ static void otRouteMake(OtRoute& r, const DUpload& up, const OtRoute* share = nu
             if (!r.common->make(up.sc, r.handle, r.width, r.why)) r.release();
         }
         if (!r.on) {
-        } else if (!r.makeOwn() || cudaMalloc(&r.seen, sizeof *r.seen) != cudaSuccess) {
+        } else if (!r.makeOwn() || (r.honoursStop && cudaMalloc(&r.seen, sizeof *r.seen) != cudaSuccess)) {
             cudaGetLastError();
             r.release();
             r.why = "no device memory for its launch";
@@ -5581,12 +5592,11 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
     std::string why;
     // The scene again: a pass's time may differ from the last (mode S's passes). A pass whose connections kSphConnect
     // makes after it (cs.sphReqs) holds the programs' stack, which that kernel's launch would otherwise make over
-    // (optixrender::holdStack).
+    // (otHoldStack).
     if (!f.common->setScene(up.sc) || cudaMemcpy(f.cs, &cs, sizeof cs, cudaMemcpyHostToDevice) != cudaSuccess) {
         why = "its launch's copies";
-    } else if (cs.sphReqs && !optixrender::holdStack(f.prog, why)) {
-        why = "its stack: " + why;
     } else {
+        if (cs.sphReqs) otHoldStack(f.prog);
         gpu::DOtForwardLaunch p{};
         p.c = f.common->common(f.prog.reach);
         p.cs = f.cs;
@@ -5624,7 +5634,7 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
 // One gather launch through route `g`, its arguments kGather's (`bm` null where the render has no beam map; `cam`
 // the camera's bake): the same samples, the launch's index of its width the kernel's thread of its grid. The
 // device's view of -stop and the progress counter are the render's (`stopDev`: deviceStopFlag's where the render
-// honours a stop, else null; `doneDev`), the launch's record that it saw a stop the route's (otGatherSeen). False,
+// honours a stop, else null; `doneDev`), the launch's record that it saw a stop the route's (otRouteSeen). False,
 // having launched nothing, where the route is the CUDA kernel's or the launch fails -- the render's later gathers
 // then take the CUDA kernel (a launch's samples are its own, so the routes may part between launches), said on
 // stderr; under -rtcores on a failure fails the render (thrown: its owner's guards free what it holds).
@@ -5798,6 +5808,7 @@ static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& kn
     otRouteFailed(b, why);
     return false;
 }
+// renderBdptCuda's otRouteSeen: it reads the route before OtBdpt is complete, where an OtBdpt is no OtRoute yet.
 static bool otBdptSeen(const OtBdpt& b) { return otRouteSeen(b); }
 #else
 // Without the OptiX build a render has no route but the CUDA kernels': the routes' types, never made, so the code
@@ -5914,6 +5925,17 @@ static void preferL1(const std::vector<const void*>& ks) {
 
 size_t cudaRouteLocalBytes(const GpuRoute& r) { return mostLocalOf(r); }
 
+bool cudaRouteOnRtCores(const GpuRoute& r) {
+#ifdef HAVE_OPTIX_RENDER
+    for (const void* k : r)
+        for (int f = 0; f < optixrender::kNumFamilies; ++f)
+            if (k == (const void*)&g_rtCoresRoute[f]) return true;
+#else
+    (void)r;
+#endif
+    return false;
+}
+
 bool cudaForwardRunsWavefront(const Scene& scene, bool wavefront, int heroC, bool beamGather, int nCam,
                               bool stableSeed) {
     const int effHeroC = forwardHeroC(heroC, !scene.media.empty(), grin::sceneHasGrin(scene));
@@ -5992,13 +6014,12 @@ GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, b
 
 GpuRoute cudaBdptDRoute(const Scene& scene, const Camera& cam, int maxDepth, int heroC) {
 #ifdef HAVE_OPTIX_RENDER
-    {   // as renderBdptCuda decides it (otBdptRoute: otRouteDecide, OtBdpt::stackFits)
+    {   // as renderBdptCuda decides it (otBdptRoute: otRouteDecide)
         const BdptPick p = bdptPick(heroC, !scene.media.empty(), grin::sceneHasGrin(scene), cam.hasLens(), maxDepth);
         std::string why;
         optixrender::Prepared prog;
         if (familyOnRtCores(OtBdpt::kFamily, OtBdpt::kParamsBytes, scene, cudaCameraTimed(scene, cam),
-                            p.deep ? optixrender::kReachDeep : 0u, prog, why) &&
-            bdptStackFits(prog, p, why))
+                            p.deep ? optixrender::kReachDeep : 0u, prog, why))
             return GpuRoute{(const void*)&g_rtCoresRoute[optixrender::kBdpt]};
     }
 #endif
