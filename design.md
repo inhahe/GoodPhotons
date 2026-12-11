@@ -2727,7 +2727,11 @@ leave state in it for the next; a hold is checked against the scene's address an
 realization draws the same transmittances in every frame. What an epoch still costs is the light trace and the beam map, ~0.5 s there: K = 64 renders
 that frame in 194 s, K = 8 in 161 s (173 s before the hold). The wall-clock refresh paces its
 epochs by this same overhead, so it refreshes more often too: a 60 s `gallery_rain` still at
-640x360 now averages 14 realizations, against 6 before.
+640x360 now averages 14 realizations, against 6 before. The frame's epochs share their device buffers the same way
+(0.467.5, J-EPOCH-HOST): the films, the surface map's (`JSurfDev`, grown, not remade) and the beam and point-merge
+queues with their counters and events (`CudaBdptBuffers`, `cudaBdptBuffersMake`), each queue made by the first call
+that wants it and kept as that call sized it -- the point-merge queue's room read then -- where every call made and
+freed them, the queue alone some hundreds of MB.
 
 **And a batch keeps them (0.393.0).** Under fixed epochs every frame of a flyby renders the same K
 realizations, so `BatchCache` (main.cpp; `-beamfreeze`'s one realization lived there before) keeps

@@ -119,8 +119,8 @@ __device__ static DOtHit dOtTraceClosest(unsigned long long handle, float3 o, fl
     return r;
 }
 
-__device__ static bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax, unsigned flags,
-                                   float curveTmin, int skipSph, unsigned* flagsOut) {
+__device__ static bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
+                                   unsigned flags, float curveTmin, int skipSph, unsigned* flagsOut) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
     optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
                   dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);

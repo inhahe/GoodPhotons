@@ -550,15 +550,18 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
-## OPEN (2026-12-11): J-EPOCH-HOST — mode J's epochs spend much of a short render on the host
+## DONE (2026-12-11, 0.467.5): J-EPOCH-HOST — mode J's epochs spent much of a short render on the host
 
 The glass box (check_rtcores' `box.ftsl`) in mode J at 64 spp and 320x180 renders 64 epochs, each redrawing the
 light side: 3.2-3.3 s, of which the GPU's kernels are 2.07 s on the CUDA kernels (1.42 on the RT cores, 0.467.0).
 Nsight Systems' API summary over the render: 919 `cudaMalloc` (54 ms) and 2263 `cudaFree` (162 ms) -- some 14 and 35
 an epoch, the epoch's buffers made and freed each time -- and 1345 `cudaMemcpyToSymbol` (492 ms, ~21 an epoch, each
-waiting on the device). The fix it suggests: the epoch's buffers kept across epochs (grown, not remade), and the
-constants that do not change between epochs set once. Not measured yet: how much of the remaining host time is
-the light side's own CPU work (`[jstats]` `setup`).
+waiting on the device). Timed by phase inside the call (temporary timers, a device sync at each), the 64 calls'
+fixed costs were the point-merge queue's sizing and allocation (0.51 s), the device light pass and its map (0.39 s,
+0.22 of it the light pass's own GPU time), and the queues' frees as each call returned; the constants 0.005 s, so
+setting them once would buy nothing. Fixed: the frame's epoch loop holds its films, its surface map's buffers and its
+queues across the calls (CudaBdptBuffers, cudaBdptBuffersMake), each queue made by the first call that wants it.
+The glass box at 64 spp and 320x180: 2.30 s on the RT cores against 3.04, 2.67 on the CUDA kernel against 3.32.
 
 ## DONE (2026-12-11, 0.467.1): EXIT-WAIT — every ftrace process waited up to a quarter second at its exit
 

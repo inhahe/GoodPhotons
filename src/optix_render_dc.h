@@ -21,8 +21,8 @@
 //
 // X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
-// (FT_OT_REACH_<reach>, optix_reach.h): a render that cannot has a stack that leaves its frames out, and in a family split by
-// reach its module is its own.
+// (FT_OT_REACH_<reach>, optix_reach.h): a render that cannot has a stack that leaves its frames out, and in a family
+// split by reach its module is its own.
 //
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
 // loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward), the forward

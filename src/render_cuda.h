@@ -521,11 +521,19 @@ long long cudaBdptCallWork();
 // it instead of uploading the scene itself.
 // The samples take the RT cores where they can (-rtcores; cudaBdptRtRoute weighs the same route),
 // mode J's queues and its device light pass staying on their CUDA kernels.
+// What mode J's calls of one frame keep from each to the next -- the films, the surface map's buffers, the beam and
+// point-merge queues -- rather than make and free every call (render_cuda.cu, J-EPOCH-HOST): made by the frame's
+// epoch loop, handed to each of its calls, released with the frame. Null where no device is available;
+// cudaBdptBuffersRelease(null) is a no-op.
+struct CudaBdptBuffers;
+CudaBdptBuffers* cudaBdptBuffersMake();
+void cudaBdptBuffersRelease(CudaBdptBuffers* b);
 Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                     long long spp, int maxDepth, bool diffraction,
                     const SppProgress* prog = nullptr, int heroC = 1,
                     const BeamMap* bmap = nullptr, const StageProgress* stage = nullptr,
-                    const bdpt::SurfMap* smap = nullptr, const CudaSceneHold* held = nullptr);
+                    const bdpt::SurfMap* smap = nullptr, const CudaSceneHold* held = nullptr,
+                    CudaBdptBuffers* bufs = nullptr);
 
 // True if this scene + camera can be rendered by the GPU backward reference megakernel
 // (mode R), including the physical (mesh-lens) camera as a ray-generation front-end.

@@ -24,7 +24,10 @@ the film's atomic sums differs, which moves a float32 pixel by a rounding at mos
     queue carried past a warp (the point-merge line's count), and the inline gather's image.
 
 These render one light-side epoch (`-beamepochs 1`): the point-merge line reports the frame's
-first. And the waves' sizes (renderBdptCuda's surfWave): with the queue shrunk to 2048 requests
+first. And they render on the CUDA kernels (-rtcores off): on the RT cores the inline gather is the
+OptiX programs' compile, whose roundings part from kWfSurfGather's by more than a sum's order (0.00045
+of a pixel on the fog), which check_rtcores' J_box and J_inline hold as they hold every RT route.
+And the waves' sizes (renderBdptCuda's surfWave): with the queue shrunk to 2048 requests
 and FTRACE_WAVE_DEBUG's line a wave, over two epochs, the chunks split into several waves, and no
 wave past the first chunk turns a site away -- each is sized by the band profile the chunk before
 left, the next epoch's first chunk by the last epoch's. Only the first chunk, with no profile, may.
@@ -74,7 +77,7 @@ def main():
         for stale in (png, png[:-4] + ".pfm"):
             if os.path.exists(stale):
                 os.remove(stale)
-        cmd = [exe, "-in"] + args + ["-mode", "J", "-device", "gpu", "-seed", "3",
+        cmd = [exe, "-in"] + args + ["-mode", "J", "-device", "gpu", "-rtcores", "off", "-seed", "3",
                                      "-beamepochs", str(epochs), "-hdr", "-no-meter",
                                      "-window-min", "-o", png]
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",

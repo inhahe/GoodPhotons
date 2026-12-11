@@ -1002,8 +1002,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      is bdWalk already). Measured (0.467.0, 64 spp at 320x180): 0.2-0.3 s of GPU time a render, where the camera
      samples on the RT cores take 0.44-0.74 s -- so it buys ~0.2 s. Mode J's larger costs are not the RT cores':
      the queued surface gather (kWfSurfGather, 4.1 s of rtbench_meshes' render on either route; a hash-grid walk,
-     no rays) and the host's work between the epochs (~1.7 s of the glass box's 3.2 s, 64 epochs) -- each worth
-     its own look (J-EPOCH-HOST, known-issues).
+     no rays) and the host's work between the epochs (~1.7 s of the glass box's 3.2 s, 64 epochs), of which the
+     buffers each epoch made and freed are gone (J-EPOCH-HOST, 0.467.5: the box 2.30 s against 3.04).
      7c. Mode U: kVcmLightT, kVcmCameraT and the merge gathers.
      Each its check_rtcores cases (the box, fog, glass, motion) and timings.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W

@@ -732,9 +732,9 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     }
     if (debugging()) {
         std::printf("[rtcores] %s: the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split "
-                    "loops %.1f KB, with both %.1f KB, with the cameras %.1f KB, with the deep stacks %.1f KB, with the "
-                    "merges %.1f KB and the deep ones %.1f KB (largest frame %.1f KB); continuation %u B, from traversal "
-                    "%u B\n",
+                    "loops %.1f KB, with both %.1f KB, with the cameras %.1f KB, with the deep stacks %.1f KB, "
+                    "with the merges %.1f KB and the deep ones %.1f KB (largest frame %.1f KB); continuation %u B, "
+                    "from traversal %u B\n",
                     programsName(family, v).c_str(), pl.dcState[0] / 1024.0, pl.dcState[kReachHair] / 1024.0,
                     pl.dcState[kReachSplit] / 1024.0, pl.dcState[kReachHair | kReachSplit] / 1024.0,
                     pl.dcState[kReachCameras] / 1024.0, pl.dcState[kReachDeep] / 1024.0,

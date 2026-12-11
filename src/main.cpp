@@ -22264,7 +22264,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         // (cudaHoldScene, owned by renderChunked's epoch loop); null where the single call
         // uploads the scene itself.
         auto renderEpoch = [&](long long sppTarget, const SppProgress* p,
-                               const CudaSceneHold* held = nullptr) -> Film {
+                               const CudaSceneHold* held = nullptr, CudaBdptBuffers* bufs = nullptr) -> Film {
 #ifdef HAVE_CUDA
             // `g_heroC`, exactly as mode D passes it — NOT 1. The kernel applies the same
             // hero gate the CPU BdptRenderer does (a medium, GRIN or a physical lens falls
@@ -22292,7 +22292,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 if (tap) cudaJSurfTapArm(kCheckJSurfWSamples, devDepth + 3);
                 Film f = renderBdptCuda(scene, camEpochJ, res, resY, sppTarget, maxDepth,
                                         diffraction, p, g_heroC, beamsPtr, &stageProg,
-                                        photonsPtr, held);
+                                        photonsPtr, held, bufs);
                 if (tap) g_checkJSurfWRc = checkJSurfTap(scene, devDepth, beamsPtr, photonsPtr);
                 return f;
             }
@@ -22368,8 +22368,13 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 if (batch) held = batch->sceneHold(scene);
                 else { holdOwner.reset(cudaHoldScene(scene)); held = holdOwner.get(); }
             }
+            // The films, queues and surface map every epoch of this frame renders with, kept between them.
+            std::unique_ptr<CudaBdptBuffers, void (*)(CudaBdptBuffers*)> bufsOwner(
+                useGpu ? cudaBdptBuffersMake() : nullptr, cudaBdptBuffersRelease);
+            CudaBdptBuffers* const bufs = bufsOwner.get();
 #else
             const CudaSceneHold* const held = nullptr;
+            CudaBdptBuffers* const bufs = nullptr;
 #endif
             if (!beamsPtr && !photonsPtr && blurEpochsJ) {
                 // No map: mode D exactly, so it blurs as mode D does, each sample at its own time
@@ -22380,7 +22385,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             if ((!beamsPtr && !photonsPtr) || (g_beamFreeze && !blurEpochsJ) || !prog || !prog->report) {
                 if (prog && prog->lightEpochs && (beamsPtr || photonsPtr) && !fixedEpochs)
                     *prog->lightEpochs = (long long)(lsEpochBase + 1);   // epoch 0's, held throughout
-                return renderEpoch(sppTarget, prog, held);
+                return renderEpoch(sppTarget, prog, held, bufs);
             }
             using clk = std::chrono::steady_clock;
             Film acc; acc.resX = res; acc.resY = resY; acc.alloc();
@@ -22700,7 +22705,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                                      : nFixed ? std::min<long long>((long long)(want + 1) * epLen, total)
                                                   - (base + sppAll)
                                      : countEpochs ? countLen : sppTarget - sppAll,
-                                     &inner, held);
+                                     &inner, held, bufs);
                 const double callSec = std::chrono::duration<double>(clk::now() - tg).count();
                 long long setupWork = 0;
                 const long long cw = callWorkJ(cw0, /*during*/false, &setupWork);

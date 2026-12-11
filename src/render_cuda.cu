@@ -3693,13 +3693,70 @@ struct JSurfDev {
         ptsCap = misCap = cellKeyCap = orderCap = cellStartCap = tagCap = 0;
         arena.release();
     }
-    // A local of renderBdptCuda, so the destructor is the release: seven device buffers, one of
-    // them the photon slab, must not survive the call that made them.
+    // Of a call's buffers (CudaBdptBuffers), released with them: seven device buffers, one of
+    // them the photon slab.
     ~JSurfDev() { release(); }
     JSurfDev() = default;
     JSurfDev(const JSurfDev&) = delete;
     JSurfDev& operator=(const JSurfDev&) = delete;
 };
+
+// What mode J's calls of one frame keep from each to the next (cudaBdptBuffersMake): the films, the surface map's
+// buffers (grown, not remade), and the beam and point-merge queues with their counters and the waves' timing events,
+// each queue made by the first call that wants it and kept as that call sized it. A frame of short epochs made and
+// freed them every call: 919 allocations and 2263 frees over a 64-epoch render of the glass box, 0.5 s of its 3.3
+// (J-EPOCH-HOST). A call given none keeps its own, released on every way out (a launch that fails on the RT cores
+// under -rtcores on throws).
+struct CudaBdptBuffers {
+    double* cam = nullptr;
+    double* splat = nullptr;
+    size_t npix = 0;   // the films' pixels
+    JSurfDev jdev;
+    gpu::DWfQueue wq{};   // the beam queue, where made (wq.segs)
+    int* wfCounters = nullptr;
+    cudaEvent_t wfEv[4] = {};
+    gpu::DSurfQueue sq{};   // the point-merge queue, where made (sq.reqs)
+    int* sqCounters = nullptr;
+    cudaEvent_t sqEv[2] = {};
+    // its sizing done, so the frame's calls keep what it made: a queue, or none for want of room
+    bool sqSized = false;
+    bool sqShrunk = false;   // FTRACE_SURFWFCAP took effect
+    void release() {
+        cudaFree(cam);
+        cudaFree(splat);
+        cam = splat = nullptr;
+        npix = 0;
+        jdev.release();
+        for (cudaEvent_t& e : wfEv) {
+            if (e) cudaEventDestroy(e);
+            e = nullptr;
+        }
+        cudaFree(wq.segs);
+        cudaFree(wq.hits);
+        cudaFree(wq.resume);
+        cudaFree(wq.chroma);
+        cudaFree(wfCounters);
+        wq = gpu::DWfQueue{};
+        wfCounters = nullptr;
+        for (cudaEvent_t& e : sqEv) {
+            if (e) cudaEventDestroy(e);
+            e = nullptr;
+        }
+        cudaFree(sq.reqs);
+        cudaFree(sq.spec);
+        cudaFree(sq.chroma);
+        cudaFree(sqCounters);
+        sq = gpu::DSurfQueue{};
+        sqCounters = nullptr;
+        sqSized = sqShrunk = false;
+    }
+    CudaBdptBuffers() = default;
+    CudaBdptBuffers(const CudaBdptBuffers&) = delete;
+    CudaBdptBuffers& operator=(const CudaBdptBuffers&) = delete;
+    ~CudaBdptBuffers() { release(); }
+};
+CudaBdptBuffers* cudaBdptBuffersMake() { return cudaAvailable() ? new CudaBdptBuffers : nullptr; }
+void cudaBdptBuffersRelease(CudaBdptBuffers* b) { delete b; }
 
 // The device light pass's salt. "JSURFDEL" as a base, XORed with `-seed` and with the
 // ABSOLUTE SAMPLE INDEX this call starts at -- which is what makes consecutive light-side
@@ -4312,7 +4369,7 @@ static bool surfGatherQueued() {
 Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                     long long spp, int maxDepth, bool diffraction, const SppProgress* prog,
                     int heroC, const BeamMap* bmap, const StageProgress* stage,
-                    const bdpt::SurfMap* smap, const CudaSceneHold* held) {
+                    const bdpt::SurfMap* smap, const CudaSceneHold* held, CudaBdptBuffers* bufs) {
     using namespace gpu;
     Film out; out.resX = resX; out.resY = resY; out.alloc();
     g_lastBdptWork = 0;
@@ -4376,11 +4433,20 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
               (const void*)kWfSurfGather});
 
     const size_t npix = (size_t)resX * resY;
-    double* d_cam   = nullptr; CUDA_CHECK(cudaMalloc(&d_cam,   npix * 3 * sizeof(double)));
-    double* d_splat = nullptr; CUDA_CHECK(cudaMalloc(&d_splat, npix * 3 * sizeof(double)));
-    DeviceFrees films;   // freed on every way out, as `up` is
-    films.add(d_cam);
-    films.add(d_splat);
+    // The call's films, queues and surface map: its frame's (`bufs`), else its own, released on every way out.
+    CudaBdptBuffers ownBufs;
+    CudaBdptBuffers& B = bufs ? *bufs : ownBufs;
+    if (B.npix != npix) {
+        cudaFree(B.cam);
+        cudaFree(B.splat);
+        B.cam = B.splat = nullptr;
+        B.npix = 0;
+        CUDA_CHECK(cudaMalloc(&B.cam, npix * 3 * sizeof(double)));
+        CUDA_CHECK(cudaMalloc(&B.splat, npix * 3 * sizeof(double)));
+        B.npix = npix;
+    }
+    double* const d_cam = B.cam;
+    double* const d_splat = B.splat;
     CUDA_CHECK(cudaMemset(d_cam,   0, npix * 3 * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_splat, 0, npix * 3 * sizeof(double)));
     // A CHUNKED render (gpuSppChunks) stops part-way: its kernels honour the device stop flag
@@ -4466,7 +4532,8 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // the same nPaths / radius / single realization as the host map it replaces, so this is a
     // clean A/B of WHERE the light side runs. It cannot be bit-identical -- the two walks draw
     // from different RNG streams -- so the acceptance test is statistical, per ROI.
-    JSurfDev jdev;
+    JSurfDev& jdev = B.jdev;
+    jdev.dropped = 0;   // this call's
     // DEFAULT 3 -- the device light pass, redrawn every block of samples (surfBlock). `-jhostlight` turns it off;
     // FTRACE_JDEVLIGHT still overrides both, because level 1 (device map, once per epoch) and
     // level 2 (that plus the host-vs-device map dump) are the two arms every measurement in
@@ -4622,29 +4689,13 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     const bool mergeOn = dbm.mergeOn();
     // WAVEFRONT gather queue (UPBP-CONV): sized for one wave of camera paths; the chunk is run
     // as consecutive waves. FTRACE_NOWAVEFRONT=1 forces the inline gather (the A/B control).
-    DWfQueue wq{};
-    int* d_wfCounters = nullptr;
-    // The point merges' queue (below), and the waves' timing events: with the beam queue's, freed on every way out
-    // (a launch that fails on the RT cores under -rtcores on throws), whatever each holds then.
-    DSurfQueue sq{};
-    int* d_sqCounters = nullptr;
-    cudaEvent_t sqEv[2] = {nullptr, nullptr};
-    cudaEvent_t wfEv[4] = {nullptr, nullptr, nullptr, nullptr};
-    DeviceFrees jFrees;
-    jFrees.add(wq.segs);
-    jFrees.add(wq.hits);
-    jFrees.add(wq.resume);
-    jFrees.add(wq.chroma);
-    jFrees.add(d_wfCounters);
-    jFrees.add(sq.reqs);
-    jFrees.add(sq.spec);
-    jFrees.add(sq.chroma);
-    jFrees.add(d_sqCounters);
-    for (auto& e : sqEv) jFrees.addEvent(e);
-    for (auto& e : wfEv) jFrees.addEvent(e);
-    long long waveSamples = 0;
-    if (dbm.gathers() &&
-        !(std::getenv("FTRACE_NOWAVEFRONT") && std::atoi(std::getenv("FTRACE_NOWAVEFRONT")) != 0)) {
+    // It is the frame's (B), made by the first call that wants it and kept; this call's view of it (`wq`) carries the
+    // call's own wave order, and a call that wants none sees none.
+    const bool wantWq = dbm.gathers() &&
+                        !(std::getenv("FTRACE_NOWAVEFRONT") && std::atoi(std::getenv("FTRACE_NOWAVEFRONT")) != 0);
+    if (wantWq && !B.wq.segs) {
+        DWfQueue& wq = B.wq;
+        int*& d_wfCounters = B.wfCounters;
         const int segCap = kWfSegCap;        // 408 B each (~428 MB), 104 of them JSPEC's
         int hitCap = kWfHitCap;              // 16 B each  (512 MB): a dense map yields thousands of
                                              // candidates per segment (_fog_cornell: ~2000), and what
@@ -4684,6 +4735,13 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         CUDA_CHECK(cudaMalloc(&d_wfCounters, 4 * sizeof(int)));
         wq.nSegs = d_wfCounters; wq.nHits = d_wfCounters + 1; wq.overflow = d_wfCounters + 2;
         wq.segCap = segCap; wq.hitCap = hitCap;
+        for (auto& e : B.wfEv) CUDA_CHECK(cudaEventCreate(&e));
+    }
+    DWfQueue wq = wantWq ? B.wq : DWfQueue{};
+    int* const d_wfCounters = wantWq ? B.wfCounters : nullptr;
+    cudaEvent_t (&wfEv)[4] = B.wfEv;
+    long long waveSamples = 0;
+    if (wq.segs) {
         // The wave CEILING is one queued segment per path, not the worst case. It was
         // segCap / (maxDepth + 3) -- room for every path of the wave to queue its deepest walk --
         // which at `max_bounce 32` is 29 959 paths: fewer than the GPU holds resident, and each
@@ -4694,7 +4752,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         // and hits per path (sizeFor, and the previous chunk's per-band profile), and a wave
         // that outruns its estimate loses nothing: segments that do not fit are gathered inline,
         // hits that do not fit wait for a resume pass.
-        waveSamples = (long long)segCap;
+        waveSamples = (long long)wq.segCap;
         (void)maxDepth;
         // wave order (see DWfQueue): bands by default; FTRACE_WFSTRAT=1 = stratified, 32-pixel
         // runs on a power-of-two domain permuted by an odd golden-ratio multiplier under the mask
@@ -4712,8 +4770,14 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // kSurfReqCap requests (surfReqBytes each), or what an eighth of the memory left beside the
     // camera kernel's local memory holds. Its waves are sized by surfWave, below; a site past the
     // requests is gathered inline.
-    bool sqShrunk = false;   // FTRACE_SURFWFCAP took effect
-    if (dsm.kappaS > 0.0 && surfGatherQueued()) {
+    // It is the frame's (B) too, sized by the first call that wants it -- the room it leaves read then -- and kept, or
+    // its absence where there was no room.
+    const bool wantSq = dsm.kappaS > 0.0 && surfGatherQueued();
+    if (wantSq && !B.sqSized) {
+        B.sqSized = true;
+        DSurfQueue& sq = B.sq;
+        int*& d_sqCounters = B.sqCounters;
+        bool& sqShrunk = B.sqShrunk;
         size_t freeB = 0, totalB = 0;
         (void)cudaMemGetInfo(&freeB, &totalB);
         // The camera pass's first launch reserves its local memory after this, unless an earlier
@@ -4742,7 +4806,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
             CUDA_CHECK(cudaMalloc(&d_sqCounters, 3 * sizeof(int)));
             CUDA_CHECK(cudaMemset(d_sqCounters, 0, 3 * sizeof(int)));
             sq.nReqs = d_sqCounters; sq.overflow = d_sqCounters + 1; sq.carried = d_sqCounters + 2;
-            for (auto& e : sqEv) CUDA_CHECK(cudaEventCreate(&e));
+            for (auto& e : B.sqEv) CUDA_CHECK(cudaEventCreate(&e));
         } else {
             static bool said = false;
             if (!said) {
@@ -4753,6 +4817,11 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
             }
         }
     }
+    const DSurfQueue sq = wantSq ? B.sq : DSurfQueue{};
+    int* const d_sqCounters = sq.reqs ? B.sqCounters : nullptr;
+    cudaEvent_t (&sqEv)[2] = B.sqEv;
+    const bool sqShrunk = B.sqShrunk;
+    if (sq.reqs) CUDA_CHECK(cudaMemset(d_sqCounters, 0, 3 * sizeof(int)));   // this call's counts
     long long sqSites = 0, sqPaths = 0;
     double sqMsGather = 0.0;
     long long wfWaves = 0, wfInlineSegs = 0, wfResumes = 0, wfDeferred = 0, wfLastHits = 0;
@@ -4761,7 +4830,6 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // time around each wave (the wave already syncs on the counter copy, so the elapsed-time
     // queries are free). Reported with the queue use at the end of the render.
     double wfMsWalk = 0.0, wfMsHits = 0.0, wfMsEval = 0.0, wfMsWall = 0.0;
-    if (wq.segs) for (auto& e : wfEv) CUDA_CHECK(cudaEventCreate(&e));
     // The PROFILE: what every band of the previous chunk produced, in hits, segments and
     // point-merge sites per path, keyed by pixel slot so chunks of different spp line up. A stop
     // that cut the chunk short leaves it as it was. Stationary across chunks
