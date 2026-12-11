@@ -1867,13 +1867,14 @@ constexpr bool kMotionLive = true;
 #define FT_OT_NOINLINE
 #define FT_OT_NOINLINE_ELSE_INLINE inline
 #endif
-// A function the OptiX build inlines into its callers, where the CUDA kernels leave the choice to the compiler: one
-// a direct callable reaches that reads the path's time (dMotionU, a launch index's record) and makes no OptiX call,
-// which a program's module may not hold out of line -- the programs for motion fail to link, an unresolved copy of
-// the function in each program that calls it (BDPT's lobe, densities and weights: DVertexLobeT, dVertexPdfF,
-// dMisWeight, ...). tools/optix_dc_graph.py fails the build on one. A function that makes an OptiX call is inlined
-// by OptiX itself.
-#ifdef FT_OPTIX
+// A function the OptiX programs for motion inline into its callers, where every other build leaves the choice to the
+// compiler: one a direct callable reaches that reads the path's time (dMotionU, a launch index's record) and makes no
+// OptiX call, which a program's module may not hold out of line -- the programs for motion fail to link, an
+// unresolved copy of the function in each program that calls it (BDPT's lobe, densities and weights: DVertexLobeT,
+// dVertexPdfF, dMisWeight, ...). tools/optix_dc_graph.py fails the build on one. A function that makes an OptiX call
+// is inlined by OptiX itself. The programs that hold the time still read a constant there, and keep them out of line:
+// inlined, their BDPT frames grew from 22.8 KB a thread to 28.7.
+#if defined(FT_OPTIX) && FT_OT_MOTION
 #define FT_OT_INLINE __forceinline__
 #else
 #define FT_OT_INLINE

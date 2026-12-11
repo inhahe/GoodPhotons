@@ -14133,9 +14133,11 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   OptiX will not link a function a direct callable calls out of line that reads the launch index (the path's
   time, `dMotionU`) and makes no OptiX call: the programs for motion failed with an unresolved copy of it in each
   program. BDPT's lobe, densities, emission and weights read the time (the hit state's `dVertHit`, the light's
-  radius, an aimed quad), so the OptiX build inlines them (`FT_OT_INLINE`: `DVertexLobeT`'s `prepare`, `f`, `pdf`,
-  `dBsdfF`, `dBsdfPdf`, `dBsdfFAdjoint`, `dVertexPdfF`, `dVertexPdfLightF`, `dVertexLe`, `dSunOriginPdf`,
-  `dMisWeight`), the CUDA kernels as before; `tools/optix_dc_graph.py` fails the build on such a function
+  radius, an aimed quad), so the programs for motion inline them (`FT_OT_INLINE`: `DVertexLobeT`'s `prepare`, `f`,
+  `pdf`, `dBsdfF`, `dBsdfPdf`, `dBsdfFAdjoint`, `dVertexPdfF`, `dVertexPdfLightF`, `dVertexLe`, `dSunOriginPdf`,
+  `dMisWeight`), the CUDA kernels and the programs that hold the time still as before (there they read a constant,
+  and inlined their frames grew from 22.8 KB a thread to 28.7, 0.466.3); `tools/optix_dc_graph.py` fails the build
+  on such a function
   (`launch_index_readers`: reached from a direct callable, reading `%tid`, no OptiX call), where before it showed
   only when a moving scene's render first loaded the programs. (The intersection programs' own out-of-line
   readers, `dOtIntersectMover`, link.)
@@ -14151,13 +14153,13 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   launches to `kBdptT`, which draws the same samples. The VRAM preflight weighs the same route at its stack
   (`cudaBdptDRoute`, given the camera; the meter's frames too, each by its own camera). The render's upload and films are
   freed on every way out (`UploadGuard`, `DeviceFrees`), `-rtcores on`'s throw too.
-  The frames (FTRACE_RTCORES_DEBUG): the sample's 13.8 KB (the hero's 14.7, the deep stacks' 31.2 and 37.5), the
-  walk's 8.0: a 22.8 KB stack a thread (29.6 KB in the programs for motion, 45.5 with the deep stacks), against
-  the CUDA kernel's 15.1 KB of local memory. Compiled to 160 registers (`kMaxRegistersBdpt`; 176 for the other
-  families). Measured (0.466.0, RTX 4090; 256 spp at 320x180, the render's own time): the glass box 1.82 s
-  against 5.02 (2.8x), in fog 2.17 against 7.09 (3.3x), rtbench_meshes 5.27 against 12.9 (2.4x), sunlit glass
-  1.37 against 2.97 (2.2x); the samples alone 3.0-3.5x. The first launch in a process waits ~0.3 s (known-issues,
-  the photon programs' first launch: 390 k instructions, each sample inlining the connections).
+  The frames (FTRACE_RTCORES_DEBUG): the sample's 13.7 KB (the hero's 14.7, the deep stacks' 31.2 and 37.5), the
+  walk's 8.0: a 22.7 KB stack a thread (45.5 with the deep stacks; in the programs for motion, which inline the
+  lobe and the weights, 29.5 and 52.2), against the CUDA kernel's 15.1 KB of local memory. Measured (0.466.3,
+  RTX 4090; 256 spp at 320x180, the render's own time): the glass box 1.65 s against 5.02 (3.0x), in fog 1.96
+  against 7.09 (3.6x), rtbench_meshes 4.99 against 12.9 (2.6x), sunlit glass 1.21 against 2.97 (2.5x); the
+  samples alone 3.1-3.8x. The first launch in a process waits ~0.25 s for the local memory's reservation
+  (known-issues, the first launch in a process).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell

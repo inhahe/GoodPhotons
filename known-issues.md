@@ -697,10 +697,10 @@ cameras on the RT cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on
 wavefront backend.
 
 **Mode D (RT-MODES stage 7a, 0.466.0):** kBdptT's work shared with a fourth family's raygen (`bdSamples`), each
-instantiation's sample a direct callable whose frame holds its vertex stacks (13.8 KB, the hero's 14.7, the deep
-stacks' 31.2 and 37.5), the subpaths' walk one more (8.0 KB): a 22.8 KB stack a thread against the CUDA kernel's
-15.1 KB local memory. At 256 spp and 320x180 2.8x the CUDA kernel on the glass box, 3.3x in fog, 2.4x on
-rtbench_meshes, the samples alone 3.0-3.5x. Mode J's merges and mode U stay on the CUDA kernels.
+instantiation's sample a direct callable whose frame holds its vertex stacks (13.7 KB, the hero's 14.7, the deep
+stacks' 31.2 and 37.5), the subpaths' walk one more (8.0 KB): a 22.7 KB stack a thread against the CUDA kernel's
+15.1 KB local memory. At 256 spp and 320x180 3.0x the CUDA kernel on the glass box, 3.6x in fog, 2.6x on
+rtbench_meshes, the samples alone 3.1-3.8x (0.466.3). Mode J's merges and mode U stay on the CUDA kernels.
 
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
@@ -715,7 +715,7 @@ each of the gather's four `dGatherCoverage` call sites, 220 k instructions in th
 statistics) against 0.459.0's 169 k. With `dGatherCoverage` a direct callable they are 170 k, and the first
 chunk takes what the others do.
 
-**The first launch in a process waits for the local memory's reservation (0.466.1):** a stack for each of the card's resident threads, ~40 ms a GB -- 25.8 KB, the photon programs', ~210 ms; the BDPT programs' 22.8-29.6 KB ~300 ms; kTrace's 14.5 KB ~70 ms. Measured through the CUDA runtime's stack limit (RT-SPEC-SLOW, above), which also showed a CUDA kernel launched between the programs' launches remaking it (fixed: holdStack). So the code's size, below, was likely the stack's: 0.460.1's direct callable took the footprint's frames out of the gather's chain too. The lever is the stack (RT-SHADE). What follows is the account as it stood.
+**The first launch in a process waits for the local memory's reservation (0.466.1):** a stack for each of the card's resident threads, ~40 ms a GB -- 25.8 KB, the photon programs', ~210 ms; the BDPT programs' 22.7 KB ~250 ms (0.466.3; 28.7 KB, ~300 ms, while they inlined the lobe and the weights); kTrace's 14.5 KB ~70 ms. Measured through the CUDA runtime's stack limit (RT-SPEC-SLOW, above), which also showed a CUDA kernel launched between the programs' launches remaking it (fixed: holdStack). So the code's size, below, was likely the stack's: 0.460.1's direct callable took the footprint's frames out of the gather's chain too. The lever is the stack (RT-SHADE). What follows is the account as it stood.
 
 **Open: the photon programs' first launch in a process waits ~0.17 s the same way** (14 ms in `optixLaunch`,
 ~160 ms of an idle GPU; 0.458.0 on), at 198 k instructions. A guess that fits all four programs measured --

@@ -5407,7 +5407,7 @@ static bool localFits(size_t need) {
     return need - reused + kVramHeadroomBytes <= freeB;
 }
 // Whether mode D's programs, prepared into `prog` for instantiation `pick`, may take its samples for their stack. Their
-// frames are larger than kBdptT's local memory (22.8 KB a thread against 15.1 at the default depth), so where the card
+// frames are larger than kBdptT's local memory (22.7 KB a thread against 15.1 at the default depth), so where the card
 // holds the CUDA kernel's reservation and not theirs, the CUDA kernel's (`why` says so). Where it holds neither, the
 // VRAM preflight sends the render to the CPU either way.
 static bool bdptStackFits(const optixrender::Prepared& prog, const BdptPick& pick, std::string& why) {

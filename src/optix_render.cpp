@@ -106,17 +106,16 @@ static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_
                   kMaxDcDepth >= FT_OT_RG_DEPTH_gather && kMaxDcDepth >= FT_OT_RG_DEPTH_sppmVisible &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather && kMaxDcDepth >= FT_OT_RG_DEPTH_bdpt,
               "the direct-call graph is deeper than the pipeline is linked for");
-// The registers a thread the programs are compiled to, a family's own (FamilyDesc::maxRegisters;
-// FTRACE_RTCORES_MAXREG overrides it). The shading's time is local memory: at OptiX's own 128, Nsight counts ~16
-// warps an SM active, whose frames and spills outgrow the L2 and stream to DRAM; at 176, ~8, the L2 holding 95 %
-// of reads. Measured on an RTX 4090 for mode R's programs against 128: 16 % off rtbench_meshes' time, 30 % off a
-// glass box's, 37 % off it at one wavelength, 34 % off the box in fog's; 160 less, 192 the same, 232 and 255 a
-// little less. BDPT's (2026-12-10, its samples a second at 320x180): 160 against 176 4 % faster on rtbench_meshes,
-// 3 % in fog, 1 % on the glass box; 128 the box's 9 % slower, 208 and 255 as 176. Unmeasured on other cards,
-// where the same mechanism holds (the smaller their L2, the more). The step is sharp, so a change to the programs
-// can move it: sweep FTRACE_RTCORES_MAXREG again.
+// The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The shading's
+// time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
+// outgrow the L2 and stream to DRAM; at 176, ~8, the L2 holding 95 % of reads. Measured on an RTX 4090
+// against 128: 16 % off rtbench_meshes' time, 30 % off a glass box's, 37 % off it at one wavelength, 34 % off
+// the box in fog's; 160 less, 192 the same, 232 and 255 a little less. The BDPT programs' (0.466.3, their
+// samples a second at 320x180): 176 2 % faster than 160 on the glass box, the same on rtbench_meshes and in fog
+// (with BDPT's lobe and weights inlined, 0.466.0, 160 had been 1-4 % faster). Unmeasured on other cards, where
+// the same mechanism holds (the smaller their L2, the more). The step is sharp, so a change to the programs can
+// move it: sweep FTRACE_RTCORES_MAXREG again.
 constexpr unsigned kMaxRegisters = 176;
-constexpr unsigned kMaxRegistersBdpt = 160;
 // The direct callables only some renders reach (prepare's `reach`): the split loop of a render that splits at
 // dispersion (-herosplit: bkRadianceHero's, which runs the single-wavelength loop inside its own frame), and the
 // hair code of a scene with a hair material -- the backward walk's alone. A render that cannot reach one has a
@@ -207,27 +206,26 @@ struct FamilyDesc {
     // it run there: the footprint walk's crossing queries, a camera leg's through the faces light passes straight
     // on (optix_render_dc.h: FT_OT_FAMILY_CROSSINGS, FT_OT_FAMILY_PASS_STRAIGHT).
     bool triAnyHit;
-    unsigned maxRegisters;   // the registers a thread its programs are compiled to (kMaxRegisters)
 };
 const FamilyDesc kFamilies[kNumFamilies] = {
     {"OptiX render programs", kBackwardRaygens, (unsigned)std::size(kBackwardRaygens), kBackwardCallables,
      kBackwardCalls, (unsigned)std::size(kBackwardCallables), kBackwardReachOnly,
      (unsigned)std::size(kBackwardReachOnly), {ftraceOptixBackwardIr, ftraceOptixBackwardMotionIr},
      {&ftraceOptixBackwardIrSize, &ftraceOptixBackwardMotionIrSize},
-     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_BACKWARD) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_BACKWARD), kMaxRegisters},
+     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_BACKWARD) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_BACKWARD)},
     {"OptiX photon programs", kForwardRaygens, (unsigned)std::size(kForwardRaygens), kForwardCallables,
      kForwardCalls, (unsigned)std::size(kForwardCallables), kForwardReachOnly,
      (unsigned)std::size(kForwardReachOnly),
      {ftraceOptixForwardIr, ftraceOptixForwardMotionIr}, {&ftraceOptixForwardIrSize, &ftraceOptixForwardMotionIrSize},
-     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_FORWARD) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_FORWARD), kMaxRegisters},
+     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_FORWARD) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_FORWARD)},
     {"OptiX gather programs", kGatherRaygens, (unsigned)std::size(kGatherRaygens), kGatherCallables, kGatherCalls,
      (unsigned)std::size(kGatherCallables), nullptr, 0, {ftraceOptixGatherIr, ftraceOptixGatherMotionIr},
      {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize},
-     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_GATHER) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_GATHER), kMaxRegisters},
+     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_GATHER) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_GATHER)},
     {"OptiX BDPT programs", kBdptRaygens, (unsigned)std::size(kBdptRaygens), kBdptCallables, kBdptCalls,
      (unsigned)std::size(kBdptCallables), kBdptReachOnly, (unsigned)std::size(kBdptReachOnly),
      {ftraceOptixBdptIr, ftraceOptixBdptMotionIr}, {&ftraceOptixBdptIrSize, &ftraceOptixBdptMotionIrSize},
-     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_BDPT) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_BDPT), kMaxRegistersBdpt},
+     FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY_BDPT) || FT_OT_FAMILY_PASS_STRAIGHT(FT_OT_FAMILY_BDPT)},
 };
 static_assert(kBackward == FT_OT_FAMILY_BACKWARD && kForward == FT_OT_FAMILY_FORWARD &&
                   kMapGather == FT_OT_FAMILY_GATHER && kBdpt == FT_OT_FAMILY_BDPT,
@@ -299,8 +297,7 @@ State* g_state = nullptr;
 // by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
 // cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
 // frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
-// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (a family's
-// FamilyDesc::maxRegisters).
+// FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters).
 // FTRACE_RTCORES_MOTION=1: every scene rendered with the programs for motion (prepare), to measure them.
 int debugLevel() {
     static const int level = [] {
@@ -453,7 +450,7 @@ bool makePipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     const FamilyDesc& fd = kFamilies[family];
     const unsigned numRaygens = fd.numRaygens, numCallables = fd.numCallables;
     OptixModuleCompileOptions mco{};
-    mco.maxRegisterCount = envUInt("FTRACE_RTCORES_MAXREG", fd.maxRegisters, 0, 255);
+    mco.maxRegisterCount = envUInt("FTRACE_RTCORES_MAXREG", kMaxRegisters, 0, 255);
     if (debugging()) std::printf("[rtcores] compiling to %u registers a thread (0: OptiX's own)\n", mco.maxRegisterCount);
     mco.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     mco.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;

@@ -982,7 +982,7 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      7a done (0.466.0; design.md, *Mode D's samples*): kBdptT's work is render_cuda_bdpt.cuh's `bdSamples`, the
      CUDA kernel's and `__raygen__bdpt`'s; each instantiation's `bdSample` a direct callable (its frame the
      vertex stacks, the connections inlined), the subpaths' walk one more; the deep stacks' frames only in a deep
-     render's stack. 2.8x the CUDA kernel on the glass box, 2.4x on rtbench_meshes. The stratified waves are
+     render's stack. 3.0x the CUDA kernel on the glass box, 2.6x on rtbench_meshes. The stratified waves are
      mode J's (MERGE), so they go with 7b.
      7b. Mode J (MERGE true): the beam and surface merges, kJSurfLightT's light side. What it needs beside
      7a's: the MERGE instantiations as programs (NS 0 alone, both depths; STRAT is the loop's, so the raygen
