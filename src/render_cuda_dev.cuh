@@ -10043,9 +10043,10 @@ struct DSunAim {
 struct DSurfTap;
 // What the BDPT kernels read from device globals the host sets by symbol -- the constants c_jSpecOn, c_jChroma,
 // c_jTrSpec, c_jDispAll, c_jDeltaMerge, c_sunAim*, c_jHalf, c_dbgOnlyS/T, c_route* and c_surfTap, and the work
-// count g_dWork -- as the OptiX build's BDPT launch carries them (DOtBdptLaunch::knobs): a module's globals are its
-// own, which the host cannot set by symbol, so the programs read the launch's (dOtBdptKnobs, optix_render_dev.cu)
-// -- the bdpt family's alone. `sunAim`, `surfTap` and `work` (the CUDA module's g_dWork) are never null there.
+// count g_dWork -- as the OptiX build's BDPT and VCM launches carry them (DOtBdptLaunch::knobs,
+// DOtVcmLaunch::knobs): a module's globals are its own, which the host cannot set by symbol, so the programs read
+// the launch's (dOtBdptKnobs, optix_render_dev.cu) -- those two families' alone. `sunAim`, `surfTap` and `work`
+// (the CUDA module's g_dWork) are never null there.
 struct DBdptKnobs {
     int jSpecOn, jChroma, jTrSpec, jDispAll, jDeltaMerge, jHalf, dbgOnlyS, dbgOnlyT;
     int routeOn, routeDefault, routeAnyMedJ;

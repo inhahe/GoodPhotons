@@ -13,10 +13,10 @@
 //
 // It is compiled once a family of programs (FT_OT_FAMILY, optix_render_dc.h): the backward walk's (mode R's
 // raygen), the forward trace's (the photon passes'), the gathers' (mode M's camera side, and mode S's visible
-// points and gathers) and BDPT's (modes D's and J's), each its own module -- BDPT's split by reach into several
-// (FT_OT_PART), which one pipeline links, so what each defines out of line is static -- with its own launch
-// parameters, raygens and direct callables, and each in two variants, the time held at the instant or not
-// (FT_OT_MOTION).
+// points and gathers), BDPT's (modes D's and J's) and VCM's (mode U's), each its own module -- BDPT's split by
+// reach into several (FT_OT_PART), which one pipeline links, so what each defines out of line is static -- with
+// its own launch parameters, raygens and direct callables, and each in two variants, the time held at the instant
+// or not (FT_OT_MOTION).
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
 #include <optix.h>
@@ -31,7 +31,8 @@
 #include "render_cuda_dev2.cuh"   // mode U's passes (vcmLightSamples, vcmCameraSamples)
 #endif
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
-// face, dFaceKindsAt's count): those whose code walks a footprint, the gather's and BDPT's (mode J's point merges).
+// face, dFaceKindsAt's count): those whose code walks a footprint, the gather's, BDPT's (mode J's point merges) and
+// VCM's (mode U's inline merges).
 #define FT_OT_CROSSINGS FT_OT_FAMILY_CROSSINGS(FT_OT_FAMILY)
 // Whether they answer a camera leg's occlusion query through the faces light passes straight on (kOtPassStraight):
 // the forward trace's, whose camera splats walk those legs.

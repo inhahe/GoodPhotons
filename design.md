@@ -10746,7 +10746,7 @@ as the one at fault.
   one list, each lane testing its own and the warp weighing those that pass 32 at a time
   (`dSiteListWarp`, since 0.450.33; mode J's queued gather's walk too), and lane 0 adds the sum to
   `accum` by atomics. The per-vertex work is `dVcmMergeSum`, whose inline merge takes the list on its
-  own thread (`dSiteListWalk`, mode J's inline gather's walk too): a site the full
+  own thread (a `DSiteCursor` over every entry, as mode J's inline gather's walk is): a site the full
   queue turns away, a site whose 27 cells hold at most 32 light vertices (`kVcmInlineMax`: a warp
   would idle on it, and its request costs more than its merge), or every site under
   `FTRACE_NOVCMWF=1`; a site whose cells hold none is skipped. Both take the coat's film thickness
@@ -10866,9 +10866,11 @@ as the one at fault.
   passing lane writing at its prefix), and whenever 32 are queued each lane weighs one; the rest
   once the list is done, from the same one call (so the weighing is inlined once), and the walk ends
   with the first round some lane found empty (`__all_sync`: the lanes take consecutive entries). The
-  inline merge keeps the one-thread walk (`dSiteListWalk`); both walk the list by one cursor
+  inline merge keeps the one-thread walk, calling the weighing (`dVcmMergeWeigh`) itself rather than through
+  a lambda, which the OptiX programs for motion could not inline; both walk the list by one cursor
   (`DSiteCursor`), and which a caller takes is a template parameter. The gather's copy is inlined into
-  `kVcmMergeGather`; the camera kernel's is kept out of line (`dVcmMergeSumInline`, `__noinline__`):
+  `kVcmMergeGather`; the camera kernel's is kept out of line (`dVcmMergeSumInline`, `__noinline__`, but for
+  the OptiX programs for motion, which inline it):
   inlined into the camera kernel, which sits at the register cap, the merge ran mode U's renders a
   fifth slower. 0.450.35's one call site and inlined gather (from the reviews) took the 640x480
   bowl's gather another 14 % (7.15 -> 6.14 s).
@@ -14228,8 +14230,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   (`vcFootprint`: dSurfFootprint's dispatcher picks the family's entry), so the family answers crossing
   queries. Its launch (`DOtVcmLaunch`) carries the knobs as BDPT's does (the aimed sun, the JSPEC switch:
   `jKnobsHost`), the pass's camera behind a pointer, and the passes' arguments. The session decides the route
-  at its start (`OtVcm`, otRouteDecide before the upload), each pass's two launches hold the programs' stack
-  (the compaction, the grid and `kVcmMergeGather` stay CUDA's between them), and a launch that fails sends the
+  at its start (`OtVcm`, otRouteDecide before the upload), each pass's launches -- its light subpaths', and its
+  camera paths' a wave each -- hold the programs' stack (the compaction, the grid and `kVcmMergeGather` stay
+  CUDA's between them), and a launch that fails sends the
   session's later ones to the CUDA kernels (`otVcmRun`; FTRACE_RTCORES_FAIL_VCM_LAUNCH). The preflight weighs
   the route (`cudaVcmRoute`, which now takes the scene and the paths' time). The programs for motion inline what
   reads the path's time (`dVcmScatter`, `dSampleSunOrigin`, `dSunOriginPdfAlong`, `dVcmMergeSumInline`:

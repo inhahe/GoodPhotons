@@ -2660,7 +2660,8 @@ __device__ __forceinline__ static bool dVcmMergeSum(const DScene& sc, const DVcm
     }
 }
 // The camera kernel's inline merge (dVcmMergeSum, its own thread's walk), kept out of line: inlined into
-// the camera kernel, which sits at the register cap, the merge ran mode U's renders a fifth slower.
+// the camera kernel, which sits at the register cap, the merge ran mode U's renders a fifth slower. The OptiX
+// programs for motion inline it (FT_OT_INLINE_ELSE_NOINLINE): it reads the path's time.
 template <int NS>
 __device__ FT_OT_INLINE_ELSE_NOINLINE static void dVcmMergeSumInline(const DScene& sc, const DVcmCtx& ctx, const DVcmGrid& grid,
                                                        const DVcmSite& site, int secStride, const DVertex& vt,

@@ -184,10 +184,10 @@ path went on differently: a few pixels, never the image's level.
             map's light pass and its third one after samples traced on the RT cores (the film holding both routes'),
             the image the clean render's in light and pixels (its maps drawn from there on the
             CUDA kernel, the clean render's on the RT cores; that its failure under -rtcores on frees its queues is
-            tools/check_rt_fail_frees.py's to show). Mode U's (FTRACE_RTCORES_FAIL_VCM_LAUNCH): a pass's light
-            subpaths (its first launch) or its camera paths (its second) failing under auto sends the session's
-            later launches to the CUDA kernels, the image the clean session's in light and pixels; under -rtcores
-            on the first fails it.
+            tools/check_rt_fail_frees.py's to show). Mode U's (FTRACE_RTCORES_FAIL_VCM_LAUNCH), at one sample: its
+            light subpaths' launch failing under auto sends the session to the CUDA kernels, the image theirs
+            (-rtcores off); its camera paths' (its second) leaves the light subpaths the RT cores', the image the
+            clean render's; under -rtcores on the first fails it.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -1252,26 +1252,28 @@ def main():
         if not cleanJ:
             print("  the clean mode-J render (exit %d) did not trace on the RT cores:%s%s" % (rcJ0, NL, tJ0[-600:]))
         rows += rowsJ
-        # Mode U's (FTRACE_RTCORES_FAIL_VCM_LAUNCH): its first launch (a pass's light subpaths) or its second (the
-        # pass's camera paths) failing under auto sends the session's launches from there to its CUDA kernels, the
-        # image the clean session's in light and pixels (its light subpaths drawn on the CUDA kernel from there,
-        # what its camera paths connect and merge to); under -rtcores on the first fails it.
-        uA = ["-spp", "8"]
+        # Mode U's (FTRACE_RTCORES_FAIL_VCM_LAUNCH), at one sample -- one pass: its first launch (the pass's light
+        # subpaths) failing under auto sends the session to its CUDA kernels, the image a render on them alone has
+        # (-rtcores off); its second (the pass's first wave of camera paths) leaves its light subpaths the RT
+        # cores', the image the clean render's, whose subpaths they are, as the samples' routes agree over one
+        # map (bdpt_agree). Under -rtcores on the first fails it.
+        uA = ["-spp", "1"]
         rcU0, tU0 = failing("U0", 0, "on", "U", uA)
-        cleanU = rcU0 == 0 and "[rtcores] mode-U passes trace on the RT cores" in tU0
+        rcUoff, _ = failing("Uoff", 0, "off", "U", uA)
+        cleanU = rcU0 == 0 and rcUoff == 0 and "[rtcores] mode-U passes trace on the RT cores" in tU0
         rowsU = []
-        for tag, n in (("U1", 1), ("U2", 2)):
+        for tag, n, ref in (("U1", 1, "Uoff"), ("U2", 2, "U0")):
             rc, t = failing(tag, n, "auto", "U", uA, "VCM")
             fell = rc == 0 and "warning: a mode-U pass failed on the RT cores" in t
             agree = None
             if fell and cleanU:
                 agree, _ = bdpt_agree(
-                    read_pfm(os.path.join(a.out, "fail_U0.pfm"), top_down=False).astype(np.float64),
-                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64),
-                    blocks=False)
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % ref), top_down=False).astype(np.float64),
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64))
             rowsU.append((bool(fell and agree), rc, t, "fell back" if fell else "DID NOT FALL BACK",
-                          "" if agree is None else (", the image the clean render's" if agree
-                                                    else ", THE IMAGE NOT THE CLEAN RENDER'S")))
+                          "" if agree is None else (", the image %s" % ("the CUDA kernels'" if ref == "Uoff"
+                                                                       else "the clean render's") if agree
+                                                    else ", THE IMAGE NOT THE %s'S" % ref.upper())))
         rcUon, tUon = failing("Uon", 1, "on", "U", uA, "VCM")
         failedU = rcUon != 0 and "-rtcores on: a mode-U pass failed on the RT cores" in tUon
         print("         mode U: the first launch under auto %s%s; the second %s%s; the first under -rtcores on %s"

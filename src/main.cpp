@@ -23289,8 +23289,10 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             if ((wantGpu || wantAuto) && !cam.hasLens() &&
                 (!cam.seesMotion(scene) || !cudaBlurUnsupported(scene, cam, 'U')) &&
                 cudaAvailable() && cudaVcmSupported(scene) && vramAffords('U')) {
-                VcmSession* sess = vcmSessionBegin(scene, cam, res, resY, diffraction, maxEdges,
-                                                   vcmHeroC);
+                // Ended on every way out, a thrown one too (-rtcores on's failure of a pass).
+                std::unique_ptr<VcmSession, void (*)(VcmSession*)> sessHold(
+                    vcmSessionBegin(scene, cam, res, resY, diffraction, maxEdges, vcmHeroC), vcmSessionEnd);
+                VcmSession* sess = sessHold.get();
                 if (sess) {
                     // The device line every other mode prints (runRender leaves U's to it).
                     printDeviceGpu(wantAuto);
@@ -23318,7 +23320,6 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                                                scene.absolute, timeBudgetSec, noiseTarget,
                                                runForever, intervalSec, preview,
                                                renderChunked, res, resY);
-                    vcmSessionEnd(sess);
                     return rc;
                 }
                 std::fprintf(stderr, "[device] VCM GPU session failed to start; using CPU\n");

@@ -80,12 +80,15 @@ def main():
     ap.add_argument("--list", default="FT_OT_DC_LIST_BACKWARD")
     a = ap.parse_args()
     ptx = open(a.ptx, encoding="utf-8", errors="replace").read()
-    # The list's lines: from its #define to the first line that does not continue it.
+    # The list's text: from its #define's (X) through the last line that continues it -- on that line or the ones
+    # after -- and its entries, X(label, ...), wherever they sit.
     src = open(a.labels, encoding="utf-8").read()
-    m = re.search(r"^#define " + re.escape(a.list) + r"\(X\)[^\n]*\n((?:[^\n]*\\\n)*[^\n]*)", src, re.M)
+    m = re.search(r"^#define " + re.escape(a.list) + r"\(X\)((?:[^\n]*\\\n)*[^\n]*)", src, re.M)
     if not m:
         raise SystemExit("no #define %s(X) in %s" % (a.list, a.labels))
-    labels = re.findall(r"^\s+X\((\w+),", m.group(1), re.M)
+    labels = re.findall(r"\bX\((\w+),", m.group(1))
+    if not labels:
+        raise SystemExit("#define %s(X) in %s lists no X(label, ...) entry" % (a.list, a.labels))
     funcs, calls, dcs = parse(ptx)
     programs = {n for n in funcs if n.startswith("__direct_callable__") or n.startswith("__raygen__")}
 
