@@ -560,13 +560,15 @@ waiting on the device). The fix it suggests: the epoch's buffers kept across epo
 constants that do not change between epochs set once. Not measured yet: how much of the remaining host time is
 the light side's own CPU work (`[jstats]` `setup`).
 
-## OPEN (2026-12-11): EXIT-WAIT — every ftrace process waits up to a quarter second at its exit
+## DONE (2026-12-11, 0.467.1): EXIT-WAIT — every ftrace process waited up to a quarter second at its exit
 
 `stopChannelEnd()` (main.cpp) joins the thread that watches for a `-stop` request, which sleeps 250 ms between its
 looks at the sentinel file, so the join waits out whatever is left of the sleep. Whole runs' wall times come in
 steps of ~0.25 s for it (mode B through mirrors, 2 M photons: 1.05, 1.30, 1.30 s across runs of one exe), which is
-what check_rtcores' photon cases time, and a batch of short renders pays it once each. The fix: the watcher waits on
-a condition variable that its end notifies, rather than sleeping.
+what check_rtcores' photon cases time, and a batch of short renders pays it once each. Fixed: the watcher waits on a
+condition variable that its end notifies, rather than sleeping -- B through mirrors' whole run 0.99 s (its median
+of six, no steps), a 32x32 CPU render 0.12 s against 0.28. `tools/check_exit_wait.py` holds it (FTRACE_EXIT_DEBUG:
+the watcher's end under 50 ms in each of eight runs; with the sleep put back it took 7-212 ms).
 
 ## OPEN (2026-12-10, 0.467.0): RT-STACK-BASE — a launch on the RT cores reserves its module's largest frame beside its stack
 

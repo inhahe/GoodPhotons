@@ -1819,8 +1819,10 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   is built once.
 
 - **`FTRACE_RTCORES_*` (mode `R` on the RT cores, diagnostics).** `FTRACE_RTCORES_DEBUG=1` (or any word but
-  a number) puts OptiX's log on stderr and prints the register budget, each direct callable's stack frame and
-  the pipeline's stack a thread; `=2` also raises OptiX's stack-overflow and trace-depth exceptions, which
+  a number) puts OptiX's log on stderr and prints the register budget, each direct callable's stack frame, the
+  pipeline's stack a thread and what its launches reserve a thread (the stack and, beside it, the module's
+  largest frame), and what each family's first launch took of the card's memory, warning where that is more than
+  it is weighed at; `=2` also raises OptiX's stack-overflow and trace-depth exceptions, which
   changes the compiled code. `FTRACE_RTCORES_NOCACHE=1` skips the driver's disk cache (a compile timed, and
   OptiX's log then holds each program's own frame and spills); `FTRACE_RTCORES_ONETHREAD=1` runs the compile's
   tasks on one thread. `FTRACE_RTCORES_MAXREG=<n>` compiles the programs to `n` registers a thread (`0`:
@@ -2051,6 +2053,10 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   toolchain change can break the GPU alone with no CUDA error and a plausible image — VS 2026's
   `copysign` did exactly that. `python tools/check_device_probe.py` wraps it as a pass/fail
   check, and `build.bat` runs it after every build.
+- **`FTRACE_EXIT_DEBUG=1` (diagnostic, 0.467.1).** Says at the end of a render how long the thread that
+  watches for `ftrace -stop` took to end (`[exit] the -stop watcher ended in ... ms`): under a millisecond,
+  where it once waited out up to a quarter second of sleep on every process. `python tools/check_exit_wait.py`
+  wraps it as a pass/fail check.
 - **`FTRACE_J_HALF` / `FTRACE_BEAM_DIAG` (mode-J diagnostics).** Mode `J` combines BDPT
   connections with the beam×ray merge, and when its image comes out at the wrong brightness
   the two halves are indistinguishable from the outside — a broken MIS weight and a beam map

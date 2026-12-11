@@ -13264,8 +13264,10 @@ invisible under a sandboxed shell) and `Local\` objects are per-session.
   (including the `-keepwindow` hold), holding a `scene -> output` line; removed by
   `stopChannelEnd()`. A stale one left by a hard kill is reaped by the next `-stop`,
   which probes the pid first.
-- `<pid>.stop` — written by `ftrace -stop <pid>`; a 250 ms watcher thread in the target
-  consumes it once, sets `g_extStopRequested` **and** `g_stopRequested`, then exits.
+- `<pid>.stop` — written by `ftrace -stop <pid>`; a watcher thread in the target, looking every
+  250 ms, consumes it once, sets `g_extStopRequested` **and** `g_stopRequested`, then exits. It
+  waits between looks on a condition variable that `stopChannelEnd()` notifies, so a process's end
+  does not wait out a sleep (0.467.1, EXIT-WAIT; `tools/check_exit_wait.py`).
 - `g_extStopRequested` is separate from `g_stopRequested` because the latter is cleared
   per frame by the `-serve` loop; an external stop means "shut the process down", so it
   must survive that clear — and it also breaks the `-keepwindow` hold.

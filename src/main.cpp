@@ -142,6 +142,7 @@
 #include <memory>
 #include <atomic>              // -stop: cross-thread flags for the external stop channel
 #include <mutex>               // guards the live-window title (the deposit monitor re-titles)
+#include <condition_variable>  // -stop: the watcher's wait, which its end wakes
 #include <filesystem>          // -review: scan a directory of rendered frames
 #include <optional>
 #include <functional>          // vramPreflight's route, asked again where it steps down
@@ -17936,6 +17937,10 @@ static void onInterrupt(int sig) {
 static std::atomic<bool>     g_extStopRequested{false};  // also breaks the -keepwindow hold
 static std::atomic<bool>     g_stopWatchQuit{false};
 static std::thread           g_stopWatchThread;
+// The watcher waits between its looks on this, so its end (stopChannelEnd) wakes it at once rather than after the
+// rest of a sleep: every process paid up to a look's interval at its exit.
+static std::mutex              g_stopWatchMu;
+static std::condition_variable g_stopWatchCv;
 static std::filesystem::path g_stopRunFile, g_stopSentinelFile, g_stopAckFile;
 
 // <temp>/ftrace, created on demand. Empty path = no usable temp dir (channel disabled).
@@ -18024,14 +18029,27 @@ static void stopChannelStart(const std::string& what) {
                 raiseStop();   // the one flag every render loop already polls
                 return;                // one-shot: never re-arm behind a later frame
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::unique_lock<std::mutex> lk(g_stopWatchMu);
+            g_stopWatchCv.wait_for(lk, std::chrono::milliseconds(250),
+                                   [] { return g_stopWatchQuit.load(std::memory_order_relaxed); });
         }
     });
 }
 
 static void stopChannelEnd() {
-    g_stopWatchQuit.store(true);
-    if (g_stopWatchThread.joinable()) g_stopWatchThread.join();
+    const auto t0 = std::chrono::steady_clock::now();
+    {   // set under the lock, so the watcher cannot miss it between its test and its wait
+        std::lock_guard<std::mutex> lk(g_stopWatchMu);
+        g_stopWatchQuit.store(true);
+    }
+    g_stopWatchCv.notify_all();
+    if (g_stopWatchThread.joinable()) {
+        g_stopWatchThread.join();
+        // FTRACE_EXIT_DEBUG=1: how long the watcher took to end (tools/check_exit_wait.py)
+        if (const char* e = std::getenv("FTRACE_EXIT_DEBUG"); e && *e && *e != '0')
+            std::printf("[exit] the -stop watcher ended in %.1f ms\n",
+                        1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
     std::error_code ec;
     if (!g_stopRunFile.empty()) std::filesystem::remove(g_stopRunFile, ec);
     // The ack has done its job once we are gone (the waiter keys off process liveness for
