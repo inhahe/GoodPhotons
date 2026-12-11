@@ -24,14 +24,16 @@
 //
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
 // loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward), the forward
-// trace's (the photon passes', __raygen__forward) and the gathers' (mode M's camera side, __raygen__gather, and
-// mode S's, __raygen__sppmVisible and __raygen__sppmGather). FT_OT_DC_LIST is the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose
-// dispatchers the device code still declares (never called there).
+// trace's (the photon passes', __raygen__forward), the gathers' (mode M's camera side, __raygen__gather, and
+// mode S's, __raygen__sppmVisible and __raygen__sppmGather) and BDPT's (mode D's, __raygen__bdpt). FT_OT_DC_LIST is
+// the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose dispatchers the device code still declares
+// (never called there).
 #pragma once
 
 #define FT_OT_FAMILY_BACKWARD 0
 #define FT_OT_FAMILY_FORWARD 1
 #define FT_OT_FAMILY_GATHER 2
+#define FT_OT_FAMILY_BDPT 3
 #ifndef FT_OT_FAMILY
 #define FT_OT_FAMILY FT_OT_FAMILY_BACKWARD
 #endif
@@ -70,6 +72,18 @@
     X(gaCoverage, (dGatherCoverage_otdc))                                                \
     X(gaSppmVisible, (sppmVisibleSamples_otdc))
 
+// BDPT's (mode D's): a sample of each instantiation (bdSample, render_cuda_bdpt.cuh; the scalar and the hero bundle
+// at the default stack and at the deep one), each a program whose frame holds its vertex stacks -- the deep ones'
+// only in a deep render's stack (kReachDeep) -- with the connections it makes, which it calls a hundred times a
+// sample, inlined into it; and the subpaths' walk (dRandomWalk), which each subpath calls once or twice, a program
+// rather than a copy in each of the four.
+#define FT_OT_DC_LIST_BDPT(X)                                                             \
+    X(bdWalk, (dRandomWalk_otdc))                                                        \
+    X(bdSample, (bdSample_otdc<0, BDPT_MAXDEPTH, false>))                                \
+    X(bdSampleHero, (bdSample_otdc<BDPT_NSEC, BDPT_MAXDEPTH, false>))                    \
+    X(bdSampleDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, false>))                           \
+    X(bdSampleHeroDeep, (bdSample_otdc<BDPT_NSEC, BDPT_DEEPDEPTH, false>))
+
 // Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
 // FT_OT_CROSSINGS, the host's FamilyDesc::triAnyHit): every family whose code reaches the footprint
 // (dWalkSegment, dFaceKindsAt), the gather's. A family that reaches it unnamed here fails when its module is
@@ -83,11 +97,14 @@
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_GATHER(X)
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X)
 #elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
 #define FT_OT_DC_LIST FT_OT_DC_LIST_GATHER
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X)
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_BDPT(X)
+#elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+#define FT_OT_DC_LIST FT_OT_DC_LIST_BDPT
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X)
 #else
 #define FT_OT_DC_LIST FT_OT_DC_LIST_BACKWARD
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X)
+#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X)
 #endif

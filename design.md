@@ -13914,19 +13914,21 @@ by the driver's OptiX the first time a render needs it -- about two minutes and 
 fails), once a build, since the driver caches it; that first launch's render time holds it. Mode R's
 `kBackward` and the raygen `__raygen__backward` run the same `bkSamples`, thread g of G over the chunk's
 samples, so the two draw the same random numbers; the photon trace's `kTrace` and `__raygen__forward` the same
-`fwSamples`, mode M's gather `kGather` and `__raygen__gather` the same `gaSamples`.
+`fwSamples`, mode M's gather `kGather` and `__raygen__gather` the same `gaSamples`, mode D's `kBdptT` and
+`__raygen__bdpt` the same `bdSamples`.
 
 - **Families of programs.** Each kind of launch is a family of its own (`FT_OT_FAMILY`, `optix_render_dc.h`):
   the backward walk's (mode R: `__raygen__backward`, launched with a `DOtLaunch`), the forward trace's (a
-  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`) and the gathers' (mode M's camera side,
+  photon pass: `__raygen__forward`, with a `DOtForwardLaunch`), the gathers' (mode M's camera side,
   `__raygen__gather`, and mode S's, `__raygen__sppmVisible` and `__raygen__sppmGather`, with a
-  `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for them).
+  `DOtGatherLaunch`; the unit includes `render_cuda_dev2.cuh` for them) and BDPT's (mode D: `__raygen__bdpt`,
+  with a `DOtBdptLaunch`; the unit includes `render_cuda_bdpt.cuh`).
   optix_render_dev.cu is compiled once a family, with the family's launch parameters (each begins with a
-  `DOtCommon`: the scene, the launch indices' threads and slots, the movers, the reach, and the gather's view
-  of `-stop` and its progress counter, `stopFlag`, `stopSeen`, `gatherDone`, null in the others), raygen and
-  direct callables (`FT_OT_DC_LIST_BACKWARD`, `_FORWARD`, `_GATHER`; the other families' dispatchers are still
-  declared, `FT_OT_DC_LIST_OTHER`, their ids a number no table holds, `kOtDcNone`), and in the two variants
-  below: six modules, each compiled by the driver only when a render first wants it, so mode R's compile is
+  `DOtCommon`: the scene, the launch indices' threads and slots, the movers, the reach, and the view of `-stop`
+  and the progress counter, `stopFlag`, `stopSeen`, `gatherDone`, null where a launch keeps none), raygen and
+  direct callables (`FT_OT_DC_LIST_BACKWARD`, `_FORWARD`, `_GATHER`, `_BDPT`; the other families' dispatchers are
+  still declared, `FT_OT_DC_LIST_OTHER`, their ids a number no table holds, `kOtDcNone`), and in the two variants
+  below: eight modules, each compiled by the driver only when a render first wants it, so mode R's compile is
   what it was. Which families answer the footprint's crossing queries is `FT_OT_FAMILY_CROSSINGS`'s to say
   (*The footprint's crossing queries*). The host's tables are a family's (`optixrender::FamilyDesc`: its
   raygens, its callables and the graph of their calls, those only some renders reach, each variant's IR,
@@ -14107,6 +14109,45 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   cases, `compare_blocks`): a photon whose path a rounding turned moves each of its splats, a pixel's few among
   them, so pixels differ by percents where 8x8 blocks agree within ~1 % -- two seeds of one route differ by up to
   30 %.
+- **Mode D's samples** (RT-MODES stage 7a, 0.466.0). `kBdptT`'s work is `render_cuda_bdpt.cuh`'s: `bdSamples`,
+  thread g of G over the chunk's samples (the stop poll, the stratified waves' slots, the per-mode sample counts),
+  calls `bdSample` for each sub-sample -- its two subpaths, every connection between them and, under MERGE, every
+  merge. The CUDA kernel inlines both (render_cuda_bdpt.cu, still its own unit for its register cap); the BDPT
+  family's raygen `__raygen__bdpt` runs `bdSamples` for the instantiation the launch names (`DOtBdptLaunch::hero`,
+  `deep`: bdptPick's), and each instantiation's `bdSample` is a direct callable (`bdSample`, `bdSampleHero`,
+  `bdSampleDeep`, `bdSampleHeroDeep`) whose frame holds its vertex stacks, with `dConnectBDPT` inlined into it
+  (a hundred calls a sample, each a direct call's spills); the subpaths' walk, `dRandomWalk`, is one more
+  (`bdWalk`), called once or twice a subpath, rather than a copy in each of the four. The deep instantiations'
+  frames are in a render's stack only where its depth takes them (`kReachDeep`, as `kReachSplit` is mode R's).
+  What the kernel reads from constants the host sets by symbol -- the aimed sun (`c_sunAim*`), `c_jDeltaMerge`,
+  `c_jHalf`, `c_dbgOnlyS`/`T` -- the launch carries (`DBdptKnobs`, the sun's targets in device memory), which the
+  programs read through `dOtBdptKnobs` (an OptiX module's globals are its own). Mode J's merges are not in the
+  family (`bdSample`'s dispatcher asserts MERGE off): a call with maps keeps the CUDA kernel, and so does mode U.
+  OptiX will not link a function a direct callable calls out of line that reads the launch index (the path's
+  time, `dMotionU`) and makes no OptiX call: the programs for motion failed with an unresolved copy of it in each
+  program. BDPT's lobe, densities, emission and weights read the time (the hit state's `dVertHit`, the light's
+  radius, an aimed quad), so the OptiX build inlines them (`FT_OT_INLINE`: `DVertexLobeT`'s `prepare`, `f`, `pdf`,
+  `dBsdfF`, `dBsdfPdf`, `dBsdfFAdjoint`, `dVertexPdfF`, `dVertexPdfLightF`, `dVertexLe`, `dSunOriginPdf`,
+  `dMisWeight`), the CUDA kernels as before; `tools/optix_dc_graph.py` fails the build on such a function
+  (`launch_index_readers`: reached from a direct callable, reading `%tid`, no OptiX call), where before it showed
+  only when a moving scene's render first loaded the programs. (The intersection programs' own out-of-line
+  readers, `dOtIntersectMover`, link.)
+  Images agree differently from mode R's (check_rtcores' `bdpt_agree`): a sample a rounding turned moves its
+  pixel and its light subpath's splats to the camera, so rtbench_meshes has 2.7 % of its pixels off by >1 %,
+  symmetric about none and over the whole frame, where no 8x8 block is.
+  `renderBdptCuda` decides its route before it uploads anything (`otBdptRoute`: `otRouteDecide` through
+  `familyOnRtCores`, the paths' time `cudaCameraTimed`'s), readies it once the scene is up (`otBdptMake`), and
+  each launch takes it (`otBdptLaunch`, the stop flag the render's, its record of a stop the route's: `otBdptSeen`);
+  a launch that fails sends the render's later launches to `kBdptT`, which draws the same samples. The VRAM
+  preflight weighs the route at its stack (`cudaBdptRoute`, told the time). The render's upload and films are
+  freed on every way out (`UploadGuard`, `DeviceFrees`), `-rtcores on`'s throw too.
+  The frames (FTRACE_RTCORES_DEBUG): the sample's 13.8 KB (the hero's 14.7, the deep stacks' 31.2 and 37.5), the
+  walk's 8.0: a 22.8 KB stack a thread (29.6 KB in the programs for motion, 45.5 with the deep stacks), against
+  the CUDA kernel's 15.1 KB of local memory. Compiled to 160 registers (`kMaxRegistersBdpt`; 176 for the other
+  families). Measured (0.466.0, RTX 4090; 256 spp at 320x180, the render's own time): the glass box 1.82 s
+  against 5.02 (2.8x), in fog 2.17 against 7.09 (3.3x), rtbench_meshes 5.27 against 12.9 (2.4x), sunlit glass
+  1.37 against 2.97 (2.2x); the samples alone 3.0-3.5x. The first launch in a process waits ~0.3 s (known-issues,
+  the photon programs' first launch: 390 k instructions, each sample inlining the connections).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
   instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
@@ -14198,9 +14239,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
-  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>` and `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>` fail the process's
-  n-th photon or gather launch as a failed launch does (`otFailAsked`; the failure paths, `otRouteFailed`,
-  which check_rtcores takes). The VRAM preflight weighs that
+  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>`, `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>` and
+  `FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>` fail the process's n-th photon, gather or mode-D launch as a failed launch
+  does (`otFailAsked`; the failure paths, `otRouteFailed`, which check_rtcores takes). The VRAM preflight weighs that
   stack for every thread the card holds (`mostLocalOf` reads `optixrender::stackBytesPerThread` for the
   route's OptiX entry), as it weighs a CUDA kernel's local memory -- the route's alone: a launch that fails
   after the render's buffers are sized falls back to a CUDA kernel whose local memory may be more (kBackward 23
@@ -14285,7 +14326,7 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   as before, its time the constant instant (`kMotionLive` false: every timed branch compiled out, the time
   carried as data too), within 0.6 % of 0.456.0, and for motion (`FT_OT_MOTION`), both embedded; `prepare`
   loads the one a render's reach wants (`kReachMotion`: the scene moves and the render's paths carry a time --
-  a camera that sees motion, a pass at a time: `cudaBackwardTimed`; an animation's frame rendered at its
+  a camera that sees motion, a pass at a time: `cudaCameraTimed`; an animation's frame rendered at its
   instant takes the others), each on first use (`optixrender::Programs`, `Variant`; mode R's 139 and 129 s to
   compile, 12.7 and 12.6 KB a thread). One direct-call graph a family sizes both its stacks, read from its
   programs for motion's PTX: the others are the same code less the timed branches, so their calls are among

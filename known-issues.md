@@ -550,6 +550,17 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
+## OPEN (2026-12-10): RT-SPEC-SLOW — mode B through glass spheres or mirrors runs slower on the RT cores than on the CUDA kernel
+
+check_rtcores' whole runs (2 M photons at 192x192, the scene's load included), 0.465.2 and 0.466.0 alike:
+B_mirrors (a mirror sphere and a mirror plane) 1.30 s on the RT cores against 0.78 s with -rtcores off, B_sphere
+(two glass spheres) 3.9-4.1 s against 3.3; B_specmotion 5.4 against 5.1. Every other mode-B case runs as fast or
+faster on the RT cores (B_box 0.80 against 1.57). Their connections are queued for kSphConnect after each launch
+on both routes (0.465.0), so the difference is in what the RT route adds: the queue's waves and replays
+(FTRACE_WAVE_DEBUG counts them), the programs' first launch in the process (~0.17 s, the open item under
+GPU-RT-CORES), or kSphConnect's share. Next: Nsight Systems on both routes of B_mirrors, the kernels' own time
+against the run's.
+
 ## OPEN (2026-11-27): GPU-RT-CORES — the GPU's ray traversal runs on the CUDA cores; an RTX card's RT cores sit idle
 
 The device walks its own BVH in CUDA everywhere it traces: `closestHit`, the any-hit walks
@@ -673,6 +684,12 @@ whose queue overflowed replayed for what it turned away, 0.465.0) -- trace their
 cameras on the RT cores: mode B 4.9x the CUDA kernel on rtbench_meshes. Still on the CUDA kernel, saying why: the
 wavefront backend.
 
+**Mode D (RT-MODES stage 7a, 0.466.0):** kBdptT's work shared with a fourth family's raygen (`bdSamples`), each
+instantiation's sample a direct callable whose frame holds its vertex stacks (13.8 KB, the hero's 14.7, the deep
+stacks' 31.2 and 37.5), the subpaths' walk one more (8.0 KB): a 22.8 KB stack a thread against the CUDA kernel's
+15.1 KB local memory. At 256 spp and 320x180 2.8x the CUDA kernel on the glass box, 3.3x in fog, 2.4x on
+rtbench_meshes, the samples alone 3.0-3.5x. Mode J's merges and mode U stay on the CUDA kernels.
+
 **Fixed in 0.460.1: the gather's first launch in a process waited ~0.2 s before its kernel started.** 0.460.0's
 did (0.459.0's had not): on rtbench_meshes (mode M, 320x180) the first gather chunk took 0.28 s against the
 next ones' 0.08, which on so small a render left the gather's wall-clock time (0.43 s) above 0.459.0's (0.25 s)
@@ -691,7 +708,11 @@ chunk takes what the others do.
 169 k and 170 k not waiting, 198 k and 220 k waiting, a later family waiting only where its code is larger
 than the earlier one's: the driver's room for code, grown at a launch that needs more, as the local memory
 is. Next: the photon walks' size (fwPhoton and fwPhotonHero inline shadeStep, and the custom primitives'
-tests at each of their trace sites), and whether a smaller set no longer waits.
+tests at each of their trace sites), and whether a smaller set no longer waits. The BDPT programs (0.466.0,
+390 k instructions: each of the four samples inlines the connections) wait ~0.3 s at their first launch (the
+glass box's first chunk 0.305 s against the next ones' 5.6 ms a sample), once a process: a second camera's first
+chunk does not -- which fits the guess. A short mode-D render pays it whole: 64 spp at 320x180 0.77 s on the RT
+cores against 1.30 on the CUDA kernel, where its samples alone run 3.5x as fast.
 
 **Next steps, in order of what they buy:**
 * **The shading's own cost (RT-SHADE, 0.453.7-0.453.9).** Mode R gained 2x where its traversal (85 % of the
@@ -705,9 +726,8 @@ tests at each of their trace sites), and whether a smaller set no longer waits.
   module compiles in ~130 s (the driver caches it). Left: the walks' own frames still write 1.7 GB to DRAM a
   4.7 ms launch, and ~10 of a warp's 32 lanes are active an instruction -- paths diverge (a wavefront that
   sorts them by what they do next would be the lever, a larger change).
-* **The other modes** (RT-MODES; D, J, U and V): each kernel's body becomes a raygen the same way; the BDPT
-  kernels have heavier call trees, so their direct-callable lists and stacks are their own work. Modes A, B
-  and C are done (0.462.0-0.465.0), and M's and S's camera sides.
+* **The other modes** (RT-MODES; J, U and V): each kernel's body becomes a raygen the same way. Modes A, B
+  and C are done (0.462.0-0.465.0), M's and S's camera sides, and D (0.466.0), whose family J's merges join.
 * **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
   isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
   movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers

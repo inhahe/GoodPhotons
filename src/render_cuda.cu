@@ -3733,6 +3733,16 @@ void cudaSetSunAim(const double* wxyz, const double* r, int n, double sumR2, dou
     g_sunAimSumR2Host = (n > 0) ? sumR2 : 0.0;
     g_sunAimFHost = (n > 0) ? f : 0.0;
 }
+// The aimed sun as uploadSunAim sets it, for the RT cores' BDPT launch (DBdptKnobs::sunAim).
+static gpu::DSunAim sunAimHost() {
+    gpu::DSunAim a{};
+    a.n = (int)g_sunAimRHost.size();
+    a.f = g_sunAimFHost;
+    a.sumR2 = g_sunAimSumR2Host;
+    std::copy(g_sunAimWHost.begin(), g_sunAimWHost.end(), a.w);
+    std::copy(g_sunAimRHost.begin(), g_sunAimRHost.end(), a.r);
+    return a;
+}
 static void uploadSunAim() {
     const int n = (int)g_sunAimRHost.size();
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_sunAimN, &n, sizeof(int)));
@@ -4250,6 +4260,21 @@ static BdptKernelFn bdptKernelFor(const BdptPick& p, bool merge, bool strat) {
         return p.deep ? kBdptT<BDPT_NSEC, BDPT_DEEPDEPTH, false, false> : kBdptT<BDPT_NSEC, BDPT_MAXDEPTH, false, false>;
     return p.deep ? kBdptT<0, BDPT_DEEPDEPTH, false, false> : kBdptT<0, BDPT_MAXDEPTH, false, false>;
 }
+// kBdptT's launch: blocks of its launch bounds' threads, and the OptiX route's launch indices (OtBdpt) as many.
+constexpr unsigned kBdptGrid = 2048, kBdptBlock = 128;
+#ifdef HAVE_OPTIX_RENDER
+// Mode D's route to the RT cores (RT-MODES; defined with OtRoute below): decided before a render uploads anything
+// (otBdptRoute: otRouteDecide), readied once the scene is uploaded (otBdptMake: otRouteMake), and taken by each
+// launch (otBdptLaunch, which says whether it launched; otBdptSeen, whether that launch saw a stop).
+struct OtBdpt;
+static std::shared_ptr<OtBdpt> otBdptRoute(const Scene& scene, bool deep, bool timed);
+static void otBdptMake(OtBdpt& b, const DUpload& up);
+static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, double* camFilm,
+                         double* splatFilm, long long chunkSpp, long long sppTotal, long long sampleBase,
+                         long long idxEnd, int resX, int maxDepth, int diffraction, unsigned long long seedBase,
+                         int heroC, const BdptPick& pick, int* stopDev);
+static bool otBdptSeen(const OtBdpt& b);
+#endif
 // Whether mode J's beam queue takes its waves in stratified order (FTRACE_WFSTRAT=1, a diagnostic;
 // bands by default), which the STRAT instantiation runs.
 static bool wfStratOn() {
@@ -4299,13 +4324,24 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     // instantiation, and the local-memory footprint is already ~13 KB/thread there.
     const bool deep = bdptDeep(maxDepth);   // pick.deep, below, by the same rule
     if (maxDepth > BDPT_DEEPDEPTH) maxDepth = BDPT_DEEPDEPTH;   // device array bound
+#ifdef HAVE_OPTIX_RENDER
+    // Mode D's samples may take the RT cores, decided before anything is uploaded or allocated (under -rtcores on,
+    // a scene they cannot take throws with nothing held). Mode J's merges are not in the OptiX build: its calls keep
+    // the CUDA kernel, its maps or none.
+    const bool modeD = !bmap && !smap;
+    const std::shared_ptr<OtBdpt> ob = modeD ? otBdptRoute(scene, deep, cudaCameraTimed(scene, cam)) : nullptr;
+#endif
 
     DUpload up;
     sceneOrHeld(scene, held, up, "renderBdptCuda");
+    UploadGuard upGuard{up};   // on every way out: the RT cores' route throws under -rtcores on
     up.dc = bakeCamera(scene, cam, resX, resY, up);
     // Mode J under a blur: its epoch is one time (the host's PassTimeScope, atEpochJ), which the
     // light subpaths and the camera pass take; mode D's paths take their own (g_passMotionU < 0).
     up.sc.mo.passU = hostPassU(scene);
+#ifdef HAVE_OPTIX_RENDER
+    if (ob) otBdptMake(*ob, up);
+#endif
     // The aimed sun (MODE-J-SDS, 0.387.0): before the first light subpath of this render, which
     // in mode J is the device light pass below, ahead of the per-render J constants.
     uploadSunAim();
@@ -4324,6 +4360,9 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     const size_t npix = (size_t)resX * resY;
     double* d_cam   = nullptr; CUDA_CHECK(cudaMalloc(&d_cam,   npix * 3 * sizeof(double)));
     double* d_splat = nullptr; CUDA_CHECK(cudaMalloc(&d_splat, npix * 3 * sizeof(double)));
+    DeviceFrees films;   // freed on every way out, as `up` is
+    films.add(d_cam);
+    films.add(d_splat);
     CUDA_CHECK(cudaMemset(d_cam,   0, npix * 3 * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_splat, 0, npix * 3 * sizeof(double)));
     // A CHUNKED render (gpuSppChunks) stops part-way: its kernels honour the device stop flag
@@ -4538,8 +4577,12 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeAnyMedJ, &g_routeAnyMedJ, sizeof(int)));
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppD, &g_routeSppD, sizeof(double)));
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppJ, &g_routeSppJ, sizeof(double)));
+    // What the kernel reads from the constants just set, as the RT cores' launch carries it (its aimed sun the
+    // route's copy of uploadSunAim's).
+    DBdptKnobs knobs{g_jTrSpecHost, g_jDispAllHost, g_jDeltaMergeHost, g_jHalfHost, -1, -1, nullptr};
     {   // FTRACE_ONLY_ST="s,t" (see c_dbgOnlyS)
-        int os = -1, ot = -1;
+        int& os = knobs.dbgOnlyS;
+        int& ot = knobs.dbgOnlyT;
         if (const char* e = std::getenv("FTRACE_ONLY_ST")) std::sscanf(e, "%d,%d", &os, &ot);
         CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_dbgOnlyS, &os, sizeof(int)));
         CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_dbgOnlyT, &ot, sizeof(int)));
@@ -4629,7 +4672,8 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         (void)cudaMemGetInfo(&freeB, &totalB);
         // The camera kernel's first launch reserves its local memory after this, unless an
         // earlier launch's reservation already holds it.
-        const size_t local = cudaRouteLocalBytes(cudaBdptRoute(scene, cam.hasLens(), maxDepth, 1, true,
+        const size_t local = cudaRouteLocalBytes(cudaBdptRoute(scene, cam.hasLens(), maxDepth, 1,
+                                                               cudaCameraTimed(scene, cam), true,
                                                                wq.segs != nullptr, true));
         const size_t pending = pendingLocalBytes(local);
         const size_t room = (freeB > pending) ? freeB - pending : 0;
@@ -4773,6 +4817,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
       // the kernels' own record (seen) it is all that drops a chunk -- not the flag itself, which
       // -time's cut can raise after the last wave has already finished.
       bool leftEarly = false;
+      bool rtSeen = false;   // a launch on the RT cores saw the stop (otBdptSeen): their record
       // ONE SURFACE REALIZATION A BLOCK OF SAMPLES (jPerChunk; surfBlock above): the chunk is
       // split at the blocks' edges, each sub-launch against its block's map, salted by the
       // block's first ABSOLUTE sample -- which advances block by block and never repeats across
@@ -4907,7 +4952,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                     CUDA_CHECK(cudaEventRecord(wfEv[0]));
                 }
                 if (sq.reqs) CUDA_CHECK(cudaMemsetAsync(sq.nReqs, 0, sizeof(int)));
-                bdptKernelFor(pick, true, wq.runMul != 0u)<<<2048, 128>>>(
+                bdptKernelFor(pick, true, wq.runMul != 0u)<<<kBdptGrid, kBdptBlock>>>(
                     up.sc, up.dc, d_cam, d_splat, totalSamples, c, sppTotal, base, resX, maxDepth,
                     diffraction ? 1 : 0, seed, 1, dbm, dsm, wq, b0, b1, sq);
                 if (wq.segs) {
@@ -4987,16 +5032,26 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                 !(abortable && DeviceStopScope::seen()))
                 g_wfProfile.swap(wfProfileCur);
         }
-        else
-            bdptKernelFor(pick, false, false)<<<2048, 128>>>(
-                up.sc, up.dc, d_cam, d_splat, totalSamples, c, sppTotal, base, resX, maxDepth,
-                diffraction ? 1 : 0, seed, pick.hero ? C : 1, dbm, dsm, DWfQueue{}, 0, totalSamples, DSurfQueue{});
+        else {
+#ifdef HAVE_OPTIX_RENDER
+            const bool onRt = ob && otBdptLaunch(*ob, up, knobs, d_cam, d_splat, c, sppTotal, base, totalSamples,
+                                                 resX, maxDepth, diffraction ? 1 : 0, seed, pick.hero ? C : 1, pick,
+                                                 abortable ? deviceStopFlag().dev : nullptr);
+            rtSeen = rtSeen || (onRt && otBdptSeen(*ob));
+#else
+            const bool onRt = false;
+#endif
+            if (!onRt)
+                bdptKernelFor(pick, false, false)<<<kBdptGrid, kBdptBlock>>>(
+                    up.sc, up.dc, d_cam, d_splat, totalSamples, c, sppTotal, base, resX, maxDepth,
+                    diffraction ? 1 : 0, seed, pick.hero ? C : 1, dbm, dsm, DWfQueue{}, 0, totalSamples, DSurfQueue{});
+        }
         cudaCheckKernel("bdpt");
       }
       if (!leftEarly) settleBlock();   // a chunk of one sample
-      // Dropped if a kernel saw the stop (its own record, DeviceStopScope::seen) or the host
-      // stopped launching waves.
-      return !(abortable && (DeviceStopScope::seen() || leftEarly));
+      // Dropped if a kernel saw the stop (its own record, DeviceStopScope::seen; the RT cores' launch's, rtSeen) or
+      // the host stopped launching waves.
+      return !(abortable && (DeviceStopScope::seen() || rtSeen || leftEarly));
     };
 
     const auto tCall1 = std::chrono::steady_clock::now();
@@ -5035,7 +5090,6 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         if (sq.spec) cudaFree(sq.spec);
         if (sq.chroma) cudaFree(sq.chroma);
     }
-    cudaFree(d_cam); cudaFree(d_splat);
     g_lastBdptWork = workSoFar();
     g_lastBdptOverheadSec =
         std::chrono::duration<double>((tCall1 - tCall0) +
@@ -5110,7 +5164,7 @@ bool cudaMemInfo(size_t* freeB, size_t* totalB) {
 // Whether mode R's walk takes the OptiX render build for `scene` (-rtcores; GPU-RT-CORES): not off, not mode W
 // (`whitted`: its gathers are compiled out of that build), a scene it renders, and its programs prepared --
 // the driver's compile, before any chunk is timed, and a failure the CUDA kernel takes over from -- those for
-// motion where its paths carry a time (`timed`, cudaBackwardTimed). False with why. renderBackwardCuda and the
+// motion where its paths carry a time (`timed`, cudaCameraTimed). False with why. renderBackwardCuda and the
 // VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part.
 static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std::string& why) {
     if (g_rtCores == 0) {
@@ -5160,7 +5214,8 @@ static bool cameraPassMay(bool wavefront, std::string& why) {
 static const char g_rtCoresRoute[optixrender::kNumFamilies] = {};
 static_assert((unsigned)optixrender::kReachSplit == (unsigned)gpu::kOtReachSplit &&
                   (unsigned)optixrender::kReachHair == (unsigned)gpu::kOtReachHair &&
-                  (unsigned)optixrender::kReachCameras == (unsigned)gpu::kOtReachCameras,
+                  (unsigned)optixrender::kReachCameras == (unsigned)gpu::kOtReachCameras &&
+                  (unsigned)optixrender::kReachDeep == (unsigned)gpu::kOtReachDeep,
               "the host's reach bits are not the device's (DOtCommon::reach)");
 
 // What every OptiX render launch carries in device memory (gpu::DOtCommon), held for a render's launches: the
@@ -5332,6 +5387,33 @@ struct OtSppm : OtRoute {
         cudaFree(pm);
         cam = nullptr;
         pm = nullptr;
+    }
+};
+// Mode D's samples' route (the BDPT family's __raygen__bdpt; kBdptT's grid): the camera and the aimed sun copied in,
+// and the record that a launch saw a stop cleared, at each launch. Its stack holds the deep instantiations' frames
+// where the render's depth takes them (`deep`: bdptPick).
+struct OtBdpt : OtRoute {
+    static constexpr optixrender::Family kFamily = optixrender::kBdpt;
+    static constexpr size_t kParamsBytes = sizeof(gpu::DOtBdptLaunch);
+    explicit OtBdpt(bool deep)
+        : OtRoute(kFamily, "mode-D samples", "a mode-D launch", kParamsBytes, kBdptGrid * kBdptBlock) {
+        if (deep) reachMore = optixrender::kReachDeep;
+    }
+    ~OtBdpt() override { release(); }
+    gpu::DCamera* cam = nullptr;
+    gpu::DSunAim* sunAim = nullptr;
+    int* seen = nullptr;   // a launch saw the stop (DOtCommon::stopSeen; otBdptSeen)
+    bool makeOwn() override {
+        return cudaMalloc(&cam, sizeof *cam) == cudaSuccess && cudaMalloc(&sunAim, sizeof *sunAim) == cudaSuccess &&
+               cudaMalloc(&seen, sizeof *seen) == cudaSuccess;
+    }
+    void releaseOwn() override {
+        cudaFree(cam);
+        cudaFree(sunAim);
+        cudaFree(seen);
+        cam = nullptr;
+        sunAim = nullptr;
+        seen = nullptr;
     }
 };
 // FTRACE_RTCORES_FAIL_<...>_LAUNCH=<n>, read once: the process's n-th launch of a family fails (otFailAsked).
@@ -5620,6 +5702,73 @@ static bool otSppmGatherLaunch(OtSppm& r, const DUpload& up, const gpu::DPhotonM
         return true;
     });
 }
+// Mode D's route for a render of `scene` at the deep stack or not (`deep`), its paths at a time where `timed`
+// (otRouteDecide: under -rtcores on, a scene it cannot take throws).
+static std::shared_ptr<OtBdpt> otBdptRoute(const Scene& scene, bool deep, bool timed) {
+    auto b = std::make_shared<OtBdpt>(deep);
+    otRouteDecide(*b, scene, timed);
+    return b;
+}
+static void otBdptMake(OtBdpt& b, const DUpload& up) { otRouteMake(b, up); }
+// One mode-D launch through route `b`, its arguments kBdptT's (`knobs` what it reads from constants, its aimed sun
+// copied in here; `pick` its instantiation), over the chunk's samples [0, idxEnd): the same samples, the launch's index
+// of its width the kernel's thread of its grid. The device's view of -stop is the render's (`stopDev`:
+// deviceStopFlag's where the render honours a stop, else null), the launch's record that it saw a stop the route's
+// (otBdptSeen). False, having launched nothing, where the route is the CUDA kernel's or the launch fails -- the
+// render's later launches then take the CUDA kernel (a launch's samples are its own, so the routes may part between
+// launches), said on stderr; under -rtcores on a failure fails the render (thrown: its owner's guards free what it
+// holds).
+static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, double* camFilm,
+                         double* splatFilm, long long chunkSpp, long long sppTotal, long long sampleBase,
+                         long long idxEnd, int resX, int maxDepth, int diffraction, unsigned long long seedBase,
+                         int heroC, const BdptPick& pick, int* stopDev) {
+    if (!b.on) return false;
+    std::string why;
+    const gpu::DSunAim aim = sunAimHost();
+    if (!b.common->setScene(up.sc) || cudaMemcpy(b.cam, &up.dc, sizeof up.dc, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(b.sunAim, &aim, sizeof aim, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(b.seen, 0, sizeof *b.seen) != cudaSuccess) {
+        why = "its launch's copies";
+    } else {
+        gpu::DOtBdptLaunch p{};
+        p.c = b.common->common(b.prog.reach);
+        p.c.stopFlag = stopDev;
+        p.c.stopSeen = b.seen;
+        p.cam = b.cam;
+        p.knobs = knobs;
+        p.knobs.sunAim = b.sunAim;
+        p.camFilm = camFilm;
+        p.splatFilm = splatFilm;
+        p.chunkSpp = chunkSpp;
+        p.sppTotal = sppTotal;
+        p.sampleBase = sampleBase;
+        p.idxBegin = 0;
+        p.idxEnd = idxEnd;
+        p.seedBase = seedBase;
+        p.resX = resX;
+        p.maxDepth = maxDepth;
+        p.diffraction = diffraction;
+        p.heroC = heroC;
+        p.hero = pick.hero ? 1 : 0;
+        p.deep = pick.deep ? 1 : 0;
+        static long long launches = 0;
+        static const long long failAt = otFailAt("FTRACE_RTCORES_FAIL_BDPT_LAUNCH");
+        if (otFailAsked("FTRACE_RTCORES_FAIL_BDPT_LAUNCH", failAt, launches, why)) {
+        } else if (optixrender::launch(b.prog, "__raygen__bdpt", &p, sizeof p, b.width, why)) {
+            cudaCheckKernel("bdpt (OptiX)");
+            ++b.taken;
+            return true;
+        }
+        why = "its launch: " + why;
+    }
+    otRouteFailed(b, why);
+    return false;
+}
+// Whether route `b`'s last launch saw the stop (DOtCommon::stopSeen): read once the launch has completed.
+static bool otBdptSeen(const OtBdpt& b) {
+    int v = 0;
+    return b.on && b.seen && cudaMemcpy(&v, b.seen, sizeof v, cudaMemcpyDeviceToHost) == cudaSuccess && v != 0;
+}
 #else
 // Without the OptiX build a render has no route but the CUDA kernels': the routes' types, never made, so the code
 // that asks of one (routedLocalBytes) reads the same in both builds.
@@ -5768,7 +5917,7 @@ GpuRoute cudaForwardRoute(const Scene& scene, bool wavefront, int heroC, bool be
     return GpuRoute{(const void*)kTrace};
 }
 
-bool cudaBackwardTimed(const Scene& scene, const Camera& cam) {
+bool cudaCameraTimed(const Scene& scene, const Camera& cam) {
     return cam.seesMotion(scene) || hostPassU(scene) >= 0.0f;
 }
 
@@ -5787,10 +5936,21 @@ GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene, bool whitted, bool time
     return GpuRoute{(const void*)kBackward};
 }
 
-GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool merging, bool beamQueue,
-                       bool surfMerge) {
+GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool timed, bool merging,
+                       bool beamQueue, bool surfMerge) {
     using namespace gpu;
     const BdptPick p = bdptPick(heroC, !scene.media.empty(), grin::sceneHasGrin(scene), lens, maxDepth);
+#ifdef HAVE_OPTIX_RENDER
+    if (!merging) {   // as otBdptRoute decides it
+        std::string why;
+        optixrender::Prepared prog;
+        if (familyOnRtCores(OtBdpt::kFamily, OtBdpt::kParamsBytes, scene, timed,
+                            p.deep ? optixrender::kReachDeep : 0u, prog, why))
+            return GpuRoute{(const void*)&g_rtCoresRoute[optixrender::kBdpt]};
+    }
+#else
+    (void)timed;
+#endif
     // The plain instantiation: mode D's, and mode J's where its maps come out empty, which
     // renderBdptCuda then renders as mode D.
     GpuRoute r{(const void*)bdptKernelFor(p, false, false)};
@@ -5957,7 +6117,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     unsigned long long otHandle = 0;
     {
         std::string why;
-        if (backwardOnRtCores(scene, whitted != nullptr, cudaBackwardTimed(scene, cam), why))
+        if (backwardOnRtCores(scene, whitted != nullptr, cudaCameraTimed(scene, cam), why))
             otHandle = optixrender::traversable(scene, why);
         if (!otHandle && g_rtCores == 2)
             throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
@@ -6067,7 +6227,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         std::string why;
         if (!optixrender::prepare(optixrender::kBackward, sizeof(gpu::DOtLaunch),
                                   optixrender::reachOf(scene, up.sc.bkHeroSplit != 0 && effHeroC > 1,
-                                                       cudaBackwardTimed(scene, cam)),
+                                                       cudaCameraTimed(scene, cam)),
                                   otProg, why))
             rtFallBack("its stack: " + why);
     }

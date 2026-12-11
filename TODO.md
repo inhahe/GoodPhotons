@@ -978,8 +978,20 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      of G. Its vertex stacks are the thread's (~8 KB at BDPT_MAXDEPTH, more at BDPT_DEEPDEPTH), so the frames and
      the stack OptiX reserves are measured first, and the walks and the connection loop are direct callables
      as the other families' are; the connections' shadow rays are any-hit queries.
-     7a. Mode D (MERGE false): the scalar and the hero variants, both depths, the stratified waves.
-     7b. Mode J (MERGE true): the beam and surface merges, kJSurfLightT's light side.
+     7a. Mode D (MERGE false): the scalar and the hero variants, both depths.
+     7a done (0.466.0; design.md, *Mode D's samples*): kBdptT's work is render_cuda_bdpt.cuh's `bdSamples`, the
+     CUDA kernel's and `__raygen__bdpt`'s; each instantiation's `bdSample` a direct callable (its frame the
+     vertex stacks, the connections inlined), the subpaths' walk one more; the deep stacks' frames only in a deep
+     render's stack. 2.8x the CUDA kernel on the glass box, 2.4x on rtbench_meshes. The stratified waves are
+     mode J's (MERGE), so they go with 7b.
+     7b. Mode J (MERGE true): the beam and surface merges, kJSurfLightT's light side. What it needs beside
+     7a's: the MERGE instantiations as programs (NS 0 alone, both depths; STRAT is the loop's, so the raygen
+     picks it); the merge constants in the launch (c_jSpecOn, c_jChroma, c_route*, and c_surfTap or a refusal of
+     -checkjsurfw), and the work count (g_dWork, dAddWork's blockIdx) through a pointer the launch carries; the
+     queues (DWfQueue, DSurfQueue) written as the CUDA kernel writes them, kWfBeamHits, kWfBeamEval and
+     kWfSurfGather staying CUDA's; the point merges' footprint (dSurfFootprint: dCoverageProbe's crossing
+     queries) a direct callable, and the family answering crossing queries (FT_OT_FAMILY_CROSSINGS); then
+     kJSurfLightT as a raygen of its own.
      7c. Mode U: kVcmLightT, kVcmCameraT and the merge gathers.
      Each its check_rtcores cases (the box, fog, glass, motion) and timings.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W

@@ -12,9 +12,9 @@
 // slot and the traversal, the direct callables' programs and the raygen.
 //
 // It is compiled once a family of programs (FT_OT_FAMILY, optix_render_dc.h): the backward walk's (mode R's
-// raygen), the forward trace's (the photon passes') and the gathers' (mode M's camera side, and mode S's visible
-// points and gathers), each its own module, with its own launch parameters, raygens and direct callables -- and
-// each in two variants, the time held at the instant or not (FT_OT_MOTION).
+// raygen), the forward trace's (the photon passes'), the gathers' (mode M's camera side, and mode S's visible
+// points and gathers) and BDPT's (mode D's), each its own module, with its own launch parameters, raygens and
+// direct callables -- and each in two variants, the time held at the instant or not (FT_OT_MOTION).
 #define FT_FAMILY_TU 1
 #define FT_OPTIX 1
 #include <optix.h>
@@ -23,6 +23,8 @@
 #include "render_cuda_dev.cuh"
 #if FT_OT_FAMILY == FT_OT_FAMILY_GATHER
 #include "render_cuda_dev2.cuh"   // the gathers (gaSamples, dPhotonGather; mode S's sppmVisibleSamples, ...)
+#elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+#include "render_cuda_bdpt.cuh"   // BDPT's sample (bdSamples, bdSample)
 #endif
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
 // face, dFaceKindsAt's count): the gather's, whose footprint walk they are. The others' programs are as before.
@@ -36,6 +38,8 @@ extern "C" {
 __constant__ gpu::DOtForwardLaunch params;
 #elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
 __constant__ gpu::DOtGatherLaunch params;
+#elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+__constant__ gpu::DOtBdptLaunch params;
 #else
 __constant__ gpu::DOtLaunch params;
 #endif
@@ -57,6 +61,12 @@ __device__ int* dOtStopSeen() { return params.c.stopSeen; }
 __device__ unsigned long long* dOtGatherDone() { return params.c.gatherDone; }
 
 __device__ double dOtLenScale() { return otScene().lenScale; }
+
+#if FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+// What the CUDA kernel reads from constants (DBdptKnobs), the launch's: a copy, as no reference into the launch
+// parameters is an address to hand on.
+__device__ DBdptKnobs dOtBdptKnobs() { return params.knobs; }
+#endif
 
 __device__ DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
 
@@ -208,6 +218,31 @@ extern "C" __global__ void __raygen__forward() {
     }
     gpu::fwSamples(sc, *cs, p.energy, p.N, p.diffraction, p.seedBase, p.maxBounce, p.camMode, p.heroC,
                    p.perPhotonSeed, p.photonBase, g, (long long)optixGetLaunchDimensions().x);
+}
+#elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+// Mode D (kBdptT, its instantiation the launch's: `hero`, `deep`): the same samples as the CUDA kernel's thread g of
+// G, the launch's index of its width. Mode J's merges are not in the build, so its maps are none.
+extern "C" __global__ void __raygen__bdpt() {
+    const gpu::DOtBdptLaunch& p = params;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
+    const long long g = (long long)optixGetLaunchIndex().x, G = (long long)optixGetLaunchDimensions().x;
+    const gpu::DBeamMap bm{};
+    const gpu::DSurfMap sm{};
+    const gpu::DWfQueue wq{};
+    const gpu::DSurfQueue sq{};
+#define FT_OT_BDPT_RUN(NS, MAXD)                                                                                \
+    gpu::bdSamples<NS, MAXD, false, false>(sc, *p.cam, p.camFilm, p.splatFilm, p.chunkSpp, p.sppTotal,           \
+                                           p.sampleBase, p.resX, p.maxDepth, p.diffraction, p.seedBase, p.heroC, \
+                                           bm, sm, wq, p.idxBegin, p.idxEnd, sq, g, G)
+    if (p.hero) {
+        if (p.deep) FT_OT_BDPT_RUN(BDPT_NSEC, BDPT_DEEPDEPTH);
+        else FT_OT_BDPT_RUN(BDPT_NSEC, BDPT_MAXDEPTH);
+    } else {
+        if (p.deep) FT_OT_BDPT_RUN(0, BDPT_DEEPDEPTH);
+        else FT_OT_BDPT_RUN(0, BDPT_MAXDEPTH);
+    }
+#undef FT_OT_BDPT_RUN
 }
 #else
 // Mode R (kBackward): the same samples as the CUDA kernel's thread g of G, the launch's index of its width.

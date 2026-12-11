@@ -1815,11 +1815,12 @@ struct DOtThread {
     DSphCount sph;
 };
 // What the OptiX launch's stack holds that only some renders reach (DOtCommon::reach, a mask; the host's twins
-// optixrender::kReachSplit, kReachHair and kReachCameras): a direct callable outside it is never called under
-// that stack.
+// optixrender::kReachSplit, kReachHair, kReachCameras and kReachDeep): a direct callable outside it is never
+// called under that stack.
 enum : unsigned { kOtReachSplit = 1u,     // the split loops (-herosplit)
                   kOtReachHair = 2u,      // the hair code
-                  kOtReachCameras = 8u }; // the forward trace's camera splats
+                  kOtReachCameras = 8u,   // the forward trace's camera splats
+                  kOtReachDeep = 16u };   // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
 #ifdef FT_OPTIX
 __device__ DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
@@ -1865,6 +1866,17 @@ constexpr bool kMotionLive = true;
 #else
 #define FT_OT_NOINLINE
 #define FT_OT_NOINLINE_ELSE_INLINE inline
+#endif
+// A function the OptiX build inlines into its callers, where the CUDA kernels leave the choice to the compiler: one
+// a direct callable reaches that reads the path's time (dMotionU, a launch index's record) and makes no OptiX call,
+// which a program's module may not hold out of line -- the programs for motion fail to link, an unresolved copy of
+// the function in each program that calls it (BDPT's lobe, densities and weights: DVertexLobeT, dVertexPdfF,
+// dMisWeight, ...). tools/optix_dc_graph.py fails the build on one. A function that makes an OptiX call is inlined
+// by OptiX itself.
+#ifdef FT_OPTIX
+#define FT_OT_INLINE __forceinline__
+#else
+#define FT_OT_INLINE
 #endif
 // dTimed at the time `tu` a caller read (dMotionU): what a function takes that the OptiX build keeps out of line,
 // which reads no per-thread state -- OptiX inlines every caller of a function that does (optix_render_dev.cu,
@@ -9997,20 +10009,47 @@ __device__ static inline float dMisRevDensity(float f, bool fromDelta) {
 // `c_jChroma` (bdpt::jChromaEnabled, FTRACE_JCHROMA=0) is off -- every merge weight reads its
 // camera half at the merged light's wavelength (DChromaRun; host twin bdpt.h ChromaMis).
 FT_DEVGLOBAL(__constant__ int c_jSpecOn, = 0);
-FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
 FT_DEVGLOBAL(__constant__ int c_jChroma, = 1);
-FT_DEVGLOBAL(__constant__ int    c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
+#define SUNAIM_MAX kSunAimMaxTargets
+// The aimed sun as the OptiX build's BDPT launch carries it (c_sunAim* below), in device memory.
+struct DSunAim {
+    int n;
+    double f, sumR2;
+    Real w[SUNAIM_MAX * 3];
+    double r[SUNAIM_MAX];
+};
+// What the BDPT kernels read from the constants c_jTrSpec, c_jDispAll, c_jDeltaMerge, c_sunAim*, c_jHalf and
+// c_dbgOnlyS/T, as the OptiX build's BDPT launch carries them (DOtBdptLaunch::knobs): a module's globals are its
+// own, which the host cannot set by symbol, so the programs read the launch's (dOtBdptKnobs, optix_render_dev.cu)
+// -- the bdpt family's alone. `sunAim` is never null there.
+struct DBdptKnobs {
+    int jTrSpec, jDispAll, jDeltaMerge, jHalf, dbgOnlyS, dbgOnlyT;
+    const DSunAim* sunAim;
+};
+#ifdef FT_OPTIX
+__device__ DBdptKnobs dOtBdptKnobs();
+#define c_jTrSpec (::gpu::dOtBdptKnobs().jTrSpec)
+#define c_jDispAll (::gpu::dOtBdptKnobs().jDispAll)
+#define c_jDeltaMerge (::gpu::dOtBdptKnobs().jDeltaMerge)
+#define c_sunAimN (::gpu::dOtBdptKnobs().sunAim->n)
+#define c_sunAimF (::gpu::dOtBdptKnobs().sunAim->f)
+#define c_sunAimSumR2 (::gpu::dOtBdptKnobs().sunAim->sumR2)
+#define c_sunAimW (::gpu::dOtBdptKnobs().sunAim->w)
+#define c_sunAimR (::gpu::dOtBdptKnobs().sunAim->r)
+#else
+FT_DEVGLOBAL(__constant__ int c_jTrSpec, = 0);
+FT_DEVGLOBAL(__constant__ int c_jDispAll, = 0);      // -jdispall (host g_jDispAll)
 // Merges after a specular bounce read the light-side density's 0 as 1 (host bdpt::g_jDeltaMerge,
 // MODE-J-SDS, 0.387.0). 0 = the pre-0.387.0 reading, for A/B runs (FTRACE_JDELTA=0).
 FT_DEVGLOBAL(__constant__ int    c_jDeltaMerge, = 1);
 // THE SUN'S DISC AND THE AIMED SUN (host bdpt.h SunAim, MODE-J-SDS, 0.387.0). c_sunAimN == 0: the
 // uniform disc.
-#define SUNAIM_MAX kSunAimMaxTargets
 FT_DEVGLOBAL(__constant__ int    c_sunAimN, = 0);
 FT_DEVGLOBAL(__constant__ double c_sunAimF, = 0.0);
 FT_DEVGLOBAL(__constant__ double c_sunAimSumR2, = 0.0);
 FT_DEVGLOBAL(__constant__ Real   c_sunAimW[SUNAIM_MAX * 3]);   // target centres relative to the scene centre
 FT_DEVGLOBAL(__constant__ double c_sunAimR[SUNAIM_MAX]);
+#endif
 __device__ static inline bool dSunAimOn() {
     return c_sunAimN > 0 && c_sunAimF > 0.0 && c_sunAimSumR2 > 0.0;
 }
@@ -10084,7 +10123,7 @@ __device__ static DVec3 dSampleSunOrigin(const DScene& sc, const DEmitter& em, D
 // Host twin bdpt::sunOriginPdf: the sun's origin density per unit area of the disc at disc
 // coordinates (x, y), 0 off the disc and every target. For a path with a time the disc is widened
 // with the light's sphere (dLightScale).
-__device__ static double dSunOriginPdf(const DScene& sc, const DEmitter& em, double x, double y) {
+__device__ FT_OT_INLINE static double dSunOriginPdf(const DScene& sc, const DEmitter& em, double x, double y) {
     const double Rd = em.sunDiscR * dLightScale(sc);
     const bool onDisc = (x * x + y * y <= Rd * Rd);
     if (!dSunAimOn()) return onDisc ? 1.0 / (DPI * Rd * Rd) : 0.0;
@@ -11169,13 +11208,20 @@ __device__ static void dGatherPhotonBeams(const DScene& sc, const DBeamMap& bm,
 // (buildJSurfMapDevice) is binned there, by the host's functions (mergeBinDevice).
 // Device twin of bdpt.h's FTRACE_J_HALF (0 = both halves, 1 = connections only, 2 = merges
 // only). Both halves keep the SAME MIS weights they have in a full render, so the two sum to
-// it -- which is what makes a CPU-vs-GPU comparison of ONE half a clean measurement.
-FT_DEVGLOBAL(__constant__ int c_jHalf, = 0);
+// it -- which is what makes a CPU-vs-GPU comparison of ONE half a clean measurement. c_jHalf.
 // DIAGNOSTIC (FTRACE_ONLY_ST="s,t"): accumulate only the one BDPT connection strategy (s,t) --
 // its MIS-WEIGHTED contribution, so two builds or backends can be compared strategy by strategy.
-// -1 = every strategy (the default; a normal render never reads anything else).
+// -1 = every strategy (the default; a normal render never reads anything else). c_dbgOnlyS, c_dbgOnlyT.
+// The OptiX build's are its launch's (DBdptKnobs).
+#ifdef FT_OPTIX
+#define c_jHalf (::gpu::dOtBdptKnobs().jHalf)
+#define c_dbgOnlyS (::gpu::dOtBdptKnobs().dbgOnlyS)
+#define c_dbgOnlyT (::gpu::dOtBdptKnobs().dbgOnlyT)
+#else
+FT_DEVGLOBAL(__constant__ int c_jHalf, = 0);
 FT_DEVGLOBAL(__constant__ int c_dbgOnlyS, = -1);
 FT_DEVGLOBAL(__constant__ int c_dbgOnlyT, = -1);
+#endif
 
 struct DSurfPhoton {
     DVec3 p, wo;                              // wo: unit, toward the PREVIOUS light vertex
@@ -16837,8 +16883,8 @@ __device__ static inline DVertHitState dHitStateOf(const DScene& sc, const DHit&
 // walk's) place a deforming triangle's point at the instant.
 __device__ static inline void dRestoreHitState(DHit& h, const DVertHitState& s) {
     h.motionRef = s.motionRef;
-    // Met at the sample's time, which its connections are made at (CUDA kernels alone: an OptiX program reads
-    // no per-thread state out of line).
+    // Met at the sample's time, which its connections are made at (an OptiX program reads it only inlined:
+    // FT_OT_INLINE on what calls this out of line, DVertexLobeT).
     h.motionU = (s.motionRef != -1) ? dMotionU() : -1.0f;
     if (s.cavity >= (Real)0) { h.cavity = s.cavity; h.cavityDone = true; }
 }
@@ -17293,7 +17339,7 @@ struct DVertexLobeT {
         : sc(sc_), vt(vt_), m(sc_.mats[vt_.matId]), wo(wo_), cosWo(ddot(wo_, vt_.ns)) {
         if (now) prepare();
     }
-    __device__ void prepare() {
+    __device__ FT_OT_INLINE void prepare() {
         h = dVertHit(vt);
         if (m.type == D_GLOSSY) {
             alpha = ggx::alpha((double)dMatRoughness(sc, m, h));
@@ -17321,7 +17367,7 @@ struct DVertexLobeT {
         rhoLam = lambda;
     }
     // f(wo -> wi) at `lambda` (double, for a connection's radiance).
-    __device__ double f(Real lambda) {
+    __device__ FT_OT_INLINE double f(Real lambda) {
         if (m.type == D_DIFFUSE || m.type == D_FLUORESCENT) {
             if (!dLambertLit(cosWi)) return 0.0;          // from either side of ns (dLambertLit)
             if (!ready) prepare();
@@ -17345,7 +17391,7 @@ struct DVertexLobeT {
         return 0.0;
     }
     // The density (solid angle) of sampling wi from wo, or with `rev` of wo from wi.
-    __device__ double pdf(bool rev, Real lambda) {
+    __device__ FT_OT_INLINE double pdf(bool rev, Real lambda) {
         const double cosB = rev ? cosWo : cosWi;
         if (m.type == D_DIFFUSE || m.type == D_FLUORESCENT) {
             if (!dLambertLit(cosB)) return 0.0;          // from either side of ns (dLambertLit)
@@ -17384,7 +17430,7 @@ using DMergeLobe = DVertexLobeT<Real>;
 
 // BSDF value f(wo->wi) at a surface vertex (double, for the connection radiance L): its lobe's, for
 // the one direction.
-__device__ static double dBsdfF(const DScene& sc, const DVertex& vt,
+__device__ FT_OT_INLINE static double dBsdfF(const DScene& sc, const DVertex& vt,
                                 const DVec3& wo, const DVec3& wi, Real lambda) {
     DVertexLobe lobe(sc, vt, wo);
     lobe.at(wi);
@@ -17392,7 +17438,7 @@ __device__ static double dBsdfF(const DScene& sc, const DVertex& vt,
 }
 // Directional pdf (solid angle) of sampling wi from wo at a surface vertex (double, for MIS): its
 // lobe's, for the one direction.
-__device__ static double dBsdfPdf(const DScene& sc, const DVertex& vt,
+__device__ FT_OT_INLINE static double dBsdfPdf(const DScene& sc, const DVertex& vt,
                                   const DVec3& wo, const DVec3& wi, Real lambda) {
     DVertexLobe lobe(sc, vt, wo);
     lobe.at(wi);
@@ -17439,7 +17485,7 @@ __device__ static double dConvertDensity(double pdfW, const DVertex& from, const
 //                           is PLANAR, with NO 1/dist^2: dSunOriginPdfAlong, the origin
 //                           disc's density over w.n (per area across the ray), times the
 //                           cos(next) applied at the bottom.
-__device__ static float dVertexPdfLightF(const DScene& sc, const DVertex& cur, const DVertex& next) {
+__device__ FT_OT_INLINE static float dVertexPdfLightF(const DScene& sc, const DVertex& cur, const DVertex& next) {
     DVec3 w = next.p - cur.p;
     float d2 = dot(w, w);
     if (d2 == 0.f) return 0.f;
@@ -17477,7 +17523,7 @@ __device__ static float dVertexPdfLightF(const DScene& sc, const DVertex& cur, c
     if (dOnSurface(next)) pdf *= fabsf(dot(next.ns, wn));
     return pdf;
 }
-__device__ static float dVertexPdfF(const DScene& sc, const DCamera& cam,
+__device__ FT_OT_INLINE static float dVertexPdfF(const DScene& sc, const DCamera& cam,
                                     const DVertex* prev, const DVertex& cur, const DVertex& next,
                                     Real lambda) {
     if (cur.type == BV_LIGHT) return dVertexPdfLightF(sc, cur, next);
@@ -17540,7 +17586,7 @@ __device__ static float dVertexPdfLightOriginF(const DScene& sc, const DVertex& 
 // mode D at all; without it the GPU returned 0 here and the surface rendered black while the
 // CPU (bdpt.h Vertex::Le, which reads mat->emit unconditionally) rendered it correctly. Same
 // emitter-then-material precedence the backward tracer uses in bkRadiance.
-__device__ static double dVertexLe(const DScene& sc, const DVertex& v, const DVec3& w,
+__device__ FT_OT_INLINE static double dVertexLe(const DScene& sc, const DVertex& v, const DVec3& w,
                                    Real lambda, double invPdfLambda) {
     const DSpec* eSpd = nullptr;
     if (v.lightIdx >= 0)                                  eSpd = &sc.emitters[v.lightIdx].emitSpd;
@@ -17706,8 +17752,8 @@ __device__ static void dGenRay(const DCamera& cam, int px, int py, Real jx, Real
 // dShadingAdjointCorr, which is the shading-normal half of the same Veach rule. Reciprocal BSDFs
 // (the GGX glossy lobe among them) are unchanged by it; a Lambertian lobe's lit test and a
 // translucent one's lobe choice are not.
-__device__ static inline double dBsdfFAdjoint(const DScene& sc, const DVertex& vt,
-                                              const DVec3& wo, const DVec3& wi, Real lambda) {
+__device__ FT_OT_INLINE static inline double dBsdfFAdjoint(const DScene& sc, const DVertex& vt,
+                                                           const DVec3& wo, const DVec3& wi, Real lambda) {
     // A fiber is never a light vertex (bsdf_eval.h bsdfFAdjoint, 0.365.0): inert if ever asked.
     if (sc.mats[vt.matId].type == D_HAIR) return 0.0;
     return dBsdfF(sc, vt, wi, wo, lambda);
@@ -20772,6 +20818,19 @@ struct DOtGatherLaunch {
         DOtSppmArgs s;
     };
 };
+// DOtBdptLaunch is the BDPT family's (__raygen__bdpt), which renderBdptCuda fills for mode D: the common part, the
+// camera in device memory, what the CUDA kernel reads from constants (knobs: its aimed sun in device memory), and
+// kBdptT's arguments (bdSamples); `hero` and `deep` pick the instantiation (bdptPick).
+struct DOtBdptLaunch {
+    DOtCommon c;
+    const DCamera* cam;
+    DBdptKnobs knobs;
+    double* camFilm;
+    double* splatFilm;
+    long long chunkSpp, sppTotal, sampleBase, idxBegin, idxEnd;
+    unsigned long long seedBase;
+    int resX, maxDepth, diffraction, heroC, hero, deep;
+};
 //
 // bkSamples is the kernel's work for thread `g` of `G`, a grid-stride walk over the chunk's samples: the
 // CUDA kernel's, and the OptiX build's raygen's (optix_render_dev.cu, __raygen__backward), which traces
@@ -21602,7 +21661,7 @@ struct DPathSeg {
 // delta (dispersive / wavelength-switching) interface the secondaries can no longer follow
 // the hero's refracted direction, so the bundle DE-HEROS: nUp drops to 1 for this and every
 // later vertex. Secondary throughputs are written into pathSec[vertexIndex*secStride + i].
-__device__ static void dRandomWalk(const DScene& sc, const DCamera& cam, int diffraction,
+__device__ static void FT_OT_DC(dRandomWalk)(const DScene& sc, const DCamera& cam, int diffraction,
                                    DVec3 ro, DVec3 rd, double beta, double pdfDir,
                                    const DHeroBundle& hb, int maxDepth, DRng& rng,
                                    DVertex* path, double* pathSec, int secStride, int maxV, int& n,
@@ -22118,6 +22177,22 @@ __device__ static void dRandomWalk(const DScene& sc, const DCamera& cam, int dif
         pdfFwd = delta ? 0.0 : pdfW;
     }
 }
+#ifdef FT_OPTIX
+// dRandomWalk's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h).
+__device__ static void dRandomWalk(const DScene& sc, const DCamera& cam, int diffraction, DVec3 ro, DVec3 rd,
+                                   double beta, double pdfDir, const DHeroBundle& hb, int maxDepth, DRng& rng,
+                                   DVertex* path, double* pathSec, int secStride, int maxV, int& n, bool importance,
+                                   const double* betaSecIn, int nUpIn, const DMediumStack& stk0,
+                                   DEscape* esc = nullptr, DPathSeg* segs = nullptr, int* nSegs = nullptr,
+                                   int maxSegs = 0, DJSpecRun* jrun = nullptr, DJSpec* vspec = nullptr,
+                                   float* compoundMergeW = nullptr) {
+    static_assert(cuda::std::is_same<decltype(&dRandomWalk), decltype(&dRandomWalk_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    dOtCall(kOtDc_bdWalk, &dRandomWalk_otdc, sc, cam, diffraction, ro, rd, beta, pdfDir, hb, maxDepth, rng, path,
+            pathSec, secStride, maxV, n, importance, betaSecIn, nUpIn, stk0, esc, segs, nSegs, maxSegs, jrun, vspec,
+            compoundMergeW);
+}
+#endif
 
 // Trace an eye subpath through pixel (px,py). path[0] is the camera vertex (beta=1).
 // Realistic-lens cameras (cam.hasLens): the first ray is traced through the real glass
@@ -22418,7 +22493,7 @@ __device__ static int dGenLightSubpath(const DScene& sc, const DCamera& cam, int
 // light[i] between light[i-1] and light[i+1] (DMergeGeo), for every interior vertex, or null to
 // compute them here (as the host twin does). The two merges whose neighbour is the connection's
 // other end are computed here whatever is passed.
-__device__ static double dMisWeight(const DScene& sc, const DCamera& cam,
+__device__ FT_OT_INLINE static double dMisWeight(const DScene& sc, const DCamera& cam,
                                     const DVertex* light, const DVertex* eye,
                                     const DVertex& sampled, int s, int t, Real lambda,
                                     double mergeKappa = 0.0, double kappaSurf = 0.0,

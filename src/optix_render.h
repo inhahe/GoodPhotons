@@ -1,5 +1,5 @@
-// The OptiX render build's host side (GPU-RT-CORES in known-issues.md): mode R and the photon passes on the RT
-// cores.
+// The OptiX render build's host side (GPU-RT-CORES in known-issues.md): modes R and D, the photon passes and the
+// gathers on the RT cores.
 //
 // optix_render_dev.cu is the renderer's device code compiled a second time, as OptiX programs whose walks
 // trace through a scene's acceleration structures (optixtrace::Accel) on the RT cores -- a module a family of
@@ -34,18 +34,21 @@ const int* movers(unsigned& n);
 
 // The families of programs (optix_render_dc.h's FT_OT_FAMILY_*, which optix_render.cpp asserts they are): the
 // backward walk's (mode R: __raygen__backward, launched with a gpu::DOtLaunch), the forward trace's (a photon
-// pass: __raygen__forward, with a gpu::DOtForwardLaunch) and the gathers' (mode M's camera side,
-// __raygen__gather, and mode S's, __raygen__sppmVisible and __raygen__sppmGather, with a gpu::DOtGatherLaunch).
-enum Family : int { kBackward = 0, kForward = 1, kMapGather = 2, kNumFamilies = 3 };
+// pass: __raygen__forward, with a gpu::DOtForwardLaunch), the gathers' (mode M's camera side,
+// __raygen__gather, and mode S's, __raygen__sppmVisible and __raygen__sppmGather, with a gpu::DOtGatherLaunch)
+// and BDPT's (mode D: __raygen__bdpt, with a gpu::DOtBdptLaunch).
+enum Family : int { kBackward = 0, kForward = 1, kMapGather = 2, kBdpt = 3, kNumFamilies = 4 };
 
 // What a render may reach that the pipeline's stack holds only for a render that can (a mask; prepare's
-// `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair and kOtReachCameras (render_cuda.cu asserts
-// they agree); kReachMotion is the host's alone: it picks the programs for motion (prepare), whose time is live.
+// `reach`). The device's twins are gpu::kOtReachSplit, kOtReachHair, kOtReachCameras and kOtReachDeep
+// (render_cuda.cu asserts they agree); kReachMotion is the host's alone: it picks the programs for motion
+// (prepare), whose time is live.
 enum : unsigned {
     kReachSplit = 1u,    // the split loops: it splits at dispersion and carries a hero bundle (-herosplit)
     kReachHair = 2u,     // the hair code: a material is hair (on a curve or not)
     kReachMotion = 4u,   // the programs for motion: something moves, at its paths' times (reachOf)
     kReachCameras = 8u,  // the camera splats: a forward pass with a camera (modes A, B and C)
+    kReachDeep = 16u,    // BDPT's deep vertex stacks: a depth past the default stack's (BDPT_MAXDEPTH)
 };
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and

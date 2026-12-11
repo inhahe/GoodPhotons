@@ -66,20 +66,22 @@ bool cudaForwardRunsWavefront(const Scene& scene, bool wavefront, int heroC, boo
                               int nCam = 1, bool stableSeed = false);
 // The backward walk (modes R and W, mode P's camera-side layers): the RGB previewer's kernel where
 // `rgb` (-rgb, in its scope on the device), the spectral one otherwise.
-// `scene`, where given, `whitted` (mode W) and `timed` (its paths carry a time: cudaBackwardTimed): whether the
+// `scene`, where given, `whitted` (mode W) and `timed` (its paths carry a time: cudaCameraTimed): whether the
 // render takes the OptiX render build instead (-rtcores, render_cuda.cu backwardOnRtCores), whose pipeline's
 // stack is then what the route weighs.
 GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene = nullptr, bool whitted = false, bool timed = false);
-// Whether a backward render of `scene` through `cam` carries times of its own (the camera sees motion, or a pass
-// takes one): what picks the OptiX render build's programs for motion.
-bool cudaBackwardTimed(const Scene& scene, const Camera& cam);
+// Whether a camera's render (modes R, W and D, mode P's camera side) of `scene` through `cam` carries times of its
+// own (the camera sees motion, or a pass takes one): what picks the OptiX render build's programs for motion.
+bool cudaCameraTimed(const Scene& scene, const Camera& cam);
 // BDPT (modes D and J, the meter's D and J frames): renderBdptCuda's plain instantiation for
 // `maxDepth` and `heroC` (the bundle off through a medium, GRIN or a camera `lens`: bdptPick), which
-// mode J renders where its maps come out empty; and where mode J merges (`merging`) the merge
+// mode J renders where its maps come out empty -- or the OptiX render build where that takes it
+// instead (-rtcores, render_cuda.cu bdptOnRtCores; `timed`, its paths carry a time: cudaCameraTimed),
+// whose pipeline's stack is then what the route weighs; and where mode J merges (`merging`) the merge
 // instantiation too -- in the beam queue's stratified order as well under FTRACE_WFSTRAT, with the
 // queue's two kernels where the beams queue (`beamQueue`), and -jsurf's light pass where the device
 // runs it and its surface gather where it queues (`surfMerge`).
-GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool merging = false,
+GpuRoute cudaBdptRoute(const Scene& scene, bool lens, int maxDepth, int heroC, bool timed, bool merging = false,
                        bool beamQueue = false, bool surfMerge = false);
 // Mode M: the photon walk and the gather. Mode S: the walk, the visible points and the gather.
 GpuRoute cudaPhotonMapRoute(const Scene& scene, bool timed);

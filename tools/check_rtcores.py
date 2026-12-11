@@ -110,9 +110,25 @@ path went on differently: a few pixels, never the image's level.
               B_sphover the glass spheres with a queue too small for a wave (FTRACE_SPHQCAP=32768): the RT cores'
                         waves traced again for the connections it turned away (FTRACE_WAVE_DEBUG: replayed in
                         rounds), the CUDA kernel connecting them inline
+  bdpt      mode D on the RT cores (the BDPT programs: kBdptT's sample, each instantiation a program): each case
+            with -rtcores on and off (same seed). The on run says its samples traced on the RT cores and launched
+            there, with the stack its case can reach (the movers' program, the deep stacks), and the images agree
+            (bdpt_agree: a turned sample moves its pixel, as mode R's, and its light subpath's splats, as mode B's
+            photons -- the light within 0.01 %, at most 0.1 % of the pixels off by >5 %, the 8x8 blocks as mode
+            B's). The BDPT programs are compiled by a warm-up run of each variant first.
+              D_box, D_box1  the box with -heroc 4 (the hero bundle's sample) and 1 (the single wavelength's)
+              D_fog     the fog box (a medium: one wavelength)
+              D_deep, D_deep1  -max-bounce 12: the deep stacks (BDPT_DEEPDEPTH), the hero's and the single one's
+              D_sphere, D_iso, D_glassiso, D_curve, D_hidden, D_gel  the custom primitives, a camera-hidden light,
+                        a gel and a half mirror
+              D_motion  the moving box under its shutter: each sample at its own time (the programs for motion)
+              D_cammove a camera that moves over the still box (each sample's camera posed at its time)
+              D_lens    the box through a wide thin lens
+              D_sun     sunlight through glass on an open floor: the aimed sun (its targets the launch's)
+              D_meshes  rtbench_meshes at 320x180: the timing
   refuse    a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
-            it; -rtcores auto renders it with the CUDA walk and says so. In mode R, and in mode M (its photon
-            passes, refused before the render allocates anything). And mode B on the wavefront backend
+            it; -rtcores auto renders it with the CUDA walk and says so. In mode R, in mode M (its photon
+            passes, refused before the render allocates anything) and in mode D. And mode B on the wavefront backend
             (-wavefront at one wavelength), which stays CUDA's: the same, and the reason named. And mode B whose
             connections overflow its queue at every wave (FTRACE_SPHQCAP): -rtcores auto takes the CUDA kernel
             once a wave has measured them, the image the CUDA kernel's.
@@ -130,7 +146,10 @@ path went on differently: a few pixels, never the image's level.
             A camera pass (mode B) failing under auto takes the CUDA kernel, the image the clean render's; a
             later batch's (a -time render's second launch) too, the render finishing rather than refusing to mix
             routes as a deposit does. A replay's (a wave whose connections' queue overflowed, traced again for
-            them: FTRACE_SPHQCAP) is finished by the CUDA kernel, the image a clean render's.
+            them: FTRACE_SPHQCAP) is finished by the CUDA kernel, the image a clean render's. Mode D's
+            (FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>): its first or second launch failing under auto sends the
+            render's launches from there to kBdptT, the image the clean render's; under -rtcores on the first fails
+            it.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -329,6 +348,22 @@ COAT = """fur "b1_coat" {
     count 40000   length 0.06  length_jitter 0.35   radius 0.0006
     droop 0.55   jitter 0.25   seed 1
 }"""
+# Sunlight through glass on an open floor: mode D's light subpaths from a sun, most of them aimed at the glass (the
+# aimed sun, -sunaim's default: its targets the launch's, DBdptKnobs).
+SUN = """scene {{ units meters  spectral 360 830 1 }}
+material "white" {{ type diffuse reflect whitewall 0.75 }}
+material "glass" {{ type dielectric ior glass:SF10 }}
+quad {{ origin -1 0 -1   u 3 0 0   v 0 0 3   material white }}
+quad {{ origin -1 0 -0.2   u 3 0 0   v 0 2 0   material white }}
+mesh "glass_torus" {{ file "{torus}"  translate 0.5 0.3 0.45  rotate -60 0 0  scale 0.55  material glass }}
+sphere {{ center 0.15 0.16 0.75  radius 0.15  material glass }}
+light sun {{ dir -0.3 0.8 0.5   angle 0.53   spd blackbody 5800   intensity 9.2649e-14 }}
+camera "cam" {{
+    eye 0.5 0.9 2.7   look_at 0.5 0.3 0.5   up 0 1 0   fov_y 40
+    mode R
+    film {{ res 192 192 }}
+}}
+"""
 CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
                      'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
@@ -341,21 +376,21 @@ def run(exe, scene, png, extra, env=None, seed=7, mode="R"):
                           env=dict(os.environ, **(env or {})))
 
 
-def sized_for(name, out, split, hair, movers="without", family="render", cameras="without"):
+def sized_for(name, out, split, hair, movers="without", family="render", cameras="without", deep="without"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
-    split loops, `hair` hair, `movers` the movers' program and `cameras` the camera splats ("with" or "without"):
-    the last one set (the decision sizes it for -herosplit, the render then for what it can reach) of the `family`
-    programs ("render", mode R's; "photon", a photon pass's). Says so where not."""
+    split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats and `deep` the deep BDPT
+    stacks ("with" or "without"): the last one set (the decision sizes it for -herosplit, the render then for what
+    it can reach) of the `family` programs ("render", mode R's; "photon", a photon pass's; "BDPT", mode D's). Says
+    so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB "
-                       r"\((with|without) the split loops, (with|without) hair, (with|without) movers"
-                       r"(?:, (with|without) cameras)?\)", out)
-    want = (split, hair, movers, cameras)
-    got = tuple(g or "without" for g in sized[-1]) if sized else None
+                       r"\((with|without) the split loops, (with|without) hair, (with|without) movers, "
+                       r"(with|without) cameras, (with|without) the deep stacks\)", out)
+    want = (split, hair, movers, cameras, deep)
+    got = sized[-1] if sized else None
     if got == want:
         return True
-    print("%-7s rendered with the stack %s, not %s the split loops, %s hair, %s movers and %s cameras"
-          % (name, "%s the split loops, %s hair, %s movers and %s cameras" % got if got else "(none printed)", split,
-             hair, movers, cameras))
+    says = "%s the split loops, %s hair, %s movers, %s cameras and %s the deep stacks"
+    print("%-7s rendered with the stack %s, not %s" % (name, says % got if got else "(none printed)", says % want))
     return False
 
 
@@ -440,6 +475,20 @@ def compare_blocks(x, y, k=8):
         return total, 1.0, float("inf")
     rel = np.abs(B[m] - A[m]) / A[m]
     return total, float((rel > 0.01).mean()), float(rel.max())
+
+
+def bdpt_agree(x, y):
+    """Whether mode D's images `x` (-rtcores off) and `y` (on) agree, and a line saying how. A sample whose path a
+    rounding turned changes its pixel, as mode R's does, and moves the splats of its light subpath to the camera
+    (t = 1), a pixel's few among them, as a photon's in mode B: so the whole image's light within 0.01 %, at most
+    0.1 % of the pixels off by more than 5 %, and the 8x8 blocks as mode B's (compare_blocks: all but 2 % within 1 %,
+    none past 3 %). Measured 2026-12-10 (0.466.0, 32 spp): at most 0.0034 % of the light, 0.035 % of the pixels by
+    5 %, no block by 1 %; rtbench_meshes 2.7 % of its pixels by 1 %, symmetric about none, over the whole frame."""
+    total, frac1, frac5 = compare(x, y)
+    _, bfrac, bworst = compare_blocks(x, y)
+    good = abs(total) <= 1e-4 and frac5 <= 1e-3 and bfrac <= 0.02 and bworst <= 0.03
+    return good, ("light %+.4f%%, pixels off by >1%% %.3f%%, by >5%% %.3f%%; 8x8 blocks by >1%% %.2f%%, the worst "
+                  "%.2f%%" % (100.0 * total, 100.0 * frac1, 100.0 * frac5, 100.0 * bfrac, 100.0 * bworst))
 
 
 def seconds(out):
@@ -534,7 +583,30 @@ def main():
         "B_sphover": (scenes["sphere"][0], "B", ["-n", "2000000"], ("",),
                       {"FTRACE_SPHQCAP": "32768", "FTRACE_WAVE_DEBUG": "1"}),
     }
-    unknown = only - set(scenes) - set(photon) - {h[0] for h in HAIR_CASES} - {"refuse", "fail"}
+    # Mode D (the BDPT programs): each case its scene, its arguments, and whether its depth takes the deep stacks.
+    sun = os.path.join(a.out, "sun.ftsl")
+    open(sun, "w", encoding="utf-8").write(SUN.format(torus=torus))
+    d_args = ["-spp", "32", "-heroc", "4"]
+    bdpt = {
+        "D_box": (scenes["box"][0], d_args, False),
+        "D_box1": (scenes["box"][0], ["-spp", "32", "-heroc", "1"], False),
+        "D_fog": (scenes["fog"][0], ["-spp", "32"], False),
+        "D_deep": (scenes["box"][0], ["-spp", "16", "-heroc", "4", "-max-bounce", "12"], True),
+        "D_deep1": (scenes["fog"][0], ["-spp", "16", "-max-bounce", "12"], True),
+        "D_sphere": (scenes["sphere"][0], d_args, False),
+        "D_iso": (scenes["iso"][0], d_args, False),
+        "D_glassiso": (scenes["glassiso"][0], d_args, False),
+        "D_curve": (scenes["curve"][0], d_args, False),
+        "D_hidden": (scenes["hidden"][0], d_args, False),
+        "D_gel": (scenes["gel"][0], d_args, False),
+        "D_motion": (scenes["motion"][0], d_args, False),
+        "D_cammove": (scenes["cammove"][0], d_args, False),
+        "D_lens": (foot["lens"], d_args, False),
+        "D_sun": (sun, d_args, False),
+        "D_meshes": (scenes["meshes"][0], ["-spp", "32", "-r", "320", "180"], False),
+    }
+    unknown = (only - set(scenes) - set(photon) - set(bdpt) - {h[0] for h in HAIR_CASES} -
+               {"refuse", "fail"})
     if unknown:
         print("--only: no such case: %s" % ", ".join(sorted(unknown)))
         return 2
@@ -670,6 +742,45 @@ def main():
         print("  %-9s light %+.4f%%, %s   CUDA %.2f s, RT cores %.2f s   %s"
               % (name, 100.0 * total, line, times["off"], times["on"], "ok" if good else "FAIL"))
 
+    bdpt = {k: v for k, v in bdpt.items() if wanted(k)}
+    # The BDPT programs compiled before anything is timed: the still ones and those for motion.
+    for warm in (scenes["box"][0], scenes["motion"][0]) if bdpt else ():
+        w = run(exe, warm, os.path.join(a.out, "warm.png"), ["-spp", "1", "-rtcores", "on"], mode="D")
+        if w.returncode != 0 or "[rtcores] mode-D samples trace on the RT cores" not in w.stdout + w.stderr:
+            print("  warm-up of %s did not trace on the RT cores (exit %d):%s%s"
+                  % (os.path.basename(warm), w.returncode, NL, (w.stdout + w.stderr)[-600:]))
+            ok = False
+    if bdpt:
+        print("bdpt:")
+    for name, (scene, extra, deep) in bdpt.items():
+        imgs, times = {}, {}
+        for rt in ("on", "off"):
+            png = os.path.join(a.out, "%s_%s.png" % (name, rt))
+            r = run(exe, scene, png, extra + ["-rtcores", rt], {"FTRACE_RTCORES_DEBUG": "1"} if rt == "on" else None,
+                    mode="D")
+            out = r.stdout + r.stderr
+            if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
+                print("  %-10s -rtcores %s failed (exit %d)%s%s" % (name, rt, r.returncode, NL, out[-600:]))
+                ok = False
+                break
+            if rt == "on":
+                n = [int(x) for x in re.findall(r"\[rtcores\] mode-D samples: (\d+) launches on the RT cores", out)]
+                if "[rtcores] mode-D samples trace on the RT cores" not in out or not (n and min(n) > 0):
+                    print("  %-10s -rtcores on did not trace on the RT cores (launches: %s):%s%s"
+                          % (name, n or "none", NL, out[-600:]))
+                    ok = False
+                if not sized_for(name, out, "without", "without", "with" if name == "D_motion" else "without",
+                                 family="BDPT", deep="with" if deep else "without"):
+                    ok = False
+            imgs[rt] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
+            times[rt] = seconds(out)
+        if len(imgs) < 2:
+            continue
+        good, line = bdpt_agree(imgs["off"], imgs["on"])
+        ok &= good
+        print("  %-10s %s   CUDA %.2f s, RT cores %.2f s   %s"
+              % (name, line, times["off"], times["on"], "ok" if good else "FAIL"))
+
     fur = {}
     for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
                                 ("zero", "0", COAT), ("bare", "1", "")):
@@ -712,6 +823,18 @@ def main():
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
+        d_on = run(exe, cav, os.path.join(a.out, "cavity_D_on.png"), ["-spp", "1", "-rtcores", "on"], mode="D")
+        d_auto = run(exe, cav, os.path.join(a.out, "cavity_D_auto.png"), ["-spp", "1", "-rtcores", "auto"], mode="D")
+        d_text = d_on.stdout + d_on.stderr
+        refusedD = d_on.returncode != 0 and "mode-D samples cannot trace this scene" in d_text and "cavity" in d_text
+        fellD = (d_auto.returncode == 0 and
+                 "mode-D samples take the CUDA kernel: a pattern reads `cavity`" in (d_auto.stdout + d_auto.stderr))
+        print("         mode D: -rtcores on %s, -rtcores auto %s"
+              % ("refused" if refusedD else "DID NOT REFUSE", "took the CUDA kernel" if fellD else "DID NOT FALL BACK"))
+        if not (refusedD and fellD):
+            print("  (exit %d / %d)%s%s%s%s" % (d_on.returncode, d_auto.returncode, NL, d_text[-400:], NL,
+                                               (d_auto.stdout + d_auto.stderr)[-400:]))
+        ok &= refusedD and fellD
         # A camera pass on the wavefront backend (-wavefront at one wavelength), which stays CUDA's.
         box = scenes["box"][0]
         wf = ["-n", "100000", "-wavefront", "-heroc", "1"]
@@ -869,16 +992,42 @@ def main():
               "on %s" % (rows[2][3], rows[2][4], rows[3][3], rows[3][4], "failed it" if failedS else "DID NOT FAIL IT"))
         print("         mode B: its launch under auto %s%s; a later batch's %s; a replay's %s%s"
               % (rows[4][3], rows[4][4], rows[5][3], rows[6][3], rows[6][4]))
+        # Mode D's (FTRACE_RTCORES_FAIL_BDPT_LAUNCH): its first or its second launch failing under auto sends the
+        # render's launches from there to kBdptT -- the same samples, the image the clean render's; under -rtcores on
+        # the first fails it.
+        dA = ["-spp", "16"]
+        rcD0, tD0 = failing("D0", 0, "on", "D", dA)
+        cleanD = rcD0 == 0 and "[rtcores] mode-D samples trace on the RT cores" in tD0
+        rowsD = []
+        for tag, n in (("D1", 1), ("D2", 2)):
+            rc, t = failing(tag, n, "auto", "D", dA, "BDPT")
+            fell = rc == 0 and "warning: a mode-D launch failed on the RT cores" in t
+            agree = None
+            if fell and cleanD:
+                agree, _ = bdpt_agree(
+                    read_pfm(os.path.join(a.out, "fail_D0.pfm"), top_down=False).astype(np.float64),
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64))
+            rowsD.append((bool(fell and agree), rc, t, "fell back" if fell else "DID NOT FALL BACK",
+                          "" if agree is None else (", the image the clean render's" if agree
+                                                    else ", THE IMAGE NOT THE CLEAN RENDER'S")))
+        rcDon, tDon = failing("Don", 1, "on", "D", dA, "BDPT")
+        failedD = rcDon != 0 and "-rtcores on: a mode-D launch failed on the RT cores" in tDon
+        print("         mode D: the first launch under auto %s%s; the second %s%s; the first under -rtcores on %s"
+              % (rowsD[0][3], rowsD[0][4], rowsD[1][3], rowsD[1][4], "failed it" if failedD else "DID NOT FAIL IT"))
+        if not cleanD:
+            print("  the clean mode-D render (exit %d) did not trace on the RT cores:%s%s" % (rcD0, NL, tD0[-600:]))
+        rows += rowsD
         if not cleanB:
             print("  the clean mode-B render (exit %d) did not trace on the RT cores:%s%s" % (rcB0, NL, tB0[-600:]))
         if not clean:
             print("  the clean render (exit %d) did not gather on the RT cores:%s%s" % (rc0, NL, t0[-600:]))
         checks = [(fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)]
-        checks += [(r[0], r[1], r[2]) for r in rows] + [(failed5, rc5, t5), (failedS, rcS1, tS1)]
+        checks += [(r[0], r[1], r[2]) for r in rows] + [(failed5, rc5, t5), (failedS, rcS1, tS1),
+                                                         (failedD, rcDon, tDon)]
         for good, rc, text in checks:
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-        ok &= bool(clean and cleanS and cleanB and all(c[0] for c in checks))
+        ok &= bool(clean and cleanS and cleanB and cleanD and all(c[0] for c in checks))
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
