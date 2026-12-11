@@ -19,10 +19,11 @@ free. For each mode, on a small room:
     the GPU;
   - with FTRACE_VRAMFREE=0 under `-device gpu`: the refusal, and the GPU taken anyway, as asked.
 
-Modes V and P launch kernels other modes do, so V weighs what B weighs (the forward walk), and P
-the more of B's and R's (that walk, and the backward kernel of its camera-side layers) -- B's alone
-where those layers stay on the CPU (a collimated light); R under -rgb weighs the RGB previewer's
-kernel, less than its own.
+Modes V and P launch kernels other modes do, so V weighs what B weighs on the CUDA kernel (the
+forward walk: B's photon passes take the RT cores where they can, V's and P's forward layers do not),
+and P the more of B's and R's (that walk, and the backward kernel of its camera-side layers) -- B's
+alone where those layers stay on the CPU (a collimated light); R under -rgb weighs the RGB
+previewer's kernel, less than its own.
 
 And of a locked two-frame path metered in mode D: its [vram] line ahead of the meter's, and with the
 card read as full a refusal (or a forced warning) for the meter as well as each frame; and, under
@@ -151,9 +152,14 @@ def main():
                                  "GPU" if ON_GPU.search(log) and where in (None, "GPU") else "not on the GPU"))
 
     # Modes V and P launch kernels other modes do: V the forward walk B runs, P that and R's backward
-    # kernel for its camera-side layers, so each weighs what those weigh -- not 0, nor one layer's.
-    b_, r_ = weights.get("B"), weights.get("R")
-    check("V weighs the forward walk, as B does", weights.get("V") is not None and weights.get("V") == b_,
+    # kernel for its camera-side layers, so each weighs what those weigh -- not 0, nor one layer's. B's on
+    # the CUDA kernel (-rtcores off): mode B's photon passes take the RT cores where they can, and V's and
+    # P's forward layers stay on the CUDA kernel.
+    rc, blog, _ = run("B cuda", "B", ["-camera", "a", "-n", "200000", "-rtcores", "off"], "auto", None)
+    bw = WANTS.search(blog)
+    b_, r_ = (float(bw.group(1)) if bw else None), weights.get("R")
+    check("V weighs the forward walk, as B does on the CUDA kernel",
+          weights.get("V") is not None and weights.get("V") == b_,
           "V %s GB, B %s GB" % (weights.get("V"), b_))
     check("P weighs both layers' kernels, the more of B's and R's",
           None not in (weights.get("P"), b_, r_) and weights.get("P") == max(b_, r_),
