@@ -27,6 +27,8 @@
 #include "render_cuda_dev2.cuh"   // the gathers (gaSamples, dPhotonGather; mode S's sppmVisibleSamples, ...)
 #elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
 #include "render_cuda_bdpt.cuh"   // BDPT's sample (bdSamples, bdSample)
+#elif FT_OT_FAMILY == FT_OT_FAMILY_VCM
+#include "render_cuda_dev2.cuh"   // mode U's passes (vcmLightSamples, vcmCameraSamples)
 #endif
 // Whether this family's programs answer the footprint walk's crossing queries (kOtCrossing: dWalkSegment's nearest
 // face, dFaceKindsAt's count): those whose code walks a footprint, the gather's and BDPT's (mode J's point merges).
@@ -42,6 +44,8 @@ __constant__ gpu::DOtForwardLaunch params;
 __constant__ gpu::DOtGatherLaunch params;
 #elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
 __constant__ gpu::DOtBdptLaunch params;
+#elif FT_OT_FAMILY == FT_OT_FAMILY_VCM
+__constant__ gpu::DOtVcmLaunch params;
 #else
 __constant__ gpu::DOtLaunch params;
 #endif
@@ -64,8 +68,8 @@ __device__ static unsigned long long* dOtGatherDone() { return params.c.gatherDo
 
 __device__ static double dOtLenScale() { return otScene().lenScale; }
 
-#if FT_OT_FAMILY == FT_OT_FAMILY_BDPT
-// What the CUDA kernel reads from constants (DBdptKnobs), the launch's: a copy, as no reference into the launch
+#if FT_OT_FAMILY == FT_OT_FAMILY_BDPT || FT_OT_FAMILY == FT_OT_FAMILY_VCM
+// What the CUDA kernels read from constants (DBdptKnobs), the launch's: a copy, as no reference into the launch
 // parameters is an address to hand on.
 __device__ static DBdptKnobs dOtBdptKnobs() { return params.knobs; }
 #endif
@@ -321,6 +325,43 @@ extern "C" __global__ void __raygen__jsLight() {
         gpu::jsLightSamples<BDPT_DEEPDEPTH>(sc, *p.cam, p.diffraction, p.maxDepth, p.nPaths, p.seedBase, out, g, G);
     else
         gpu::jsLightSamples<BDPT_MAXDEPTH>(sc, *p.cam, p.diffraction, p.maxDepth, p.nPaths, p.seedBase, out, g, G);
+}
+#elif FT_OT_FAMILY == FT_OT_FAMILY_VCM
+// Mode U's light pass (kVcmLightT, its instantiation the launch's: `secStride` > 0 the hero bundle's) and camera
+// pass (kVcmCameraT): the same subpaths and pixels as the CUDA kernels' thread g of G, the launch's index of its
+// width. What they read through the launch is copied out of it, whose address is none to hand on.
+extern "C" __global__ void __raygen__vcmLight() {
+    const gpu::DOtVcmLaunch& p = params;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
+    const long long g = (long long)optixGetLaunchIndex().x, G = (long long)optixGetLaunchDimensions().x;
+    const gpu::DVcmCtx ctx = p.ctx;
+    if (p.secStride > 0)
+        gpu::vcmLightSamples<BDPT_NSEC>(sc, *p.cam, p.diffraction, ctx, p.lvSlab, p.lvSec, p.secStride, p.heroC,
+                                        p.lvCount, p.splat, p.lamBuf, p.invLamBuf, p.resX, p.resY, p.vcmCap,
+                                        p.nPaths, p.seedBase, p.passIdx, p.lvHs, g, G);
+    else
+        gpu::vcmLightSamples<0>(sc, *p.cam, p.diffraction, ctx, p.lvSlab, nullptr, 0, 1, p.lvCount, p.splat,
+                                p.lamBuf, p.invLamBuf, p.resX, p.resY, p.vcmCap, p.nPaths, p.seedBase, p.passIdx,
+                                p.lvHs, g, G);
+}
+extern "C" __global__ void __raygen__vcmCamera() {
+    const gpu::DOtVcmLaunch& p = params;
+    const gpu::DScene& sc = gpu::otScene();
+    D_MOTION_CLEAR();
+    const long long g = (long long)optixGetLaunchIndex().x, G = (long long)optixGetLaunchDimensions().x;
+    const gpu::DVcmCtx ctx = p.ctx;
+    const gpu::DVcmGrid grid = p.grid;
+    const gpu::DVcmMergeQueue mq = p.mq;
+    if (p.secStride > 0)
+        gpu::vcmCameraSamples<BDPT_NSEC>(sc, *p.cam, p.diffraction, ctx, grid, p.lvSec, p.secStride, p.heroC,
+                                         p.pathBegin, p.pathEnd, p.splat, p.accum, p.lamBuf, p.invLamBuf,
+                                         p.resX, p.resY, p.nPaths, p.seedBase, p.passIdx, mq, p.pixBegin,
+                                         p.pixEnd, p.lvHs, g, G);
+    else
+        gpu::vcmCameraSamples<0>(sc, *p.cam, p.diffraction, ctx, grid, nullptr, 0, 1, p.pathBegin, p.pathEnd,
+                                 p.splat, p.accum, p.lamBuf, p.invLamBuf, p.resX, p.resY, p.nPaths, p.seedBase,
+                                 p.passIdx, mq, p.pixBegin, p.pixEnd, p.lvHs, g, G);
 }
 #else
 // Mode R (kBackward): the same samples as the CUDA kernel's thread g of G, the launch's index of its width.

@@ -21359,7 +21359,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 case 'J': route = cudaBdptRtRoute(scene, cam, depth, g_heroC, jBeams || g_jSurf, jBeams, g_jSurf);
                     break;
                 case 'S': route = cudaSppmRoute(scene, cam.timed() && scene.hasMotion()); break;   // sppmSessionPass
-                case 'U': route = cudaVcmRoute(g_heroC); break;
+                case 'U': route = cudaVcmRoute(scene, cam.seesMotion(scene), g_heroC); break;   // vcmSessionPass
                 case 'P':
                     route = cudaForwardRoute(scene, wavefront, g_heroC, false, 1, /*stableSeed*/true);
                     if (pBackwardOnGpu(scene, cam))

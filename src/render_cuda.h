@@ -94,8 +94,9 @@ GpuRoute cudaBdptRtRoute(const Scene& scene, const Camera& cam, int maxDepth, in
 // Mode M: the photon walk and the gather. Mode S: the walk, the visible points and the gather.
 GpuRoute cudaPhotonMapRoute(const Scene& scene, bool timed);
 GpuRoute cudaSppmRoute(const Scene& scene, bool timed);
-// Mode U: the session's light, camera and merge kernels, at the bundle it carries for `heroC`.
-GpuRoute cudaVcmRoute(int heroC);
+// Mode U: the session's light, camera and merge kernels, at the bundle it carries for `heroC` -- its passes the OptiX
+// render build's programs where they take `scene` (its paths at a time where `timed`), as vcmSessionBegin decides.
+GpuRoute cudaVcmRoute(const Scene& scene, bool timed, int heroC);
 
 // Device memory mode J's beam queue takes beside the kernel's local memory, where beams gather.
 // (The point merges' queue sizes itself to the room left, or stays off.)

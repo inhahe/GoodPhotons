@@ -1809,15 +1809,15 @@ __device__ static inline DVertex dVertFromLV(const DVcmLV& lv, const DVertHitSta
 // transmittance are GONE from the chromatic lobes: the caller applies a max-over-live-λ test
 // instead, which at nUp == 1 is exactly the old scalar test (`mxF == betaFactor`). Grating
 // keeps its `r <= 0` bail because it gates an RNG consumer (gratingDiffract).
-__device__ static void dVcmScatter(const DScene& sc, const DMaterial& m, const DHit& h,
-                                   const DVec3& rd, Real lambda, DRng& rng, int matId,
-                                   DMediumStack& stk, double* radianceScale, int diffraction,
-                                   DVec3& wi, double& betaFactor, double& pdfW, double& pdfRevW,
-                                   double& cosThetaOut, bool& delta, bool& terminate,
-                                   const Real* lamAll = nullptr, int nUp = 1,
-                                   double* secF = nullptr, bool* secChromatic = nullptr,
-                                   bool* keepBundle = nullptr, DJSpecRun* jr = nullptr,
-                                   double jInvPdf = 0.0) {
+__device__ FT_OT_INLINE static void dVcmScatter(const DScene& sc, const DMaterial& m, const DHit& h,
+                                                const DVec3& rd, Real lambda, DRng& rng, int matId,
+                                                DMediumStack& stk, double* radianceScale, int diffraction,
+                                                DVec3& wi, double& betaFactor, double& pdfW, double& pdfRevW,
+                                                double& cosThetaOut, bool& delta, bool& terminate,
+                                                const Real* lamAll = nullptr, int nUp = 1,
+                                                double* secF = nullptr, bool* secChromatic = nullptr,
+                                                bool* keepBundle = nullptr, DJSpecRun* jr = nullptr,
+                                                double jInvPdf = 0.0) {
     // (n_from / n_to)^2 at a refraction, 1 otherwise: the camera walk multiplies its throughput
     // by it, the light walk does not (host twin: vcm.h scatterSample).
     // `jr` (the camera walk's carrier, VCM-SPEC; null on the light walk): this scatter's factor at
@@ -2468,6 +2468,34 @@ struct DVcmMergeQueue {
     // warp would idle on it, and its request cost more than its merge.
     int     inlineMax;
 };
+#if !defined(FT_FAMILY_TU) || defined(FT_OPTIX)
+// DOtVcmLaunch is the VCM family's (__raygen__vcmLight, __raygen__vcmCamera), which vcmSessionPass fills for mode
+// U's two passes: the common part, the pass's camera in device memory, what the CUDA kernels read from device
+// globals (knobs), and their arguments (vcmLightSamples', vcmCameraSamples'): `nPaths` the light pass's subpaths
+// and the camera pass's nLight, `secStride` > 0 the hero bundle's instantiation; the grid, the merge queue,
+// `pathBegin`/`pathEnd`, `accum` and [pixBegin, pixEnd) the camera pass's alone.
+struct DOtVcmLaunch {
+    DOtCommon c;
+    const DCamera* cam;
+    DBdptKnobs knobs;
+    DVcmCtx ctx;
+    DVcmGrid grid;
+    DVcmMergeQueue mq;
+    DVcmLV* lvSlab;
+    DVcmSec* lvSec;
+    int* lvCount;
+    double* splat;
+    double* accum;
+    Real* lamBuf;
+    double* invLamBuf;
+    const int* pathBegin;
+    const int* pathEnd;
+    DVertHitState* lvHs;
+    long long nPaths, pixBegin, pixEnd, passIdx;
+    unsigned long long seedBase;
+    int diffraction, secStride, heroC, resX, resY, vcmCap;
+};
+#endif
 // The pixels a count of DVcmMergeQueue::profile covers.
 constexpr int kVcmProfBlock = 256;
 
@@ -2478,7 +2506,7 @@ struct DVcmSite {
     DGridCell g;
     __device__ DVcmSite(const DVcmGrid& grid, const DVec3& p)
         : g(p, grid.lat) {}
-    // The light vertices [b, e) of its neighbour cell n's bucket and the cell's tag t (dSiteListWalk's
+    // The light vertices [b, e) of its neighbour cell n's bucket and the cell's tag t (DSiteCursor's
     // `cell`).
     __device__ void cell(const DVcmGrid& grid, int n, int& b, int& e, unsigned char& t) const {
         const MergeKey c = g.neighbour(n, grid.lat.slots);
@@ -2500,13 +2528,84 @@ struct DVcmSite {
 };
 }  // namespace
 
+// Light vertex k of `grid`, passed (dVcmMergeSum's tests), weighed into mx, my, mz at camera vertex `vt` (its
+// material `m`, its lobe `lobe` toward `wo`, its coat's film `coatTh`, its true normal `ngoCam`, the walk's MIS
+// partials dVCM and dVM there and the VCM-SPEC carrier `js`): dVcmMergeSum's weighing. A function, forced inline,
+// rather than a lambda: it reads the path's time, which the OptiX programs for motion may not keep out of line.
+template <int NS>
+__device__ __forceinline__ static void dVcmMergeWeigh(const DScene& sc, const DVcmCtx& ctx, const DVcmGrid& grid,
+                                                      int secStride, const DMaterial& m, const DVertex& vt,
+                                                      Real coatTh, const DVec3& wo, const DVec3& ngoCam,
+                                                      DMergeLobe& lobe, double dVCM, double dVM, const DJSpec* js,
+                                                      int k, double& mx, double& my, double& mz) {
+    constexpr int SECN = (NS > 0) ? NS : 1;
+    const DVcmLV& lv = grid.byCell[k];
+    const DVcmSec* row = ((NS > 0) && grid.byCellSec) ? (grid.byCellSec + (size_t)k * secStride) : nullptr;
+    const DVec3 wMerge = lv.wo;
+    const Real lam = (Real)lv.lambda;
+    // A MERGE crosses paths, so the two ends carry DIFFERENT bundles and there is no shared λ
+    // set. The estimate therefore stays keyed on the LIGHT vertex's own wavelengths (the
+    // spectral photon-mapping approximation, generalised from 1 λ to lv.nUp): sum over its
+    // live λ, divide by lv.nUp, and let the camera's HERO throughput/MIS weight scale the
+    // whole gather.
+    const int lvUp = (NS > 0) ? lv.nUp : 1;
+    // ...times a coated body's coat on the light's way in: the light vertex was stored before
+    // its own pick.
+    const DCoatEval ce = dCoatEvalAt(sc, m, vt.ns, coatTh, wo, wMerge);
+    lobe.at(wMerge);
+    double fCam = lobe.f(lam) * ce.at(lam);
+    // The secondaries' loops run to SECN, a constant, so fSec stays in registers.
+    double fSec[SECN], mxF = fCam;
+#pragma unroll
+    for (int q = 0; q < SECN; ++q) {
+        if (q + 1 >= lvUp) break;
+        fSec[q] = lobe.f((Real)row[q].lam) * ce.at((Real)row[q].lam);
+        if (fSec[q] > mxF) mxF = fSec[q];
+    }
+    if (!(mxF > 0.0)) return;   // == `fCam <= 0` at lvUp == 1
+    const double gcorr = dArrivalAdjointCorr(wMerge, vt.ns, ngoCam);
+    fCam *= gcorr;
+    const double camDirPdfW = lobe.pdf(false, lam);
+    const double camRevPdfW = lobe.pdf(true, lam);
+    const double wLight = lv.dVCM * ctx.misVcWeight + lv.dVM * camDirPdfW;
+    const double wCamera = dVCM * ctx.misVcWeight + dVM * camRevPdfW;
+    const double misW = 1.0 / (wLight + 1.0 + wCamera);
+    // The camera's factors at each member's wavelength, or past a dispersive event the window
+    // around lambda coloured there (host twin).
+    const bool win = js && js->disp;
+    double wgt = misW * fCam * lv.beta;
+    if (js) wgt *= win ? js->winW((double)lam, sc.jDispWin) : js->at(sc.specCells, (double)lam);
+    double ax = lv.cx * wgt, ay = lv.cy * wgt, az = lv.cz * wgt;
+    if (win) ax = ay = az = 0.0;
+    double wWin = win ? wgt : 0.0;
+#pragma unroll
+    for (int q = 0; q < SECN; ++q) {
+        if (q + 1 >= lvUp) break;
+        double wq = misW * fSec[q] * gcorr * row[q].beta;
+        const Real lq = (Real)row[q].lam;
+        if (js) wq *= win ? js->winW((double)lq, sc.jDispWin) : js->at(sc.specCells, (double)lq);
+        if (win) { wWin += wq; continue; }
+        ax += (double)cieX(lq) * wq;
+        ay += (double)cieY(lq) * wq;
+        az += (double)cieZ(lq) * wq;
+    }
+    if (win) {
+        const Real lc = (Real)js->lamC;
+        const double wc = wWin * js->atC();
+        ax = (double)cieX(lc) * wc; ay = (double)cieY(lc) * wc; az = (double)cieZ(lc) * wc;
+    }
+    if (lvUp > 1) { const double inv = 1.0 / lvUp; ax *= inv; ay *= inv; az *= inv; }
+    const double mw = (double)lv.mergeW;   // a compound's (COMPOUND-MERGE-PICK)
+    mx += ax * mw; my += ay * mw; mz += az * mw;
+}
+
 // Vertex merging, strategy (d), at camera vertex `vt` (host twin vcm.h), whose cell in the grid is
 // `site`: every light vertex of the pass within the radius, its XYZ weighted and added to mx, my,
 // mz -- before the site's scale and its footprint's (fp, dVertexMergeFootprint's at the pass's
 // radius). `wo` points back along the camera walk, which reached `vt` over `edges` edges with MIS
 // partials dVCM and dVM; `coatTh` is its coat's film there (dCoatThicknessAt at the walk's hit);
 // `js` is the VCM-SPEC carrier arriving there, null when off. The site's vertices are one list: the
-// inline merge (WARP false) takes all of it on its own thread (dSiteListWalk), a warp's lanes (`lane`,
+// inline merge (WARP false) takes all of it on its own thread (DSiteCursor), a warp's lanes (`lane`,
 // its 64 ints of shared memory `warpBuf`) take it together (dSiteListWarp), each weighing the
 // vertices the warp's cheap tests passed; WARP a template parameter, so each caller's copy holds its
 // own walk alone. Forced inline, into the gather (whose copy ran 14 % faster inlined) and into the camera
@@ -2518,7 +2617,6 @@ __device__ __forceinline__ static bool dVcmMergeSum(const DScene& sc, const DVcm
                                     const DMergeFootprint& fp, const DVec3& wo, double dVCM, double dVM,
                                     int edges, const DJSpec* js, int lane, int* warpBuf,
                                     double& mx, double& my, double& mz) {
-    constexpr int SECN = (NS > 0) ? NS : 1;
     const DMaterial& m = sc.mats[vt.matId];
     const DVec3 ngoCam = fp.n;
     const double r2 = ctx.radius * ctx.radius;
@@ -2543,79 +2641,28 @@ __device__ __forceinline__ static bool dVcmMergeSum(const DScene& sc, const DVcm
         // its surface's true normal on its light's side (the hit's, host twin)
         return fp.keeps(lv.p, lv.back ? lv.ng * (Real)-1 : lv.ng, (Real)ddot(d, d)) ? k : -1;
     };
-    // Entry k, passed, weighed into mx, my, mz.
-    const auto weigh = [&](int k) {
-        const DVcmLV& lv = grid.byCell[k];
-        const DVcmSec* row = ((NS > 0) && grid.byCellSec) ? (grid.byCellSec + (size_t)k * secStride) : nullptr;
-        const DVec3 wMerge = lv.wo;
-        const Real lam = (Real)lv.lambda;
-        // A MERGE crosses paths, so the two ends carry DIFFERENT bundles and there is no shared λ
-        // set. The estimate therefore stays keyed on the LIGHT vertex's own wavelengths (the
-        // spectral photon-mapping approximation, generalised from 1 λ to lv.nUp): sum over its
-        // live λ, divide by lv.nUp, and let the camera's HERO throughput/MIS weight scale the
-        // whole gather.
-        const int lvUp = (NS > 0) ? lv.nUp : 1;
-        // ...times a coated body's coat on the light's way in: the light vertex was stored before
-        // its own pick.
-        const DCoatEval ce = dCoatEvalAt(sc, m, vt.ns, coatTh, wo, wMerge);
-        lobe.at(wMerge);
-        double fCam = lobe.f(lam) * ce.at(lam);
-        // The secondaries' loops run to SECN, a constant, so fSec stays in registers.
-        double fSec[SECN], mxF = fCam;
-#pragma unroll
-        for (int q = 0; q < SECN; ++q) {
-            if (q + 1 >= lvUp) break;
-            fSec[q] = lobe.f((Real)row[q].lam) * ce.at((Real)row[q].lam);
-            if (fSec[q] > mxF) mxF = fSec[q];
-        }
-        if (!(mxF > 0.0)) return;   // == `fCam <= 0` at lvUp == 1
-        const double gcorr = dArrivalAdjointCorr(wMerge, vt.ns, ngoCam);
-        fCam *= gcorr;
-        const double camDirPdfW = lobe.pdf(false, lam);
-        const double camRevPdfW = lobe.pdf(true, lam);
-        const double wLight = lv.dVCM * ctx.misVcWeight + lv.dVM * camDirPdfW;
-        const double wCamera = dVCM * ctx.misVcWeight + dVM * camRevPdfW;
-        const double misW = 1.0 / (wLight + 1.0 + wCamera);
-        // The camera's factors at each member's wavelength, or past a dispersive event the window
-        // around lambda coloured there (host twin).
-        const bool win = js && js->disp;
-        double wgt = misW * fCam * lv.beta;
-        if (js) wgt *= win ? js->winW((double)lam, sc.jDispWin) : js->at(sc.specCells, (double)lam);
-        double ax = lv.cx * wgt, ay = lv.cy * wgt, az = lv.cz * wgt;
-        if (win) ax = ay = az = 0.0;
-        double wWin = win ? wgt : 0.0;
-#pragma unroll
-        for (int q = 0; q < SECN; ++q) {
-            if (q + 1 >= lvUp) break;
-            double wq = misW * fSec[q] * gcorr * row[q].beta;
-            const Real lq = (Real)row[q].lam;
-            if (js) wq *= win ? js->winW((double)lq, sc.jDispWin) : js->at(sc.specCells, (double)lq);
-            if (win) { wWin += wq; continue; }
-            ax += (double)cieX(lq) * wq;
-            ay += (double)cieY(lq) * wq;
-            az += (double)cieZ(lq) * wq;
-        }
-        if (win) {
-            const Real lc = (Real)js->lamC;
-            const double wc = wWin * js->atC();
-            ax = (double)cieX(lc) * wc; ay = (double)cieY(lc) * wc; az = (double)cieZ(lc) * wc;
-        }
-        if (lvUp > 1) { const double inv = 1.0 / lvUp; ax *= inv; ay *= inv; az *= inv; }
-        const double mw = (double)lv.mergeW;   // a compound's (COMPOUND-MERGE-PICK)
-        mx += ax * mw; my += ay * mw; mz += az * mw;
-    };
     const auto cell = [&](int n, int& b, int& e, unsigned char& t) { site.cell(grid, n, b, e, t); };
     if constexpr (WARP) {
+        const auto weigh = [&](int k) {
+            dVcmMergeWeigh<NS>(sc, ctx, grid, secStride, m, vt, coatTh, wo, ngoCam, lobe, dVCM, dVM, js, k, mx, my,
+                               mz);
+        };
         return dSiteListWarp(cell, lane, warpBuf, pass, weigh);
     } else {
-        dSiteListWalk(cell, [&](int k, unsigned char t) { if (pass(k, t) >= 0) weigh(k); });
+        DSiteCursor cur(0);   // every entry, strays and all: pass() tests the tags
+        int k = 0;
+        unsigned char t = 0;
+        while (cur.step(cell, 1, k, t))
+            if (pass(k, t) >= 0)
+                dVcmMergeWeigh<NS>(sc, ctx, grid, secStride, m, vt, coatTh, wo, ngoCam, lobe, dVCM, dVM, js, k, mx,
+                                   my, mz);
         return false;
     }
 }
 // The camera kernel's inline merge (dVcmMergeSum, its own thread's walk), kept out of line: inlined into
 // the camera kernel, which sits at the register cap, the merge ran mode U's renders a fifth slower.
 template <int NS>
-__device__ __noinline__ static void dVcmMergeSumInline(const DScene& sc, const DVcmCtx& ctx, const DVcmGrid& grid,
+__device__ FT_OT_INLINE_ELSE_NOINLINE static void dVcmMergeSumInline(const DScene& sc, const DVcmCtx& ctx, const DVcmGrid& grid,
                                                        const DVcmSite& site, int secStride, const DVertex& vt,
                                                        Real coatTh, const DMergeFootprint& fp, const DVec3& wo,
                                                        double dVCM, double dVM, int edges, const DJSpec* js,
@@ -2649,6 +2696,644 @@ __global__ void kVcmMergeGather(const __grid_constant__ DScene sc, DVcmCtx ctx, 
 }
 #endif
 
+// One camera path of vcmCameraSamples', pixel `i`'s (its paired light subpath i % nLight; the rest its arguments):
+// its radiance and the light pass's splat added into `accum`. The CUDA kernel runs it inline; the OptiX build as a
+// direct callable (FT_OT_DC), whose frame holds the walk's state, as BDPT's sample is.
+template <int NS>
+__device__ __forceinline__ static void FT_OT_DC(vcmCameraPath)(const DScene& sc, const DCamera& cam, int diffraction,
+                                                              const DVcmCtx& ctx, const DVcmGrid& grid,
+                                                              const DVcmSec* lvSec, int secStride, int heroC,
+                                                              const int* pathBegin, const int* pathEnd,
+                                                              const double* splat, double* accum,
+                                                              const Real* lamBuf, const double* invLamBuf, int resX,
+                                                              int resY, long long nLight,
+                                                              unsigned long long seedBase, long long passIdx,
+                                                              const DVcmMergeQueue& mq,
+                                                              const DVertHitState* lvHs, long long i) {
+    constexpr int SECN = (NS > 0) ? NS : 1;
+    const int C = (NS > 0) ? heroC : 1;
+    // The light subpath this camera path is paired with -- its own index, unless a pass
+    // traces fewer light subpaths than pixels (vcmSessionBegin), when several camera paths
+    // share one. Each still connects to an independent draw of the light subpath, and the
+    // weights count nLight light subpaths for merging and the camera splat (ctx.nLightPaths),
+    // so the estimator is the same; only its variance changes.
+    const long long lp = i % nLight;
+    double sxl = splat[i * 3 + 0], syl = splat[i * 3 + 1], szl = splat[i * 3 + 2];
+    double invPdfLambda = invLamBuf[lp * C];
+    if (invPdfLambda <= 0.0) {                         // no valid wavelength: only the splat
+        accum[i * 3 + 0] += sxl; accum[i * 3 + 1] += syl; accum[i * 3 + 2] += szl;
+        return;
+    }
+    // THE bundle of the paired light subpath lp — the SAME C wavelengths the light kernel
+    // walked. That pairing is what makes strategy (c) (connection to the paired light
+    // subpath) exact per-λ rather than an approximation: both ends share the λ set.
+    Real lamAll[SECN + 1];
+    double invAll[SECN + 1];
+    for (int k = 0; k < C; ++k) { lamAll[k] = lamBuf[lp * C + k]; invAll[k] = invLamBuf[lp * C + k]; }
+    Real lambda = lamAll[0];
+    int nUp = cam.enclosure.n ? 1 : C;   // the hero alone from a camera inside a solid (host twin)
+    int px = (int)(i % resX), py = (int)(i / resX);
+    unsigned long long s = (unsigned long long)i * 0xC2B2AE3D27D4EB4FULL
+                         + (unsigned long long)passIdx * 0xA24BAED4963EE407ULL;
+    DRng rng; rng.seedUnit(s, seedBase + 77);
+
+    double rx = 0, ry = 0, rz = 0;
+    double cieCx = (double)cieX(lambda), cieCy = (double)cieY(lambda), cieCz = (double)cieZ(lambda);
+    double betaSec[SECN];
+    double cieSx[SECN], cieSy[SECN], cieSz[SECN];
+    for (int k = 0; k + 1 < C; ++k) {
+        betaSec[k] = 1.0;                              // camera vertex beta == 1 for every λ
+        cieSx[k] = (double)cieX(lamAll[k + 1]);
+        cieSy[k] = (double)cieY(lamAll[k + 1]);
+        cieSz[k] = (double)cieZ(lamAll[k + 1]);
+    }
+
+    DVec3 ro, rd;
+    Real jx = rng.uniform(), jy = rng.uniform();
+    dGenRay(cam, px, py, jx, jy, ro, rd);
+    double cosAtCamera = ddot(rd, cam.w);
+    if (cosAtCamera <= 1e-9) {
+        accum[i * 3 + 0] += sxl; accum[i * 3 + 1] += syl; accum[i * 3 + 2] += szl;
+        return;
+    }
+    double cameraPdfW = ctx.imagePlaneDist * ctx.imagePlaneDist /
+                        (cosAtCamera * cosAtCamera * cosAtCamera);
+    double beta = 1.0;
+    // VCM-SPEC: the walk's spectral factors on mode J's carrier (host twin vcm.h).
+    const bool jOn = c_jSpecOn != 0;
+    DJSpecRun jrun; jrun.init(sc);
+    double dVCM = ctx.nLightPaths / cameraPdfW;
+    double dVC = 0.0, dVM = 0.0;
+    DMediumStack stk = cam.enclosure;   // from the eye's solids
+    DVec3 prevP = cam.eye;
+    // Has this eye chain passed through ONLY delta (specular) vertices so far? That is
+    // the precondition for the escaped-sun strategy below; tracked explicitly rather than
+    // inferred from dVCM == 0, which a delta vertex sets but which says nothing about the
+    // vertices before it.
+    bool camAllDelta = true;
+    bool camGlow = true;   // ...and through specular surfaces only: a glow is seen (host twin vcm.h)
+    const bool hasSun = sc.sunCount > 0;
+    // The vertex just left, should the walk land on an emitter next (host twin vcm.h).
+    DVec3 softN, softNg;
+    bool softOn = false, softTwo = false;
+    Real curveTmin = (Real)0;   // far-side fiber clearance for the NEXT hop (see the continuation)
+    Real nextTmin = (Real)-1;   // >= 0: the next hop leaves a strand (dStrandStart) -- its tmin
+
+    for (int edges = 1; edges <= ctx.maxDepth; ++edges) {
+        // edges == 1 is the camera-to-first-vertex edge — the primary ray; see
+        // DMaterial::hideCamera. (The light subpath walk never gets this.)
+        DHit h = closestHitIn(stk, sc, ro, rd,
+                              (nextTmin >= (Real)0) ? nextTmin : ((curveTmin > (Real)0) ? (Real)0 : RAY_TMIN), BIG,
+                              /*camHide=*/(edges == 1), curveTmin);
+        nextTmin = (Real)-1;
+        if (!h.valid) {
+            // The ray left the scene. No env map in VCM scope, but a `light sun` is a
+            // delta-DIRECTION emitter with no geometry: the s=0 term never fires for it
+            // and no connection or merge can reach it either, so without this the solar
+            // disc — and every mirror glint of it — would simply be missing. Add it only
+            // when the escaping ray came through camera + delta vertices ONLY, which is
+            // exactly the case where nothing else competes (NEE, every s>=2 connection,
+            // the t==1 splat and merging all need a connectible vertex). The MIS weight
+            // is therefore exactly 1.
+            if (hasSun && camAllDelta) {
+                for (int k = 0; k < sc.nEmitters; ++k) {
+                    const DEmitter& em = sc.emitters[k];
+                    if (em.shape != 6 || !dInSunCone(em, rd)) continue;
+                    double e0 = beta * (double)specLookup(em.emitSpd, lambda) * invPdfLambda;
+                    double ax = cieCx * e0, ay = cieCy * e0, az = cieCz * e0;
+                    for (int j = 0; j + 1 < nUp; ++j) {
+                        double ej = betaSec[j] *
+                                    (double)specLookup(em.emitSpd, lamAll[j + 1]) * invAll[j + 1];
+                        ax += cieSx[j] * ej; ay += cieSy[j] * ej; az += cieSz[j] * ej;
+                    }
+                    if (nUp > 1) { double inv = 1.0 / nUp; ax *= inv; ay *= inv; az *= inv; }
+                    rx += ax; ry += ay; rz += az;
+                }
+            }
+            break;
+        }
+        {
+            int cm = stk.topMat();
+            double a = (cm >= 0) ? (double)specLookup(sc.mats[cm].absorb, lambda) : 0.0;
+            if (a > 0.0) beta *= exp(-a * (double)h.t);
+            for (int k = 0; k + 1 < nUp; ++k) {       // per-λ: the colour of coloured glass
+                double ak = (cm >= 0) ? (double)specLookup(sc.mats[cm].absorb, lamAll[k + 1]) : 0.0;
+                if (ak > 0.0) betaSec[k] *= exp(-ak * (double)h.t);
+            }
+            // VCM-SPEC: coloured glass, whatever it absorbs at lambda (host twin vcm.h)
+            if (jOn && cm >= 0) {
+                const double tt = (double)h.t;
+                jrun.mul([&](double L) { return exp(-(double)specLookup(sc.mats[cm].absorb, (Real)L) * tt); },
+                         exp(-a * tt), false);
+            }
+        }
+        double dist = h.t;
+        DVec3 rdCur = rd;
+        double cosThetaIn = fabs(ddot(h.n, rdCur * (Real)-1));
+        if (cosThetaIn <= 1e-9) break;
+
+        const DMaterial* mp = &sc.mats[h.matId];
+        int matId = h.matId;
+        if (dIsCompound(mp->type)) {
+            int coatPick = -1; double coatR = 0.0, coatCos = 1.0, coatU = 0.0; Real coatTh = (Real)0;
+            int c = dResolveCompound(sc, *mp, h, rdCur, lamAll[0], rng,
+                                     &coatPick, &coatR, &coatCos, &coatTh, &coatU);
+            if (c < 0) break;
+            // One coat coin for the bundle, compared per wavelength (as the light kernel).
+            if (coatPick >= 0)
+                for (int k = 0; nUp > 1 && k + 1 < nUp; ++k)
+                    if ((coatU < dCoatRAtJ(*mp, coatCos, coatTh, lamAll[k + 1])) != (coatPick == 1))
+                        nUp = 1;
+            // VCM-SPEC: the coat-or-body coin at every bin (host twin vcm.h)
+            if (jOn && coatPick >= 0) {
+                const DMaterial& lm = *mp;
+                const bool cp = coatPick == 1;
+                jrun.mul([&](double L) { const double r = dCoatRAtJ(lm, coatCos, coatTh, (Real)L);
+                                         return cp ? r : 1.0 - r; },
+                         cp ? coatR : 1.0 - coatR, false);
+            }
+            mp = &sc.mats[c]; matId = c;
+        }
+
+        // misArrival(dist, cosThetaIn)
+        dVCM *= dist * dist; dVCM /= cosThetaIn; dVC /= cosThetaIn; dVM /= cosThetaIn;
+
+        DVec3 wo = normalize(prevP - h.p);
+
+        // (a) Emission (s=0): an emitter's own geometry, or a surface that glows with no
+        // emitter registered (a marched isosurface or CSG solid: vcm.h's `isLight`), whose
+        // spectrum falls back to the material's `emit` as bkRadiance's does. With no emitter
+        // nothing else can reach the path, so it keeps the whole weight -- where the glow is
+        // seen at all (camGlow: through specular surfaces only).
+        int li = dEmitterForHit(sc, h, matId);
+        const DSpec* eSpd = (li >= 0)                     ? &sc.emitters[li].emitSpd
+                           : (mp->matIsLight && camGlow)   ? &mp->matEmit
+                                                           : nullptr;
+        if (eSpd) {
+            double cosLight = ddot(h.ng, wo);
+            if (cosLight > 0.0) {
+                // Achromatic `emit pattern:` factor at this hit — the same value the
+                // light-subpath / NEE sides get from the sampler at this point.
+                double ep = dEmitHitScale(sc, mp->emitPat, li, h, wo);
+                double Le = (double)specLookup(*eSpd, lambda) * invPdfLambda * ep;
+                double LeSec[SECN], mxLe = Le;
+                for (int k = 0; k + 1 < nUp; ++k) {
+                    LeSec[k] = (double)specLookup(*eSpd, lamAll[k + 1]) * invAll[k + 1] * ep;
+                    if (LeSec[k] > mxLe) mxLe = LeSec[k];
+                }
+                if (mxLe > 0.0) {
+                    double misW = 1.0;
+                    if (li >= 0 && sc.emitters[li].area > 0.0 && sc.totalPower > 0.0 && edges >= 2) {
+                        const DEmitter& em = sc.emitters[li];
+                        double pdfChoice = em.power / sc.totalPower;
+                        const double areaNow = em.area * dLightAreaScaleAt(sc, em, h.ng, h.deformTri());   // its area now
+                        double directPdfA = pdfChoice / areaNow;
+                        double emissionPdfW = em.normalTilted       // joint density (see vcm.h)
+                            ? pdfChoice * dAimDirPdfNow(sc, em, wo) / areaNow
+                            : pdfChoice * cosLight / (DPI * areaNow);
+                        double wCamera = directPdfA * dVCM + emissionPdfW * dVC;
+                        misW = 1.0 / (1.0 + wCamera);
+                    }
+                    // ...softened at the vertex before, toward the emitter (dEmitterSoftening).
+                    const double sE = softOn ? dSideSoftening(rd, softN, softNg, softTwo) : 1.0;
+                    double e = beta * Le * misW * sE;
+                    double ax = cieCx * e, ay = cieCy * e, az = cieCz * e;
+                    for (int k = 0; k + 1 < nUp; ++k) {
+                        double ek = betaSec[k] * LeSec[k] * misW * sE;
+                        ax += cieSx[k] * ek; ay += cieSy[k] * ek; az += cieSz[k] * ek;
+                    }
+                    if (nUp > 1) { double inv = 1.0 / nUp; ax *= inv; ay *= inv; az *= inv; }
+                    rx += ax; ry += ay; rz += az;
+                }
+            }
+            // A light block's own surface ends the path; any other glowing material has a
+            // body, which the strategies below shade as any surface's.
+            if (mp->matReflectsNothing) break;
+        }
+
+        if (dConnectibleType(mp->type)) {
+            DVertex vt = dVertFromHit(sc, h, matId);
+            // vt's BSDF toward the walk's side, for NEE's direction and every connection's (at()).
+            DVertexLobe camLobe(sc, vt, wo);
+            DVec3 ngoCam = dShadedNg(h);
+            bool twoSidedCam = dTwoSidedType(mp->type);
+            // Its coat's film (dCoatThicknessAt) at the walk's hit: read once, for NEE, every
+            // connection and the merge, and only if one of them weighs a direction.
+            bool camCoatRead = false;
+            Real camCoatThV = (Real)0;
+            const auto camCoatTh = [&]() {
+                if (!camCoatRead) { camCoatThV = dCoatThicknessAt(sc, *mp, h); camCoatRead = true; }
+                return camCoatThV;
+            };
+
+            // (b) NEE (s=1) — connect to a freshly sampled light point.
+            if (edges + 1 <= ctx.maxDepth && sc.nEmitters > 0 && sc.totalPower > 0.0) {
+                int ei = (sc.nEmitters > 1) ? selectEmitter(sc, (double)rng.uniform()) : 0;
+                const DEmitter& em = sc.emitters[ei];
+                if (!(em.shape == 3 || em.collimated)) {
+                    const bool neeDelta = dIsDeltaEmitter(em);
+                    Real u1 = rng.uniform(), u2 = rng.uniform();
+                    // Per-shape connection geometry (device twin of vcm.h's NEE branch).
+                    // All three emission models produce the same five quantities, after
+                    // which the BSDF / occlusion / MIS code below is shared:
+                    //   wiL          connection direction (this vertex -> the light)
+                    //   distL        shadow-ray length (out of the scene for a sun)
+                    //   cosAtLight   |cos| at the light (1 for both delta lights)
+                    //   directPdfW   the NEE density in SOLID ANGLE at this vertex
+                    //   emissionPdfW pdfPos*pdfDirW of the same sample (no pickProb: it
+                    //                cancels in the wCamera ratio and is applied
+                    //                explicitly in wLight / the contribution below)
+                    // `epat` scales the emitted spectrum only, never a pdf.
+                    DVec3 wiL; double distL = 0.0, dist2 = 0.0, cosAtLight = 1.0;
+                    double neeDirectPdfW = 0.0, neeEmissionPdfW = 0.0, epat = 1.0;
+                    double occlEps = 2e-6;
+                    bool geomOk = false;
+                    if (em.shape == 2) {
+                        // Delta POSITION: the connection point is deterministic, so the
+                        // positional pdf is 1 and the solid-angle density is just dist^2.
+                        // The penumbra weights the INTENSITY toward this receiver (it is a
+                        // radiance factor, never a density — folding it into a pdf would
+                        // break the light subpath's matching dVCM).
+                        // where the spot is at the pass's time, its beam turned with it
+                        DVec3 org = em.origin, beam = em.beamDir;
+                        dLightCarry(sc, em, org, beam);
+                        DVec3 toL = org - h.p; dist2 = ddot(toL, toL);
+                        if (dist2 > 1e-12) {
+                            distL = sqrt(dist2); wiL = toL * (Real)(1.0 / distL);
+                            epat = spotFalloff(ddot(wiL * (Real)-1, beam),
+                                               em.spotCosInner, em.spotCosOuter);
+                            double coneSolid = 2.0 * DPI * (1.0 - em.spotCosOuter);
+                            if (epat > 0.0 && coneSolid > 0.0) {
+                                neeDirectPdfW = dist2;        // pdfA(=1)*dist^2/cosAtLight(=1)
+                                neeEmissionPdfW = 1.0 / coneSolid;
+                                geomOk = true;                // emitSpd is an INTENSITY (W/sr)
+                            }
+                        }
+                    } else if (em.shape == 6) {
+                        // Delta DIRECTION at infinity: sample inside the solar cone
+                        // (pdfW = 1/Omega) and shadow-ray all the way out of the scene, so
+                        // the ray must NOT be shortened by the endpoint epsilon. No 1/dist^2
+                        // and no cosLight; emitSpd is already a radiance.
+                        double coneSolid = 2.0 * DPI * (1.0 - em.spotCosOuter);
+                        double R = sc.sceneRadius;
+                        if (coneSolid > 0.0 && R > 0.0) {
+                            wiL = dSunSampleCone(em, em.beamDir * (Real)-1, (double)u1, (double)u2);
+                            distL = (double)length(sc.sceneCenter - h.p) + R;
+                            dist2 = distL * distL;
+                            occlEps = 0.0;
+                            neeDirectPdfW = 1.0 / coneSolid;
+                            // The origin density a light subpath would have needed
+                            // (dSampleSunOrigin, the aimed mixture included).
+                            neeEmissionPdfW = dSunOriginPdfAlong(sc, em, h.p + wiL * (Real)distL, h.p)
+                                            / coneSolid;
+                            geomOk = true;
+                        }
+                    } else {
+                        DVec3 yL, nL;
+                        // Sampled point's emission-pattern factor (1.0 when unpatterned).
+                        double areaScale = 1.0;   // its area at the pass's time about the point
+                        epat = dEmitterSamplePoint(sc, em, u1, u2, yL, nL, &areaScale, &rng);
+                        DVec3 toL = yL - h.p; dist2 = ddot(toL, toL);
+                        if (dist2 > 1e-12 && em.area > 0.0) {
+                            distL = sqrt(dist2); wiL = toL * (Real)(1.0 / distL);
+                            // An aimed quad (host twin vcm.h): the face's cosine is the
+                            // measure, the aimed density the emission's, and its radiance
+                            // factor scales Le alone, as `epat` does.
+                            // an aimed quad's readings in the instant's frame, the direction
+                            // carried back once (dLightDirThen)
+                            const DVec3 wInst = em.normalTilted ? dLightDirThen(sc, em, wiL * (Real)-1)
+                                                                : wiL * (Real)-1;
+                            cosAtLight = em.normalTilted ? ddot(em.nGeom, wInst)
+                                                         : ddot(nL, wiL * (Real)-1);
+                            const double aimR = em.normalTilted ? (double)dAimRadiance(em, wInst) : 1.0;
+                            if (cosAtLight > 0.0 && aimR > 0.0) {   // emitter stays one-sided
+                                double invArea = 1.0 / (em.area * areaScale);   // at the pass's time
+                                neeDirectPdfW = invArea * dist2 / cosAtLight;
+                                neeEmissionPdfW = em.normalTilted
+                                    ? invArea * dAimDirPdf(em, wInst)
+                                    : invArea * cosAtLight / DPI;
+                                if (em.normalTilted) epat *= aimR;
+                                geomOk = true;
+                            }
+                        }
+                    }
+                    if (geomOk) {
+                        double cosToLight = ddot(h.n, wiL);
+                        double stG = (mp->type == D_HAIR) ? 1.0
+                                   : dSideSoftening(wiL, h.n, ngoCam, twoSidedCam);
+                        bool sideOk = twoSidedCam ? (cosToLight != 0.0) : (cosToLight > 0.0 && stG > 0.0);
+                        if (sideOk) {
+                            // Cheap gates + shadow ray first, BSDF eval after (bit-
+                            // identical: no RNG in either; skips the eval when shadowed).
+                            double Le = (double)specLookup(em.emitSpd, lambda) * invPdfLambda * epat;
+                            double LeSec[SECN], mxLe = Le;
+                            for (int k = 0; k + 1 < nUp; ++k) {
+                                LeSec[k] = (double)specLookup(em.emitSpd, lamAll[k + 1]) * invAll[k + 1] * epat;
+                                if (LeSec[k] > mxLe) mxLe = LeSec[k];
+                            }
+                                                            DVec3 oo = dFiberConnOrigin(h, mp->type == D_HAIR, wiL);
+                            double f = 0.0, fSec[SECN];
+                            for (int k = 0; k + 1 < nUp; ++k) fSec[k] = 0.0;
+#if FTRACE_GPU_FP32
+                            // A strand camera vertex starts its shadow ray per dStrandStart (0.385.0).
+                            DStrandStart nst; nst.o = oo; nst.tmin = RAY_TMIN;
+                            nst.curveTmin = dFiberStep(h, mp->type == D_HAIR, wiL);
+                            if (mp->type == D_HAIR && h.fiberRadius > (Real)0)
+                                nst = dStrandStart(h.p, h.n, h.tangent, h.fiberRadius, wiL);
+#else
+                            const DStrandStart nst{oo, RAY_TMIN, dFiberStep(h, mp->type == D_HAIR, wiL)};
+#endif
+                            if (mxLe > 0.0 &&
+                                !occludedTo(sc, nst.o, h.p + wiL * (Real)distL, occlEps, nst.tmin, false,
+                                            nst.curveTmin)) {
+                                // ...times a coated vertex's coat toward the light (dCoatF).
+                                const DCoatEval ce = dCoatEvalAt(sc, *mp, h.n, camCoatTh(), wo, wiL);
+                                camLobe.at(wiL);
+                                f = camLobe.f(lambda) * stG * ce.at(lambda);
+                                for (int k = 0; k + 1 < nUp; ++k)
+                                    fSec[k] = camLobe.f(lamAll[k + 1]) * stG * ce.at(lamAll[k + 1]);
+                            }
+                            // Fuse BSDF x Le per-λ before the max test: either factor may
+                            // vanish at the hero while the product is alive at a secondary.
+                            // At nUp == 1 this is exactly the old `f > 0` gate.
+                            double mxfLe = f * Le;
+                            for (int k = 0; k + 1 < nUp; ++k) {
+                                double p = fSec[k] * LeSec[k];
+                                if (p > mxfLe) mxfLe = p;
+                            }
+                            if (mxfLe > 0.0) {
+                                double pdfChoice = em.power / sc.totalPower;
+                                double directPdfW = neeDirectPdfW;
+                                double emissionPdfW = neeEmissionPdfW;
+                                // camLobe is at wiL: the shadow test passed, or f would be 0.
+                                double bsdfDirPdfW = camLobe.pdf(false, lambda);
+                                double bsdfRevPdfW = camLobe.pdf(true, lambda);
+                                // A delta light can never be found by BSDF sampling, so
+                                // that strategy is DROPPED from the balance heuristic
+                                // (weight 0) rather than given a density it does not have.
+                                double wLight = neeDelta ? 0.0
+                                                         : (bsdfDirPdfW / (pdfChoice * directPdfW));
+                                double wCamera = (emissionPdfW * fabs(cosToLight) /
+                                                  (directPdfW * cosAtLight)) *
+                                                 (mp->type == D_HAIR ? 0.0   // no light-side alternative through a strand
+                                                  : ((dVcmMergeAt(*mp, h.fiberRadius) ? ctx.misVmWeight : 0.0) +
+                                                     dVCM + dVC * bsdfRevPdfW));
+                                double misW = 1.0 / (wLight + 1.0 + wCamera);
+                                double contrib = misW * fabs(cosToLight) /
+                                                 (pdfChoice * directPdfW) * Le * f *
+                                                 dLegAbsorption(sc, h.extMat, distL, lamAll[0]);   // the vertex's solid
+                                double ax = 0, ay = 0, az = 0;
+                                if (contrib > 0.0) {
+                                    double e = beta * contrib;
+                                    ax = cieCx * e; ay = cieCy * e; az = cieCz * e;
+                                }
+                                for (int k = 0; k + 1 < nUp; ++k) {
+                                    double ck = misW * fabs(cosToLight) /
+                                                (pdfChoice * directPdfW) * LeSec[k] * fSec[k] *
+                                                dLegAbsorption(sc, h.extMat, distL, lamAll[k + 1]);
+                                    if (ck > 0.0) {
+                                        double ek = betaSec[k] * ck;
+                                        ax += cieSx[k] * ek; ay += cieSy[k] * ek; az += cieSz[k] * ek;
+                                    }
+                                }
+                                if (nUp > 1) { double inv = 1.0 / nUp; ax *= inv; ay *= inv; az *= inv; }
+                                rx += ax; ry += ay; rz += az;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // (c) Vertex connection to the PAIRED light subpath's stored vertices.
+            int pb = pathBegin[lp], pe = pathEnd[lp];
+            for (int j = pb; j < pe; ++j) {
+                const DVcmLV& lv = grid.lv[j];
+                if (edges + lv.edges + 1 > ctx.maxDepth) continue;
+                // A compound's merge vertex stored under a lobe that does not connect.
+                if (!dLvConnects(sc.mats[lv.matId].type)) continue;
+                DVec3 dv = lv.p - h.p; double dist2 = ddot(dv, dv);
+                if (dist2 <= 1e-12) continue;
+                double distc = sqrt(dist2); DVec3 w = dv * (Real)(1.0 / distc);
+                double cosCam = ddot(h.n, w);
+                double cosLit = ddot(lv.ns, w * (Real)-1);
+                DVec3 ngoLit = dLvGeoN(lv);
+                bool twoSidedLit = dTwoSidedType(sc.mats[lv.matId].type);
+                // Unsoftened at both ends, each on the other's geometric front; the light end's
+                // camera side on either side of its shading normal (host twin vcm.h).
+                bool camSide = twoSidedCam ? (cosCam != 0.0) : (cosCam > 0.0 && ddot(ngoCam, w) > 0.0);
+                bool litSide = (cosLit != 0.0) && (twoSidedLit || ddot(ngoLit, w * (Real)-1) > 0.0);
+                if (!camSide || !litSide) continue;
+                // Occlusion FIRST: the shadow ray kills most connections in a
+                // typical scene, and it is far cheaper than the BSDF and MIS block
+                // below. No RNG is consumed in this
+                // loop and occluded() has no side effects, so hoisting the
+                // test is bit-identical — it only skips work for connections
+                // that contributed nothing anyway.
+                // A strand camera vertex clears its tube with the curve-only tmin (vcm.h fiberStep);
+                // the light end is never a strand (dLvConnects).
+                DVec3 oo = dFiberConnOrigin(h, mp->type == D_HAIR, w);
+#if FTRACE_GPU_FP32
+                // A strand camera vertex starts its shadow ray per dStrandStart (0.385.0).
+                DStrandStart cst; cst.o = oo; cst.tmin = RAY_TMIN;
+                cst.curveTmin = dFiberStep(h, mp->type == D_HAIR, w);
+                if (mp->type == D_HAIR && h.fiberRadius > (Real)0)
+                    cst = dStrandStart(h.p, h.n, h.tangent, h.fiberRadius, w);
+#else
+                const DStrandStart cst{oo, RAY_TMIN, dFiberStep(h, mp->type == D_HAIR, w)};
+#endif
+                if (occludedTo(sc, cst.o, h.p + w * (Real)distc, 2e-6, cst.tmin, false,
+                               cst.curveTmin, -1, lv.pscale)) continue;
+                const DVertex lvt = dVertFromLV(lv, lvHs ? &lvHs[j] : nullptr);
+                double adjLit = (double)dShadingAdjointCorr(lv.wo, w * (Real)-1, lv.ns, ngoLit);
+                // Each end a coated vertex's coat along the connection (dCoatF).
+                const DCoatEval ceCam = dCoatEvalAt(sc, *mp, h.n, camCoatTh(), wo, w);
+                // The light vertex's lobe from the connection's side, at its walk's direction: its
+                // value there is dBsdfFAdjoint's at every wavelength, its two pdfs the connection's
+                // reversed (dPairSwapped), its hit the coat's.
+                DVertexLobe litLobe(sc, lvt, w * (Real)-1, true);
+                litLobe.at(lv.wo);
+                const DCoatEval ceLit = dCoatEval(sc, litLobe.m, litLobe.h, lv.wo, w * (Real)-1);
+                camLobe.at(w);
+                double fCam = camLobe.f(lambda) * ceCam.at(lambda);
+                double fLit = litLobe.f(lambda) * ceLit.at(lambda);
+                fLit *= adjLit;
+                // The camera path and the stored light path share this pass's bundle (same
+                // path index i), so a connection is EXACT per-λ over the wavelengths still
+                // live at BOTH ends. `lv.nUp` is 1 whenever the light walk de-hero'd.
+                const int lvUp = (NS > 0) ? lv.nUp : 1;
+                const int nUpConn = (nUp < lvUp) ? nUp : lvUp;
+                double fProdSec[SECN], mxProd = fCam * fLit;
+                const DVcmSec* lsRow = ((NS > 0) && lvSec) ? (lvSec + (size_t)j * secStride) : nullptr;
+                for (int k = 0; k + 1 < nUpConn; ++k) {
+                    double fc = camLobe.f(lamAll[k + 1]) * ceCam.at(lamAll[k + 1]);
+                    double fl = litLobe.f(lamAll[k + 1]) * adjLit * ceLit.at(lamAll[k + 1]);
+                    fProdSec[k] = fc * fl;
+                    if (fProdSec[k] > mxProd) mxProd = fProdSec[k];
+                }
+                // At nUpConn == 1 this is exactly the old `fCam <= 0 || fLit <= 0` bail
+                // (both factors are non-negative, so the product is 0 iff either is).
+                if (mxProd <= 0.0) continue;
+                double camDirPdfW = camLobe.pdf(false, lambda);
+                double camRevPdfW = camLobe.pdf(true, lambda);
+                double litDirPdfW = litLobe.pdf(true, lambda);    // -w drawn from lv.wo
+                double litRevPdfW = litLobe.pdf(false, lambda);   // lv.wo drawn from -w
+                double camDirPdfA = camDirPdfW * fabs(cosLit) / dist2;
+                double litDirPdfA = litDirPdfW * fabs(cosCam) / dist2;
+                // No merge AT a curve, at either end.
+                const double vmLit = dVcmMergeAt(sc.mats[lv.matId], lv.fiberR) ? ctx.misVmWeight : 0.0;
+                const double vmCam = dVcmMergeAt(*mp, h.fiberRadius) ? ctx.misVmWeight : 0.0;
+                double wLight = camDirPdfA * (vmLit + lv.dVCM + lv.dVC * litRevPdfW);
+                // No light-side alternative runs THROUGH a strand (a light walk stops at one).
+                double wCamera = (mp->type == D_HAIR) ? 0.0
+                                 : litDirPdfA * (vmCam + dVCM + dVC * camRevPdfW);
+                double misW = 1.0 / (wLight + 1.0 + wCamera);
+                double Gt = fabs(cosCam) * fabs(cosLit) / dist2;
+                double contrib = misW * Gt * fCam * fLit * beta * lv.beta *
+                                 dLegAbsorption(sc, h.extMat, distc, lamAll[0]);   // the solid both ends lie in
+                double ax = 0, ay = 0, az = 0;
+                if (contrib > 0.0) { ax = cieCx * contrib; ay = cieCy * contrib; az = cieCz * contrib; }
+                for (int k = 0; k + 1 < nUpConn; ++k) {
+                    double ck = misW * Gt * fProdSec[k] * betaSec[k] * lsRow[k].beta *
+                                dLegAbsorption(sc, h.extMat, distc, lamAll[k + 1]);
+                    if (ck > 0.0) { ax += cieSx[k] * ck; ay += cieSy[k] * ck; az += cieSz[k] * ck; }
+                }
+                if (nUpConn > 1) { double inv = 1.0 / nUpConn; ax *= inv; ay *= inv; az *= inv; }
+                rx += ax; ry += ay; rz += az;
+            }
+
+            // (d) Vertex merging — gather nearby light vertices from ALL paths (XYZ estimate):
+            // queued for kVcmMergeGather (DVcmMergeQueue), or here where the site holds few
+            // vertices (inlineMax) or the queue is full.
+            if (ctx.vmNorm > 0.0 && grid.nLV > 0 && dVcmMergeAt(*mp, h.fiberRadius)) {   // not AT a curve (vcm.h)
+                // The footprint probe's stream, off the walk's (dSurfFootprint): one draw at
+                // every site, so the stream past it is the same whether the site is queued,
+                // merged here or empty.
+                unsigned long long gaSeed = 0;
+                if (sc.gatherArea) gaSeed = rng.next64();
+                const DVcmSite site(grid, vt.p);
+                // The light vertices it weighs, as far as the choice below needs them counted.
+                const int pop = site.count(grid, mq.reqs ? mq.inlineMax + 1 : 1);
+                if (pop > 0) {
+                    DJSpec js;
+                    if (jOn) jrun.snap(js);
+                    const DJSpec* jsp = (jOn && js.on()) ? &js : nullptr;   // the carrier arriving here (VCM-SPEC)
+                    const double f = (jsp ? js.beta(beta) : beta) * ctx.vmNorm;
+                    const Real coatTh = camCoatTh();
+                    bool queued = false;
+                    // nReqs counts the sites turned away as well (they size the next wave), so
+                    // past 2^31 of them it wraps negative: slot >= 0. A carrier with no table to
+                    // ride in is turned away and counted, which tools/check_vcm_wavefront.py fails.
+                    if (mq.reqs && pop > mq.inlineMax) {
+                        atomicAdd(&mq.profile[i / kVcmProfBlock], 1);
+                        const int slot = (!jsp || mq.spec) ? atomicAdd(mq.nReqs, 1) : -1;
+                        if (slot >= 0 && slot < mq.cap) {
+                            DVcmMergeReq& rq = mq.reqs[slot];
+                            rq.vt = vt; rq.wo = wo; rq.dVCM = dVCM; rq.dVM = dVM; rq.f = f;
+                            rq.pix = i * 3; rq.gaSeed = gaSeed; rq.edges = edges; rq.flags = 0;
+                            rq.coatTh = coatTh;
+                            if (jsp) { mq.spec[slot] = js; rq.flags = 1; }
+                            queued = true;
+                        } else {
+                            atomicAdd(mq.overflow, 1);
+                        }
+                    }
+                    if (!queued) {
+                        const DMergeFootprint fp = dVertexMergeFootprint(sc, vt, (Real)ctx.radius);
+                        double mx = 0.0, my = 0.0, mz = 0.0;
+                        dVcmMergeSumInline<NS>(sc, ctx, grid, site, secStride, vt, coatTh, fp, wo, dVCM, dVM,
+                                               edges, jsp, mx, my, mz);
+                        if (mx != 0.0 || my != 0.0 || mz != 0.0) {
+                            const double fa = f * (sc.gatherArea ? dSurfFootprint(sc, fp, gaSeed) : 1.0);
+                            rx += mx * fa; ry += my * fa; rz += mz * fa;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (edges == ctx.maxDepth) break;
+
+        DVec3 wi; double betaFactor, pdfW, pdfRevW, cosThetaOut; bool delta, terminate;
+        double secF[SECN]; bool secChromatic = false, keepBundle = false;
+        double radianceScale = 1.0;
+        dVcmScatter(sc, *mp, h, rdCur, lambda, rng, matId, stk, &radianceScale, diffraction,
+                    wi, betaFactor, pdfW, pdfRevW, cosThetaOut, delta, terminate,
+                    lamAll, nUp, secF, &secChromatic, &keepBundle, jOn ? &jrun : nullptr,
+                    invPdfLambda);
+        betaFactor *= radianceScale;   // the camera walk carries radiance across a refraction
+        double mxF = betaFactor;
+        if (secChromatic) for (int k = 0; k + 1 < nUp; ++k) if (secF[k] > mxF) mxF = secF[k];
+        if (terminate || !(mxF > 0.0)) break;
+        if (!delta && (pdfW <= 0.0 || cosThetaOut <= 0.0)) break;
+
+        if (delta) { dVCM = 0.0; dVC *= cosThetaOut; dVM *= cosThetaOut; }
+        else {
+            double t = cosThetaOut / pdfW;
+            // No merge AT a strand (vcm.h misScatter `mergeable`): the merge-at-this-vertex
+            // alternative leaves both accumulators (dVM is dVC in units of 1/etaVCM).
+            const bool mergeable = dVcmMergeAt(*mp, h.fiberRadius);
+            dVC = t * (dVC * pdfRevW + dVCM + (mergeable ? ctx.misVmWeight : 0.0));
+            dVM = t * (dVM * pdfRevW + dVCM * ctx.misVcWeight + (mergeable ? 1.0 : 0.0));
+            dVCM = 1.0 / pdfW;
+        }
+        // A light walk never scatters at a strand (kVcmLightT, 0.365.0): no alternative from
+        // here inward puts one on the light side. dVCM stays -- the light subpath may still
+        // END at the next vertex and connect back to this one.
+        if (mp->type == D_HAIR && !delta) { dVC = 0.0; dVM = 0.0; }
+        beta *= betaFactor;                           // camera side: no adjoint on continuation
+        for (int k = 0; k + 1 < nUp; ++k) betaSec[k] *= secChromatic ? secF[k] : betaFactor;
+        // a coated vertex's coat on the way out, and on mode J's carrier
+        if (!dCoatContinueWalk(sc, *mp, h, wo, normalize(wi), lambda, beta, betaSec, lamAll + 1, nUp - 1,
+                               [&](const DCoatEval& ce, double s) {
+                                   if (jOn) jrun.mul([&](double L) { return ce.at((Real)L); }, s, false); }))
+            break;
+        if (!delta) camAllDelta = false;               // disqualifies the escaped-sun strategy
+        if (!delta && !dIsSpecularType(mp->type)) camGlow = false;
+        if (delta && !keepBundle) nUp = 1;             // λ-dependent direction change
+        prevP = h.p;
+        softOn = !delta && dLvConnects(mp->type);
+        softTwo = mp->type == D_DIFFUSETRANSMIT;
+        softN = h.n;
+        softNg = dShadedNg(h);
+        // A fiber scattering out its far side steps clear of its own tube (vcm.h fiberStep): the
+        // clearance is closestHit's curve-only tmin and the origin an ULP nudge along the ray --
+        // RAY_EPS is 1e-4 in FP32, a whole strand, and would skip the neighbour too.
+        curveTmin = dFiberStep(h, mp->type == D_HAIR, wi);
+        rd = normalize(wi);
+        ro = (curveTmin > (Real)0) ? dOffsetPoint(h.p, rd, h.pscale)
+           : delta ? dOffsetSpecular(h.p, h.ng, rd, h.pscale)                      // its line kept (host twin vcm.h)
+                   : dOffsetAlong(h.p, h.ng, wi, h.pscale);
+#if FTRACE_GPU_FP32
+        if (mp->type == D_HAIR && h.fiberRadius > (Real)0) {   // see dStrandStart (0.385.0)
+            const DStrandStart st = dStrandStart(h.p, h.n, h.tangent, h.fiberRadius, rd);
+            ro = st.o; nextTmin = st.tmin; curveTmin = st.curveTmin;
+        }
+#endif
+    }
+
+    accum[i * 3 + 0] += rx + sxl;
+    accum[i * 3 + 1] += ry + syl;
+    accum[i * 3 + 2] += rz + szl;
+}
+#ifdef FT_OPTIX
+// vcmCameraPath's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h), a program
+// a variant -- the single wavelength's and the hero bundle's.
+template <int NS>
+__device__ static void vcmCameraPath(const DScene& sc, const DCamera& cam, int diffraction, const DVcmCtx& ctx,
+                                     const DVcmGrid& grid, const DVcmSec* lvSec, int secStride, int heroC,
+                                     const int* pathBegin, const int* pathEnd, const double* splat, double* accum,
+                                     const Real* lamBuf, const double* invLamBuf, int resX, int resY,
+                                     long long nLight, unsigned long long seedBase, long long passIdx,
+                                     const DVcmMergeQueue& mq, const DVertHitState* lvHs, long long i) {
+    static_assert(cuda::std::is_same<decltype(&vcmCameraPath<NS>), decltype(&vcmCameraPath_otdc<NS>)>::value,
+                  "the dispatcher's signature is its body's");
+    static_assert(NS == 0 || NS == BDPT_NSEC, "a bundle the VCM family has programs for");
+    dOtCall(NS > 0 ? kOtDc_vcCameraHero : kOtDc_vcCamera, &vcmCameraPath_otdc<NS>, sc, cam, diffraction, ctx, grid,
+            lvSec, secStride, heroC, pathBegin, pathEnd, splat, accum, lamBuf, invLamBuf, resX, resY, nLight, seedBase,
+            passIdx, mq, lvHs, i);
+}
+#endif
+
 // Phase 3: one camera subpath per pixel of [pixBegin, pixEnd). Does emission (s=0), NEE (s=1),
 // vertex connection to the PAIRED light subpath lp = i % nLight, [pathBegin[lp],pathEnd[lp]), and
 // merging over the grid -- queued in `mq` for kVcmMergeGather where it holds them -- then adds this
@@ -2665,612 +3350,9 @@ __device__ __forceinline__ static void vcmCameraSamples(const DScene& sc, const 
                                                         long long passIdx, DVcmMergeQueue mq, long long pixBegin,
                                                         long long pixEnd, const DVertHitState* lvHs, long long g,
                                                         long long G) {
-    constexpr int SECN = (NS > 0) ? NS : 1;
-    const int C = (NS > 0) ? heroC : 1;
-    for (long long i = pixBegin + g; i < pixEnd; i += G) {
-        // The light subpath this camera path is paired with -- its own index, unless a pass
-        // traces fewer light subpaths than pixels (vcmSessionBegin), when several camera paths
-        // share one. Each still connects to an independent draw of the light subpath, and the
-        // weights count nLight light subpaths for merging and the camera splat (ctx.nLightPaths),
-        // so the estimator is the same; only its variance changes.
-        const long long lp = i % nLight;
-        double sxl = splat[i * 3 + 0], syl = splat[i * 3 + 1], szl = splat[i * 3 + 2];
-        double invPdfLambda = invLamBuf[lp * C];
-        if (invPdfLambda <= 0.0) {                         // no valid wavelength: only the splat
-            accum[i * 3 + 0] += sxl; accum[i * 3 + 1] += syl; accum[i * 3 + 2] += szl;
-            continue;
-        }
-        // THE bundle of the paired light subpath lp — the SAME C wavelengths the light kernel
-        // walked. That pairing is what makes strategy (c) (connection to the paired light
-        // subpath) exact per-λ rather than an approximation: both ends share the λ set.
-        Real lamAll[SECN + 1];
-        double invAll[SECN + 1];
-        for (int k = 0; k < C; ++k) { lamAll[k] = lamBuf[lp * C + k]; invAll[k] = invLamBuf[lp * C + k]; }
-        Real lambda = lamAll[0];
-        int nUp = cam.enclosure.n ? 1 : C;   // the hero alone from a camera inside a solid (host twin)
-        int px = (int)(i % resX), py = (int)(i / resX);
-        unsigned long long s = (unsigned long long)i * 0xC2B2AE3D27D4EB4FULL
-                             + (unsigned long long)passIdx * 0xA24BAED4963EE407ULL;
-        DRng rng; rng.seedUnit(s, seedBase + 77);
-
-        double rx = 0, ry = 0, rz = 0;
-        double cieCx = (double)cieX(lambda), cieCy = (double)cieY(lambda), cieCz = (double)cieZ(lambda);
-        double betaSec[SECN];
-        double cieSx[SECN], cieSy[SECN], cieSz[SECN];
-        for (int k = 0; k + 1 < C; ++k) {
-            betaSec[k] = 1.0;                              // camera vertex beta == 1 for every λ
-            cieSx[k] = (double)cieX(lamAll[k + 1]);
-            cieSy[k] = (double)cieY(lamAll[k + 1]);
-            cieSz[k] = (double)cieZ(lamAll[k + 1]);
-        }
-
-        DVec3 ro, rd;
-        Real jx = rng.uniform(), jy = rng.uniform();
-        dGenRay(cam, px, py, jx, jy, ro, rd);
-        double cosAtCamera = ddot(rd, cam.w);
-        if (cosAtCamera <= 1e-9) {
-            accum[i * 3 + 0] += sxl; accum[i * 3 + 1] += syl; accum[i * 3 + 2] += szl;
-            continue;
-        }
-        double cameraPdfW = ctx.imagePlaneDist * ctx.imagePlaneDist /
-                            (cosAtCamera * cosAtCamera * cosAtCamera);
-        double beta = 1.0;
-        // VCM-SPEC: the walk's spectral factors on mode J's carrier (host twin vcm.h).
-        const bool jOn = c_jSpecOn != 0;
-        DJSpecRun jrun; jrun.init(sc);
-        double dVCM = ctx.nLightPaths / cameraPdfW;
-        double dVC = 0.0, dVM = 0.0;
-        DMediumStack stk = cam.enclosure;   // from the eye's solids
-        DVec3 prevP = cam.eye;
-        // Has this eye chain passed through ONLY delta (specular) vertices so far? That is
-        // the precondition for the escaped-sun strategy below; tracked explicitly rather than
-        // inferred from dVCM == 0, which a delta vertex sets but which says nothing about the
-        // vertices before it.
-        bool camAllDelta = true;
-        bool camGlow = true;   // ...and through specular surfaces only: a glow is seen (host twin vcm.h)
-        const bool hasSun = sc.sunCount > 0;
-        // The vertex just left, should the walk land on an emitter next (host twin vcm.h).
-        DVec3 softN, softNg;
-        bool softOn = false, softTwo = false;
-        Real curveTmin = (Real)0;   // far-side fiber clearance for the NEXT hop (see the continuation)
-        Real nextTmin = (Real)-1;   // >= 0: the next hop leaves a strand (dStrandStart) -- its tmin
-
-        for (int edges = 1; edges <= ctx.maxDepth; ++edges) {
-            // edges == 1 is the camera-to-first-vertex edge — the primary ray; see
-            // DMaterial::hideCamera. (The light subpath walk never gets this.)
-            DHit h = closestHitIn(stk, sc, ro, rd,
-                                  (nextTmin >= (Real)0) ? nextTmin : ((curveTmin > (Real)0) ? (Real)0 : RAY_TMIN), BIG,
-                                  /*camHide=*/(edges == 1), curveTmin);
-            nextTmin = (Real)-1;
-            if (!h.valid) {
-                // The ray left the scene. No env map in VCM scope, but a `light sun` is a
-                // delta-DIRECTION emitter with no geometry: the s=0 term never fires for it
-                // and no connection or merge can reach it either, so without this the solar
-                // disc — and every mirror glint of it — would simply be missing. Add it only
-                // when the escaping ray came through camera + delta vertices ONLY, which is
-                // exactly the case where nothing else competes (NEE, every s>=2 connection,
-                // the t==1 splat and merging all need a connectible vertex). The MIS weight
-                // is therefore exactly 1.
-                if (hasSun && camAllDelta) {
-                    for (int k = 0; k < sc.nEmitters; ++k) {
-                        const DEmitter& em = sc.emitters[k];
-                        if (em.shape != 6 || !dInSunCone(em, rd)) continue;
-                        double e0 = beta * (double)specLookup(em.emitSpd, lambda) * invPdfLambda;
-                        double ax = cieCx * e0, ay = cieCy * e0, az = cieCz * e0;
-                        for (int j = 0; j + 1 < nUp; ++j) {
-                            double ej = betaSec[j] *
-                                        (double)specLookup(em.emitSpd, lamAll[j + 1]) * invAll[j + 1];
-                            ax += cieSx[j] * ej; ay += cieSy[j] * ej; az += cieSz[j] * ej;
-                        }
-                        if (nUp > 1) { double inv = 1.0 / nUp; ax *= inv; ay *= inv; az *= inv; }
-                        rx += ax; ry += ay; rz += az;
-                    }
-                }
-                break;
-            }
-            {
-                int cm = stk.topMat();
-                double a = (cm >= 0) ? (double)specLookup(sc.mats[cm].absorb, lambda) : 0.0;
-                if (a > 0.0) beta *= exp(-a * (double)h.t);
-                for (int k = 0; k + 1 < nUp; ++k) {       // per-λ: the colour of coloured glass
-                    double ak = (cm >= 0) ? (double)specLookup(sc.mats[cm].absorb, lamAll[k + 1]) : 0.0;
-                    if (ak > 0.0) betaSec[k] *= exp(-ak * (double)h.t);
-                }
-                // VCM-SPEC: coloured glass, whatever it absorbs at lambda (host twin vcm.h)
-                if (jOn && cm >= 0) {
-                    const double tt = (double)h.t;
-                    jrun.mul([&](double L) { return exp(-(double)specLookup(sc.mats[cm].absorb, (Real)L) * tt); },
-                             exp(-a * tt), false);
-                }
-            }
-            double dist = h.t;
-            DVec3 rdCur = rd;
-            double cosThetaIn = fabs(ddot(h.n, rdCur * (Real)-1));
-            if (cosThetaIn <= 1e-9) break;
-
-            const DMaterial* mp = &sc.mats[h.matId];
-            int matId = h.matId;
-            if (dIsCompound(mp->type)) {
-                int coatPick = -1; double coatR = 0.0, coatCos = 1.0, coatU = 0.0; Real coatTh = (Real)0;
-                int c = dResolveCompound(sc, *mp, h, rdCur, lamAll[0], rng,
-                                         &coatPick, &coatR, &coatCos, &coatTh, &coatU);
-                if (c < 0) break;
-                // One coat coin for the bundle, compared per wavelength (as the light kernel).
-                if (coatPick >= 0)
-                    for (int k = 0; nUp > 1 && k + 1 < nUp; ++k)
-                        if ((coatU < dCoatRAtJ(*mp, coatCos, coatTh, lamAll[k + 1])) != (coatPick == 1))
-                            nUp = 1;
-                // VCM-SPEC: the coat-or-body coin at every bin (host twin vcm.h)
-                if (jOn && coatPick >= 0) {
-                    const DMaterial& lm = *mp;
-                    const bool cp = coatPick == 1;
-                    jrun.mul([&](double L) { const double r = dCoatRAtJ(lm, coatCos, coatTh, (Real)L);
-                                             return cp ? r : 1.0 - r; },
-                             cp ? coatR : 1.0 - coatR, false);
-                }
-                mp = &sc.mats[c]; matId = c;
-            }
-
-            // misArrival(dist, cosThetaIn)
-            dVCM *= dist * dist; dVCM /= cosThetaIn; dVC /= cosThetaIn; dVM /= cosThetaIn;
-
-            DVec3 wo = normalize(prevP - h.p);
-
-            // (a) Emission (s=0): an emitter's own geometry, or a surface that glows with no
-            // emitter registered (a marched isosurface or CSG solid: vcm.h's `isLight`), whose
-            // spectrum falls back to the material's `emit` as bkRadiance's does. With no emitter
-            // nothing else can reach the path, so it keeps the whole weight -- where the glow is
-            // seen at all (camGlow: through specular surfaces only).
-            int li = dEmitterForHit(sc, h, matId);
-            const DSpec* eSpd = (li >= 0)                     ? &sc.emitters[li].emitSpd
-                               : (mp->matIsLight && camGlow)   ? &mp->matEmit
-                                                               : nullptr;
-            if (eSpd) {
-                double cosLight = ddot(h.ng, wo);
-                if (cosLight > 0.0) {
-                    // Achromatic `emit pattern:` factor at this hit — the same value the
-                    // light-subpath / NEE sides get from the sampler at this point.
-                    double ep = dEmitHitScale(sc, mp->emitPat, li, h, wo);
-                    double Le = (double)specLookup(*eSpd, lambda) * invPdfLambda * ep;
-                    double LeSec[SECN], mxLe = Le;
-                    for (int k = 0; k + 1 < nUp; ++k) {
-                        LeSec[k] = (double)specLookup(*eSpd, lamAll[k + 1]) * invAll[k + 1] * ep;
-                        if (LeSec[k] > mxLe) mxLe = LeSec[k];
-                    }
-                    if (mxLe > 0.0) {
-                        double misW = 1.0;
-                        if (li >= 0 && sc.emitters[li].area > 0.0 && sc.totalPower > 0.0 && edges >= 2) {
-                            const DEmitter& em = sc.emitters[li];
-                            double pdfChoice = em.power / sc.totalPower;
-                            const double areaNow = em.area * dLightAreaScaleAt(sc, em, h.ng, h.deformTri());   // its area now
-                            double directPdfA = pdfChoice / areaNow;
-                            double emissionPdfW = em.normalTilted       // joint density (see vcm.h)
-                                ? pdfChoice * dAimDirPdfNow(sc, em, wo) / areaNow
-                                : pdfChoice * cosLight / (DPI * areaNow);
-                            double wCamera = directPdfA * dVCM + emissionPdfW * dVC;
-                            misW = 1.0 / (1.0 + wCamera);
-                        }
-                        // ...softened at the vertex before, toward the emitter (dEmitterSoftening).
-                        const double sE = softOn ? dSideSoftening(rd, softN, softNg, softTwo) : 1.0;
-                        double e = beta * Le * misW * sE;
-                        double ax = cieCx * e, ay = cieCy * e, az = cieCz * e;
-                        for (int k = 0; k + 1 < nUp; ++k) {
-                            double ek = betaSec[k] * LeSec[k] * misW * sE;
-                            ax += cieSx[k] * ek; ay += cieSy[k] * ek; az += cieSz[k] * ek;
-                        }
-                        if (nUp > 1) { double inv = 1.0 / nUp; ax *= inv; ay *= inv; az *= inv; }
-                        rx += ax; ry += ay; rz += az;
-                    }
-                }
-                // A light block's own surface ends the path; any other glowing material has a
-                // body, which the strategies below shade as any surface's.
-                if (mp->matReflectsNothing) break;
-            }
-
-            if (dConnectibleType(mp->type)) {
-                DVertex vt = dVertFromHit(sc, h, matId);
-                // vt's BSDF toward the walk's side, for NEE's direction and every connection's (at()).
-                DVertexLobe camLobe(sc, vt, wo);
-                DVec3 ngoCam = dShadedNg(h);
-                bool twoSidedCam = dTwoSidedType(mp->type);
-                // Its coat's film (dCoatThicknessAt) at the walk's hit: read once, for NEE, every
-                // connection and the merge, and only if one of them weighs a direction.
-                bool camCoatRead = false;
-                Real camCoatThV = (Real)0;
-                const auto camCoatTh = [&]() {
-                    if (!camCoatRead) { camCoatThV = dCoatThicknessAt(sc, *mp, h); camCoatRead = true; }
-                    return camCoatThV;
-                };
-
-                // (b) NEE (s=1) — connect to a freshly sampled light point.
-                if (edges + 1 <= ctx.maxDepth && sc.nEmitters > 0 && sc.totalPower > 0.0) {
-                    int ei = (sc.nEmitters > 1) ? selectEmitter(sc, (double)rng.uniform()) : 0;
-                    const DEmitter& em = sc.emitters[ei];
-                    if (!(em.shape == 3 || em.collimated)) {
-                        const bool neeDelta = dIsDeltaEmitter(em);
-                        Real u1 = rng.uniform(), u2 = rng.uniform();
-                        // Per-shape connection geometry (device twin of vcm.h's NEE branch).
-                        // All three emission models produce the same five quantities, after
-                        // which the BSDF / occlusion / MIS code below is shared:
-                        //   wiL          connection direction (this vertex -> the light)
-                        //   distL        shadow-ray length (out of the scene for a sun)
-                        //   cosAtLight   |cos| at the light (1 for both delta lights)
-                        //   directPdfW   the NEE density in SOLID ANGLE at this vertex
-                        //   emissionPdfW pdfPos*pdfDirW of the same sample (no pickProb: it
-                        //                cancels in the wCamera ratio and is applied
-                        //                explicitly in wLight / the contribution below)
-                        // `epat` scales the emitted spectrum only, never a pdf.
-                        DVec3 wiL; double distL = 0.0, dist2 = 0.0, cosAtLight = 1.0;
-                        double neeDirectPdfW = 0.0, neeEmissionPdfW = 0.0, epat = 1.0;
-                        double occlEps = 2e-6;
-                        bool geomOk = false;
-                        if (em.shape == 2) {
-                            // Delta POSITION: the connection point is deterministic, so the
-                            // positional pdf is 1 and the solid-angle density is just dist^2.
-                            // The penumbra weights the INTENSITY toward this receiver (it is a
-                            // radiance factor, never a density — folding it into a pdf would
-                            // break the light subpath's matching dVCM).
-                            // where the spot is at the pass's time, its beam turned with it
-                            DVec3 org = em.origin, beam = em.beamDir;
-                            dLightCarry(sc, em, org, beam);
-                            DVec3 toL = org - h.p; dist2 = ddot(toL, toL);
-                            if (dist2 > 1e-12) {
-                                distL = sqrt(dist2); wiL = toL * (Real)(1.0 / distL);
-                                epat = spotFalloff(ddot(wiL * (Real)-1, beam),
-                                                   em.spotCosInner, em.spotCosOuter);
-                                double coneSolid = 2.0 * DPI * (1.0 - em.spotCosOuter);
-                                if (epat > 0.0 && coneSolid > 0.0) {
-                                    neeDirectPdfW = dist2;        // pdfA(=1)*dist^2/cosAtLight(=1)
-                                    neeEmissionPdfW = 1.0 / coneSolid;
-                                    geomOk = true;                // emitSpd is an INTENSITY (W/sr)
-                                }
-                            }
-                        } else if (em.shape == 6) {
-                            // Delta DIRECTION at infinity: sample inside the solar cone
-                            // (pdfW = 1/Omega) and shadow-ray all the way out of the scene, so
-                            // the ray must NOT be shortened by the endpoint epsilon. No 1/dist^2
-                            // and no cosLight; emitSpd is already a radiance.
-                            double coneSolid = 2.0 * DPI * (1.0 - em.spotCosOuter);
-                            double R = sc.sceneRadius;
-                            if (coneSolid > 0.0 && R > 0.0) {
-                                wiL = dSunSampleCone(em, em.beamDir * (Real)-1, (double)u1, (double)u2);
-                                distL = (double)length(sc.sceneCenter - h.p) + R;
-                                dist2 = distL * distL;
-                                occlEps = 0.0;
-                                neeDirectPdfW = 1.0 / coneSolid;
-                                // The origin density a light subpath would have needed
-                                // (dSampleSunOrigin, the aimed mixture included).
-                                neeEmissionPdfW = dSunOriginPdfAlong(sc, em, h.p + wiL * (Real)distL, h.p)
-                                                / coneSolid;
-                                geomOk = true;
-                            }
-                        } else {
-                            DVec3 yL, nL;
-                            // Sampled point's emission-pattern factor (1.0 when unpatterned).
-                            double areaScale = 1.0;   // its area at the pass's time about the point
-                            epat = dEmitterSamplePoint(sc, em, u1, u2, yL, nL, &areaScale, &rng);
-                            DVec3 toL = yL - h.p; dist2 = ddot(toL, toL);
-                            if (dist2 > 1e-12 && em.area > 0.0) {
-                                distL = sqrt(dist2); wiL = toL * (Real)(1.0 / distL);
-                                // An aimed quad (host twin vcm.h): the face's cosine is the
-                                // measure, the aimed density the emission's, and its radiance
-                                // factor scales Le alone, as `epat` does.
-                                // an aimed quad's readings in the instant's frame, the direction
-                                // carried back once (dLightDirThen)
-                                const DVec3 wInst = em.normalTilted ? dLightDirThen(sc, em, wiL * (Real)-1)
-                                                                    : wiL * (Real)-1;
-                                cosAtLight = em.normalTilted ? ddot(em.nGeom, wInst)
-                                                             : ddot(nL, wiL * (Real)-1);
-                                const double aimR = em.normalTilted ? (double)dAimRadiance(em, wInst) : 1.0;
-                                if (cosAtLight > 0.0 && aimR > 0.0) {   // emitter stays one-sided
-                                    double invArea = 1.0 / (em.area * areaScale);   // at the pass's time
-                                    neeDirectPdfW = invArea * dist2 / cosAtLight;
-                                    neeEmissionPdfW = em.normalTilted
-                                        ? invArea * dAimDirPdf(em, wInst)
-                                        : invArea * cosAtLight / DPI;
-                                    if (em.normalTilted) epat *= aimR;
-                                    geomOk = true;
-                                }
-                            }
-                        }
-                        if (geomOk) {
-                            double cosToLight = ddot(h.n, wiL);
-                            double stG = (mp->type == D_HAIR) ? 1.0
-                                       : dSideSoftening(wiL, h.n, ngoCam, twoSidedCam);
-                            bool sideOk = twoSidedCam ? (cosToLight != 0.0) : (cosToLight > 0.0 && stG > 0.0);
-                            if (sideOk) {
-                                // Cheap gates + shadow ray first, BSDF eval after (bit-
-                                // identical: no RNG in either; skips the eval when shadowed).
-                                double Le = (double)specLookup(em.emitSpd, lambda) * invPdfLambda * epat;
-                                double LeSec[SECN], mxLe = Le;
-                                for (int k = 0; k + 1 < nUp; ++k) {
-                                    LeSec[k] = (double)specLookup(em.emitSpd, lamAll[k + 1]) * invAll[k + 1] * epat;
-                                    if (LeSec[k] > mxLe) mxLe = LeSec[k];
-                                }
-                                                                DVec3 oo = dFiberConnOrigin(h, mp->type == D_HAIR, wiL);
-                                double f = 0.0, fSec[SECN];
-                                for (int k = 0; k + 1 < nUp; ++k) fSec[k] = 0.0;
-#if FTRACE_GPU_FP32
-                                // A strand camera vertex starts its shadow ray per dStrandStart (0.385.0).
-                                DStrandStart nst; nst.o = oo; nst.tmin = RAY_TMIN;
-                                nst.curveTmin = dFiberStep(h, mp->type == D_HAIR, wiL);
-                                if (mp->type == D_HAIR && h.fiberRadius > (Real)0)
-                                    nst = dStrandStart(h.p, h.n, h.tangent, h.fiberRadius, wiL);
-#else
-                                const DStrandStart nst{oo, RAY_TMIN, dFiberStep(h, mp->type == D_HAIR, wiL)};
-#endif
-                                if (mxLe > 0.0 &&
-                                    !occludedTo(sc, nst.o, h.p + wiL * (Real)distL, occlEps, nst.tmin, false,
-                                                nst.curveTmin)) {
-                                    // ...times a coated vertex's coat toward the light (dCoatF).
-                                    const DCoatEval ce = dCoatEvalAt(sc, *mp, h.n, camCoatTh(), wo, wiL);
-                                    camLobe.at(wiL);
-                                    f = camLobe.f(lambda) * stG * ce.at(lambda);
-                                    for (int k = 0; k + 1 < nUp; ++k)
-                                        fSec[k] = camLobe.f(lamAll[k + 1]) * stG * ce.at(lamAll[k + 1]);
-                                }
-                                // Fuse BSDF x Le per-λ before the max test: either factor may
-                                // vanish at the hero while the product is alive at a secondary.
-                                // At nUp == 1 this is exactly the old `f > 0` gate.
-                                double mxfLe = f * Le;
-                                for (int k = 0; k + 1 < nUp; ++k) {
-                                    double p = fSec[k] * LeSec[k];
-                                    if (p > mxfLe) mxfLe = p;
-                                }
-                                if (mxfLe > 0.0) {
-                                    double pdfChoice = em.power / sc.totalPower;
-                                    double directPdfW = neeDirectPdfW;
-                                    double emissionPdfW = neeEmissionPdfW;
-                                    // camLobe is at wiL: the shadow test passed, or f would be 0.
-                                    double bsdfDirPdfW = camLobe.pdf(false, lambda);
-                                    double bsdfRevPdfW = camLobe.pdf(true, lambda);
-                                    // A delta light can never be found by BSDF sampling, so
-                                    // that strategy is DROPPED from the balance heuristic
-                                    // (weight 0) rather than given a density it does not have.
-                                    double wLight = neeDelta ? 0.0
-                                                             : (bsdfDirPdfW / (pdfChoice * directPdfW));
-                                    double wCamera = (emissionPdfW * fabs(cosToLight) /
-                                                      (directPdfW * cosAtLight)) *
-                                                     (mp->type == D_HAIR ? 0.0   // no light-side alternative through a strand
-                                                      : ((dVcmMergeAt(*mp, h.fiberRadius) ? ctx.misVmWeight : 0.0) +
-                                                         dVCM + dVC * bsdfRevPdfW));
-                                    double misW = 1.0 / (wLight + 1.0 + wCamera);
-                                    double contrib = misW * fabs(cosToLight) /
-                                                     (pdfChoice * directPdfW) * Le * f *
-                                                     dLegAbsorption(sc, h.extMat, distL, lamAll[0]);   // the vertex's solid
-                                    double ax = 0, ay = 0, az = 0;
-                                    if (contrib > 0.0) {
-                                        double e = beta * contrib;
-                                        ax = cieCx * e; ay = cieCy * e; az = cieCz * e;
-                                    }
-                                    for (int k = 0; k + 1 < nUp; ++k) {
-                                        double ck = misW * fabs(cosToLight) /
-                                                    (pdfChoice * directPdfW) * LeSec[k] * fSec[k] *
-                                                    dLegAbsorption(sc, h.extMat, distL, lamAll[k + 1]);
-                                        if (ck > 0.0) {
-                                            double ek = betaSec[k] * ck;
-                                            ax += cieSx[k] * ek; ay += cieSy[k] * ek; az += cieSz[k] * ek;
-                                        }
-                                    }
-                                    if (nUp > 1) { double inv = 1.0 / nUp; ax *= inv; ay *= inv; az *= inv; }
-                                    rx += ax; ry += ay; rz += az;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // (c) Vertex connection to the PAIRED light subpath's stored vertices.
-                int pb = pathBegin[lp], pe = pathEnd[lp];
-                for (int j = pb; j < pe; ++j) {
-                    const DVcmLV& lv = grid.lv[j];
-                    if (edges + lv.edges + 1 > ctx.maxDepth) continue;
-                    // A compound's merge vertex stored under a lobe that does not connect.
-                    if (!dLvConnects(sc.mats[lv.matId].type)) continue;
-                    DVec3 dv = lv.p - h.p; double dist2 = ddot(dv, dv);
-                    if (dist2 <= 1e-12) continue;
-                    double distc = sqrt(dist2); DVec3 w = dv * (Real)(1.0 / distc);
-                    double cosCam = ddot(h.n, w);
-                    double cosLit = ddot(lv.ns, w * (Real)-1);
-                    DVec3 ngoLit = dLvGeoN(lv);
-                    bool twoSidedLit = dTwoSidedType(sc.mats[lv.matId].type);
-                    // Unsoftened at both ends, each on the other's geometric front; the light end's
-                    // camera side on either side of its shading normal (host twin vcm.h).
-                    bool camSide = twoSidedCam ? (cosCam != 0.0) : (cosCam > 0.0 && ddot(ngoCam, w) > 0.0);
-                    bool litSide = (cosLit != 0.0) && (twoSidedLit || ddot(ngoLit, w * (Real)-1) > 0.0);
-                    if (!camSide || !litSide) continue;
-                    // Occlusion FIRST: the shadow ray kills most connections in a
-                    // typical scene, and it is far cheaper than the BSDF and MIS block
-                    // below. No RNG is consumed in this
-                    // loop and occluded() has no side effects, so hoisting the
-                    // test is bit-identical — it only skips work for connections
-                    // that contributed nothing anyway.
-                    // A strand camera vertex clears its tube with the curve-only tmin (vcm.h fiberStep);
-                    // the light end is never a strand (dLvConnects).
-                    DVec3 oo = dFiberConnOrigin(h, mp->type == D_HAIR, w);
-#if FTRACE_GPU_FP32
-                    // A strand camera vertex starts its shadow ray per dStrandStart (0.385.0).
-                    DStrandStart cst; cst.o = oo; cst.tmin = RAY_TMIN;
-                    cst.curveTmin = dFiberStep(h, mp->type == D_HAIR, w);
-                    if (mp->type == D_HAIR && h.fiberRadius > (Real)0)
-                        cst = dStrandStart(h.p, h.n, h.tangent, h.fiberRadius, w);
-#else
-                    const DStrandStart cst{oo, RAY_TMIN, dFiberStep(h, mp->type == D_HAIR, w)};
-#endif
-                    if (occludedTo(sc, cst.o, h.p + w * (Real)distc, 2e-6, cst.tmin, false,
-                                   cst.curveTmin, -1, lv.pscale)) continue;
-                    const DVertex lvt = dVertFromLV(lv, lvHs ? &lvHs[j] : nullptr);
-                    double adjLit = (double)dShadingAdjointCorr(lv.wo, w * (Real)-1, lv.ns, ngoLit);
-                    // Each end a coated vertex's coat along the connection (dCoatF).
-                    const DCoatEval ceCam = dCoatEvalAt(sc, *mp, h.n, camCoatTh(), wo, w);
-                    // The light vertex's lobe from the connection's side, at its walk's direction: its
-                    // value there is dBsdfFAdjoint's at every wavelength, its two pdfs the connection's
-                    // reversed (dPairSwapped), its hit the coat's.
-                    DVertexLobe litLobe(sc, lvt, w * (Real)-1, true);
-                    litLobe.at(lv.wo);
-                    const DCoatEval ceLit = dCoatEval(sc, litLobe.m, litLobe.h, lv.wo, w * (Real)-1);
-                    camLobe.at(w);
-                    double fCam = camLobe.f(lambda) * ceCam.at(lambda);
-                    double fLit = litLobe.f(lambda) * ceLit.at(lambda);
-                    fLit *= adjLit;
-                    // The camera path and the stored light path share this pass's bundle (same
-                    // path index i), so a connection is EXACT per-λ over the wavelengths still
-                    // live at BOTH ends. `lv.nUp` is 1 whenever the light walk de-hero'd.
-                    const int lvUp = (NS > 0) ? lv.nUp : 1;
-                    const int nUpConn = (nUp < lvUp) ? nUp : lvUp;
-                    double fProdSec[SECN], mxProd = fCam * fLit;
-                    const DVcmSec* lsRow = ((NS > 0) && lvSec) ? (lvSec + (size_t)j * secStride) : nullptr;
-                    for (int k = 0; k + 1 < nUpConn; ++k) {
-                        double fc = camLobe.f(lamAll[k + 1]) * ceCam.at(lamAll[k + 1]);
-                        double fl = litLobe.f(lamAll[k + 1]) * adjLit * ceLit.at(lamAll[k + 1]);
-                        fProdSec[k] = fc * fl;
-                        if (fProdSec[k] > mxProd) mxProd = fProdSec[k];
-                    }
-                    // At nUpConn == 1 this is exactly the old `fCam <= 0 || fLit <= 0` bail
-                    // (both factors are non-negative, so the product is 0 iff either is).
-                    if (mxProd <= 0.0) continue;
-                    double camDirPdfW = camLobe.pdf(false, lambda);
-                    double camRevPdfW = camLobe.pdf(true, lambda);
-                    double litDirPdfW = litLobe.pdf(true, lambda);    // -w drawn from lv.wo
-                    double litRevPdfW = litLobe.pdf(false, lambda);   // lv.wo drawn from -w
-                    double camDirPdfA = camDirPdfW * fabs(cosLit) / dist2;
-                    double litDirPdfA = litDirPdfW * fabs(cosCam) / dist2;
-                    // No merge AT a curve, at either end.
-                    const double vmLit = dVcmMergeAt(sc.mats[lv.matId], lv.fiberR) ? ctx.misVmWeight : 0.0;
-                    const double vmCam = dVcmMergeAt(*mp, h.fiberRadius) ? ctx.misVmWeight : 0.0;
-                    double wLight = camDirPdfA * (vmLit + lv.dVCM + lv.dVC * litRevPdfW);
-                    // No light-side alternative runs THROUGH a strand (a light walk stops at one).
-                    double wCamera = (mp->type == D_HAIR) ? 0.0
-                                     : litDirPdfA * (vmCam + dVCM + dVC * camRevPdfW);
-                    double misW = 1.0 / (wLight + 1.0 + wCamera);
-                    double Gt = fabs(cosCam) * fabs(cosLit) / dist2;
-                    double contrib = misW * Gt * fCam * fLit * beta * lv.beta *
-                                     dLegAbsorption(sc, h.extMat, distc, lamAll[0]);   // the solid both ends lie in
-                    double ax = 0, ay = 0, az = 0;
-                    if (contrib > 0.0) { ax = cieCx * contrib; ay = cieCy * contrib; az = cieCz * contrib; }
-                    for (int k = 0; k + 1 < nUpConn; ++k) {
-                        double ck = misW * Gt * fProdSec[k] * betaSec[k] * lsRow[k].beta *
-                                    dLegAbsorption(sc, h.extMat, distc, lamAll[k + 1]);
-                        if (ck > 0.0) { ax += cieSx[k] * ck; ay += cieSy[k] * ck; az += cieSz[k] * ck; }
-                    }
-                    if (nUpConn > 1) { double inv = 1.0 / nUpConn; ax *= inv; ay *= inv; az *= inv; }
-                    rx += ax; ry += ay; rz += az;
-                }
-
-                // (d) Vertex merging — gather nearby light vertices from ALL paths (XYZ estimate):
-                // queued for kVcmMergeGather (DVcmMergeQueue), or here where the site holds few
-                // vertices (inlineMax) or the queue is full.
-                if (ctx.vmNorm > 0.0 && grid.nLV > 0 && dVcmMergeAt(*mp, h.fiberRadius)) {   // not AT a curve (vcm.h)
-                    // The footprint probe's stream, off the walk's (dSurfFootprint): one draw at
-                    // every site, so the stream past it is the same whether the site is queued,
-                    // merged here or empty.
-                    unsigned long long gaSeed = 0;
-                    if (sc.gatherArea) gaSeed = rng.next64();
-                    const DVcmSite site(grid, vt.p);
-                    // The light vertices it weighs, as far as the choice below needs them counted.
-                    const int pop = site.count(grid, mq.reqs ? mq.inlineMax + 1 : 1);
-                    if (pop > 0) {
-                        DJSpec js;
-                        if (jOn) jrun.snap(js);
-                        const DJSpec* jsp = (jOn && js.on()) ? &js : nullptr;   // the carrier arriving here (VCM-SPEC)
-                        const double f = (jsp ? js.beta(beta) : beta) * ctx.vmNorm;
-                        const Real coatTh = camCoatTh();
-                        bool queued = false;
-                        // nReqs counts the sites turned away as well (they size the next wave), so
-                        // past 2^31 of them it wraps negative: slot >= 0. A carrier with no table to
-                        // ride in is turned away and counted, which tools/check_vcm_wavefront.py fails.
-                        if (mq.reqs && pop > mq.inlineMax) {
-                            atomicAdd(&mq.profile[i / kVcmProfBlock], 1);
-                            const int slot = (!jsp || mq.spec) ? atomicAdd(mq.nReqs, 1) : -1;
-                            if (slot >= 0 && slot < mq.cap) {
-                                DVcmMergeReq& rq = mq.reqs[slot];
-                                rq.vt = vt; rq.wo = wo; rq.dVCM = dVCM; rq.dVM = dVM; rq.f = f;
-                                rq.pix = i * 3; rq.gaSeed = gaSeed; rq.edges = edges; rq.flags = 0;
-                                rq.coatTh = coatTh;
-                                if (jsp) { mq.spec[slot] = js; rq.flags = 1; }
-                                queued = true;
-                            } else {
-                                atomicAdd(mq.overflow, 1);
-                            }
-                        }
-                        if (!queued) {
-                            const DMergeFootprint fp = dVertexMergeFootprint(sc, vt, (Real)ctx.radius);
-                            double mx = 0.0, my = 0.0, mz = 0.0;
-                            dVcmMergeSumInline<NS>(sc, ctx, grid, site, secStride, vt, coatTh, fp, wo, dVCM, dVM,
-                                                   edges, jsp, mx, my, mz);
-                            if (mx != 0.0 || my != 0.0 || mz != 0.0) {
-                                const double fa = f * (sc.gatherArea ? dSurfFootprint(sc, fp, gaSeed) : 1.0);
-                                rx += mx * fa; ry += my * fa; rz += mz * fa;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (edges == ctx.maxDepth) break;
-
-            DVec3 wi; double betaFactor, pdfW, pdfRevW, cosThetaOut; bool delta, terminate;
-            double secF[SECN]; bool secChromatic = false, keepBundle = false;
-            double radianceScale = 1.0;
-            dVcmScatter(sc, *mp, h, rdCur, lambda, rng, matId, stk, &radianceScale, diffraction,
-                        wi, betaFactor, pdfW, pdfRevW, cosThetaOut, delta, terminate,
-                        lamAll, nUp, secF, &secChromatic, &keepBundle, jOn ? &jrun : nullptr,
-                        invPdfLambda);
-            betaFactor *= radianceScale;   // the camera walk carries radiance across a refraction
-            double mxF = betaFactor;
-            if (secChromatic) for (int k = 0; k + 1 < nUp; ++k) if (secF[k] > mxF) mxF = secF[k];
-            if (terminate || !(mxF > 0.0)) break;
-            if (!delta && (pdfW <= 0.0 || cosThetaOut <= 0.0)) break;
-
-            if (delta) { dVCM = 0.0; dVC *= cosThetaOut; dVM *= cosThetaOut; }
-            else {
-                double t = cosThetaOut / pdfW;
-                // No merge AT a strand (vcm.h misScatter `mergeable`): the merge-at-this-vertex
-                // alternative leaves both accumulators (dVM is dVC in units of 1/etaVCM).
-                const bool mergeable = dVcmMergeAt(*mp, h.fiberRadius);
-                dVC = t * (dVC * pdfRevW + dVCM + (mergeable ? ctx.misVmWeight : 0.0));
-                dVM = t * (dVM * pdfRevW + dVCM * ctx.misVcWeight + (mergeable ? 1.0 : 0.0));
-                dVCM = 1.0 / pdfW;
-            }
-            // A light walk never scatters at a strand (kVcmLightT, 0.365.0): no alternative from
-            // here inward puts one on the light side. dVCM stays -- the light subpath may still
-            // END at the next vertex and connect back to this one.
-            if (mp->type == D_HAIR && !delta) { dVC = 0.0; dVM = 0.0; }
-            beta *= betaFactor;                           // camera side: no adjoint on continuation
-            for (int k = 0; k + 1 < nUp; ++k) betaSec[k] *= secChromatic ? secF[k] : betaFactor;
-            // a coated vertex's coat on the way out, and on mode J's carrier
-            if (!dCoatContinueWalk(sc, *mp, h, wo, normalize(wi), lambda, beta, betaSec, lamAll + 1, nUp - 1,
-                                   [&](const DCoatEval& ce, double s) {
-                                       if (jOn) jrun.mul([&](double L) { return ce.at((Real)L); }, s, false); }))
-                break;
-            if (!delta) camAllDelta = false;               // disqualifies the escaped-sun strategy
-            if (!delta && !dIsSpecularType(mp->type)) camGlow = false;
-            if (delta && !keepBundle) nUp = 1;             // λ-dependent direction change
-            prevP = h.p;
-            softOn = !delta && dLvConnects(mp->type);
-            softTwo = mp->type == D_DIFFUSETRANSMIT;
-            softN = h.n;
-            softNg = dShadedNg(h);
-            // A fiber scattering out its far side steps clear of its own tube (vcm.h fiberStep): the
-            // clearance is closestHit's curve-only tmin and the origin an ULP nudge along the ray --
-            // RAY_EPS is 1e-4 in FP32, a whole strand, and would skip the neighbour too.
-            curveTmin = dFiberStep(h, mp->type == D_HAIR, wi);
-            rd = normalize(wi);
-            ro = (curveTmin > (Real)0) ? dOffsetPoint(h.p, rd, h.pscale)
-               : delta ? dOffsetSpecular(h.p, h.ng, rd, h.pscale)                      // its line kept (host twin vcm.h)
-                       : dOffsetAlong(h.p, h.ng, wi, h.pscale);
-#if FTRACE_GPU_FP32
-            if (mp->type == D_HAIR && h.fiberRadius > (Real)0) {   // see dStrandStart (0.385.0)
-                const DStrandStart st = dStrandStart(h.p, h.n, h.tangent, h.fiberRadius, rd);
-                ro = st.o; nextTmin = st.tmin; curveTmin = st.curveTmin;
-            }
-#endif
-        }
-
-        accum[i * 3 + 0] += rx + sxl;
-        accum[i * 3 + 1] += ry + syl;
-        accum[i * 3 + 2] += rz + szl;
-    }
+    for (long long i = pixBegin + g; i < pixEnd; i += G)
+        vcmCameraPath<NS>(sc, cam, diffraction, ctx, grid, lvSec, secStride, heroC, pathBegin, pathEnd, splat,
+                          accum, lamBuf, invLamBuf, resX, resY, nLight, seedBase, passIdx, mq, lvHs, i);
 }
 #ifndef FT_FAMILY_TU
 // The camera pass's kernel: its work is vcmCameraSamples', for thread g of G.

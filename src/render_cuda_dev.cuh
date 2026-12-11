@@ -1889,6 +1889,12 @@ constexpr bool kMotionLive = true;
 #else
 #define FT_OT_INLINE
 #endif
+// The same for a function every other build keeps out of line (__noinline__: its caller's registers).
+#if defined(FT_OPTIX) && FT_OT_MOTION
+#define FT_OT_INLINE_ELSE_NOINLINE __forceinline__
+#else
+#define FT_OT_INLINE_ELSE_NOINLINE __noinline__
+#endif
 // dTimed at the time `tu` a caller read (dMotionU): what a function takes that the OptiX build keeps out of line,
 // which reads no per-thread state -- OptiX inlines every caller of a function that does (optix_render_dev.cu,
 // dOtThread), so the time is read where a walk is and handed down.
@@ -10048,10 +10054,11 @@ struct DBdptKnobs {
     const DSurfTap* surfTap;
     unsigned long long* work;
 };
-// Whether this compile reads them from its launch: the OptiX BDPT family's alone, which defines dOtBdptKnobs. Every
-// other compile keeps them device globals (FT_OT_DEFAULTED): the CUDA kernels' the host sets, the other OptiX
-// families' their modules' own at their defaults.
-#if defined(FT_OPTIX) && FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+// Whether this compile reads them from its launch: the OptiX BDPT family's and VCM's (mode U reads the aimed sun
+// and the JSPEC switch), which define dOtBdptKnobs. Every other compile keeps them device globals
+// (FT_OT_DEFAULTED): the CUDA kernels' the host sets, the other OptiX families' their modules' own at their
+// defaults.
+#if defined(FT_OPTIX) && (FT_OT_FAMILY == FT_OT_FAMILY_BDPT || FT_OT_FAMILY == FT_OT_FAMILY_VCM)
 #define FT_OT_BDPT_KNOBS 1
 #else
 #define FT_OT_BDPT_KNOBS 0
@@ -10130,8 +10137,8 @@ __device__ static inline bool dSkyEntryPastHaze(const DScene& sc, DVec3& origin,
 }
 // Host twin bdpt::sampleSunOrigin, and drawn the same way: the origin of a sun light subpath, and
 // in (x, y) its disc coordinates for dSunOriginPdf.
-__device__ static DVec3 dSampleSunOrigin(const DScene& sc, const DEmitter& em, DRng& rng,
-                                         double& x, double& y) {
+__device__ FT_OT_INLINE static DVec3 dSampleSunOrigin(const DScene& sc, const DEmitter& em, DRng& rng,
+                                                      double& x, double& y) {
     DVec3 t, b; onb(em.beamDir, t, b);
     if (dSunAimOn() && (double)rng.uniform() < c_sunAimF) {
         const double pick = (double)rng.uniform() * c_sunAimSumR2;   // a target circle by r^2...
@@ -10174,8 +10181,8 @@ __device__ FT_OT_INLINE static double dSunOriginPdf(const DScene& sc, const DEmi
 }
 // Host twin bdpt::sunOriginPdfAlong: the density for the ray cur -> next, read at the disc point
 // it would have started from. All in double: the disc is a scene radius upstream.
-__device__ static double dSunOriginPdfAlong(const DScene& sc, const DEmitter& em,
-                                            const DVec3& curP, const DVec3& nextP) {
+__device__ FT_OT_INLINE static double dSunOriginPdfAlong(const DScene& sc, const DEmitter& em,
+                                                         const DVec3& curP, const DVec3& nextP) {
     const double R = dLightRadius(sc);
     double wx = (double)nextP.x - (double)curP.x, wy = (double)nextP.y - (double)curP.y,
            wz = (double)nextP.z - (double)curP.z;
@@ -23423,13 +23430,18 @@ __device__ static double FT_OT_DC(dSurfFootprint)(const DScene& sc, const DMerge
 }
 #ifdef FT_OPTIX
 // dSurfFootprint's dispatcher in the OptiX build: its body above as a direct callable (optix_render_dc.h), the
-// BDPT family's. A site whose footprint is off makes no call.
+// BDPT family's (in mode J's merges' module) and the VCM family's (mode U's inline merges). A site whose footprint
+// is off makes no call.
 __device__ static double dSurfFootprint(const DScene& sc, const DMergeFootprint& fp, unsigned long long seed) {
     static_assert(cuda::std::is_same<decltype(&dSurfFootprint), decltype(&dSurfFootprint_otdc)>::value,
                   "the dispatcher's signature is its body's");
     if (!fp.on() || !(fp.r > (Real)0)) return 1.0;
+#if FT_OT_FAMILY == FT_OT_FAMILY_VCM
+    return dOtCall(kOtDc_vcFootprint, &dSurfFootprint_otdc, sc, fp, seed);
+#else
     if (!dOtReaches(kOtReachMerge)) __trap();   // mode D's launches have a stack and modules without it
     return dOtCall(kOtDc_bdFootprint, &dSurfFootprint_otdc, sc, fp, seed);
+#endif
 }
 #endif
 // The same, the warp's lanes taking the probes, lane l probes l, l + 32, ...: every lane of the warp
@@ -23484,7 +23496,7 @@ __device__ static inline void dWarpSiteAdd(const DScene& sc, const DMergeFootpri
 }
 // One caller's place in a merge site's list -- its 27 cells' photons or light vertices as one list,
 // the cells in walk order (dz outermost, dx innermost), of which the caller takes entries lane,
-// lane + lanes, ...: (0, 1) one thread's whole list (dSiteListWalk), (lane, 32) a warp's share
+// lane + lanes, ...: (0, 1) one thread's whole list (the inline merges), (lane, 32) a warp's share
 // (dSiteListWarp), so a warp spends ceil(entries / 32) rounds on the site, not a round or more a cell.
 // It keeps its place as a cell (`next`, the walk's next, its tag t) and an entry k in [k, kEnd), and
 // passes `skip` entries over to reach its next one. In an unnamed namespace (render_cuda_dev.cuh's first
@@ -23511,18 +23523,6 @@ struct DSiteCursor {
     }
 };
 }  // namespace
-// A merge site's whole list on one thread: `body(k, t)` takes each entry, strays and all, and must
-// weigh entry k only if its tag (the map's `tag[k]`, bucket order) is t, as the host's
-// mergeForEachEntry weighs them. The test is the body's own: made here instead, nvcc compiles mode U's
-// merge (dVcmMergeSum) to run its renders a fifth slower. Mode U's inline merge (dVcmMergeSum; mode J's,
-// dSurfMergeAt, walks its list itself); the queued gathers' is dSiteListWarp.
-template <class Cell, class Body>
-__device__ static inline void dSiteListWalk(const Cell& cell, const Body& body) {
-    DSiteCursor cur(0);
-    int k = 0;
-    unsigned char t = 0;
-    while (cur.step(cell, 1, k, t)) body(k, t);
-}
 // The block a warp gather (kVcmMergeGather, kWfSurfGather) is launched in, and the ints of shared
 // memory each of its warps hands dSiteListWarp: up to 31 queued before a round, 32 more in it.
 constexpr int kSiteWarpBlock = 128;
@@ -23579,7 +23579,7 @@ __device__ static inline bool dSiteListWarp(const Cell& cell, int lane, int* buf
     }
     return carried;
 }
-// The photons of surface-map cell `n` of `site` (dSiteListWalk's `cell`) and the cell's tag.
+// The photons of surface-map cell `n` of `site` (DSiteCursor's `cell`) and the cell's tag.
 __device__ static inline void dSurfSiteCell(const DSurfMap& sm, const DSurfSite& site, int n, int& b, int& e,
                                             unsigned char& t) {
     const MergeKey c = site.cell(sm, n);
@@ -23587,8 +23587,8 @@ __device__ static inline void dSurfSiteCell(const DSurfMap& sm, const DSurfSite&
 }
 // One camera vertex's gather, by the thread that reached it (the inline path; kWfSurfGather is the
 // wavefront's, a warp a site). Returns the photons it weighed, its cells' own (g_dWork's count). It walks
-// the list itself rather than through dSiteListWalk: the OptiX programs for motion must inline the weighing
-// (FT_OT_INLINE), which a lambda's body cannot be made to (nvcc ignores an inlining attribute on one).
+// the list itself rather than handing a lambda the weighing: the OptiX programs for motion must inline the
+// weighing (FT_OT_INLINE), which a lambda's body cannot be made to (nvcc ignores an inlining attribute on one).
 __device__ FT_OT_INLINE static int dSurfMergeAt(const DScene& sc, const DSurfMap& sm, const DVertex& vk,
                                                 const DVec3& woCam, const DSurfMergeW& sw,
                                                 double& gX, double& gY, double& gZ,

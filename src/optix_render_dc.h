@@ -27,8 +27,9 @@
 // A list a family of programs: each is compiled from optix_render_dev.cu on its own (FT_OT_FAMILY), its module
 // loaded when a render first wants it -- the backward walk's (mode R's raygen, __raygen__backward), the forward
 // trace's (the photon passes', __raygen__forward), the gathers' (mode M's camera side, __raygen__gather, and
-// mode S's, __raygen__sppmVisible and __raygen__sppmGather) and BDPT's (modes D's and J's, __raygen__bdpt, and
-// mode J's surface light pass, __raygen__jsLight).
+// mode S's, __raygen__sppmVisible and __raygen__sppmGather), BDPT's (modes D's and J's, __raygen__bdpt, and
+// mode J's surface light pass, __raygen__jsLight) and VCM's (mode U's light and camera passes, __raygen__vcmLight
+// and __raygen__vcmCamera).
 // FT_OT_DC_LIST is the family's being compiled; FT_OT_DC_LIST_OTHER the others', whose dispatchers the device code
 // still declares (never called there).
 #pragma once
@@ -39,6 +40,7 @@
 #define FT_OT_FAMILY_FORWARD 1
 #define FT_OT_FAMILY_GATHER 2
 #define FT_OT_FAMILY_BDPT 3
+#define FT_OT_FAMILY_VCM 4
 #ifndef FT_OT_FAMILY
 #define FT_OT_FAMILY FT_OT_FAMILY_BACKWARD
 #endif
@@ -97,11 +99,23 @@
     X(jsLight, (jsLightPath_otdc<BDPT_MAXDEPTH>), MERGE)                                 \
     X(jsLightDeep, (jsLightPath_otdc<BDPT_DEEPDEPTH>), MERGE_DEEP)
 
+// Mode U's (VCM): its light pass is its raygen's work (vcmLightSamples, render_cuda_dev2.cuh), its walk inlined
+// there; its camera pass a path a call (vcmCameraPath, the single wavelength's and the hero bundle's), a program
+// whose frame holds the walk's state as BDPT's sample's does -- inlined into its raygen, the walk's state spilled
+// to the continuation stack, and the pass ran 1.5x the CUDA kernel's time; and its inline merges' footprint
+// (dSurfFootprint: its probes' crossing queries), a program as BDPT's is.
+#define FT_OT_DC_LIST_VCM(X)                                                              \
+    X(vcFootprint, (dSurfFootprint_otdc), NONE)                                          \
+    X(vcCamera, (vcmCameraPath_otdc<0>), NONE)                                           \
+    X(vcCameraHero, (vcmCameraPath_otdc<BDPT_NSEC>), NONE)
+
 // Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
 // FT_OT_CROSSINGS, the host's FamilyDesc::triAnyHit): every family whose code reaches the footprint
-// (dWalkSegment, dFaceKindsAt): the gather's, and BDPT's (mode J's point merges' footprint, dSurfFootprint). A
-// family that reaches it unnamed here fails when its module is created, on the unresolved dOtTraceFaceKinds.
-#define FT_OT_FAMILY_CROSSINGS(f) ((f) == FT_OT_FAMILY_GATHER || (f) == FT_OT_FAMILY_BDPT)
+// (dWalkSegment, dFaceKindsAt): the gather's, BDPT's (mode J's point merges' footprint, dSurfFootprint) and VCM's
+// (mode U's inline merges' footprint). A family that reaches it unnamed here fails when its module is created, on
+// the unresolved dOtTraceFaceKinds.
+#define FT_OT_FAMILY_CROSSINGS(f) \
+    ((f) == FT_OT_FAMILY_GATHER || (f) == FT_OT_FAMILY_BDPT || (f) == FT_OT_FAMILY_VCM)
 // Whether family `f`'s programs answer a camera leg's occlusion query through the faces light passes straight on
 // (kOtPassStraight; occludedGeometry's skipPassThrough): the forward trace's, whose camera splats walk such legs.
 // Another family's occludedGeometry traps on one. Either kind of family puts the any-hit program
@@ -116,14 +130,22 @@
 
 #if FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
 #define FT_OT_DC_LIST FT_OT_DC_LIST_FORWARD
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X)
+#define FT_OT_DC_LIST_OTHER(X) \
+    FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X) FT_OT_DC_LIST_VCM(X)
 #elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
 #define FT_OT_DC_LIST FT_OT_DC_LIST_GATHER
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_BDPT(X)
+#define FT_OT_DC_LIST_OTHER(X) \
+    FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_BDPT(X) FT_OT_DC_LIST_VCM(X)
 #elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
 #define FT_OT_DC_LIST FT_OT_DC_LIST_BDPT
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X)
+#define FT_OT_DC_LIST_OTHER(X) \
+    FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_VCM(X)
+#elif FT_OT_FAMILY == FT_OT_FAMILY_VCM
+#define FT_OT_DC_LIST FT_OT_DC_LIST_VCM
+#define FT_OT_DC_LIST_OTHER(X) \
+    FT_OT_DC_LIST_BACKWARD(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X)
 #else
 #define FT_OT_DC_LIST FT_OT_DC_LIST_BACKWARD
-#define FT_OT_DC_LIST_OTHER(X) FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X)
+#define FT_OT_DC_LIST_OTHER(X) \
+    FT_OT_DC_LIST_FORWARD(X) FT_OT_DC_LIST_GATHER(X) FT_OT_DC_LIST_BDPT(X) FT_OT_DC_LIST_VCM(X)
 #endif

@@ -3845,6 +3845,26 @@ static gpu::DSunAim sunAimHost() {
     std::copy(g_sunAimRHost.begin(), g_sunAimRHost.end(), a.r);
     return a;
 }
+// What the BDPT and VCM kernels read from device globals (gpu::DBdptKnobs), as the host settled it for this render
+// (cudaSetJSwitches, the routes): the RT cores' launches carry it. Its aimed sun and -checkjsurfw's tap are the
+// route's device copies, its strategy filter (FTRACE_ONLY_ST) its caller's.
+static gpu::DBdptKnobs jKnobsHost() {
+    gpu::DBdptKnobs k{};
+    k.jSpecOn = g_jSpecHost;
+    k.jChroma = g_jChromaHost;
+    k.jTrSpec = g_jTrSpecHost;
+    k.jDispAll = g_jDispAllHost;
+    k.jDeltaMerge = g_jDeltaMergeHost;
+    k.jHalf = g_jHalfHost;
+    k.dbgOnlyS = k.dbgOnlyT = -1;
+    k.routeOn = g_routeOn;
+    k.routeDefault = g_routeDefault;
+    k.routeAnyMedJ = g_routeAnyMedJ;
+    k.routeSppD = g_routeSppD;
+    k.routeSppJ = g_routeSppJ;
+    CUDA_CHECK(cudaGetSymbolAddress((void**)&k.work, gpu::g_dWork));
+    return k;
+}
 static void uploadSunAim() {
     const int n = (int)g_sunAimRHost.size();
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_sunAimN, &n, sizeof(int)));
@@ -4490,22 +4510,8 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeAnyMedJ, &g_routeAnyMedJ, sizeof(int)));
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppD, &g_routeSppD, sizeof(double)));
     CUDA_CHECK(cudaMemcpyToSymbol(gpu::c_routeSppJ, &g_routeSppJ, sizeof(double)));
-    // What the kernels read from the constants just set, as the RT cores' launches carry it (its aimed sun the
-    // route's copy of uploadSunAim's).
-    DBdptKnobs knobs{};
-    knobs.jSpecOn = g_jSpecHost;
-    knobs.jChroma = g_jChromaHost;
-    knobs.jTrSpec = g_jTrSpecHost;
-    knobs.jDispAll = g_jDispAllHost;
-    knobs.jDeltaMerge = g_jDeltaMergeHost;
-    knobs.jHalf = g_jHalfHost;
-    knobs.dbgOnlyS = knobs.dbgOnlyT = -1;
-    knobs.routeOn = g_routeOn;
-    knobs.routeDefault = g_routeDefault;
-    knobs.routeAnyMedJ = g_routeAnyMedJ;
-    knobs.routeSppD = g_routeSppD;
-    knobs.routeSppJ = g_routeSppJ;
-    CUDA_CHECK(cudaGetSymbolAddress((void**)&knobs.work, gpu::g_dWork));
+    // What the kernels read from the constants just set, as the RT cores' launches carry it (jKnobsHost).
+    DBdptKnobs knobs = jKnobsHost();
     {   // FTRACE_ONLY_ST="s,t" (see c_dbgOnlyS)
         int& os = knobs.dbgOnlyS;
         int& ot = knobs.dbgOnlyT;
@@ -5660,6 +5666,28 @@ struct OtBdpt : OtRoute {
         args = nullptr;
     }
 };
+// Mode U's passes' route (the VCM family's __raygen__vcmLight and __raygen__vcmCamera; kVcmLightT's and kVcmCameraT's
+// grids), decided at the session's start: the pass's camera and aimed sun copied in at each launch. Between its
+// launches the compaction, the grid's build and the merges' gather run on CUDA, so each holds the programs' stack
+// first.
+struct OtVcm : OtRoute {
+    static constexpr optixrender::Family kFamily = optixrender::kVcm;
+    static constexpr size_t kParamsBytes = sizeof(gpu::DOtVcmLaunch);
+    OtVcm() : OtRoute(kFamily, "mode-U passes", "a mode-U pass", kParamsBytes, 2048u * 128u) {}
+    ~OtVcm() override { release(); }
+    // What a launch reads through pointers, copied in at each launch.
+    struct Args {
+        gpu::DCamera cam;
+        gpu::DSunAim sunAim;
+        gpu::DSurfTap surfTap;
+    };
+    Args* args = nullptr;   // device memory
+    bool makeOwn() override { return cudaMalloc(&args, sizeof *args) == cudaSuccess; }
+    void releaseOwn() override {
+        cudaFree(args);
+        args = nullptr;
+    }
+};
 // Programs `prog`'s stack held before a launch between whose launches a CUDA kernel runs (optixrender::holdStack).
 // It saves remaking the reservation, which the launch does not need: where the runtime refuses it, the launch goes
 // on without, said once.
@@ -6074,6 +6102,99 @@ static bool otJsLightLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs&
     if (!rt) ++b.lightCuda;
     return rt;
 }
+// The VCM family's launches in the process, mode U's light and camera passes: what FTRACE_RTCORES_FAIL_VCM_LAUNCH
+// counts.
+static long long g_vcmFamilyLaunches = 0;
+static const long long g_failVcmAt = otFailAt("FTRACE_RTCORES_FAIL_VCM_LAUNCH");
+// One launch of a mode-U pass through route `r`, raygen `raygen` (`label` its kernel check's): the scene, the pass's
+// camera `cam` and the aimed sun copied in, the programs' stack held, the common part, the knobs (jKnobsHost) and
+// the kernels' common arguments set, the raygen's own `fill`'s; the same subpaths or pixels as the CUDA kernel's,
+// the launch's index of its width the kernel's thread of its grid. False, having launched nothing, where the route
+// is the CUDA kernels' or the launch fails -- the session's later launches then take the CUDA kernels (a pass's
+// subpaths and pixels are seeded by their indices, so the routes may part between launches), said on stderr;
+// under -rtcores on a failure fails the render (thrown).
+template <class Fill>
+static bool otVcmRun(OtVcm& r, const DUpload& up, const gpu::DCamera& cam, int diffraction, const gpu::DVcmCtx& ctx,
+                     int heroC, int secStride, int resX, int resY, unsigned long long seedBase, long long passIdx,
+                     const char* raygen, const char* label, Fill fill) {
+    if (!r.on) return false;
+    std::string why;
+    const OtVcm::Args args{cam, sunAimHost(), g_surfTapHost};
+    if (!r.common->setScene(up.sc) || cudaMemcpy(r.args, &args, sizeof args, cudaMemcpyHostToDevice) != cudaSuccess) {
+        why = "its launch's copies";
+    } else {
+        otHoldStack(r.prog);   // the compaction, the grid and the merges' gather run between its launches
+        gpu::DOtVcmLaunch p{};
+        p.c = r.common->common(r.prog.reach);
+        p.cam = &r.args->cam;
+        p.knobs = jKnobsHost();
+        p.knobs.sunAim = &r.args->sunAim;
+        p.knobs.surfTap = &r.args->surfTap;
+        p.ctx = ctx;
+        p.diffraction = diffraction;
+        p.heroC = heroC;
+        p.secStride = secStride;
+        p.resX = resX;
+        p.resY = resY;
+        p.seedBase = seedBase;
+        p.passIdx = passIdx;
+        fill(p);
+        if (otFailAsked("FTRACE_RTCORES_FAIL_VCM_LAUNCH", g_failVcmAt, g_vcmFamilyLaunches, why)) {
+        } else if (optixrender::launch(r.prog, raygen, &p, sizeof p, r.width, why)) {
+            cudaCheckKernel(label);
+            ++r.taken;
+            return true;
+        }
+        why = "its launch: " + why;
+    }
+    otRouteFailed(r, why);
+    return false;
+}
+// A pass's light subpaths (kVcmLightT's arguments, `cam` the pass's camera) through route `r` (otVcmRun).
+static bool otVcmLightLaunch(OtVcm& r, const DUpload& up, const gpu::DCamera& cam, int diffraction,
+                             const gpu::DVcmCtx& ctx, int heroC, int secStride, int resX, int resY,
+                             gpu::DVcmLV* lvSlab, gpu::DVcmSec* lvSec, int* lvCount, double* splat,
+                             gpu::Real* lamBuf, double* invLamBuf, int vcmCap, long long nPaths,
+                             unsigned long long seedBase, long long passIdx, gpu::DVertHitState* lvHs) {
+    return otVcmRun(r, up, cam, diffraction, ctx, heroC, secStride, resX, resY, seedBase, passIdx,
+                    "__raygen__vcmLight", "vcm-light (OptiX)", [&](gpu::DOtVcmLaunch& p) {
+                        p.lvSlab = lvSlab;
+                        p.lvSec = secStride > 0 ? lvSec : nullptr;
+                        p.lvCount = lvCount;
+                        p.splat = splat;
+                        p.lamBuf = lamBuf;
+                        p.invLamBuf = invLamBuf;
+                        p.vcmCap = vcmCap;
+                        p.nPaths = nPaths;
+                        p.lvHs = lvHs;
+                    });
+}
+// A wave of a pass's camera paths, pixels [pixBegin, pixEnd) (kVcmCameraT's arguments, `cam` the pass's camera,
+// `nLight` its light subpaths), through route `r` (otVcmRun).
+static bool otVcmCameraLaunch(OtVcm& r, const DUpload& up, const gpu::DCamera& cam, int diffraction,
+                              const gpu::DVcmCtx& ctx, int heroC, int secStride, int resX, int resY,
+                              const gpu::DVcmGrid& grid, const gpu::DVcmSec* lvSec, const int* pathBegin,
+                              const int* pathEnd, const double* splat, double* accum, const gpu::Real* lamBuf,
+                              const double* invLamBuf, long long nLight, unsigned long long seedBase,
+                              long long passIdx, const gpu::DVcmMergeQueue& mq, long long pixBegin,
+                              long long pixEnd, const gpu::DVertHitState* lvHs) {
+    return otVcmRun(r, up, cam, diffraction, ctx, heroC, secStride, resX, resY, seedBase, passIdx,
+                    "__raygen__vcmCamera", "vcm-camera (OptiX)", [&](gpu::DOtVcmLaunch& p) {
+                        p.grid = grid;
+                        p.lvSec = const_cast<gpu::DVcmSec*>(lvSec);
+                        p.pathBegin = pathBegin;
+                        p.pathEnd = pathEnd;
+                        p.splat = const_cast<double*>(splat);
+                        p.accum = accum;
+                        p.lamBuf = const_cast<gpu::Real*>(lamBuf);
+                        p.invLamBuf = const_cast<double*>(invLamBuf);
+                        p.nPaths = nLight;
+                        p.mq = mq;
+                        p.pixBegin = pixBegin;
+                        p.pixEnd = pixEnd;
+                        p.lvHs = const_cast<gpu::DVertHitState*>(lvHs);
+                    });
+}
 // renderBdptCuda's otRouteSeen: it reads the route before OtBdpt is complete, where an OtBdpt is no OtRoute yet.
 static bool otBdptSeen(const OtBdpt& b) { return otRouteSeen(b); }
 #else
@@ -6085,6 +6206,7 @@ struct OtRoute {
 struct OtForward : OtRoute {};
 struct OtGather : OtRoute {};
 struct OtSppm : OtRoute {};
+struct OtVcm : OtRoute {};
 static std::shared_ptr<OtForward> otCameraRoute(const Scene&, const std::vector<Camera>&, bool, int, bool, bool) {
     return nullptr;
 }
@@ -6353,12 +6475,18 @@ static int vcmSessionHeroC(int heroC) {
     return (C > BDPT_NSEC + 1) ? BDPT_NSEC + 1 : C;
 }
 
-GpuRoute cudaVcmRoute(int heroC) {
+GpuRoute cudaVcmRoute(const Scene& scene, bool timed, int heroC) {
     using namespace gpu;
     const bool hero = vcmSessionHeroC(heroC) > 1;
+    const void* gather = hero ? (const void*)kVcmMergeGather<BDPT_NSEC> : (const void*)kVcmMergeGather<0>;
+#ifdef HAVE_OPTIX_RENDER
+    if (const void* rt = routeWeighed<OtVcm>(scene, timed, nullptr)) return GpuRoute{rt, gather};
+#else
+    (void)scene;
+    (void)timed;
+#endif
     return GpuRoute{hero ? (const void*)kVcmLightT<BDPT_NSEC> : (const void*)kVcmLightT<0>,
-                    hero ? (const void*)kVcmCameraT<BDPT_NSEC> : (const void*)kVcmCameraT<0>,
-                    hero ? (const void*)kVcmMergeGather<BDPT_NSEC> : (const void*)kVcmMergeGather<0>};
+                    hero ? (const void*)kVcmCameraT<BDPT_NSEC> : (const void*)kVcmCameraT<0>, gather};
 }
 
 size_t cudaModeJBeamQueueBytes() {
@@ -8492,6 +8620,7 @@ void sppmSessionEnd(SppmSession* s) {
 // total + bbox) cross the PCIe bus per pass. Validated statistically against the CPU
 // (independent MC).
 struct VcmSession {
+    OtVcm ov;   // its passes' route (otRouteDecide, otRouteMake), at the session's start
     DUpload up;
     gpu::DCamera cam{};
     const Scene* scene = nullptr;   // for a blurred pass's time and pose (vcmSessionPass)
@@ -8600,12 +8729,20 @@ VcmSession* vcmSessionBegin(const Scene& scene, const Camera& cam, int resX, int
     // every subpath is stored, so no strategy the weights count goes missing: only the variance
     // moves.
     s->vcmCap = s->maxDepth - 1;
+#ifdef HAVE_OPTIX_RENDER
+    // The passes' route before the upload: vcmSessionPass's passes are at a time where the camera sees a moving
+    // scene. Under -rtcores on a scene the RT cores cannot take fails here.
+    otRouteDecide(s->ov, scene, cam.seesMotion(scene));
+#endif
     buildUploadScene(scene, s->up);
+#ifdef HAVE_OPTIX_RENDER
+    otRouteMake(s->ov, s->up);   // before the session's buffers
+#endif
     s->cam = bakeCamera(scene, cam, resX, resY, s->up);
     s->scene = &scene; s->hostCam = cam;
     const size_t np = s->npix;
     size_t budget = (size_t)768 << 20;
-    s->localNeed = cudaRouteLocalBytes(cudaVcmRoute(C));
+    s->localNeed = cudaRouteLocalBytes(cudaVcmRoute(scene, cam.seesMotion(scene), C));
     {
         const size_t pending = pendingLocalBytes(s->localNeed);
         size_t freeB = 0, totalB = 0;
@@ -8799,7 +8936,15 @@ void vcmSessionPass(VcmSession* s, double radius) {
     unsigned long long seedL = 0xD1B54A32D192ED03ULL
                              ^ ((unsigned long long)(passIdx + 1) * 0x9E3779B97F4A7C15ULL)
                              ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
-    if (s->secStride > 0)
+#ifdef HAVE_OPTIX_RENDER
+    const bool lightOnRt = otVcmLightLaunch(s->ov, s->up, camPass, s->diffraction, ctx, s->heroC, s->secStride, W, H,
+                                            s->d_lvSlab, s->d_lvSecSlab, s->d_lvCount, s->d_splat, s->d_lamBuf,
+                                            s->d_invLam, s->vcmCap, (long long)nl, seedL, passIdx, s->d_lvHsSlab);
+#else
+    const bool lightOnRt = false;
+#endif
+    if (lightOnRt) {
+    } else if (s->secStride > 0)
         kVcmLightT<BDPT_NSEC><<<2048, 128>>>(s->up.sc, camPass, s->diffraction, ctx,
                                  s->d_lvSlab, s->d_lvSecSlab, s->secStride, s->heroC,
                                  s->d_lvCount, s->d_splat,
@@ -8811,7 +8956,7 @@ void vcmSessionPass(VcmSession* s, double radius) {
                                  s->d_lvCount, s->d_splat,
                                  s->d_lamBuf, s->d_invLam, W, H, s->vcmCap, (long long)nl,
                                  seedL, passIdx, s->d_lvHsSlab);
-    cudaCheckKernel("vcm-light");
+    if (!lightOnRt) cudaCheckKernel("vcm-light");
 
     // (2) Compact the slab ON DEVICE into contiguous per-path ranges: exclusive-scan the
     // per-path vertex counts into pathBegin and inclusive-scan them into pathEnd
@@ -8886,6 +9031,13 @@ void vcmSessionPass(VcmSession* s, double radius) {
     const DVcmSec* lvSec = (s->secStride > 0 && nLV > 0) ? s->d_lvSecCompact : nullptr;
     // A wave: the camera paths of pixels [p0, p1), their merges queued in `mq` (null reqs: inline).
     auto camWave = [&](long long p0, long long p1, const DVcmMergeQueue& mq) {
+#ifdef HAVE_OPTIX_RENDER
+        if (otVcmCameraLaunch(s->ov, s->up, camPass, s->diffraction, ctx, s->heroC, s->secStride, W, H, grid, lvSec,
+                              s->d_pathBegin, s->d_pathEnd, s->d_splat, s->d_accum, s->d_lamBuf, s->d_invLam,
+                              (long long)nl, seedC, passIdx, mq, p0, p1,
+                              (nLV > 0) ? s->d_lvHsCompact : nullptr))
+            return;
+#endif
         if (s->secStride > 0)
             kVcmCameraT<BDPT_NSEC><<<2048, 128>>>(s->up.sc, camPass, s->diffraction, ctx, grid,
                                   lvSec, s->secStride, s->heroC,

@@ -10,6 +10,7 @@
 #include "optix_render_forward_graph.h"
 #include "optix_render_gather_graph.h"
 #include "optix_render_bdpt_graph.h"
+#include "optix_render_vcm_graph.h"
 #include "optix_trace.h"
 #include "optix_util.h"
 #include "grin.h"
@@ -54,6 +55,10 @@ extern const unsigned char ftraceOptixGatherIr[];
 extern const size_t ftraceOptixGatherIrSize;
 extern const unsigned char ftraceOptixGatherMotionIr[];
 extern const size_t ftraceOptixGatherMotionIrSize;
+extern const unsigned char ftraceOptixVcmIr[];
+extern const size_t ftraceOptixVcmIrSize;
+extern const unsigned char ftraceOptixVcmMotionIr[];
+extern const size_t ftraceOptixVcmMotionIrSize;
 extern const unsigned char ftraceOptixBdptIr[];
 extern const size_t ftraceOptixBdptIrSize;
 extern const unsigned char ftraceOptixBdptMotionIr[];
@@ -91,18 +96,21 @@ constexpr const char* kBackwardCallables[] = {FT_OT_DC_LIST_BACKWARD(FT_OT_DC_NA
 constexpr const char* kForwardCallables[] = {FT_OT_DC_LIST_FORWARD(FT_OT_DC_NAME)};
 constexpr const char* kGatherCallables[] = {FT_OT_DC_LIST_GATHER(FT_OT_DC_NAME)};
 constexpr const char* kBdptCallables[] = {FT_OT_DC_LIST_BDPT(FT_OT_DC_NAME)};
+constexpr const char* kVcmCallables[] = {FT_OT_DC_LIST_VCM(FT_OT_DC_NAME)};
 #undef FT_OT_DC_NAME
 #define FT_OT_DC_NEEDS(label, fn, reach) (unsigned)FT_OT_REACH_##reach,
 constexpr unsigned kBackwardNeeds[] = {FT_OT_DC_LIST_BACKWARD(FT_OT_DC_NEEDS)};
 constexpr unsigned kForwardNeeds[] = {FT_OT_DC_LIST_FORWARD(FT_OT_DC_NEEDS)};
 constexpr unsigned kGatherNeeds[] = {FT_OT_DC_LIST_GATHER(FT_OT_DC_NEEDS)};
 constexpr unsigned kBdptNeeds[] = {FT_OT_DC_LIST_BDPT(FT_OT_DC_NEEDS)};
+constexpr unsigned kVcmNeeds[] = {FT_OT_DC_LIST_VCM(FT_OT_DC_NEEDS)};
 #undef FT_OT_DC_NEEDS
 #define FT_OT_DC_CALLS_ARRAY(label, fn, reach) const int kCalls_##label[] = FT_OT_DC_CALLS_##label;
 FT_OT_DC_LIST_BACKWARD(FT_OT_DC_CALLS_ARRAY)
 FT_OT_DC_LIST_FORWARD(FT_OT_DC_CALLS_ARRAY)
 FT_OT_DC_LIST_GATHER(FT_OT_DC_CALLS_ARRAY)
 FT_OT_DC_LIST_BDPT(FT_OT_DC_CALLS_ARRAY)
+FT_OT_DC_LIST_VCM(FT_OT_DC_CALLS_ARRAY)
 #undef FT_OT_DC_CALLS_ARRAY
 struct Callees {
     const int* ids;
@@ -113,6 +121,7 @@ const Callees kBackwardCalls[] = {FT_OT_DC_LIST_BACKWARD(FT_OT_DC_CALLS_REF)};
 const Callees kForwardCalls[] = {FT_OT_DC_LIST_FORWARD(FT_OT_DC_CALLS_REF)};
 const Callees kGatherCalls[] = {FT_OT_DC_LIST_GATHER(FT_OT_DC_CALLS_REF)};
 const Callees kBdptCalls[] = {FT_OT_DC_LIST_BDPT(FT_OT_DC_CALLS_REF)};
+const Callees kVcmCalls[] = {FT_OT_DC_LIST_VCM(FT_OT_DC_CALLS_REF)};
 #undef FT_OT_DC_CALLS_REF
 const int kBackwardRaygenCalls[] = FT_OT_RG_CALLS_backward;
 const int kForwardRaygenCalls[] = FT_OT_RG_CALLS_forward;
@@ -121,13 +130,16 @@ const int kSppmVisibleRaygenCalls[] = FT_OT_RG_CALLS_sppmVisible;
 const int kSppmGatherRaygenCalls[] = FT_OT_RG_CALLS_sppmGather;
 const int kBdptRaygenCalls[] = FT_OT_RG_CALLS_bdpt;
 const int kJsLightRaygenCalls[] = FT_OT_RG_CALLS_jsLight;
+const int kVcmLightRaygenCalls[] = FT_OT_RG_CALLS_vcmLight;
+const int kVcmCameraRaygenCalls[] = FT_OT_RG_CALLS_vcmCamera;
 // The deepest chain of direct calls a pipeline is linked for, with room to spare (tools/optix_dc_graph.py
 // prints each family's). Its stack is sized from the frames along the heaviest chain (linkPipeline).
 constexpr unsigned kMaxDcDepth = 16;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_DEPTH_forward &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_gather && kMaxDcDepth >= FT_OT_RG_DEPTH_sppmVisible &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather && kMaxDcDepth >= FT_OT_RG_DEPTH_bdpt &&
-                  kMaxDcDepth >= FT_OT_RG_DEPTH_jsLight,
+                  kMaxDcDepth >= FT_OT_RG_DEPTH_jsLight && kMaxDcDepth >= FT_OT_RG_DEPTH_vcmLight &&
+                  kMaxDcDepth >= FT_OT_RG_DEPTH_vcmCamera,
               "the direct-call graph is deeper than the pipeline is linked for");
 // The registers a thread the programs are compiled to (FTRACE_RTCORES_MAXREG overrides it). The
 // shading's time is local memory: at OptiX's own 128, Nsight counts ~16 warps an SM active, whose frames and spills
@@ -159,7 +171,8 @@ constexpr bool needsWithin(const unsigned* needs, size_t n) {
 }
 static_assert(needsWithin(kBackwardNeeds, std::size(kBackwardNeeds)) &&
                   needsWithin(kForwardNeeds, std::size(kForwardNeeds)) &&
-                  needsWithin(kGatherNeeds, std::size(kGatherNeeds)) && needsWithin(kBdptNeeds, std::size(kBdptNeeds)),
+                  needsWithin(kGatherNeeds, std::size(kGatherNeeds)) &&
+                  needsWithin(kBdptNeeds, std::size(kBdptNeeds)) && needsWithin(kVcmNeeds, std::size(kVcmNeeds)),
               "a direct callable needs a reach no chain is worked out for");
 
 enum Variant { kStill = 0, kMoving = 1 };
@@ -179,6 +192,9 @@ const Raygen kGatherRaygens[] = {
 // BDPT's: modes D's and J's samples, and mode J's surface light pass.
 const Raygen kBdptRaygens[] = {{"__raygen__bdpt", kBdptRaygenCalls, std::size(kBdptRaygenCalls)},
                                {"__raygen__jsLight", kJsLightRaygenCalls, std::size(kJsLightRaygenCalls)}};
+// VCM's: mode U's light pass and camera pass.
+const Raygen kVcmRaygens[] = {{"__raygen__vcmLight", kVcmLightRaygenCalls, std::size(kVcmLightRaygenCalls)},
+                              {"__raygen__vcmCamera", kVcmCameraRaygenCalls, std::size(kVcmCameraRaygenCalls)}};
 // A module of a family's (optix_render_dc.h, FT_OT_FAMILY_SPLITS): the reach its callables need (FT_OT_REACH_*: what
 // a render must reach for its pipeline to link it; the base's none, which also holds the raygens and the hit, miss
 // and exception programs), what ftrace calls it beside the family, and its OptiX-IR in each variant.
@@ -198,6 +214,9 @@ const Part kForwardParts[] = {
 const Part kGatherParts[] = {
     {FT_OT_REACH_NONE, "", {ftraceOptixGatherIr, ftraceOptixGatherMotionIr},
      {&ftraceOptixGatherIrSize, &ftraceOptixGatherMotionIrSize}}};
+const Part kVcmParts[] = {
+    {FT_OT_REACH_NONE, "", {ftraceOptixVcmIr, ftraceOptixVcmMotionIr},
+     {&ftraceOptixVcmIrSize, &ftraceOptixVcmMotionIrSize}}};
 // BDPT's parts' reaches, in kBdptParts' order -- each one CMakeLists.txt compiles a module for (FT_OT_PART), which
 // optix_render_dev.cu checks against these -- and every BDPT callable's reach one of them.
 constexpr unsigned kBdptPartReaches[] = {FT_OT_REACH_NONE, FT_OT_REACH_DEEP, FT_OT_REACH_MERGE, FT_OT_REACH_MERGE_DEEP};
@@ -248,6 +267,7 @@ const FamilyDesc kFamilies[kNumFamilies] = {
     FT_OT_FAMILY_DESC("OptiX photon programs", kForwardRaygens, Forward, kForwardParts, FT_OT_FAMILY_FORWARD),
     FT_OT_FAMILY_DESC("OptiX gather programs", kGatherRaygens, Gather, kGatherParts, FT_OT_FAMILY_GATHER),
     FT_OT_FAMILY_DESC("OptiX BDPT programs", kBdptRaygens, Bdpt, kBdptParts, FT_OT_FAMILY_BDPT),
+    FT_OT_FAMILY_DESC("OptiX VCM programs", kVcmRaygens, Vcm, kVcmParts, FT_OT_FAMILY_VCM),
 };
 #undef FT_OT_FAMILY_DESC
 // The part of family `f`'s whose module holds callable `k`: the base for a family that is not split; else the one
@@ -259,12 +279,13 @@ constexpr int partOf(const FamilyDesc& f, unsigned k, bool split) {
     return -1;
 }
 static_assert(kBackward == FT_OT_FAMILY_BACKWARD && kForward == FT_OT_FAMILY_FORWARD &&
-                  kMapGather == FT_OT_FAMILY_GATHER && kBdpt == FT_OT_FAMILY_BDPT,
+                  kMapGather == FT_OT_FAMILY_GATHER && kBdpt == FT_OT_FAMILY_BDPT && kVcm == FT_OT_FAMILY_VCM,
               "the host's families are not the device's (optix_render_dc.h)");
 static_assert(std::size(kBackwardCalls) == std::size(kBackwardCallables) &&
                   std::size(kForwardCalls) == std::size(kForwardCallables) &&
                   std::size(kGatherCalls) == std::size(kGatherCallables) &&
-                  std::size(kBdptCalls) == std::size(kBdptCallables),
+                  std::size(kBdptCalls) == std::size(kBdptCallables) &&
+                  std::size(kVcmCalls) == std::size(kVcmCallables),
               "a callable's callees for each callable");
 
 // A pipeline of a family's programs in one variant, linking the modules of a set of its parts (a mask over
@@ -714,6 +735,9 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
         frame[k] = one.dssDC;
         if (debugging()) std::printf("[rtcores]   frame %6.1f KB  %s\n", one.dssDC / 1024.0, fd.callables[k]);
     }
+    if (debugging())
+        std::printf("[rtcores]   programs' stacks: raygen %u B, miss %u, closest hit %u, any hit %u, intersection %u, "
+                    "callables' largest %u\n", ss.cssRG, ss.cssMS, ss.cssCH, ss.cssAH, ss.cssIS, ss.dssDC);
     pl.base = (size_t)ss.dssDC + kStackBaseMargin;
     // The graph is acyclic (tools/optix_dc_graph.py refuses a cycle), so a callee's chain is done first in an
     // order of decreasing depth; a few passes over the list settle it. A chain through a callable the reach

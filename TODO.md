@@ -1005,7 +1005,10 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      surface gather (kWfSurfGather, 4.1 s of rtbench_meshes' render on either route; a hash-grid walk, no rays)
      and the host's work between the epochs, of which the buffers each epoch made and freed are gone
      (J-EPOCH-HOST, 0.467.5-0.467.6: the box 2.30 s against 3.04).
-     7c. Mode U: kVcmLightT, kVcmCameraT and the merge gathers.
+     7c done (0.468.0; design.md, *Mode U's passes*): the VCM family, its light pass a raygen's work and its
+     camera paths a callable's (inlined into a raygen they ran 1.5x the CUDA kernel's time); the merges'
+     gather stays CUDA's. 64 spp at 320x180: the glass box 1.67 s against 2.51, rtbench_meshes 5.27 against
+     6.72.
      Each its check_rtcores cases (the box, fog, glass, motion) and timings.
 - [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
   (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair

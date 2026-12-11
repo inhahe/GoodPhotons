@@ -250,13 +250,13 @@ if(CMAKE_CUDA_COMPILER)
             endif()
             set(FTRACE_OPTIX_RENDER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dev.cu")
             # A module a family of programs (FT_OT_FAMILY, optix_render_dc.h: the backward walk's, mode R's; the
-            # forward trace's, the photon passes'; the gathers, mode M's camera side and mode S's; BDPT's, mode
-            # D's) and variant: the programs for a scene that holds still, whose path's time is the instant (every
-            # branch on a time compiled out), and those for one that moves (FT_OT_MOTION: the path's time a launch
-            # index's), each loaded only when a render first wants it.
+            # forward trace's, the photon passes'; the gathers, mode M's camera side and mode S's; BDPT's, modes
+            # D's and J's; VCM's, mode U's) and variant: the programs for a scene that holds still, whose path's
+            # time is the instant (every branch on a time compiled out), and those for one that moves
+            # (FT_OT_MOTION: the path's time a launch index's), each loaded only when a render first wants it.
             # Embedded as ftraceOptix<Family>[Motion]Ir (optix_render.cpp).
             set(FTRACE_OPTIX_RENDER_GENERATED)
-            foreach(family backward forward gather bdpt)
+            foreach(family backward forward gather bdpt vcm)
                 string(TOUPPER "${family}" FAMILY_UPPER)
                 string(SUBSTRING "${FAMILY_UPPER}" 0 1 family_initial)
                 string(SUBSTRING "${family}" 1 -1 family_rest)
@@ -267,6 +267,8 @@ if(CMAKE_CUDA_COMPILER)
                     set(family_flags -DFT_OT_FAMILY=2)
                 elseif(family STREQUAL "bdpt")   # FT_OT_FAMILY_BDPT
                     set(family_flags -DFT_OT_FAMILY=3)
+                elseif(family STREQUAL "vcm")   # FT_OT_FAMILY_VCM
+                    set(family_flags -DFT_OT_FAMILY=4)
                 else()
                     set(family_flags -DFT_OT_FAMILY=0)
                 endif()

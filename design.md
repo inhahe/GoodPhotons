@@ -14216,6 +14216,28 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   1.11), 2.86x in fog, 4.6x on rtbench_meshes; the renders 1.03x, 1.20x and 1.22x, since the rest is the same on
   both routes -- the queued surface gather (`kWfSurfGather`: 0.75 s on the box, 4.1 s on rtbench_meshes), the light
   pass (`kJSurfLightT`, 0.2-0.3 s) and the host's work between the epochs (~1.7 s of the box's 3.2).
+- **Mode U's passes** (RT-MODES 7c, 0.468.0). A fifth family, VCM's (`FT_OT_FAMILY_VCM`, `kVcm`): kVcmLightT's
+  and kVcmCameraT's work is `vcmLightSamples` and `vcmCameraSamples` (render_cuda_dev2.cuh), functions of the
+  thread and the grid, which the kernels call and the family's raygens `__raygen__vcmLight` and
+  `__raygen__vcmCamera`. The light pass's walk is inlined into its raygen; the camera pass's path is
+  `vcmCameraPath`, a callable at each bundle (`vcCamera`, `vcCameraHero`) whose frame holds the walk's state.
+  Inlined into its raygen instead, that state spilled to the continuation stack (4 KB a thread), which the
+  reservation's model does not weigh, and the pass ran 1.5x the CUDA kernel's time (rtbench_meshes: 2.97 s of
+  GPU time against 1.93); as a callable, 0.54 s. Its inline merges' footprint is the family's own callable
+  (`vcFootprint`: dSurfFootprint's dispatcher picks the family's entry), so the family answers crossing
+  queries. Its launch (`DOtVcmLaunch`) carries the knobs as BDPT's does (the aimed sun, the JSPEC switch:
+  `jKnobsHost`), the pass's camera behind a pointer, and the passes' arguments. The session decides the route
+  at its start (`OtVcm`, otRouteDecide before the upload), each pass's two launches hold the programs' stack
+  (the compaction, the grid and `kVcmMergeGather` stay CUDA's between them), and a launch that fails sends the
+  session's later ones to the CUDA kernels (`otVcmRun`; FTRACE_RTCORES_FAIL_VCM_LAUNCH). The preflight weighs
+  the route (`cudaVcmRoute`, which now takes the scene and the paths' time). The programs for motion inline what
+  reads the path's time (`dVcmScatter`, `dSampleSunOrigin`, `dSunOriginPdfAlong`, `dVcmMergeSumInline`:
+  FT_OT_INLINE, FT_OT_INLINE_ELSE_NOINLINE; `dVcmMergeSum`'s weighing a function, `dVcmMergeWeigh`, that its
+  inline walk calls directly), which tools/optix_dc_graph.py now checks from raygens too. The routes draw their
+  light subpaths each on its own, so check_rtcores holds mode U's cases in law (rtbench_meshes at one seed:
+  0.017 % of the light apart on merges that light several pixels; over 8 seeds, 0.06 standard errors).
+  Measured (RTX 4090, 64 spp at 320x180): the glass box 1.67 s against 2.51, rtbench_meshes 5.27 against 6.72
+  (the merges' gather, 4 s of its GPU time, the same on both routes).
 - **The preflight's step down** (0.466.4). The RT cores' programs can reserve more than a route's CUDA kernels (mode
   D's launches 46 KB a thread against kBdptT's 15.1; mode B's photon programs' 9.9 GB on an RTX 4090 against
   kTrace's 3.28: *What a launch reserves*, below). `vramPreflight` (main.cpp) takes the route as a function: where, under `-rtcores auto`, the card
@@ -14345,8 +14367,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
-  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>`, `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>` and
-  `FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>` fail the process's n-th photon, gather or BDPT launch as a failed launch
+  one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>`, `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>`,
+  `FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>` and `FTRACE_RTCORES_FAIL_VCM_LAUNCH=<n>` fail the process's n-th photon,
+  gather, BDPT or VCM launch as a failed launch
   does (`otFailAsked`; the failure paths, `otRouteFailed`, which check_rtcores takes). The VRAM preflight weighs
   what a launch reserves -- that stack and its module's base (*What a launch reserves*) -- for every thread the card
   holds (`mostLocalOf` reads `optixrender::reserveBytesPerThread` for the route's OptiX entry), as it weighs a CUDA kernel's local memory -- the route's alone: a launch that fails

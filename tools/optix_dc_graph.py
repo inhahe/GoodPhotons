@@ -47,8 +47,9 @@ def parse(ptx):
 
 
 def launch_index_readers(funcs, calls, programs):
-    """The functions a direct callable calls out of line (itself or through functions it calls so) that read the
-    launch index (`%tid`: the launch index's record, dOtThread, the path's time among it) and make no OptiX call:
+    """The functions a program -- a direct callable or a raygen -- calls out of line (itself or through functions
+    it calls so) that read the launch index (`%tid`: the launch index's record, dOtThread, the path's time among
+    it) and make no OptiX call:
     OptiX copies such a function into each program that calls it, and the module then fails to link, an unresolved
     copy of it in each (render_cuda_dev.cuh, FT_OT_INLINE). A function that makes an OptiX call OptiX inlines
     itself; one only the intersection programs reach links (the movers' tests, dOtIntersectMover)."""
@@ -60,7 +61,7 @@ def launch_index_readers(funcs, calls, programs):
             if n not in optix and calls[n] & optix:
                 optix.add(n)
                 changed = True
-    reached, todo = set(), [c for p in programs if p.startswith("__direct_callable__") for c in calls[p]]
+    reached, todo = set(), [c for p in programs for c in calls[p]]
     while todo:
         f = todo.pop()
         if f in reached or f in programs:

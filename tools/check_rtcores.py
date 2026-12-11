@@ -144,6 +144,13 @@ path went on differently: a few pixels, never the image's level.
               J_nojsurf -nojsurf without media: no maps, so mode D's programs
               J_motion  the moving box (the programs for motion, which inline the merges' weighing)
               J_meshes  rtbench_meshes at 320x180
+  vcm       mode U on the RT cores (the VCM programs: its light pass a raygen's work, its camera paths a callable's),
+            each case held in law over SEEDS seeds (light_over_seeds, agree_in_law), the RT cores' runs launching
+            there with the stack their scene needs: each route draws its light subpaths on its own, which its camera
+            paths connect and merge to, so a subpath a rounding turns moves what it lights:
+              U_box, U_box1  the box at 16 spp with the hero bundle and at one wavelength (-heroc 1)
+              U_motion  the moving box (the programs for motion)
+              U_meshes  rtbench_meshes at 320x180
   reserve   every -rtcores on run under FTRACE_RTCORES_DEBUG: no launch took more of the card's memory than ftrace
             weighs it at (Prepared::reserveBytes: its stack and its module's largest frame beside it), which the
             VRAM preflight would otherwise underestimate
@@ -177,7 +184,10 @@ path went on differently: a few pixels, never the image's level.
             map's light pass and its third one after samples traced on the RT cores (the film holding both routes'),
             the image the clean render's in light and pixels (its maps drawn from there on the
             CUDA kernel, the clean render's on the RT cores; that its failure under -rtcores on frees its queues is
-            tools/check_rt_fail_frees.py's to show).
+            tools/check_rt_fail_frees.py's to show). Mode U's (FTRACE_RTCORES_FAIL_VCM_LAUNCH): a pass's light
+            subpaths (its first launch) or its camera paths (its second) failing under auto sends the session's
+            later launches to the CUDA kernels, the image the clean session's in light and pixels; under -rtcores
+            on the first fails it.
 
 --only runs the cases named (comma-separated: `box`, `M_gel`, `solid`, `refuse`, `fail` ...) and nothing else:
 to try a change, or to see that a broken build fails the cases meant to catch it.
@@ -681,7 +691,14 @@ def main():
         "J_motion": (scenes["motion"][0], j_args, False, True, {}),
         "J_meshes": (scenes["meshes"][0], j_args + ["-r", "320", "180"], False, True, {}),
     })
-    unknown = (only - set(scenes) - set(photon) - set(bdpt) - {h[0] for h in HAIR_CASES} -
+    # Mode U: each case its scene and its arguments (the VCM programs' raygens: its light and camera passes).
+    vcm = {
+        "U_box": (scenes["box"][0], ["-spp", "16"]),
+        "U_box1": (scenes["box"][0], ["-spp", "16", "-heroc", "1"]),
+        "U_motion": (scenes["motion"][0], ["-spp", "16"]),
+        "U_meshes": (scenes["meshes"][0], ["-spp", "16", "-r", "320", "180"]),
+    }
+    unknown = (only - set(scenes) - set(photon) - set(bdpt) - set(vcm) - {h[0] for h in HAIR_CASES} -
                {"refuse", "fail"})
     if unknown:
         print("--only: no such case: %s" % ", ".join(sorted(unknown)))
@@ -894,6 +911,31 @@ def main():
                   % ("", "%d" % ml[0] if ml else "?", "%d" % mo[0] if mo else "?",
                      "%+.4f%%" % (100.0 * (ml[1] - mo[1]) / max(abs(mo[1]), 1e-30)) if ml and mo else "?",
                      line.split(";")[0], times["light"], "ok" if good and same else "FAIL"))
+
+    vcm = {k: v for k, v in vcm.items() if wanted(k)}
+    if vcm:
+        print("vcm:")
+    for name, (scene, extra) in vcm.items():
+        # Each route draws its light subpaths on its own, which its camera paths connect and merge to: a subpath a
+        # rounding turns moves what it connects and merges -- U_meshes at seed 7, the light 0.017 % apart on merges
+        # that light several pixels each, fireflies the rule does not single out. So the routes are held in law,
+        # as B_sphcam's are: SEEDS renders each, the whole image's light and every block's.
+        rows = {}
+        for rt in ("on", "off"):
+            got = light_over_seeds(exe, a.out, name, scene, rt, "U", extra, None,
+                                   "[rtcores] mode-U passes trace on the RT cores", launched="mode-U passes",
+                                   sized=lambda text, n=name: sized_for(
+                                       n, text, "without", "without", "with" if n.endswith("_motion") else "without",
+                                       family="VCM"))
+            if isinstance(got, str):
+                print("  %-11s %s" % (name, got))
+                ok = False
+                break
+            rows[rt] = got
+        if len(rows) == 2:
+            good, line = agree_in_law(rows["on"], rows["off"])
+            ok &= good
+            print("  %-11s %s (in law, %d seeds)   %s" % (name, line, SEEDS, "ok" if good else "FAIL"))
 
     fur = {}
     for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
@@ -1210,17 +1252,45 @@ def main():
         if not cleanJ:
             print("  the clean mode-J render (exit %d) did not trace on the RT cores:%s%s" % (rcJ0, NL, tJ0[-600:]))
         rows += rowsJ
+        # Mode U's (FTRACE_RTCORES_FAIL_VCM_LAUNCH): its first launch (a pass's light subpaths) or its second (the
+        # pass's camera paths) failing under auto sends the session's launches from there to its CUDA kernels, the
+        # image the clean session's in light and pixels (its light subpaths drawn on the CUDA kernel from there,
+        # what its camera paths connect and merge to); under -rtcores on the first fails it.
+        uA = ["-spp", "8"]
+        rcU0, tU0 = failing("U0", 0, "on", "U", uA)
+        cleanU = rcU0 == 0 and "[rtcores] mode-U passes trace on the RT cores" in tU0
+        rowsU = []
+        for tag, n in (("U1", 1), ("U2", 2)):
+            rc, t = failing(tag, n, "auto", "U", uA, "VCM")
+            fell = rc == 0 and "warning: a mode-U pass failed on the RT cores" in t
+            agree = None
+            if fell and cleanU:
+                agree, _ = bdpt_agree(
+                    read_pfm(os.path.join(a.out, "fail_U0.pfm"), top_down=False).astype(np.float64),
+                    read_pfm(os.path.join(a.out, "fail_%s.pfm" % tag), top_down=False).astype(np.float64),
+                    blocks=False)
+            rowsU.append((bool(fell and agree), rc, t, "fell back" if fell else "DID NOT FALL BACK",
+                          "" if agree is None else (", the image the clean render's" if agree
+                                                    else ", THE IMAGE NOT THE CLEAN RENDER'S")))
+        rcUon, tUon = failing("Uon", 1, "on", "U", uA, "VCM")
+        failedU = rcUon != 0 and "-rtcores on: a mode-U pass failed on the RT cores" in tUon
+        print("         mode U: the first launch under auto %s%s; the second %s%s; the first under -rtcores on %s"
+              % (rowsU[0][3], rowsU[0][4], rowsU[1][3], rowsU[1][4], "failed it" if failedU else "DID NOT FAIL IT"))
+        if not cleanU:
+            print("  the clean mode-U render (exit %d) did not trace on the RT cores:%s%s" % (rcU0, NL, tU0[-600:]))
+        rows += rowsU
         if not cleanB:
             print("  the clean mode-B render (exit %d) did not trace on the RT cores:%s%s" % (rcB0, NL, tB0[-600:]))
         if not clean:
             print("  the clean render (exit %d) did not gather on the RT cores:%s%s" % (rc0, NL, t0[-600:]))
         checks = [(fell1, rc1, t1), (failed2, rc2, t2), (failed3, rc3, t3), (fell4, rc4, t4)]
         checks += [(r[0], r[1], r[2]) for r in rows] + [(failed5, rc5, t5), (failedS, rcS1, tS1),
-                                                         (failedD, rcDon, tDon), (failedJ, rcJon, tJon)]
+                                                         (failedD, rcDon, tDon), (failedJ, rcJon, tJon),
+                                                         (failedU, rcUon, tUon)]
         for good, rc, text in checks:
             if not good:
                 print("  (exit %d)%s%s" % (rc, NL, text[-600:]))
-        ok &= bool(clean and cleanS and cleanB and cleanD and cleanJ and all(c[0] for c in checks))
+        ok &= bool(clean and cleanS and cleanB and cleanD and cleanJ and cleanU and all(c[0] for c in checks))
     for miss in RESERVE_MISSES:
         print("reserved more than weighed: " + miss)
     ok &= not RESERVE_MISSES
