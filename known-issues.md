@@ -85,6 +85,21 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## DONE (2026-12-12): BUILD-EMBED, BUILD-CLEAN-COLD — a device change's build spent 1:40 outside its compiles
+
+Timing a `render_cuda_dev.cuh` change line by line (BUILD-PARALLEL's follow-ups) found two steps no compile:
+- **BUILD-EMBED.** Each OptiX render module is embedded as a byte array. cmake/embed_binary.cmake built it with a
+  string regex over the module's hex, 3.6-5.8 MB of OptiX-IR: 40 s each alone, up to 4:20 with the 16 of them and
+  the compiles at once, on the path from a module's nvcc to the link. `tools/embed_binary.py` writes the same array
+  in a second (the tracer's tiny module keeps the CMake script, which needs no Python). Compressing the array would
+  have made its unit compile faster too, but OptiX-IR does not compress (zlib: 1.0).
+- **BUILD-CLEAN-COLD.** build.bat's `clean_outputs.py` read all 3,777 text sources for what they cite: 4 s warm, 46 s
+  after a device build, which leaves them out of the file cache, read from D:, a hard disk. It keeps what each names
+  by its size and modification time (`scraps/_clean_cites.json`) and reads only the changed: 1.2 s after a device
+  build. The protected set is the same, checked against the version before it (and `check_clean_outputs` passes).
+
+A `render_cuda_dev.cuh` change: 2:19 whole, 3:26 before the two (15.3 min before BUILD-PARALLEL).
+
 ## DECLINED (2026-12-12): BUILD-GRAPH-PTX — the OptiX call graphs compile the motion programs a second time
 
 Each family's direct-call graph (CMakeLists.txt, `optix_render_<family>_graph.h`, which sizes its stacks) is read by

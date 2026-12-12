@@ -364,11 +364,12 @@ if(CMAKE_CUDA_COMPILER)
                             JOB_POOL ftrace_nvcc
                             COMMENT "OptiX-IR of src/optix_render_dev.cu, the ${family} programs${variant_says}${part_says}"
                             VERBATIM)
+                        # By Python, not cmake/embed_binary.cmake (the tracer's, above), whose string regex took 40 s
+                        # to 4 minutes over a module (known-issues BUILD-EMBED).
                         add_custom_command(OUTPUT "${ir_cpp}"
-                            COMMAND "${CMAKE_COMMAND}" "-DIN=${ir}" "-DOUT=${ir_cpp}"
-                                    -DSYM=ftraceOptix${family_sym}${variant_sym}${part_sym}Ir
-                                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-                            DEPENDS "${ir}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_binary.py"
+                                    "${ir}" "${ir_cpp}" ftraceOptix${family_sym}${variant_sym}${part_sym}Ir
+                            DEPENDS "${ir}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_binary.py"
                             COMMENT "Embedding the OptiX ${family} programs${variant_says}${part_says}"
                             VERBATIM)
                         list(APPEND FTRACE_OPTIX_RENDER_GENERATED "${ir_cpp}")

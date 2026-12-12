@@ -14602,6 +14602,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   `render_cuda.cu` 2:05, the gather graph 1:54, `render_cuda_bdpt.cu` 1:54; splitting any one buys little
   alone. `build.bat` prints the build's time and its three longest steps (`tools/build_times.py`, from what the
   build appended to Ninja's log). The same sources built both ways render the same (`check_bitid`).
+  Two steps more on a device change's path, found timing it whole (BUILD-EMBED, BUILD-CLEAN-COLD): embedding each
+  OptiX module took cmake/embed_binary.cmake's string regex 40 s to 4 minutes with everything else running --
+  `tools/embed_binary.py` writes the same array in a second -- and build.bat's `clean_outputs.py` took 46 s after a
+  device build, reading 3,777 sources the build had pushed out of the file cache from D:, a hard disk; it keeps
+  what each names by its size and modification time now (`scraps/_clean_cites.json`), reading only the changed
+  ones: 1.2 s. A `render_cuda_dev.cuh` change then builds in 2:19 whole (3:26 before the two).
 - **Build time (0.259.2).** Measured on the i7-8700K with ~3 cores of other load: a build
   that recompiles only `render_cuda.cu` is ~3:37 through MSBuild — CudaCompile 174 s, host
   link 30 s, device link 6 s — so the build system adds ~40 s and the rest is nvcc on one

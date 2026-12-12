@@ -56,6 +56,7 @@ Never touched, by any rule:
 import argparse
 import bisect
 import collections
+import json
 import os
 import re
 import subprocess
@@ -77,6 +78,11 @@ SOURCE_EXT = {".md", ".py", ".ftsl", ".txt", ".bat", ".cmd", ".ps1", ".sh", ".js
 # textures, a glTF's buffers and images.
 ASSET_REF_EXT = {".obj", ".mtl", ".gltf"}
 SCAN_CAP = 4 * MB          # how much of an output file or an ignored file is read for citations
+# What each source names (cite_strings), by its size and modification time, so that a run reads only the sources
+# that changed: build.bat runs this after every build, when a device build has left the sources out of the file
+# cache, and reading all of them cold from D: (a hard disk) took 46 s where they took 1.5 warm. Rewritten every run,
+# so the scraps rule never finds it old.
+CITE_CACHE = ("scraps", "_clean_cites.json")   # under ROOT
 # Text formats tools dump into: over SCRAPS_DATA_SIZE one is data, not a note. A scene or a
 # script is source at any size (a groom scene with explicit strands runs to megabytes).
 DUMP_EXT = {".txt", ".csv", ".json", ".html"}
@@ -214,8 +220,20 @@ def expand_braces(s):
             for x in expand_braces(s[:m.start()] + alt + s[m.end():])]
 
 
-def citations(path, text, tree):
-    """The repo-relative output files that the file at `path` names."""
+def cite_strings(path, text):
+    """What `text`, the file at `path`, names that may be an output file, before it is matched against the tree:
+    {"obj": an OBJ/MTL file's references, "cite": paths into the output roots (braces expanded), "quoted": quoted
+    file names}. Of the text alone, so it is cached by the file's size and modification time (CITE_CACHE)."""
+    if os.path.splitext(path)[1].lower() in (".obj", ".mtl"):
+        return {"obj": [tok for m in OBJ_REF_RE.finditer(text) for tok in m.group(1).split()]}
+    # A run of slashes is one separator: a string literal writes scraps\\x\\y.npy.
+    return {"cite": [c for m in CITE_RE.finditer(text)
+                     for c in expand_braces(re.sub(r"[\\/]+", "/", m.group(1)).rstrip(".,:;"))],
+            "quoted": [m.group(1).replace("\\", "/") for m in QUOTED_RE.finditer(text)]}
+
+
+def citations(path, strings, tree):
+    """The repo-relative output files that the file at `path` names, from its cite_strings."""
     here = os.path.dirname(path)
     out = set()
     root = os.path.normcase(os.path.join(ROOT, ""))
@@ -228,18 +246,13 @@ def citations(path, text, tree):
                 if under_pruned(r):
                     out.update(tree.match(r, wide))
 
-    if os.path.splitext(path)[1].lower() in (".obj", ".mtl"):
-        for m in OBJ_REF_RE.finditer(text):
-            for tok in m.group(1).split():
-                named(tok, False, (here,))
-        return out
-    for m in CITE_RE.finditer(text):
-        # A run of slashes is one separator: a string literal writes scraps\\x\\y.npy.
-        for c in expand_braces(re.sub(r"[\\/]+", "/", m.group(1)).rstrip(".,:;")):
-            out.update(tree.match(c, True))
+    for tok in strings.get("obj", ()):
+        named(tok, False, (here,))
+    for c in strings.get("cite", ()):
+        out.update(tree.match(c, True))
     roots = tuple(os.path.join(ROOT, r) for r in PRUNED)
-    for m in QUOTED_RE.finditer(text):
-        named(m.group(1).replace("\\", "/"), False, (here, ROOT) + roots)
+    for q in strings.get("quoted", ()):
+        named(q, False, (here, ROOT) + roots)
     return out
 
 
@@ -273,20 +286,48 @@ def protected_files(tracked, tree):
             and not NOT_SOURCE_DIRS.intersection(f.lower().split("/")[:-1])]
     todo += [(f, SCAN_CAP) for f in ignored_sources()]
     seen, cited = {f for f, _ in todo}, set()
+    cache_path = os.path.join(ROOT, *CITE_CACHE)
+    try:
+        with open(cache_path, encoding="utf-8") as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        cache = {}
+    kept = {}
+    own = rel(cache_path)   # cited by this file, so kept, but not a source: what it holds is the others'
     while todo:
         f, cap = todo.pop()
+        if key(f) == key(own):
+            continue
         full = os.path.join(ROOT, f)
         try:
-            with open(full, "rb") as fh:
-                text = (fh.read(cap) if cap else fh.read()).decode("utf-8", "replace")
+            st = os.stat(full)
         except OSError:
             continue
-        for c in citations(full, text, tree):
+        sig = [st.st_size, st.st_mtime_ns, cap or 0]
+        entry = cache.get(f)
+        if entry and entry[0] == sig:
+            strings = entry[1]
+        else:
+            try:
+                with open(full, "rb") as fh:
+                    text = (fh.read(cap) if cap else fh.read()).decode("utf-8", "replace")
+            except OSError:
+                continue
+            strings = cite_strings(full, text)
+        kept[f] = [sig, strings]
+        for c in citations(full, strings, tree):
             cited.add(c)
             ext = os.path.splitext(c)[1].lower()
             if c not in seen and (ext in SOURCE_EXT or ext in ASSET_REF_EXT):
                 seen.add(c)
                 todo.append((c, SCAN_CAP))
+    try:
+        tmp = cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            json.dump(kept, fh, separators=(",", ":"))
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass   # the next run reads the sources again
     return cited
 
 

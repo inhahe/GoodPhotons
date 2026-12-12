@@ -39,7 +39,7 @@
 #include <unistd.h>
 #endif
 
-// The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (cmake/embed_binary.cmake): a
+// The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (tools/embed_binary.py): a
 // module a family (FT_OT_FAMILY: the backward walk's, the forward trace's, the gathers', BDPT's) and variant --
 // for a scene that holds still, whose path's time is the instant throughout (and every timed branch compiled
 // out), and for one that moves (FT_OT_MOTION: the path's time a launch index's).
