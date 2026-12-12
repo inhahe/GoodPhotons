@@ -650,7 +650,6 @@ struct DMaterial {
     // note there and on ftsl::markCavityReaders: without it, one cavity-driven material would
     // charge cavitySamples occlusion rays to every OTHER patterned surface in the scene.
     int    readsCavity;
-    int    readsCavitySelf; // Material::readsCavitySelf: its own slots read it (the RT cores' fill, dFillCavity)
     int    patOwnSide;      // Material::patOwnSide: patterns see the surface's own side
     DSpec  reflect;     // baked reflect spectrum
     DSpec  ior;         // baked index spectrum
@@ -6247,24 +6246,26 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
 #ifdef FT_OPTIX
 // dCavityAt's dispatcher (defined with the probe, below).
 __device__ static double dCavityAt(const DScene& sc, const DHit& h);
-// A walk's hit `h`, its cavity probed now where material `mat`'s own slots read it (DHit::cavity): what dCavityOf
-// reads in the OptiX build. The probe traces, and OptiX copies a function on the way to a trace into each of its
-// callers, so a fill at the patterns' reading (the CUDA walk's, dCavityOf) would copy every shading helper into each
-// walk; here, where the walk has traced already, it costs a direct call (dCavityAt's). The hit's material where it
-// is met (dFillCavity); a compound's layer where the compound picks it (dResolveCompound), so a mix whose one layer
-// reads cavity probes the hits that take that layer alone.
-__device__ static inline void dFillCavityAs(const DScene& sc, const DHit& h, int mat) {
-    if (sc.needsCavity && h.valid && !h.cavityDone && mat >= 0 && sc.mats[mat].readsCavitySelf) {
+// A walk's hit `h`, its cavity probed now where its material reads one (DHit::cavity): what dCavityOf reads in the
+// OptiX build. The probe traces, and OptiX copies a function on the way to a trace into each of its callers, so a
+// fill at the patterns' reading (the CUDA walk's, dCavityOf) would copy every shading helper into each walk; here,
+// where the walk has traced already, it costs a direct call (dCavityAt's). The material's readsCavity is lifted
+// from a compound's layers (ftsl.h markCavityReaders): a site may read every layer at once -- a straight crossing
+// of a mix reads each layer's transmission -- so the hit holds the value whichever layer a pattern there belongs to.
+__device__ static inline void dFillCavity(const DScene& sc, const DHit& h) {
+    if (sc.needsCavity && h.valid && !h.cavityDone && h.matId >= 0 && sc.mats[h.matId].readsCavity) {
         h.cavity = (Real)dCavityAt(sc, h);
         h.cavityDone = true;
     }
 }
-__device__ static inline void dFillCavity(const DScene& sc, const DHit& h) { dFillCavityAs(sc, h, h.matId); }
 // The OptiX build's (dOtClosest): what hides from a camera ray is passed by the filtered triangles' any-hit
 // program and the custom primitives' intersection program, as the CUDA walk passes it (kOtCamHide, set only
 // where the scene has any: it turns any-hit on); a query at the path's time meets the movers where it has them
 // (kOtTimed). `kShade`: the hit is shaded, so its cavity is probed where its material reads one (dFillCavity) --
-// false for a query that only looks at what it met (the footprint's probes, the enclosure's walk).
+// false for a query that only looks at what it met (the footprint's probes, the enclosure's walk, the sky's entry
+// past haze, the gradient-index march's steps), and for the two that fill what they keep by hand: the straight walk
+// (dWalkStraight) the surfaces it crosses, the mirror seen from the eye (dMirrorSeenAt, dMirrorSeenThrough) once
+// accepted.
 template <bool kTri = false, bool kShade = true>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
@@ -7012,9 +7013,8 @@ __device__ static double dCavityAt(const DScene& sc, const DHit& h) {
 // the DHit because one shading point builds several pattern contexts (mix weight,
 // roughness, film thickness, a driven reflect record) and each probe costs N rays.
 #ifdef FT_OPTIX
-// The OptiX build's reads what the walk filled where it got the hit or picked its layer (dFillCavity,
-// dFillCavityAs) or what a path vertex kept of it (dRestoreHitState): the probe cannot run here (dFillCavityAs says
-// why). Only a pattern that reads cavity asks (dPatternScalarAt). One that finds none came by a way the fills miss
+// The OptiX build's reads what the walk filled where it got the hit (dFillCavity) or what a path vertex kept of it
+// (dRestoreHitState): the probe cannot run here (dFillCavity says why). Only a pattern that reads cavity asks (dPatternScalarAt). One that finds none came by a way the fills miss
 // -- the host keeps off the scenes it knows of (optixrender::supports: a glowing primitive's emission, a soft
 // fibre's opacity, read where no walk is) -- and reads 0, raising the launch's fault (DOtCommon::cavityFault),
 // which stops the render saying so (render_cuda.cu, otCavityCheck): a trap would end the process unexplained.
@@ -14091,18 +14091,9 @@ __device__ static int dResolveCompound(const DScene& sc, const DMaterial& m, con
         if (uOut) *uOut = u;
         const bool coat = u < R;
         if (coatPick) *coatPick = coat ? 1 : 0;
-        if (coat) {
-#ifdef FT_OPTIX
-            dFillCavityAs(sc, h, m.coatChild);
-#endif
-            return m.coatChild;
-        }
+        if (coat) return m.coatChild;
     }
-    const int child = dMixResolveChild(sc, m, h, rng.uniform());
-#ifdef FT_OPTIX
-    dFillCavityAs(sc, h, child);   // the layer that shades this hit, where it reads cavity
-#endif
-    return child;
+    return dMixResolveChild(sc, m, h, rng.uniform());
 }
 // dLayeredCoatReflectance at another wavelength from what its lambda_c call captured (the
 // incidence cosine and the film thickness), with no texture or pattern read (JSPEC, 0.386.2).
@@ -14417,10 +14408,10 @@ __device__ static DStraightWalk dWalkStraight(const DScene& sc, const DVec3& o, 
         if (hideOn && !camAtStart && m.hideCamera) {
             hiddenBlocks = true;
         } else {
+            if (!dPassesStraight(m)) { w.end = StraightEnd::Met; w.met = h; return w; }   // its caller's to fill
 #ifdef FT_OPTIX
-            dFillCavity(sc, h);   // what the crossing reads of it (a gel's transmit) or the caller of w.met
+            dFillCavity(sc, h);   // what the crossing reads of it (a gel's transmission, each layer's of a mix)
 #endif
-            if (!dPassesStraight(m)) { w.end = StraightEnd::Met; w.met = h; return w; }
             if (hiddenBlocks || (leg.split && camAtStart && w.crossings == 0 && dIsSpecularType(m.type))) {
                 w.end = StraightEnd::Stopped;
                 return w;
@@ -14496,7 +14487,11 @@ __device__ static bool dMirrorSeenThrough(const DScene& sc, const D3& eye, const
     if (found) return true;
     if (w.end != StraightEnd::Met) return false;   // nothing at dE, or the light passes nothing more
     hm = w.met;
-    return fabs(w.dist + (double)hm.t - dE) <= tol && dMirrorConnectsMat(sc.mats[hm.matId]);
+    if (!(fabs(w.dist + (double)hm.t - dE) <= tol && dMirrorConnectsMat(sc.mats[hm.matId]))) return false;
+#ifdef FT_OPTIX
+    dFillCavity(sc, hm);   // the mirror the caller shades
+#endif
+    return true;
 }
 
 // ---- emission slot: the two halves of `emit pattern:` on the device -----------------

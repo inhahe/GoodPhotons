@@ -1202,8 +1202,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
         const Pattern& p = scene.patterns[i]; DPattern& d = dpat[i];
         d.off = (int)patNodes.size();
         d.n   = (int)p.nodes.size();
-        d.readsCavity = 0;
-        for (const PatNode& nd : p.nodes) d.readsCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
+        d.readsCavity = patternUsesVar(p.nodes, PatOp::VarCavity) ? 1 : 0;
         patNodes.insert(patNodes.end(), p.nodes.begin(), p.nodes.end());
     }
 
@@ -1321,7 +1320,6 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
             coatTbarAll.insert(coatTbarAll.end(), m.coatTbar.begin(), m.coatTbar.end());
         }
         d.readsCavity = m.readsCavity ? 1 : 0;
-        d.readsCavitySelf = m.readsCavitySelf ? 1 : 0;
         d.patOwnSide = m.patOwnSide ? 1 : 0;
         d.roughnessPat = m.roughnessPat;
         d.filmThicknessPat = m.filmThicknessPat;
@@ -1366,7 +1364,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
                     }
                     d.recReflDrvOff = (int)recDrvPool.size();
                     d.recReflDrvN   = (int)rb->driver.size();
-                    for (const PatNode& nd : rb->driver) d.recReflDrvCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
+                    d.recReflDrvCavity = patternUsesVar(rb->driver, PatOp::VarCavity) ? 1 : 0;
                     recDrvPool.insert(recDrvPool.end(), rb->driver.begin(), rb->driver.end());
                     d.recReflLo = (float)rec.lo; d.recReflHi = (float)rec.hi;
                 }
@@ -1391,15 +1389,14 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
             if (rb->recordIndex < 0) {                                   // direct scalar expr
                 d.recRoughMode = 0;
                 appendProg(rb->driver, d.recRoughDrvOff, d.recRoughDrvN);
-                for (const PatNode& nd : rb->driver) d.recRoughDrvCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
+                d.recRoughDrvCavity = patternUsesVar(rb->driver, PatOp::VarCavity) ? 1 : 0;
             } else if (rb->recordIndex < (int)scene.records.size()) {
                 const Record& rec = scene.records[rb->recordIndex];
                 const RecChannel& ch = rec.channels[rb->channel];
                 auto pushStop = [&](const RecStop& s) {
                     DRecScalarStop ds; ds.pos = s.pos;
                     appendProg(s.expr, ds.exprOff, ds.exprN);
-                    ds.readsCavity = 0;
-                    for (const PatNode& nd : s.expr) ds.readsCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
+                    ds.readsCavity = patternUsesVar(s.expr, PatOp::VarCavity) ? 1 : 0;
                     recStopPool.push_back(ds);
                 };
                 if (rb->selStop >= 0 && rb->selStop < (int)ch.stops.size()) {
@@ -1410,7 +1407,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
                 } else {                                                 // per-hit driven
                     d.recRoughMode = 2;
                     appendProg(rb->driver, d.recRoughDrvOff, d.recRoughDrvN);
-                    for (const PatNode& nd : rb->driver) d.recRoughDrvCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
+                    d.recRoughDrvCavity = patternUsesVar(rb->driver, PatOp::VarCavity) ? 1 : 0;
                     d.recRoughStopOff = (int)recStopPool.size();
                     d.recRoughStopN   = (int)ch.stops.size();
                     for (const RecStop& s : ch.stops) pushStop(s);

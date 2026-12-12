@@ -54,7 +54,8 @@ path went on differently: a few pixels, never the image's level.
                      callable each walk calls where it meets the steel, which the stack then holds; M_cavity,
                      S_cavity, B_cavity, D_cavity, J_cavity and U_cavity the same in the other families' modes
               cavitymix the steel a mix whose minor layer reads `cavity` (CAVITY_MIX): probed where the mix picks
-                     that layer; M_cavitymix and D_cavitymix the same
+                     that layer; M_cavitymix and D_cavitymix the same; B_cavitygel a pane before the box, a mix
+                     of a gel whose transmission reads `cavity` and white, which a camera leg crosses (CAVITY_GEL)
               grin    a gradient-index ball over the box (GRIN): the rays through it bend, a step at a time (the march a
                      direct callable each family calls, which the stack then holds); grinfog the ball a scattering
                      haze too (GRIN_FOG), its collisions sampled along the curve; M_grin, S_grin, B_grin and
@@ -470,12 +471,21 @@ camera "cam" {{
 CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
                      'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
-# The CAVITY box's steel a mix -- white the most of it, the cavity-reading glossy the rest: the RT cores probe the hits
-# whose pick is the glossy layer (dFillCavityAs, where the compound picks it), the CUDA walk those that read it.
+# The CAVITY box's steel a mix -- white the most of it, the cavity-reading glossy the rest: the RT cores probe each of
+# its hits (dFillCavity, on the lifted readsCavity), the CUDA walk those whose pick is the glossy layer.
 CAVITY_MIX = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
                          'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
                          'material "cavsteel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}\n'
                          'material "steel" {{ type mix layer "white" 0.7 layer "cavsteel" 0.3 }}')
+# A pane before the box, a mix of a gel whose transmission reads `cavity` and white: a camera leg that crosses it
+# reads every layer's transmission at once (dStraightPassMul), no layer picked, so the walk fills its cavity there.
+CAVITY_GEL = GEL_ONLY.replace('material "gel" {{ type filter  transmit gaussian center=545 sigma=35 }}\n'
+                              'quad {{ origin 0.08 0.05 0.95  u 0.84 0 0  v 0 0.45 0  material gel }}',
+                              'pattern "cav" {{ expr "0.2 + 0.7*cavity" }}\n'
+                              'material "gel" {{ type filter  transmit gaussian center=545 sigma=35  '
+                              'transmit_map pattern:cav }}\n'
+                              'material "pane" {{ type mix layer "gel" 0.6 layer "white" 0.4 }}\n'
+                              'quad {{ origin 0.08 0.05 0.95  u 0.84 0 0  v 0 0.45 0  material pane }}')
 # A glowing sphere whose emission reads `cavity`: read at its sample point, where no walk is, so the scene stays the
 # CUDA walk's (optixrender::supports).
 GLOW_CAVITY = BOX.replace("{medium}",
@@ -765,7 +775,7 @@ def main():
     for name, text in (("gel", GEL_FOOT), ("curve", CURVE_FOOT), ("lens", LENS), ("gelonly", GEL_ONLY),
                        ("motioncam", MOTIONCAM), ("lenscam", LENSCAM), ("motiongel", MOTION_GEL),
                        ("motiondecl", MOTION_DECL), ("gelshapes", GEL_SHAPES), ("mirrors", MIRRORS),
-                       ("motionspec", MOTION_SPEC), ("sphcam", SPHERE_CAM)):
+                       ("motionspec", MOTION_SPEC), ("sphcam", SPHERE_CAM), ("cavitygel", CAVITY_GEL)):
         foot[name] = os.path.join(a.out, "foot_%s.ftsl" % name)
         open(foot[name], "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
     photon = {
@@ -809,6 +819,7 @@ def main():
         "B_motioncam": (foot["motioncam"], "B", ["-n", "2000000"]),
         "B_beams2": (fog2, "B", ["-n", "2000000", "-beams"], ("_cam", "_cam2")),
         "B_gel": (foot["gelonly"], "B", ["-n", "2000000"]),
+        "B_cavitygel": (foot["cavitygel"], "B", ["-n", "2000000"]),
         "A_gel": (scenes["gel"][0], "A", ["-n", "2000000"]),
         "B_gelshapes": (foot["gelshapes"], "B", ["-n", "2000000"]),
         "B_motiongel": (foot["motiongel"], "B", ["-n", "2000000"]),

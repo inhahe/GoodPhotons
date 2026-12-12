@@ -1714,7 +1714,6 @@ public:
             materialReadVars(sc.mats[i], L, vars);
             for (PatOp o : vars)
                 if (o == PatOp::VarCavity) { sc.mats[i].readsCavity = true; break; }
-            sc.mats[i].readsCavitySelf = sc.mats[i].readsCavity;
         }
         // A `mix` is referenced by geometry by NAME, not by its layers, so a cavity-
         // reading LAYER has to lift to its parent: the probe is triggered off the hit's

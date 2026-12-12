@@ -14530,13 +14530,15 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   * **Measured.** See known-issues RT-MOTION-LIGHTS (DONE).
 - **`cavity`** (since 0.470.0). The CUDA walk probes a hit's cavity where a pattern first reads it (`dCavityOf`,
   cached on the hit). The probe traces, so in the OptiX build that would copy every shading helper into each walk
-  (above). The walks fill it instead where they get the hit, or pick a compound's layer. `closestHit`, after
-  `dFinishHit`, runs `dFillCavity`, which calls the probe (`dCavityAt`) as a direct callable where the hit
-  material's own slots read cavity (`readsCavitySelf`). `dResolveCompound` does the same for the layer it picks
-  (`dFillCavityAs`), so a mix whose one layer reads cavity probes only the hits that take that layer. Both places
-  have traced already, so the call adds no copying. `kShade` false (`closestHit`'s second switch) skips the fill
-  for a query that only looks: the footprint's probes, the enclosure's walk, the sky's entry past haze. The mirror
-  seen from the eye fills once it is accepted, the straight walk through gels before what it crosses or meets.
+  (above). The walks fill it instead where they get the hit: `closestHit`, after `dFinishHit`, runs
+  `dFillCavity`, which calls the probe (`dCavityAt`) as a direct callable where the hit's material reads cavity
+  (`readsCavity`, lifted from a compound's layers). It has traced already, so the call adds no copying. The flag
+  is the lifted one, not the material's own slots', because a site may read every layer at once -- a straight
+  crossing of a mix reads each layer's transmission -- so a fill keyed to the layer a compound picks (0.470.1)
+  missed it and stopped the render; a mix whose one layer reads cavity probes each of its hits, as the price of
+  one rule. `kShade` false (`closestHit`'s second switch) skips the fill for a query that only looks: the
+  footprint's probes, the enclosure's walk, the sky's entry past haze, the GRIN march's steps. The mirror seen
+  from the eye fills once it is accepted, directly or through gels; the straight walk fills what it crosses.
   Only a pattern that reads cavity asks for it (`DPattern::readsCavity`, a record stop's and a record driver's
   likewise), and the CUDA walk with it: its probe runs where a pattern reads cavity, not wherever a material that
   reads it somewhere is evaluated -- the same value, deterministic, for fewer rays. `dCavityOf` then reads the

@@ -817,17 +817,15 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
 bool supports(const Scene& scene, std::string& why) {
     optixtrace::supports(scene, why, /*renderBuild=*/true);   // every reason, this build's added
     using optixtrace::addReason;
-    // `cavity` read where no walk makes the hit (render_cuda_dev.cuh, dFillCavity, which the walks run where they get
-    // a hit or pick a compound's layer): a glowing primitive's emission at its sample point (dGlowSamplePoint, inside
-    // the light sampler, which a trace would copy into every caller), and a soft hair fibre's opacity (read in the
-    // intersection program, which cannot trace). Only the pattern that reads it there counts: a pattern that does not
-    // never asks for the probe (dPatternScalarAt).
+    // `cavity` read where no walk makes the hit (render_cuda_dev.cuh, dFillCavity, which the walks run where they keep
+    // a hit): a glowing primitive's emission at its sample point (dGlowSamplePoint, inside the light sampler, which a
+    // trace would copy into every caller), and a soft hair fibre's opacity (read in the intersection program, which
+    // cannot trace). Only the pattern that reads it there counts: a pattern that does not never asks for the probe
+    // (dPatternScalarAt).
     if (scene.needsCavity) {
         auto readsCavity = [&](int pat) {
-            if (pat < 0 || (size_t)pat >= scene.patterns.size()) return false;
-            for (const PatNode& n : scene.patterns[(size_t)pat].nodes)
-                if (n.op == PatOp::VarCavity) return true;
-            return false;
+            return pat >= 0 && (size_t)pat < scene.patterns.size() &&
+                   patternUsesVar(scene.patterns[(size_t)pat].nodes, PatOp::VarCavity);
         };
         bool glow = false, hair = false;
         for (const Emitter& e : scene.emitters) glow = glow || (e.shape == EmitterShape::Glow && readsCavity(e.emitPat));

@@ -1034,8 +1034,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   dPatternScalarAt, with what hit:
   * light samples read their emission pattern with cavity 0 (dEmitterPatMulAt), as the host does;
   * vertex records carry the walk's reading (DVertex::cavity);
-  * a composite material fills where it picks a layer whose own slots read cavity (dResolveCompound,
-    dFillCavityAs; 0.470.1), so a mix probes only the hits that take that layer;
+  * a composite material reads cavity where a layer does (the lifted Material::readsCavity), and its hits are
+    filled so: a straight crossing of a mix reads every layer's transmission at once, which a fill at the
+    layer a compound picks (0.470.1) missed (0.471.1);
   * a Glow emitter's sample point (dGlowSamplePoint) is a hit no walk made: its emission pattern reading cavity
     keeps the scene off (supports), as filling it there would force the out-of-line sampler inline everywhere;
     a soft fibre's opacity pattern, read in the intersection program, likewise;
