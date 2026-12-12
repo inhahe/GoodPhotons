@@ -20130,9 +20130,8 @@ template<int GiDepth>
 __device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro, DVec3 rd, Real lambda, double invPdfLambda, DRng& rng, const DMediumStack& stk0, DGiCtx gi) {
     static_assert(cuda::std::is_same<decltype(&bkRadiance<GiDepth>), decltype(&bkRadiance_otdc<GiDepth>)>::value,
                   "the dispatcher's signature is its body's");
+    // A gather ray's walk (GiDepth 1) is called from a gather alone, whose dispatcher checks the reach.
     static_assert(GiDepth <= 1, "a gather ray gathers no further: a walk at depth 0 or 1");
-    // A gather ray's walk (GiDepth 1) is mode W's: a launch whose stack leaves its frame out must never get here.
-    if (GiDepth == 1 && !dOtReaches(kOtReachGi)) __trap();
     return dOtCall(GiDepth == 0 ? kOtDc_bkRadiance : kOtDc_bkRadianceGi, &bkRadiance_otdc<GiDepth>, sc, diffraction,
                    ro, rd, lambda, invPdfLambda, rng, stk0, gi);
 }
@@ -20745,8 +20744,7 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction, DVe
                   "the dispatcher's signature is its body's");
     // A split loop nests a whole loop in its frame; a launch whose stack leaves that out must never get here.
     if (AllowSplit && !dOtReaches(kOtReachSplit)) __trap();
-    static_assert(GiDepth <= 1, "a gather ray gathers no further: a loop at depth 0 or 1");
-    if (GiDepth == 1 && !dOtReaches(kOtReachGi)) __trap();   // a gather ray's loop: mode W's (above)
+    static_assert(GiDepth <= 1, "a gather ray gathers no further: a loop at depth 0 or 1 (a gather's, checked there)");
     const int id = GiDepth == 0 ? (AllowSplit ? kOtDc_bkRadianceHeroLoopSplit : kOtDc_bkRadianceHeroLoop)
                                 : (AllowSplit ? kOtDc_bkRadianceHeroLoopSplitGi : kOtDc_bkRadianceHeroLoopGi);
     dOtCall(id, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);

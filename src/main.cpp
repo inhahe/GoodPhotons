@@ -21415,7 +21415,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             switch (m) {
                 case 'R': case 'W': route = cudaBackwardRoute(m == 'R' && rRunsRgb(scene, cam, rgbBackward), &scene,
                                                               m == 'W' || g_whitted,   // mode W runs as R
-                                                              cudaCameraTimed(scene, cam)); break;
+                                                              cudaCameraTimed(scene, cam),
+                                                              (m == 'W' || g_whitted) && g_gi > 0); break;
                 case 'D': route = cudaBdptRtRoute(scene, cam, depth, g_heroC); break;
                 case 'J': route = cudaBdptRtRoute(scene, cam, depth, g_heroC, jBeams || g_jSurf, jBeams, g_jSurf);
                     break;

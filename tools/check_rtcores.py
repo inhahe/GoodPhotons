@@ -57,8 +57,9 @@ path went on differently: a few pixels, never the image's level.
                      that layer; M_cavitymix and D_cavitymix the same; B_cavitygel a pane before the box, a mix
                      of a gel whose transmission reads `cavity` and white, which a camera leg crosses (CAVITY_GEL)
               W_box   mode W with its gathers (-gi), the hero bundle; W_box1 at one wavelength; W_fog a gather ray's
-                     walk through a medium; W_grin its rays bent by the GRIN ball: each gather and each gather ray's
-                     walk a direct callable the stack holds for mode W alone
+                     walk through a medium; W_grin its rays bent by the GRIN ball; W_cavity the gather rays' walks
+                     probing cavity: each gather and each gather ray's walk a direct callable the stack holds for
+                     mode W with -gi alone; W_nogi mode W without -gi, its stack without them
               grin    a gradient-index ball over the box (GRIN): the rays through it bend, a step at a time (the march a
                      direct callable each family calls, which the stack then holds); grinfog the ball a scattering
                      haze too (GRIN_FOG), its collisions sampled along the curve; M_grin, S_grin, B_grin and
@@ -540,7 +541,7 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
     split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats, `deep` the deep BDPT
     stacks and `merges` mode J's ("with" or "without"), the cavity probe and the GRIN march where the case is
-    named for them, and mode W's gathers for a case named W_: the
+    named for them, and mode W's gathers for a case named W_ (not W_nogi): the
     last one set (the decision sizes it for -herosplit, the render then for what it can reach) of the `family`
     programs ("render", mode R's; "photon", a photon pass's; "BDPT", modes D's and J's). Says so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB, "
@@ -549,7 +550,8 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
                        r"(with|without) the merges, (with|without) the cavity probe, (with|without) the GRIN march, "
                        r"(with|without) the gathers\)", out)
     want = (split, hair, movers, cameras, deep, merges, "with" if "cavity" in name else "without",
-            "with" if "grin" in name else "without", "with" if name.startswith("W_") else "without")
+            "with" if "grin" in name else "without",
+            "with" if name.startswith("W_") and "nogi" not in name else "without")
     got = sized[-1] if sized else None
     if got == want:
         return True
@@ -902,6 +904,8 @@ def main():
         "W_box1": (scenes["box"][0], ["-spp", "4", "-gi", "8", "-heroc", "1"]),
         "W_fog": (scenes["fog"][0], ["-spp", "4", "-gi", "6"]),
         "W_grin": (scenes["grin"][0], ["-spp", "4", "-gi", "6"]),
+        "W_nogi": (scenes["box"][0], ["-spp", "4", "-heroc", "4"]),          # no gathers: its stack without them
+        "W_cavity": (scenes["cavity"][0], ["-spp", "4", "-gi", "6"]),       # the gather rays' walks probe cavity
     }
     unknown = (only - set(scenes) - set(photon) - set(bdpt) - set(vcm) - set(whitted) - {h[0] for h in HAIR_CASES} -
                {"refuse", "fail"})
@@ -969,11 +973,13 @@ def main():
                 print("%-7s -rtcores %s failed (exit %d)%s%s" % (name, mode, r.returncode, NL, out[-600:]))
                 ok = False
                 break
-            if mode == "on" and "[rtcores] mode W traces on the RT cores" not in out:
+            # The decision's line, and no fallback after it (its stack, a launch), which would leave both images the
+            # CUDA walk's.
+            if mode == "on" and ("[rtcores] mode W traces on the RT cores" not in out or "takes the CUDA walk" in out):
                 print("%-7s -rtcores on did not trace on the RT cores:%s%s" % (name, NL, out[-600:]))
                 ok = False
-            if mode == "on" and not sized_for(name, out, "with" if name in ("W_box", "W_fog") else "without",
-                                              "without"):
+            if mode == "on" and not sized_for(name, out, "with" if name in ("W_box", "W_fog", "W_nogi", "W_cavity")
+                                              else "without", "without"):
                 ok = False
             imgs[mode] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[mode] = seconds(out)

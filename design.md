@@ -14288,8 +14288,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   now a direct callable whose frame a reach puts on a stack only where the render needs it (hair since 0.455.0,
   `cavity` 0.470.0, GRIN 0.471.0, mode W 0.472.0).
 - **One decision, made first.** `backwardOnRtCores` (render_cuda.cu) decides, and both the VRAM preflight's
-  route (`cudaBackwardRoute`, given the scene) and `renderBackwardCuda` ask it: not `-rtcores off`, not mode
-  W, a scene `supports` takes, and the programs prepared (`optixrender::prepare`: the driver's compile, before
+  route (`cudaBackwardRoute`, given the scene) and `renderBackwardCuda` ask it, for mode R and mode W alike (mode
+  W's stack holding its gathers where it gathers, `-gi`): not `-rtcores off`, a scene `supports` takes, and the
+  programs prepared (`optixrender::prepare`: the driver's compile, before
   any chunk is timed). `renderBackwardCuda` asks before it uploads or allocates anything, so `-rtcores on`
   refusing a scene leaves nothing behind; a later failure (its buffers, a launch) renders with the CUDA
   kernel and warns, under `-rtcores on` frees everything and fails. The run says which path it took
@@ -14315,9 +14316,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   is still inlined into its own callers, so a callable cuts the copying below it and not above: a function
   called from many places must hold no OptiX call at all (which is why `cavity` is probed where the walk gets
   its hit, below, not where a pattern reads it).
-  The walks themselves -- the hero loops, the split loop and the single-wavelength walk, a gather ray's
-  compiled out -- are direct callables (`optix_render_dc.h`), as are the trapping stubs of what the build
-  compiles out (hair, the gathers); each is defined as `FT_OT_DC(name)` -- the name itself in the CUDA build,
+  The walks themselves -- the hero loops, the split loop and the single-wavelength walk, and the same a depth
+  further for mode W's gather rays -- are direct callables (`optix_render_dc.h`), as are mode W's gathers, the
+  hair code's steps and what else a reach keeps off a stack (the cavity probe, the GRIN march); each is defined as `FT_OT_DC(name)` -- the name itself in the CUDA build,
   `name_otdc` in this one -- and followed in this build by a dispatcher of the original name and signature (a
   `static_assert` holding them equal) that packs the arguments (`DOtArgs`) and makes the direct call
   (`dOtCall`); the program unpacks them (`dOtInvoke`). `FT_OT_DC_LIST` is the one list of them, read by the
@@ -14340,8 +14341,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   The pipeline takes the heaviest chain of frames the direct-call graph allows: the build reads the graph
   from the unit's PTX (`tools/optix_dc_graph.py`, a direct call being a constant program index; it refuses
   a cycle) into `optix_render_<family>_graph.h`, and `linkPipeline` sums each chain's frames as OptiX reports
-  them. What is compiled out (above) and the inlining (above) leave a chain of three programs: the raygen,
-  the split loop, the hero loop (tools/optix_dc_graph.py prints the graph). A program's frame
+  them. The inlining (above) leaves mode R a chain of three programs: the raygen, the split loop, the hero loop;
+  mode W's gathers make it six -- a gather, and its rays' split loop and hero loop -- in mode W's stack alone,
+  whose reach (`GI`) alone holds them (tools/optix_dc_graph.py prints the graph). A program's frame
   (`optixProgramGroupGetStackSize`) holds its own and the deepest chain of the plain functions it calls out
   of line, so a helper under every program counts once a level; and OptiX gives each inlined call site's
   locals a slot of their own, so a local a helper builds is paid once a site. The first was the pattern
@@ -14567,8 +14569,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   a lattice of directions and run a whole walk along it, a depth further (`GiDepth` 1: no gather of its own). Inlined,
   each gather would hold a second copy of the walk, so its rays' walks are direct callables of their own as the
   camera's are (`bkRadianceGi`, `bkRadianceHeroLoopGi`, `bkRadianceHeroLoopSplitGi`), and the gathers and those walks
-  are at reach `GI` (the split loop at `GI_SPLIT`, both bits): their frames join a stack only in mode W
-  (`backwardOnRtCores` adds `kReachGi` for it), whose deepest chain is 6 calls against mode R's 3. The walks'
+  are at reach `GI` (the split loop at `GI_SPLIT`, both bits): their frames join a stack only in mode W with `-gi`
+  (`backwardOnRtCores`'s `gathers`, which the VRAM preflight passes too), whose deepest chain is 6 calls against
+  mode R's 3. They are compiled into the backward module, unsplit, so mode R's first render after a build compiles
+  them too: 139 s against 127 (OptiX's cache off), its stack, its reservation (37.4 KB a thread) and its speed
+  unchanged; a module of their own (the family split by reach, as BDPT's is) would save that once a build and cost
+  mode W a second compile. The walks'
   dispatchers pick the callable by `GiDepth`. Measured against the CUDA walk (the image a quadrature, the same
   lattice on both): the box at 512x512, 16 spp, `-gi 8` 1.52 s against 4.01; rtbench_meshes at 640x360, 8 spp,
   `-gi 8` 1.80 against 2.08, without `-gi` alike (1.54, 1.52); a small render is slower, OptiX's setup its time

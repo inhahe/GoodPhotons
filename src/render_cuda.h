@@ -71,7 +71,8 @@ bool cudaForwardRunsWavefront(const Scene& scene, bool wavefront, int heroC, boo
 // `scene`, where given, `whitted` (mode W) and `timed` (its paths carry a time: cudaCameraTimed): whether the
 // render takes the OptiX render build instead (-rtcores, render_cuda.cu backwardOnRtCores), whose pipeline's
 // stack is then what the route weighs.
-GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene = nullptr, bool whitted = false, bool timed = false);
+GpuRoute cudaBackwardRoute(bool rgb, const Scene* scene = nullptr, bool whitted = false, bool timed = false,
+                           bool gathers = false);
 // Whether a camera's render (modes R, W and D, mode P's camera side) of `scene` through `cam` carries times of its
 // own (the camera sees motion, or a pass takes one): what picks the OptiX render build's programs for motion.
 bool cudaCameraTimed(const Scene& scene, const Camera& cam);

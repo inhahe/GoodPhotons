@@ -747,8 +747,9 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
     pl.base = (size_t)ss.dssDC + kStackBaseMargin;
     // The graph is acyclic (tools/optix_dc_graph.py refuses a cycle), so a callee's chain is done first in an
     // order of decreasing depth; a few passes over the list settle it. A chain through a callable the reach
-    // leaves out counts for nothing.
-    for (unsigned reach = 0; reach <= kChainReaches; ++reach) {
+    // leaves out counts for nothing. Each subset of kChainReaches, the masks sizeStack looks up (reach & kChainReaches),
+    // and those alone.
+    for (unsigned reach = kChainReaches;; reach = (reach - 1) & kChainReaches) {
         std::vector<unsigned> deepest(numCallables, 0);
         for (unsigned pass = 0; pass <= numCallables; ++pass)
             for (unsigned k = 0; k < numCallables; ++k) {
@@ -763,16 +764,20 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
             for (size_t c = 0; c < fd.raygens[r].n; ++c)
                 if (fd.raygens[r].calls[c] >= 0)
                     pl.dcState[reach] = std::max(pl.dcState[reach], deepest[(size_t)fd.raygens[r].calls[c]]);
+        if (reach == 0) break;
     }
     if (debugging()) {
         std::printf("[rtcores] %s: the deepest chain of direct calls %.1f KB, with hair %.1f KB, with the split "
                     "loops %.1f KB, with both %.1f KB, with the cameras %.1f KB, with the deep stacks %.1f KB, "
-                    "with the merges %.1f KB and the deep ones %.1f KB (largest frame %.1f KB); continuation %u B, "
-                    "from traversal %u B\n",
+                    "with the merges %.1f KB and the deep ones %.1f KB, with the cavity probe %.1f KB, with the GRIN "
+                    "march %.1f KB, with the gathers %.1f KB and the split loops too %.1f KB (largest frame %.1f KB); "
+                    "continuation %u B, from traversal %u B\n",
                     programsName(family, v).c_str(), pl.dcState[0] / 1024.0, pl.dcState[kReachHair] / 1024.0,
                     pl.dcState[kReachSplit] / 1024.0, pl.dcState[kReachHair | kReachSplit] / 1024.0,
                     pl.dcState[kReachCameras] / 1024.0, pl.dcState[kReachDeep] / 1024.0,
                     pl.dcState[kReachMerge] / 1024.0, pl.dcState[kReachMerge | kReachDeep] / 1024.0,
+                    pl.dcState[kReachCavity] / 1024.0, pl.dcState[kReachGrin] / 1024.0, pl.dcState[kReachGi] / 1024.0,
+                    pl.dcState[kReachGi | kReachSplit] / 1024.0,
                     ss.dssDC / 1024.0, pl.cont, pl.dcTrav);
         std::fflush(stdout);
     }
