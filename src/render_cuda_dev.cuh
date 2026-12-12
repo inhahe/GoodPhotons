@@ -1835,7 +1835,8 @@ enum : unsigned { kOtReachSplit = FT_OT_REACH_SPLIT,       // the split loops (-
                   kOtReachCameras = FT_OT_REACH_CAMERAS,   // the forward trace's camera splats
                   kOtReachDeep = FT_OT_REACH_DEEP,         // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
                   kOtReachMerge = FT_OT_REACH_MERGE,       // the BDPT sample's merges (mode J's)
-                  kOtReachCavity = FT_OT_REACH_CAVITY };   // the `cavity` probe (dCavityAt)
+                  kOtReachCavity = FT_OT_REACH_CAVITY,     // the `cavity` probe (dCavityAt)
+                  kOtReachGrin = FT_OT_REACH_GRIN };       // the gradient-index march (dGrinMarch)
 #ifdef FT_OPTIX
 __device__ static DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
@@ -6454,15 +6455,12 @@ struct DGrinMedia {
 // closestHit calls that bound each step: a `hide_camera` surface must not truncate a camera
 // march any more than it may stop a straight camera ray, or a hidden flat inside/behind a
 // GRIN region would freeze the bending at its own depth. Host twin: grin.h marchSegments.
-__device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
-                                  DGrinMedia* med = nullptr, int maxSteps = 200000,
-                                  bool camHide = false) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no scene that bends rays (GRIN) (optixrender::supports): compiled out, since OptiX
-    // would copy it into every caller, each copy with stack of its own.
-    (void)ro; (void)rd; (void)med; (void)maxSteps; (void)camHide;
-    if (sc.hasGrin) __trap();
-#else
+// In the OptiX build a direct callable, the families' whose walks bend rays (optix_render_dc.h, reach GRIN), its
+// dispatcher below: it traces a ray a step, so inlined it would be a copy at each call site, each with stack of
+// its own. Its hits only bound a step (closestHit's kShade off: no cavity probe).
+__device__ static void FT_OT_DC(dGrinMarch)(const DScene& sc, DVec3& ro, DVec3& rd,
+                                            DGrinMedia* med = nullptr, int maxSteps = 200000,
+                                            bool camHide = false) {
     const int GRIN_MAX_STEPS = maxSteps;
     const bool doMedia = (med != nullptr) && (med->rng != nullptr) && sc.mediaN > 0;
     // Accumulate position/direction in DOUBLE (not Real=float) so the running Eikonal
@@ -6502,7 +6500,7 @@ __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
             // surface, else stop (straight-ray body takes over). This branch needs the
             // full-range closest hit (dS bounds the entry search) but runs only at
             // region entries, not per Eikonal step.
-            DHit hs = closestHit(sc, cro, crd, RAY_TMIN, BIG, camHide);
+            DHit hs = closestHit<false, false>(sc, cro, crd, RAY_TMIN, BIG, camHide);
             double dS = hs.valid ? (double)hs.t : 1e30;
             double bestTa = 1e30; int bestM = -1;
             for (int mi = 0; mi < sc.mediaN; ++mi) {
@@ -6564,7 +6562,7 @@ __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
 #else
         tcap = nextafter(tcap, DBL_MAX);
 #endif
-        DHit hs = closestHit(sc, cro, crd, RAY_TMIN, tcap, camHide);
+        DHit hs = closestHit<false, false>(sc, cro, crd, RAY_TMIN, tcap, camHide);
         if (hs.valid && (double)hs.t <= ds) {        // surface within a step
             // The straight remainder to it lies inside the region (host twin grin.h): what the walk meets
             // there no light sample reached, and the field's index changes along it.
@@ -6635,8 +6633,29 @@ __device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd,
     if (med) { med->carryM = nNextM; med->carryN = nNext; }
     ro = DVec3{px, py, pz};
     rd = DVec3{dx, dy, dz};
+}
+
+#ifdef FT_OPTIX
+// dGrinMarch's dispatcher in the OptiX build: the march above as the family's direct callable, whose frame a stack
+// holds only where the scene bends rays (kOtReachGrin). BDPT's and VCM's walks bend none: those modes refuse a
+// scene that does (main.cpp, modeRendersGrin).
+__device__ static void dGrinMarch(const DScene& sc, DVec3& ro, DVec3& rd, DGrinMedia* med = nullptr,
+                                  int maxSteps = 200000, bool camHide = false) {
+    static_assert(cuda::std::is_same<decltype(&dGrinMarch), decltype(&dGrinMarch_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (!dOtReaches(kOtReachGrin)) __trap();   // the host's reachOf sets it where the scene bends rays
+#if FT_OT_FAMILY == FT_OT_FAMILY_BACKWARD
+    dOtCall(kOtDc_bkGrin, &dGrinMarch_otdc, sc, ro, rd, med, maxSteps, camHide);
+#elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
+    dOtCall(kOtDc_fwGrin, &dGrinMarch_otdc, sc, ro, rd, med, maxSteps, camHide);
+#elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
+    dOtCall(kOtDc_gaGrin, &dGrinMarch_otdc, sc, ro, rd, med, maxSteps, camHide);
+#else
+    (void)sc; (void)ro; (void)rd; (void)med; (void)maxSteps; (void)camHide;
+    __trap();
 #endif
 }
+#endif
 
 // `camLeg` says this segment IS the camera leg of a connection — a photon-to-pinhole or
 // vertex-to-camera/lens shadow ray in a forward / bidirectional mode. In those modes the

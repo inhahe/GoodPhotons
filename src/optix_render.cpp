@@ -161,10 +161,11 @@ constexpr unsigned kMaxRegistersBdptMotion = 160;
 constexpr unsigned kStackBaseMargin = 8192;
 // Every reach mask is a subset of this.
 constexpr unsigned kReaches =
-    kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge | kReachCavity;
+    kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge | kReachCavity | kReachGrin;
 // The reaches a direct callable may need: the deepest chain is worked out for each mask up to these, kReachMotion
 // choosing the variant (prepare), not a chain.
-constexpr unsigned kChainReaches = kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge | kReachCavity;
+constexpr unsigned kChainReaches =
+    kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge | kReachCavity | kReachGrin;
 constexpr bool needsWithin(const unsigned* needs, size_t n) {
     for (size_t k = 0; k < n; ++k)
         if ((needs[k] & ~kChainReaches) != 0) return false;
@@ -834,9 +835,6 @@ bool supports(const Scene& scene, std::string& why) {
         if (glow) addReason(why, "a glowing primitive's emission reads `cavity`");
         if (hair) addReason(why, "a hair material's opacity reads `cavity`");
     }
-    // What the build compiles out (render_cuda_dev.cuh, FT_OPTIX): OptiX copies a helper that reaches a trace into
-    // every caller, each copy with stack of its own, so what these scenes need would swell every program's stack.
-    if (grin::sceneHasGrin(scene)) addReason(why, "it bends rays (GRIN)");
     return why.empty();
 }
 
@@ -903,6 +901,7 @@ unsigned reachOf(const Scene& scene, bool split, bool timed) {
         }
     if (timed && scene.hasMotion()) reach |= kReachMotion;
     if (scene.needsCavity) reach |= kReachCavity;
+    if (grin::sceneHasGrin(scene)) reach |= kReachGrin;
     return reach;
 }
 
@@ -934,12 +933,13 @@ bool sizeStack(Pipeline& pl, Family family, Variant v, unsigned reach, std::stri
     pl.reserveBytes = pl.stackBytes + pl.base;
     if (debugging()) {
         std::printf("[rtcores] %s: stack a thread %.1f KB, %.1f KB reserved (%s the split loops, %s hair, %s movers, "
-                    "%s cameras, %s the deep stacks, %s the merges, %s the cavity probe)\n",
+                    "%s cameras, %s the deep stacks, %s the merges, %s the cavity probe, %s the GRIN march)\n",
                     programsName(family, v).c_str(), pl.stackBytes / 1024.0, pl.reserveBytes / 1024.0,
                     (reach & kReachSplit) ? "with" : "without",
                     (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
                     (reach & kReachCameras) ? "with" : "without", (reach & kReachDeep) ? "with" : "without",
-                    (reach & kReachMerge) ? "with" : "without", (reach & kReachCavity) ? "with" : "without");
+                    (reach & kReachMerge) ? "with" : "without", (reach & kReachCavity) ? "with" : "without",
+                    (reach & kReachGrin) ? "with" : "without");
         std::fflush(stdout);
     }
     return true;

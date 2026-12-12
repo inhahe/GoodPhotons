@@ -208,8 +208,8 @@ Each names the section its line is in.
     (modes M and S) done, 0.458.0: 5.7x on rtbench_meshes, 1.6x on gallery_rain; kGather next.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores. (2026-12-08: first, at the user's word.)
     Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0), camera-hidden and light-passing
-    materials (0.456.0), motion (0.457.0): the user's list; `cavity` (0.470.0). Left: GRIN (compiled out for
-    its stack) and mode W (its gathers).
+    materials (0.456.0), motion (0.457.0): the user's list; `cavity` (0.470.0), GRIN (0.471.0). Left: mode W
+    (its gathers).
 32. **RT-CURVES** (4.5) — hair through OptiX's built-in curves rather than our intersection program
     (2026-12-08, at the user's word). After RT-MODES: on this card OptiX's curve test runs in software too
     (NVIDIA's tuned one), so its gain is unmeasured, where kTrace's serves five modes for certain.
@@ -1018,8 +1018,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
      gather stays CUDA's. 64 spp at 320x180: the glass box 1.67 s against 2.51, rtbench_meshes 5.27 against
      6.72.
      Each its check_rtcores cases (the box, fog, glass, motion) and timings.
-- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: `cavity`, GRIN and mode W
-  (compiled out of the build for its stack). Done: spheres and isosurfaces (0.454.0), curves and hair
+- [ ] **RT-SCENES** (order 31) — what sends a scene to the CUDA walk today: mode W (its gathers). Done:
+  spheres and isosurfaces (0.454.0), curves and hair
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
   light-passing materials (0.456.0: an any-hit program on the hidden triangles' own record), and motion
   (0.457.0: the movers in a geometry of their own, tested by the CUDA walk's timed intersectors).
@@ -1041,6 +1041,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   raises the launch's fault, and the host stops the render saying so (0.470.1: a trap would have ended the
   process unexplained). Only a pattern that reads cavity asks for it (DPattern::readsCavity, 0.470.1).
   check_rtcores gets a cavity scene in each family's modes, and a mix whose minor layer reads it.
+  GRIN done (0.471.0; design.md, *GRIN*): the march (dGrinMarch), which traces a ray a step, a direct callable of
+  each family whose walks bend rays (bkGrin, fwGrin, gaGrin) at a reach of its own; modes D, J and U refuse GRIN
+  on every device. check_rtcores' GRIN ball, clear and a haze, in modes R, M, S and B: mode R 2x the CUDA walk.
 - [x] **RT-MOTION-NATIVE** (0.469.0) — the RT cores' moving triangles, instances and deforming meshes on OptiX's
   own motion (known-issues RT-MOTION-LIGHTS, DONE). The planned design -- a 2-key transform an interval between
   a set's keys, each vanishing outside it -- would have had a ray through a spinning group (up to 1025 keys) visit

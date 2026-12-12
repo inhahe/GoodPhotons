@@ -55,6 +55,10 @@ path went on differently: a few pixels, never the image's level.
                      S_cavity, B_cavity, D_cavity, J_cavity and U_cavity the same in the other families' modes
               cavitymix the steel a mix whose minor layer reads `cavity` (CAVITY_MIX): probed where the mix picks
                      that layer; M_cavitymix and D_cavitymix the same
+              grin    a gradient-index ball over the box (GRIN): the rays through it bend, a step at a time (the march a
+                     direct callable each family calls, which the stack then holds); grinfog the ball a scattering
+                     haze too (GRIN_FOG), its collisions sampled along the curve; M_grin, S_grin, B_grin and
+                     B_grinfog the same in the photon passes and gathers (modes D, J and U refuse GRIN)
   hair    hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
             through a coat bounces off dozens. So the walks agree in law, not sample by sample: each case
             renders over 8 seeds a walk, and the mean images agree -- the whole image's light within 4
@@ -479,6 +483,18 @@ GLOW_CAVITY = BOX.replace("{medium}",
                           'material "lamp" {{ type diffuse  reflect 0.05  emit blackbody 3200  emit_map pattern:cav }}\n'
                           'sphere {{ center 0.75 0.6 0.75  radius 0.08  material lamp }}\n'
                           '{medium}')
+# A gradient-index ball over the left of the box, its index falling from 1.5 at its centre to 1.1 at its rim: the
+# rays through it bend a step at a time (dGrinMarch, a direct callable of each family whose walks bend rays, which
+# traces a ray a step). GRIN_FOG is the ball a scattering haze as well: the march samples its collisions along the
+# curve.
+GRIN = BOX.replace("{medium}",
+                   'medium {{ bounds {{ center 0.32 0.42 0.62  radius 0.2 }}\n'
+                   '    ior "1.5 - 0.4 * (sqrt((x-0.32)*(x-0.32) + (y-0.42)*(y-0.42) + (z-0.62)*(z-0.62)) / 0.2)" }}\n'
+                   '{medium}')
+GRIN_FOG = BOX.replace("{medium}",
+                       'medium {{ bounds {{ center 0.32 0.42 0.62  radius 0.2 }}  sigma_t 2.0  albedo 0.9  g 0.0\n'
+                       '    ior "1.5 - 0.4 * (sqrt((x-0.32)*(x-0.32) + (y-0.42)*(y-0.42) + (z-0.62)*(z-0.62)) / 0.2)" }}\n'
+                       '{medium}')
 # A hair fibre whose opacity reads `cavity`: read in the intersection program, which cannot trace the probe, so the
 # scene stays the CUDA walk's (optixrender::supports).
 HAIR_CAVITY = BOX.replace('material "steel"',
@@ -510,19 +526,22 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
               merges="without"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
     split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats, `deep` the deep BDPT
-    stacks and `merges` mode J's ("with" or "without"), and the cavity probe where the case is named for it: the
+    stacks and `merges` mode J's ("with" or "without"), and the cavity probe and the GRIN march where the case is
+    named for them: the
     last one set (the decision sizes it for -herosplit, the render then for what it can reach) of the `family`
     programs ("render", mode R's; "photon", a photon pass's; "BDPT", modes D's and J's). Says so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB, "
                        r"[\d.]+ KB reserved \((with|without) the split loops, (with|without) hair, "
                        r"(with|without) movers, (with|without) cameras, (with|without) the deep stacks, "
-                       r"(with|without) the merges, (with|without) the cavity probe\)", out)
-    want = (split, hair, movers, cameras, deep, merges, "with" if "cavity" in name else "without")
+                       r"(with|without) the merges, (with|without) the cavity probe, (with|without) the GRIN march\)",
+                       out)
+    want = (split, hair, movers, cameras, deep, merges, "with" if "cavity" in name else "without",
+            "with" if "grin" in name else "without")
     got = sized[-1] if sized else None
     if got == want:
         return True
-    says = ("%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks, %s the merges and %s the cavity "
-            "probe")
+    says = ("%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks, %s the merges, %s the cavity "
+            "probe and %s the GRIN march")
     print("%-7s rendered with the stack %s, not %s" % (name, says % got if got else "(none printed)", says % want))
     return False
 
@@ -730,7 +749,7 @@ def main():
     for name, text in (("sphere", SPHERE), ("iso", ISO), ("glassiso", GLASS_ISO), ("curve", CURVE),
                        ("hidden", HIDDEN), ("gel", GEL),
                        ("motion", MOTION), ("motion2", MOTION2), ("motionflat", MOTIONFLAT), ("cammove", CAMMOVE),
-                       ("cavity", CAVITY), ("cavitymix", CAVITY_MIX)):
+                       ("cavity", CAVITY), ("cavitymix", CAVITY_MIX), ("grin", GRIN), ("grinfog", GRIN_FOG)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
@@ -761,6 +780,10 @@ def main():
         "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_cavity": (scenes["cavity"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_cavitymix": (scenes["cavitymix"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_grin": (scenes["grin"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "S_grin": (scenes["grin"][0], "S", ["-spp", "8"]),
+        "B_grin": (scenes["grin"][0], "B", ["-n", "2000000"]),
+        "B_grinfog": (scenes["grinfog"][0], "B", ["-n", "2000000"]),
         "S_cavity": (scenes["cavity"][0], "S", ["-spp", "8"]),
         "B_cavity": (scenes["cavity"][0], "B", ["-n", "2000000"]),
         "M_motion2": (scenes["motion2"][0], "M", ["-n", "2000000", "-spp", "8"]),

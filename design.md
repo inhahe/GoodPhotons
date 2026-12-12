@@ -14549,8 +14549,19 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   walk makes keep a scene off: a glowing primitive's emission at its sample point (`dGlowSamplePoint`, inside the
   light sampler, which a trace would copy into every caller) and a soft hair fibre's opacity, read in the
   intersection program, which cannot trace -- the emission or the opacity pattern reading cavity.
-- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): GRIN; mode W; `cavity`
-  read where no walk makes the hit (above).
+- **GRIN** (since 0.471.0). A gradient-index medium bends rays a step at a time: `dGrinMarch` traces a ray a
+  step (`closestHit` capped at the step, to ask whether a surface is within it), so inlined it would be a copy at
+  each of the walks' call sites (`bkRadiance`; the photons' walks; the gathers and mode S's visible points --
+  eight sites), each with stack of its own, which is why the build compiled it out until then. It is a direct
+  callable now (`bkGrin`, `fwGrin`, `gaGrin`) at reach `GRIN`, so its frame joins a stack only where the scene
+  bends rays (`reachOf`, `grin::sceneHasGrin`), kept in a split family's base module as the cavity probe is
+  (`FT_OT_REACH_IN_BASE`). BDPT's and VCM's families have none: modes D, J and U refuse a GRIN scene on every
+  device (`modeRendersGrin`), so their dispatcher traps. The march's hits only bound a step (`closestHit<false,
+  false>`: no cavity probe); the CUDA build's traversal is the same either way. `check_rtcores`' GRIN ball over
+  the box, clear and as a scattering haze: mode R 0.82 s against 1.61 with the CUDA walk (0.96 against 1.79 in the
+  haze), modes M, S and B about as fast as the CUDA kernels (their passes' time is elsewhere).
+- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): mode W; `cavity` read
+  where no walk makes the hit (above).
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported

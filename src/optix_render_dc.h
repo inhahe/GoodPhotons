@@ -21,7 +21,10 @@
 //
 // Every family's list ends with the `cavity` probe (dCavityAt, reach CAVITY): a walk calls it where it gets a hit
 // whose material reads `cavity` (render_cuda_dev.cuh, dFillCavity), as the probe traces and a fill at the patterns'
-// reading would copy every shading helper into each walk.
+// reading would copy every shading helper into each walk. The families whose walks bend rays -- the backward walk's,
+// the forward trace's and the gathers' -- have the gradient-index march (dGrinMarch, reach GRIN), which traces a ray a
+// step: inlined, a copy at each of the walks' call sites; BDPT's and VCM's refuse such a scene (main.cpp,
+// modeRendersGrin).
 //
 // X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
@@ -57,7 +60,8 @@
     X(bkGiGather, (bkGiGather_otdc), NONE)                                               \
     X(bkGiGatherHero, (bkGiGatherHero_otdc), NONE)                                       \
     X(bkHairHeroStep, (bkHairHeroStep_otdc), HAIR)                                       \
-    X(bkCavity, (dCavityAt_otdc), CAVITY)
+    X(bkCavity, (dCavityAt_otdc), CAVITY)                                                \
+    X(bkGrin, (dGrinMarch_otdc), GRIN)
 
 // The forward trace's: a photon's walk, the single-wavelength one and the hero bundle's, each a program as the
 // backward walks are (shadeStep, which each calls at every bounce, inlined into it); and the splats to the
@@ -73,7 +77,8 @@
     X(fwSplatSurfaceHair, (splatSurfaceAllHair_otdc), CAMERAS)                           \
     X(fwSplatVolume, (splatVolumeAll_otdc), CAMERAS)                                     \
     X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc), CAMERAS)                            \
-    X(fwCavity, (dCavityAt_otdc), CAVITY)
+    X(fwCavity, (dCavityAt_otdc), CAVITY)                                                \
+    X(fwGrin, (dGrinMarch_otdc), GRIN)
 
 // The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are; and
 // the footprint's coverage, which the walk calls from four sites -- inlined, each copied the footprint's walks
@@ -84,7 +89,8 @@
     X(gaGather, (dPhotonGather_otdc), NONE)                                              \
     X(gaCoverage, (dGatherCoverage_otdc), NONE)                                          \
     X(gaSppmVisible, (sppmVisibleSamples_otdc), NONE)                                    \
-    X(gaCavity, (dCavityAt_otdc), CAVITY)
+    X(gaCavity, (dCavityAt_otdc), CAVITY)                                                \
+    X(gaGrin, (dGrinMarch_otdc), GRIN)
 
 // BDPT's (modes D and J): a sample of each instantiation (bdSample, render_cuda_bdpt.cuh; mode D's scalar and hero
 // bundle and mode J's merges, each at the default stack and at the deep one), each a program whose frame holds its

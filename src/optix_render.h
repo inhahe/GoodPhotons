@@ -20,9 +20,9 @@ struct Scene;
 
 namespace optixrender {
 
-// Whether the OptiX render build renders `scene`: OptiX traces it whole (optixtrace::supports), and it needs
-// nothing the build compiles out (GRIN) nor reads `cavity` where no walk makes the hit (a glowing primitive's
-// emission, a soft fibre's opacity). False, with every reason in `why`.
+// Whether the OptiX render build renders `scene`: OptiX traces it whole (optixtrace::supports), and it reads
+// `cavity` nowhere no walk makes the hit (a glowing primitive's emission, a soft fibre's opacity). False, with every
+// reason in `why`.
 bool supports(const Scene& scene, std::string& why);
 
 // The traversable of `scene` as it is now (its address, Scene::generation and Scene::buildCount), built on
@@ -61,15 +61,16 @@ enum : unsigned {
     kReachDeep = FT_OT_REACH_DEEP,         // BDPT's deep vertex stacks: a depth past the default stack's
     kReachMerge = FT_OT_REACH_MERGE,       // BDPT's merges: mode J's samples
     kReachCavity = FT_OT_REACH_CAVITY,     // the `cavity` probe: a material reads it
+    kReachGrin = FT_OT_REACH_GRIN,         // the gradient-index march: a medium bends rays
 };
 static_assert((kReachMotion & (FT_OT_REACH_SPLIT | FT_OT_REACH_HAIR | FT_OT_REACH_CAMERAS | FT_OT_REACH_DEEP |
-                               FT_OT_REACH_MERGE | FT_OT_REACH_CAVITY)) == 0,
+                               FT_OT_REACH_MERGE | FT_OT_REACH_CAVITY | FT_OT_REACH_GRIN)) == 0,
               "the programs for motion's bit is the host's alone");
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`,
-// kReachCavity where a material reads `cavity`, and kReachMotion where something in it moves and its paths carry a
-// time (`timed`: a camera that sees motion, a pass at a time) -- a moving scene rendered at its instant needs nothing
-// of the programs for motion.
+// kReachCavity where a material reads `cavity`, kReachGrin where a medium bends rays (GRIN), and kReachMotion where
+// something in it moves and its paths carry a time (`timed`: a camera that sees motion, a pass at a time) -- a
+// moving scene rendered at its instant needs nothing of the programs for motion.
 unsigned reachOf(const Scene& scene, bool split, bool timed);
 
 // Whether prepare() picks the programs for motion for a render that reaches `reach`: it holds kReachMotion, or
