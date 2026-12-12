@@ -14281,14 +14281,13 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   box 40 KB a thread, 7.5 GB (with mode J's deep frame in its module, 15.1), deep 85.5 KB, 16 GB (20.8); mode J 55
   KB, 10.8 GB (17.6).
 
-- **What the build renders.** A scene OptiX traces whole (`optixrender::supports`): triangles and
-  instances holding still, with nothing camera-hidden or light-passing, which only the CUDA walks tell
-  apart; and not mode W, and only the float configuration's build (`FTRACE_GPU_FP32`: OptiX traces in float,
-  where the FP64 build is the host's exact twin). Compiled out of the build, each a stub that traps if reached, is what its
-  scenes cannot need and what would swell it (below): a pattern reading `cavity` (`dCavityOf`, whose
-  probe traces from inside every pattern evaluation), rays bent by a GRIN (`dGrinMarch`), hair
-  (`bkHairTransmittance`, `bkTailPassesStrand`, `bkInteractHair`, `bkHairHeroStep`) and mode W's gathers (`bkGiGather`,
-  `bkGiGatherHero`); `supports` refuses a scene with any of the first three, mode W goes to the CUDA kernel.
+- **What the build renders.** A scene OptiX traces whole (`optixrender::supports`; what still keeps one off is
+  listed below), not mode W, and only the float configuration's build (`FTRACE_GPU_FP32`: OptiX traces in float,
+  where the FP64 build is the host's exact twin). It began with triangles and instances holding still and compiled
+  out what would swell it (below) -- hair, `cavity`, GRIN -- each a stub that trapped if reached; each is now a
+  direct callable whose frame a reach puts on a stack only where the scene needs it (hair since 0.455.0, `cavity`
+  0.470.0, GRIN 0.471.0). Mode W's gathers (`bkGiGather`, `bkGiGatherHero`) are the build's still: mode W goes to the
+  CUDA kernel.
 - **One decision, made first.** `backwardOnRtCores` (render_cuda.cu) decides, and both the VRAM preflight's
   route (`cudaBackwardRoute`, given the scene) and `renderBackwardCuda` ask it: not `-rtcores off`, not mode
   W, a scene `supports` takes, and the programs prepared (`optixrender::prepare`: the driver's compile, before
@@ -14556,12 +14555,15 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   each of the walks' call sites (`bkRadiance`; the photons' walks; the gathers and mode S's visible points --
   eight sites), each with stack of its own, which is why the build compiled it out until then. It is a direct
   callable now (`bkGrin`, `fwGrin`, `gaGrin`) at reach `GRIN`, so its frame joins a stack only where the scene
-  bends rays (`reachOf`, `grin::sceneHasGrin`), kept in a split family's base module as the cavity probe is
-  (`FT_OT_REACH_IN_BASE`). BDPT's and VCM's families have none: modes D, J and U refuse a GRIN scene on every
-  device (`modeRendersGrin`), so their dispatcher traps. The march's hits only bound a step (`closestHit<false,
+  bends rays (`reachOf`, `grin::sceneHasGrin`); none of the three families is split by reach. BDPT's and VCM's
+  families have none: modes D, J and U refuse a GRIN scene on every device (`modeRendersGrin`), so their
+  dispatcher traps. The march's hits only bound a step (`closestHit<false,
   false>`: no cavity probe); the CUDA build's traversal is the same either way. `check_rtcores`' GRIN ball over
   the box, clear and as a scattering haze: mode R 0.82 s against 1.61 with the CUDA walk (0.96 against 1.79 in the
-  haze), modes M, S and B about as fast as the CUDA kernels (their passes' time is elsewhere).
+  haze), modes M, S and B about as fast as the CUDA kernels (their passes' time is elsewhere). Mode M's gather
+  drives the march a step a call (one direct call each, a straight sub-segment for the beam estimator), the
+  walks a whole march a call; through `scenes/grin_lens.ftsl`'s 0.9-radius ball at 512x512 the gather still runs
+  1.6 times as fast as the CUDA kernel's (64 spp: 2.48 s against 3.11; at 8 spp OptiX's setup hides it).
 - What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): mode W; `cavity` read
   where no walk makes the hit (above).
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
@@ -14664,10 +14666,16 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   0.450.8: mode J 1.2x slower, modes M and S 0.82x).
 - `build.bat` → CMake x64 Release into `build_cuda3/` (Ninja first, in Visual Studio's compiler
   environment, which it sets with `vcvars64.bat` found by `vswhere` where the shell lacks it; a
-  directory configured for another generator it empties first, as CMake cannot switch one. Then the
-  VS 2026 generator, VS 2022, CMake's default, where there is no Ninja or no environment. The CUDA
-  compiler named explicitly from `CUDA_PATH` -- the VS generator's toolset, or it quietly configures
-  CPU-only), copies `ftrace.exe` to the repo root, then runs
+  directory configured for another generator it empties first, as CMake cannot switch one, and so one
+  whose compilers are not this environment's -- the cached `cl.exe` not the one on PATH, or the cached
+  `nvcc` not `CUDA_PATH`'s, after a Visual Studio or CUDA update -- saying both. Then the VS 2026
+  generator, VS 2022, CMake's default, where there is no Ninja or no environment, or where Ninja's own
+  configure failed: that leaves `ninja_failed.txt` in the directory, which keeps its generator until it
+  is emptied by hand, rather than being emptied and built whole every build. The CUDA compiler named
+  explicitly from `CUDA_PATH` -- the VS generator's toolset, or it quietly configures CPU-only). CMake
+  3.23 (the OptiX programs' file set) with the policies 3.20 set; the OptiX programs' nvcc runs in a job
+  pool sized to the machine's memory (`ftrace_nvcc`: 2 GB a run, beyond what the CUDA units, the host
+  units and the system are kept). It copies `ftrace.exe` to the repo root, then runs
   `tools/check_device_probe.py` and warns loudly if the GPU half disagrees with the host half.
   The build itself (CMakeLists.txt, POST_BUILD, whatever drives it) runs two gates after every
   link, warning rather than failing: `tools/check_rng_args.py` and, with the CUDA backend,
@@ -14675,11 +14683,16 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   that fails runs no post-build step, so run the linkage check by hand then, on the objects it
   left, to name the function behind the refusal (this machine's local build.bat does).
   The local build.bat also builds again, twice at most and 10 s apart, when a build fails on a
-  file another program holds open (LNK1104 / LNK1168 / C1083 "Permission denied" / MSB3021 /
-  MSB3026 in the build's log `build_cuda3/build_last.log`, which `tools/tee_run.py` keeps under
+  file another program holds open (LNK1104 / LNK1168 / "Permission denied" / MSB3021 / MSB3026 /
+  nvcc's "Could not open output file" / CMake's "failed to open for writing" / "being used by another
+  process" in the build's log `build_cuda3/build_last.log`, which `tools/tee_run.py` keeps under
   Ninja, showing the output too, and MSBuild's file logger under a VS generator; each recorded in
   `scraps/_build_locks.txt`), and ends every failure on `[build] NOT UPDATED: ...`, every success on
-  `[build] done: ...` (known-issues BUILD-LOCK).
+  `[build] done: ...` (known-issues BUILD-LOCK). Success is an exit code of zero and nothing else:
+  under Ninja a link failing on a held exe ends `cmake --build` with -1, which `if not errorlevel 1`
+  took for success. After a build it prints the build's time and its longest steps
+  (`tools/build_times.py`, from what this attempt appended to Ninja's log, which build.bat compacts
+  first with the tree's own ninja, `CMAKE_MAKE_PROGRAM`).
   The "freshly-configured build dirs produce a GPU-silently-dead exe" problem (known-issues,
   2026-07-22 and 2026-08-16) was MSVC 14.5x's float `copysign` returning 0 in nvcc's device pass,
   fixed in `render_cuda.cu` in 0.385.0; the probe exists because that class of bug -- a host-header

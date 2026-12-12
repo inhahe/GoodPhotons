@@ -14409,14 +14409,14 @@ __device__ static DStraightWalk dWalkStraight(const DScene& sc, const DVec3& o, 
             hiddenBlocks = true;
         } else {
             if (!dPassesStraight(m)) { w.end = StraightEnd::Met; w.met = h; return w; }   // its caller's to fill
-#ifdef FT_OPTIX
-            dFillCavity(sc, h);   // what the crossing reads of it (a gel's transmission, each layer's of a mix)
-#endif
             if (hiddenBlocks || (leg.split && camAtStart && w.crossings == 0 && dIsSpecularType(m.type))) {
                 w.end = StraightEnd::Stopped;
                 return w;
             }
             if (w.crossings + 1 > room) { w.end = StraightEnd::Met; w.met = h; return w; }
+#ifdef FT_OPTIX
+            dFillCavity(sc, h);   // what the crossing reads of it (a gel's transmission, each layer's of a mix)
+#endif
             if (!cross(h, m)) { w.end = StraightEnd::Stopped; return w; }
             ++w.crossings;
             lastSpecular = dIsSpecularType(m.type);

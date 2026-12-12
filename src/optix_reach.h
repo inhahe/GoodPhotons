@@ -18,4 +18,4 @@
 #define FT_OT_REACH_GRIN 128
 // The reaches whose callables a family split by reach (FT_OT_FAMILY_SPLITS) keeps in its base module rather than a
 // module of their own: a small callable every one of its programs may call, whose frame only the stack heeds.
-#define FT_OT_REACH_IN_BASE (FT_OT_REACH_CAVITY | FT_OT_REACH_GRIN)
+#define FT_OT_REACH_IN_BASE FT_OT_REACH_CAVITY

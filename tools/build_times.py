@@ -57,7 +57,7 @@ def main():
     span = max(e for _, e, _ in run) - min(s for s, _, _ in run)
     # Ninja logs a custom command's output twice, by its path relative to the build directory and by its absolute
     # one: one step, the same times and the same file name.
-    steps = sorted({(s, e, os.path.basename(out)) for s, e, out in run}, key=lambda st: st[0] - st[1])
+    steps = sorted({(s, e, os.path.basename(out)) for s, e, out in run}, key=lambda st: (st[0] - st[1], st[2]))
     longest = steps[:a.top]
     names = ", ".join("%s %s" % (name, mmss(e - s)) for s, e, name in longest)
     print("%s%s for %d step%s; the longest: %s" % (a.prefix, mmss(span), len(steps), "" if len(steps) == 1 else "s",

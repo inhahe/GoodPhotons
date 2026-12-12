@@ -217,11 +217,12 @@ if(CMAKE_CUDA_COMPILER)
         # serves every RTX card.
         # The OptiX programs' nvcc runs (22: the modules, the call graphs, the tracer's) share a pool sized to the
         # machine's memory, so a smaller one than this project's (62 GB) does not run out of it with every one at
-        # once: each takes up to 1.7 GB (measured 2026-12-12: VCM's programs for motion, the largest; the CUDA units,
-        # outside the pool, 2.05 GB at most), 2.5 GB each beyond 4 GB kept for the rest. Ninja's alone; another
-        # generator ignores it.
+        # once. Measured 2026-12-12: an OptiX run takes up to 1.7 GB (VCM's programs for motion, the largest), a
+        # CUDA unit up to 2.05 GB, the host units' compiles some 3 GB at once. So what runs outside the pool is kept
+        # -- 4 GB for the system, 4 x 2.05 GB for the CUDA units, 3 GB for the host units -- and the pool takes
+        # 2 GB a run of the rest. Ninja's alone; another generator ignores it.
         cmake_host_system_information(RESULT FTRACE_MEM_MIB QUERY TOTAL_PHYSICAL_MEMORY)
-        math(EXPR FTRACE_NVCC_JOBS "(${FTRACE_MEM_MIB} - 4096) / 2560")
+        math(EXPR FTRACE_NVCC_JOBS "(${FTRACE_MEM_MIB} - 4096 - 4 * 2100 - 3072) / 2048")
         if(FTRACE_NVCC_JOBS LESS 1)
             set(FTRACE_NVCC_JOBS 1)
         endif()

@@ -19,12 +19,12 @@
 // function, moves the warps' reconvergence points (the walks ran 2-3x slower, a few lanes in 32 active); as a
 // program of its own it does not.
 //
-// Every family's list ends with the `cavity` probe (dCavityAt, reach CAVITY): a walk calls it where it gets a hit
-// whose material reads `cavity` (render_cuda_dev.cuh, dFillCavity), as the probe traces and a fill at the patterns'
+// Every family's list holds the `cavity` probe (dCavityAt, reach CAVITY): a walk calls it where it gets a hit whose
+// material reads `cavity` (render_cuda_dev.cuh, dFillCavity), as the probe traces and a fill at the patterns'
 // reading would copy every shading helper into each walk. The families whose walks bend rays -- the backward walk's,
-// the forward trace's and the gathers' -- have the gradient-index march (dGrinMarch, reach GRIN), which traces a ray a
-// step: inlined, a copy at each of the walks' call sites; BDPT's and VCM's refuse such a scene (main.cpp,
-// modeRendersGrin).
+// the forward trace's and the gathers', none of them split by reach -- end with the gradient-index march
+// (dGrinMarch, reach GRIN), which traces a ray a step: inlined, a copy at each of the walks' call sites; BDPT's and
+// VCM's modes refuse such a scene (main.cpp, modeRendersGrin).
 //
 // X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
