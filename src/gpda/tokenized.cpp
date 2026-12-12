@@ -392,40 +392,25 @@ void Parser::dedup_into(const std::vector<Cursor>& cursors, std::vector<Cursor>&
                         if (a->head.return_links.get() != b->head.return_links.get()) { merge = true; break; }
                 }
                 if (merge) {
-                    auto sa = out[e.out_idx].stack;
-                    auto sb = c.stack;
-                    std::vector<StackEntry> fa, fb;
-                    for (auto p = sa.get(); p; p = p->tail.get())
-                        fa.push_back(p->head);
-                    for (auto p = sb.get(); p; p = p->tail.get())
-                        fb.push_back(p->head);
-                    if (fa.size() == fb.size()) {
-                        bool any_diff = false;
-                        for (std::size_t i = 0; i < fa.size(); ++i) {
-                            if (fa[i].return_links.get()
-                                    != fb[i].return_links.get()) {
-                                any_diff = true;
-                                auto merged = std::make_shared<
-                                    std::vector<std::uint32_t>>(
-                                        *fa[i].return_links);
-                                for (auto id : *fb[i].return_links) {
-                                    if (std::find(merged->begin(),
-                                                  merged->end(), id)
-                                            == merged->end()) {
-                                        merged->push_back(id);
-                                    }
-                                }
-                                fa[i].return_links = std::move(merged);
-                            }
+                    // The kept cursor's frames, each whose return links differ from the newcomer's taking the
+                    // union of the two (the kept ones first, in order), restacked.
+                    std::vector<StackEntry> frames;
+                    frames.reserve(ra->length);
+                    for (auto a = ra, b = rb; a; a = a->tail.get(), b = b->tail.get()) {
+                        StackEntry f = a->head;
+                        if (a->head.return_links.get() != b->head.return_links.get()) {
+                            auto merged = std::make_shared<std::vector<std::uint32_t>>(*a->head.return_links);
+                            for (auto id : *b->head.return_links)
+                                if (std::find(merged->begin(), merged->end(), id) == merged->end())
+                                    merged->push_back(id);
+                            f.return_links = std::move(merged);
                         }
-                        if (any_diff) {
-                            PListPtr<StackEntry> ns;
-                            for (std::size_t i = fa.size(); i-- > 0; ) {
-                                ns = plist_push(ns, std::move(fa[i]));
-                            }
-                            out[e.out_idx].stack = std::move(ns);
-                        }
+                        frames.push_back(std::move(f));
                     }
+                    PListPtr<StackEntry> ns;
+                    for (std::size_t i = frames.size(); i-- > 0; )
+                        ns = plist_push(ns, std::move(frames[i]));
+                    out[e.out_idx].stack = std::move(ns);
                 }
                 found = true;
                 break;

@@ -85,6 +85,16 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-12): PARSE-REST — the .ftsl parser still spends 3.1 s on gallery_rain's 8 MB of hair guides
+
+What PARSE-SLOW (below) left, by the samples of its parse of `meshes/alice2_gallery_guides.ftsl` (tools/ftslbench
+under tools/cdb_sample.py): the lexer's `std::regex` (0.45 s of the 8 MB, a sixth of the rest), and the parse
+nodes the closure builds for rules it completes on paths that then die. A `-serve` shot pays it once (the frame
+cache keeps an included file's parse by its bytes, 0.474.0); a lone render pays it every time. **The fix:** a
+matcher compiled from the grammar's lexer table in place of the regexes, and the reduction made lazy (a
+completed rule's node built when its path survives the next token, not when the closure first completes it).
+Proof as PARSE-SLOW's: every .ftsl under scenes/, meshes/, tools/ and scraps/ parses to the same tree digest.
+
 ## DONE (2026-12-12, 0.473.9): PARSE-SLOW — the .ftsl parser read numeric data at about 1.4 MB/s
 
 gallery_rain includes `meshes/alice2_gallery_guides.ftsl`, 8.25 MB of generated hair guides (8,125 `curve`
@@ -107,9 +117,7 @@ samples, the heap a third of those.
 before). Every .ftsl under scenes/, meshes/, tools/ and scraps/ -- 1,539 files -- parses to the same tree
 (a digest of every node's name, value, line and column) before and after, and the files that fail fail alike.
 
-What is left, by the samples: the lexer's std::regex (0.45 s of the 8 MB, a sixth of the rest), and the parse
-nodes the closure builds for rules completed on paths that then die. Either is a rework of its own (a matcher
-compiled from the grammar's lexer table; lazy reduction), not a local change.
+What is left is PARSE-REST, above.
 
 ## DONE (2026-12-12, 0.473.8): LOAD-TIME — gallery_rain's load, broken down and cut by 15 s
 

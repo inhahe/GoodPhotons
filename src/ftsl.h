@@ -1182,7 +1182,7 @@ public:
         if (!desugarArrays(blocks)) return false;
         laps.mark("array literals");
 
-        // Pass 1: collect named spectra (resolve refs lazily), materials, camera.
+        // Pass 1: collect the named spectra (their refs resolved lazily) and upsamplers.
         for (const auto& b : blocks)
             if (b.type == "spectrum") {
                 spectraBlocks_[b.name] = &b;
