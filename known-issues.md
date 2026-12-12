@@ -581,8 +581,19 @@ moving rigidly (translate and rotate) runs at par (0.44 / 0.64), and held still 
 pose, a point on the moved sphere of radius r times the pose's scale, the area scale), and the same sphere not
 emitting is fast, so the cost is likely in what the photons then do -- where they start against the sphere the
 movers' test sees under a pose that is no similarity (inside it, say) -- and only the RT walk pays for it.
-Next: Nsight Compute's source view of the photon program on scraps/_mv/only_sphere.ftsl, and where the
-photons start against the sphere's surface at their time.
+Found (Nsight Compute's source view of the photon launch on scraps/_mv/only_sphere.ftsl, `scraps/_ncu_top.py`):
+73 % of the launch's warp-stall samples are the movers' intersection program (`__intersection__mover`), 26 %
+emission sampling (dEmitterSamplePointAt). Within the first, a third is the pose at the path's time recomputed
+at every call (dMotionAt's search and interpolation: a DMotionNow made a call, dOtIntersectMover) and most of the
+rest the triangles' vertices carried to it (dIntersectTriNow's affPoint). So a sphere light under keys that are
+no similarity is a deforming mesh light -- its triangles moving primitives, each a custom primitive of the
+movers' geometry tested in software, whose bounds span the whole shutter, so a ray tests many and each test
+poses the set again -- where a still or rigid one, or a sphere that does not emit, stays one analytic primitive.
+The CUDA walk poses a set once a path's query. The fix that belongs: the movers on OptiX's own motion -- a group's
+keys are affine matrices dMotionAt interpolates linearly, which OptiX's matrix motion transforms
+(OPTIX_TRANSFORM_TYPE_MATRIX_MOTION_TRANSFORM over instances of the rest geometry) interpolate the same way in the
+traversal, and a deforming mesh's keyed vertices are a motion GAS -- so moving triangles take the hardware test
+(TODO RT-MOTION-NATIVE). A pose cached a launch index (DOtSlot, by set and time) would only trim the third.
 
 ## DONE (2026-12-11, 0.467.7): J-SWITCH-ORDER — a render's first device light pass read mode J's switches before the render set them
 

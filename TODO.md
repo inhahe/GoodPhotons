@@ -1015,6 +1015,12 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
   light-passing materials (0.456.0: an any-hit program on the hidden triangles' own record), and motion
   (0.457.0: the movers in a geometry of their own, tested by the CUDA walk's timed intersectors).
+- [ ] **RT-MOTION-NATIVE** — the RT cores' movers on OptiX's own motion (known-issues RT-MOTION-LIGHTS: a
+  deforming sphere light's photon passes 20-27x slower than the CUDA kernel's, its triangles tested one by one
+  in software, each test posing its set again). A group's affine keys as matrix motion transforms over instances
+  of its rest geometry (OptiX interpolates the matrices linearly, as dMotionAt does), a deforming mesh's keyed
+  vertices as a motion GAS: moving triangles then take the hardware test. Its check: check_rtcores' motion cases
+  and check_motion, and the photon passes' speed on scraps/_mv/only_sphere.ftsl against the CUDA kernel's.
 - [ ] **RT-CURVES** (order 32) — hair through OptiX's built-in curves (`OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR`)
   instead of our intersection program. The same surface: our segment is a round cone, the convex hull of a
   sphere at each end (curve.h), which is exactly OptiX's round linear curve, a sphere swept along the
