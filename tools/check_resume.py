@@ -9,7 +9,7 @@ index, whatever the calls (render_progress.h sampleKey; the host's always were):
 sample by the call's own total and mixed the loaded count into the seed, so a resumed GPU frame was another
 realization of the image, not it (known-issues.md GPU-R-RESUME).
 
-Each case renders check_serve_shot's box (a diffuse sphere and a glass one, an area light) once to its whole
+Each case renders boxscene's box (a diffuse sphere and a glass one, an area light) once to its whole
 budget and once in two halves -- the first half, then `-resume` with the second -- and requires the two HDR
 images identical byte for byte: modes R and W on the CPU and on the GPU's two routes (the CUDA walk and the RT
 cores), mode R's fast RGB tracer (`-rgb`, GPU only), and mode D on the CPU and both GPU routes. A control
@@ -25,7 +25,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from check_serve_shot import SCENE, clear, same_pfm  # noqa: E402
+from boxscene import SCENE, clear, same_pfm  # noqa: E402
 
 NL = chr(10)
 TIMEOUT = 300.0

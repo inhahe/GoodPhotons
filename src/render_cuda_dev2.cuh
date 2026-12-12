@@ -1195,7 +1195,8 @@ __device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const D
         // the host's `chunkDone = false` discard path already exists to throw away.
         if ((poll++ & 3) == 0 && dGatherStopped()) return;
         long long pix  = idx / chunkSpp;
-        long long gidx = sampleKey(sampleBase + (idx - pix * chunkSpp), nPix, pix);
+        const unsigned long long sIdx = (unsigned long long)(sampleBase + (idx - pix * chunkSpp));   // absolute
+        long long gidx = sampleKey((long long)sIdx, nPix, pix);
         DRng rng; rng.seedUnit((unsigned long long)gidx, seedBase);
         int px = (int)(pix % resX);
         int py = (int)(pix / resX);
@@ -1212,7 +1213,6 @@ __device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const D
         // chunks keeps a tilt-free spectrum. `s` counts from this call's first sample, the call
         // being one epoch under its own salt (the shared path's refresh loop). Host twin:
         // renderPhotonCamera (photonmap_render.h).
-        const unsigned long long sIdx = (unsigned long long)(sampleBase + (idx - pix * chunkSpp));
         DRng rrot;
         rrot.seedUnit((unsigned long long)pix, seedBase ^ 0x5851F42D4C957F2DULL);
         double u = (double)rrot.uniform() + goldenFrac(sIdx);

@@ -438,10 +438,35 @@ class _ShotServer:
         return "frame " + " ".join(str(a) for a in args)
 
     def _start(self) -> None:
+        """A new server. Its own -stop-exit last, so that a stop ends it with _STOPPED whatever the common flags
+        say -- the code :meth:`frame` tells a stop from a death by."""
         self.status.write_text("", encoding="utf-8")
         self.read_to = 0
-        self.p = subprocess.Popen([str(self.ftrace), "-serve", "-serve-status", str(self.status), *self.common],
+        self.p = subprocess.Popen([str(self.ftrace), "-serve", "-serve-status", str(self.status), *self.common,
+                                   "-stop-exit", str(_STOPPED)],
                                   cwd=str(repo_root()), stdin=subprocess.PIPE, text=True, encoding="utf-8")
+
+    def _ended(self) -> int:
+        """The server, which has ended, let go: its exit code."""
+        rc = self.p.wait()
+        try:
+            self.p.stdin.close()
+        except (OSError, ValueError):   # the pipe is broken, or already closed
+            pass
+        self.p = None
+        return rc
+
+    def _send(self, args: Sequence[str]) -> Optional[int]:
+        """Write the frame's request: None, or the exit code of a server found to have ended (between frames, or
+        as the request went), which is then let go."""
+        if self.p.poll() is not None:
+            return self._ended()
+        try:
+            self.p.stdin.write("frame\t" + "\t".join(str(a) for a in args) + "\n")
+            self.p.stdin.flush()
+        except OSError:   # it ended after the poll above
+            return self._ended()
+        return None
 
     def _status(self) -> Optional[Tuple[int, bool]]:
         """The next frame's (exit code, stopped) once its line is whole in the status file, else None. Reads only
@@ -461,16 +486,16 @@ class _ShotServer:
 
     def frame(self, args: Sequence[str], stop: Optional[Path]) -> Tuple[int, bool]:
         """Render one frame with its own ``args``; (exit code, whether it was stopped), as :func:`_run_frame`."""
-        if self.p is not None and self.p.poll() is not None:
-            # It ended between frames: a stop (`ftrace -stop` on it) is the shot's, not a cue to start another.
-            rc = self.p.returncode
-            self.p = None
-            if rc == _STOPPED:
+        if self.p is not None:
+            # A server that ended between frames: a stop (`ftrace -stop` on it) is the shot's, not a cue to start
+            # another; any other end is a death, and the frame gets a new server.
+            if self._send(args) == _STOPPED:
                 return _STOPPED, True
         if self.p is None:
             self._start()
-        self.p.stdin.write("frame\t" + "\t".join(str(a) for a in args) + "\n")
-        self.p.stdin.flush()
+            rc = self._send(args)
+            if rc is not None:   # a new server that ended at once
+                return (rc if rc != 0 else 1), rc == _STOPPED
         stop_sent = False
         try:
             while True:

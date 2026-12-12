@@ -18150,9 +18150,13 @@ static void stopChannelDescribe(const std::string& what, const std::string& out)
     if (startLine.empty()) startLine = "start " + std::to_string(processStartTicks(ftraceCurrentPid()));
     std::string outLine = "out -";
     if (!out.empty()) {
-        std::error_code ec;
-        const std::u8string a = std::filesystem::absolute(std::filesystem::path(out), ec).u8string();
-        if (!ec) outLine = "out " + std::string(a.begin(), a.end());
+        outLine = "out " + out;   // as given, where it cannot be made absolute
+        try {   // path's narrow constructor throws on bytes the code page refuses
+            std::error_code ec;
+            const std::u8string a = std::filesystem::absolute(std::filesystem::path(out), ec).u8string();
+            if (!ec) outLine = "out " + std::string(a.begin(), a.end());
+        } catch (const std::exception&) {
+        }
     }
     const std::string text = what + "\n" + startLine + "\n" + outLine + "\n";
     if (text == said) return;
@@ -32319,6 +32323,14 @@ static ServeInput& serveInput() {
     return *input;
 }
 
+// The value after the last `flag` among args[0, n) -- a later flag overrides an earlier -- or `none`.
+static std::string lastArgValue(int n, char* const* args, const char* flag, const char* none) {
+    std::string v = none;
+    for (int k = 0; k + 1 < n; ++k)
+        if (args[k] && args[k + 1] && !std::strcmp(args[k], flag)) v = args[k + 1];
+    return v;
+}
+
 // Why -serve's wait for a request ended.
 enum class ServeWait { line, ended, stopped };
 
@@ -32330,8 +32342,9 @@ static bool serveStopPending() {
 
 // The next request line for -serve, with its newline if it had one, and of any length. Waited for so that
 // a stop (serveStopPending) ends the wait. A line already received is handed out before a stop is heeded,
-// so the server answers every request it has. A line that starts with ^Z, DOS's end-of-file mark (`copy /a`
-// ends a file with one), ends the input; a console reports its own ^Z as the end (serveInput).
+// so the server answers every request it has. A ^Z, DOS's end-of-file mark (`copy /a` ends a file with one,
+// after the last line's newline or in its place), ends the input where it stands, as the CRT's text mode had
+// it; a console reports its own ^Z as the end (serveInput).
 static ServeWait serveNextLine(std::string& line) {
     ServeInput& in = serveInput();
     std::unique_lock<std::mutex> g(in.mu);
@@ -32341,10 +32354,12 @@ static ServeWait serveNextLine(std::string& line) {
             const size_t len = nl == std::string::npos ? in.buf.size() : nl + 1;
             line.assign(in.buf, 0, len);
             in.buf.erase(0, len);
-            if (line[0] == '\x1a') {
+            const size_t eof = line.find('\x1a');
+            if (eof != std::string::npos) {
+                line.resize(eof);
                 in.buf.clear();
                 in.ended = true;
-                return ServeWait::ended;
+                if (line.find_first_not_of(" \t\r\n") == std::string::npos) return ServeWait::ended;
             }
             return ServeWait::line;
         }
@@ -32430,14 +32445,10 @@ static int runServe(int argc, char** argv, int inValPos) {
         StopSignalGuard::arm();
         return frc;
     };
-    // The value after the last `flag` in an argument list (a later flag overrides), or `none`.
-    auto lastValue = [](const std::vector<char*>& args, const char* flag, const char* none) {
-        std::string v = none;
-        for (size_t k = 0; k + 1 < args.size(); ++k)
-            if (args[k] && args[k + 1] && !std::strcmp(args[k], flag)) v = args[k + 1];
-        return v;
-    };
-    const std::vector<char*> base(argv, argv + argc);
+    // The output the stop channel names while the server waits: the last frame's, kept so the output cleaner
+    // keeps that directory between frames (a resumed shot's checkpoints there); the command line's to begin with.
+    const std::string baseOut = lastArgValue(argc, argv, "-o", "");
+    std::string lastOut = baseOut;
     serveInput();   // read from the start: what arrives during the initial frame is held, and answered
     std::printf("[serve] ready\n");
     std::fflush(stdout);
@@ -32452,7 +32463,7 @@ static int runServe(int argc, char** argv, int inValPos) {
     // Stream subsequent requests from stdin, one per line.
     std::string pathBuf, line;
     for (;;) {
-        stopChannelDescribe("-serve -> (waiting for a request)", "");
+        stopChannelDescribe("-serve -> (waiting for a request)", lastOut);
         const ServeWait w = serveNextLine(line);
         if (w == ServeWait::stopped) {
             rc = g_stopExitCode != 0 ? g_stopExitCode : rc;
@@ -32484,13 +32495,16 @@ static int runServe(int argc, char** argv, int inValPos) {
                 fargv.push_back(argv[i]);
             }
             for (std::string& a : own) fargv.push_back(a.data());
-            const std::string in = lastValue(fargv, "-in", "(no -in)");
-            if (stopPending) {
+            const std::string in = lastArgValue((int)fargv.size(), fargv.data(), "-in", "(no -in)");
+            if (stopPending) {   // answered in the status file and on stdout, as a path request is
                 status(g_stopExitCode, true, in);
+                std::printf("[serve] skipped %s: stopped\n", in.c_str());
+                std::fflush(stdout);
                 continue;
             }
-            const std::string out = lastValue(fargv, "-o", "");
+            const std::string out = lastArgValue((int)fargv.size(), fargv.data(), "-o", "");
             stopChannelDescribe(in + " -> " + (out.empty() ? "(default output)" : out), out);
+            lastOut = out;
             fargv.push_back(nullptr);
             rc = render((int)fargv.size() - 1, fargv.data(), stopped);
             status(rc, stopped, in);
@@ -32511,8 +32525,7 @@ static int runServe(int argc, char** argv, int inValPos) {
         // storage for the duration of this run() call.
         pathBuf = line;
         argv[inValPos] = const_cast<char*>(pathBuf.c_str());
-        const std::string out = lastValue(base, "-o", "");
-        stopChannelDescribe(pathBuf + " -> " + (out.empty() ? "(default output)" : out), out);
+        stopChannelDescribe(pathBuf + " -> " + (baseOut.empty() ? "(default output)" : baseOut), baseOut);
         rc = render(argc, argv, stopped);
         std::printf("[serve] done %s\n", pathBuf.c_str());
         std::fflush(stdout);
@@ -33185,13 +33198,9 @@ int main(int argc, char** argv) {
         // run INCLUDING the -keepwindow hold below. stopChannelEnd() unpublishes it on
         // every exit path, normal or exceptional.
         {
-            const char* inPath = nullptr; const char* outPath = nullptr;
-            for (int i = 1; i < argc; ++i) {
-                if (!std::strcmp(argv[i], "-in") && i + 1 < argc)      inPath  = argv[i + 1];
-                else if (!std::strcmp(argv[i], "-o") && i + 1 < argc)  outPath = argv[i + 1];
-            }
-            stopChannelStart(std::string(inPath ? inPath : "(no -in)") + " -> " +
-                             (outPath ? outPath : "(default output)"), outPath ? outPath : "");
+            const std::string inPath = lastArgValue(argc - 1, argv + 1, "-in", "(no -in)");
+            const std::string outPath = lastArgValue(argc - 1, argv + 1, "-o", "");
+            stopChannelStart(inPath + " -> " + (outPath.empty() ? "(default output)" : outPath), outPath);
         }
         int denoiseShotAt = 0, bakeElasticAt = 0;
         for (int i = 1; i < argc && !denoiseShotAt && !bakeElasticAt; ++i) {

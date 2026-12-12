@@ -21036,18 +21036,17 @@ __device__ __forceinline__ static void bkSamples(const DScene& sc, const DCamera
                                                  long long g, long long G) {
     for (long long idx = g; idx < totalSamples; idx += G) {
         long long pix = idx / chunkSpp;
-        long long gidx = sampleKey(sampleBase + (idx - pix * chunkSpp), nPix, pix);
+        // The sample's ABSOLUTE index -- the same quantity the host calls sIdx, i.e. WITHOUT the
+        // pixel term its key `gidx` carries. Mode W's lattice reads it: every pixel must share it,
+        // since sharing the sample offsets is exactly what makes the mode noise-free; and it must be
+        // absolute, so the image is independent of how the budget was chunked (a per-chunk index
+        // would collapse to "sample 0 forever" under -window, which chunks into 1-spp batches).
+        const unsigned long long sIdx = (unsigned long long)(sampleBase + (idx - pix * chunkSpp));
+        long long gidx = sampleKey((long long)sIdx, nPix, pix);
         DRng rng; rng.seedUnit((unsigned long long)gidx, seedBase);
         int px = (int)(pix % resX);
         int py = (int)(pix / resX);
         size_t o = ((size_t)py * resX + px) * 3;
-        // Mode W's ABSOLUTE sample index — the same quantity the host calls sIdx, i.e. WITHOUT
-        // the pixel term that `gidx` carries. Every pixel must share it, since sharing the
-        // sample offsets is exactly what makes the mode noise-free; and it must be absolute,
-        // so the image is independent of how the budget was chunked (a per-chunk index would
-        // collapse to "sample 0 forever" under -window, which chunks into 1-spp batches).
-        const unsigned long long sIdx =
-            (unsigned long long)(sampleBase + (idx - pix * chunkSpp));
         const bool whitted = (sc.bkWhitted != 0);
         DCamera camT;                          // posed at the sample's time when it moves
         const DCamera& camS = dSetCameraTime(sc, cam, (unsigned long long)pix, sIdx, whitted, &camT) ? camT : cam;
@@ -21436,14 +21435,13 @@ __global__ void kBackwardRGB(const __grid_constant__ DScene sc, const __grid_con
     long long G = (long long)gridDim.x * blockDim.x;
     for (long long idx = g; idx < totalSamples; idx += G) {
         long long pix = idx / chunkSpp;
-        long long gidx = sampleKey(sampleBase + (idx - pix * chunkSpp), nPix, pix);
+        const unsigned long long sIdx = (unsigned long long)(sampleBase + (idx - pix * chunkSpp));   // absolute
+        long long gidx = sampleKey((long long)sIdx, nPix, pix);
         DRng rng; rng.seedUnit((unsigned long long)gidx, seedBase);
         int px = (int)(pix % resX);
         int py = (int)(pix / resX);
         DCamera camT;                          // posed at the sample's time when it moves
-        const DCamera& camS = dSetCameraTime(sc, cam, (unsigned long long)pix,
-                                             (unsigned long long)(sampleBase + (idx - pix * chunkSpp)), false,
-                                             &camT) ? camT : cam;
+        const DCamera& camS = dSetCameraTime(sc, cam, (unsigned long long)pix, sIdx, false, &camT) ? camT : cam;
 
         DVec3 ro, rd;
         double wLens = 1.0;

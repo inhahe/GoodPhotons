@@ -177,9 +177,8 @@ class Tree:
     listing gives it, the files of each directory, and a sorted list for directory and glob lookups.
 
     On Windows a directory's listing carries each file's size and times, so the walk reads each directory once
-    rather than each file's own record: after a device build, whose compiles push the file system's metadata out
-    of the cache, those were 52,000 random reads of a hard disk, minutes. A listing's copy of a file still open for
-    writing can lag the file's own, so find() stats what it would delete afresh."""
+    rather than each file's own record. A listing's copy of a file still open for writing can lag the file's own,
+    so find() stats what it would delete afresh."""
 
     def __init__(self):
         self.stat = {}

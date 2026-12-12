@@ -22,21 +22,24 @@ reuses -- shows as a frame that differs from its own process's. So:
             stopped, and the process is gone; an idle `-serve` (waiting for a request) answers `ftrace -stop`
             within STOP_LIMIT s with -stop-exit's code; _ShotServer's process stopped between two frames answers the
             second as stopped rather than start another process for it; a stop during a long frame with two
-            requests queued behind it answers all three as stopped, renders neither queued one, and ends the process
-            with -stop-exit's code; the same with two plain paths queued, each said skipped; and Ctrl-Break at an
-            idle server (sent to its own process group) ends it cleanly with -stop-exit's code.
+            requests queued behind it answers all three as stopped (in the status file and on stdout), renders
+            neither queued one, and ends the process with -stop-exit's code; the same with two plain paths queued,
+            each said skipped; and Ctrl-Break at an idle server (sent to its own process group) ends it cleanly with
+            -stop-exit's code. Each stop waits for the frame's render to have begun.
   eof       a -serve whose stdin is the NUL device renders its initial frame and ends within STOP_LIMIT s; one whose
-            stdin is a request file ending in ^Z (DOS's end-of-file mark) renders the requests before it and
-            stops there.
-  channel   an idle -serve's stop-channel .run names no output (`out -`), so tools/clean_outputs.py protects no
-            directory for it (the repo root least of all).
+            stdin is a request file with ^Z (DOS's end-of-file mark), on a line of its own or ending the last line,
+            renders the requests before it and stops there.
+  channel   a -serve's stop-channel .run: before any frame it names no output (`out -`), so tools/clean_outputs.py
+            protects no directory for it (the repo root least of all); after a frame, waiting, it still names that
+            frame's output, whose directory the cleaner keeps.
+  window    a -serve whose live window is closed during a long frame, two requests queued: all three answered as
+            stopped, the process ended with -stop-exit's code (skipped where no window can appear).
 
 --only takes a comma-separated list of these parts to run (default: all).
 
 Exits 1 on any failure.
 """
 import argparse
-import filecmp
 import os
 import signal
 import subprocess
@@ -53,26 +56,9 @@ NL = chr(10)
 TAB = chr(9)
 FRAMES = 4
 STOP_LIMIT = 20.0
-PARTS = ("frames", "loom", "queue", "eof", "channel", "stop")   # what --only names
-SCENE = """scene {{ units meters  spectral 360 830 1 }}
-material "white" {{ type diffuse  reflect 0.75 }}
-material "red"   {{ type diffuse  reflect rgb 0.7 0.15 0.1 }}
-material "ball"  {{ type diffuse  reflect rgb {r} {g} {b} }}
-material "glass" {{ type dielectric  ior 1.5 }}
-quad {{ origin 0 0 0   u 1 0 0   v 0 0 1   material white }}
-quad {{ origin 0 1 0   u 0 0 1   v 1 0 0   material white }}
-quad {{ origin 0 0 0   u 0 1 0   v 1 0 0   material white }}
-quad {{ origin 0 0 0   u 0 0 1   v 0 1 0   material red }}
-quad {{ origin 1 0 0   u 0 1 0   v 0 0 1   material white }}
-light area {{ origin 0.35 0.985 0.35   u 0.3 0 0   v 0 0 0.3   normal 0 -1 0   power 60   spd preset:d65 }}
-sphere {{ center {x} 0.22 0.5  radius 0.18  material ball }}
-sphere {{ center 0.72 0.15 0.35  radius 0.12  material glass }}
-camera "cam" {{
-    eye 0.5 0.5 1.9   look_at 0.5 0.4 0.5   up 0 1 0   fov_y 40
-    mode R
-    film {{ res 96 72 }}
-}}
-"""
+PARTS = ("frames", "loom", "queue", "eof", "channel", "stop", "window")   # what --only names
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from boxscene import SCENE, clear, same_pfm  # noqa: E402
 # (label, flags, budget): each configuration's render flags, every frame the same, and the flag of its budget,
 # which the resumed frame's halves split.
 CONFIGS = [("R_cpu", ["-mode", "R", "-device", "cpu", "-spp", "8"], "-spp"),
@@ -104,20 +90,9 @@ def own_args(scene, png, k, budget, amount, resume):
     return a
 
 
-def clear(png):
-    for p in (png, png + ".ftbuf", png[:-4] + ".pfm"):
-        if os.path.exists(p):
-            os.remove(p)
-
-
 def run(exe, args):
     r = subprocess.run([exe] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
     return r.returncode, r.stdout + r.stderr
-
-
-def same_pfm(a, b):
-    a, b = a[:-4] + ".pfm", b[:-4] + ".pfm"
-    return os.path.exists(a) and os.path.exists(b) and filecmp.cmp(a, b, shallow=False)
 
 
 def requests(scenes, pngs, budget, amount):
@@ -198,6 +173,31 @@ def serve(exe, args, flags=0):
     threading.Thread(target=drain, daemon=True).start()
     ready.wait(STOP_LIMIT)
     return p, lines
+
+
+def rendering(lines, limit):
+    """Wait up to `limit` s for a server's frame to be past its scene load: its render's first line ("mode X:
+    ..."). Whether it came."""
+    end = time.perf_counter() + limit
+    while time.perf_counter() < end:
+        if any(ln.startswith("mode ") for ln in lines):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def bounded(args, stdin):
+    """ftrace `args` run to its end with `stdin`, given up to 3 STOP_LIMIT s, then stopped (`ftrace -stop`, never
+    killed): (exit code, None where it had to be stopped; its output)."""
+    p = subprocess.Popen(args, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", cwd=ROOT)
+    try:
+        text, _ = p.communicate(timeout=STOP_LIMIT * 3)
+        return p.returncode, text
+    except subprocess.TimeoutExpired:
+        ftrace_stop(args[0], p.pid).wait()
+        text, _ = p.communicate()
+        return None, text
 
 
 def status_lines(path, count, limit):
@@ -288,17 +288,21 @@ def check_stop(exe, out, scenes):
     pngs = [os.path.join(out, "stop_queued%d.png" % k) for k in range(3)]
     for q in pngs:
         clear(q)
-    p, _ = serve(exe, ["-serve-status", status] + common)
+    p, lines = serve(exe, ["-serve-status", status] + common)
     reqs = [["-in", scenes[k], "-o", pngs[k]] + (["-spp", "1"] if k else []) for k in range(3)]
     p.stdin.write("".join("frame" + TAB + TAB.join(r) + NL for r in reqs))
     p.stdin.flush()
-    time.sleep(2.0)
+    rendering(lines, STOP_LIMIT)
+    time.sleep(0.5)
     code = end(p, ftrace_stop(exe, p.pid))
+    p.drained.wait(STOP_LIMIT)
     got = status_lines(status, 3, 0)
     want = [("75", "1", scenes[k]) for k in range(3)]
-    queued = code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:])
-    print("  stop   a stop with two requests queued behind a long frame: exit %s, answers %s   %s"
-          % (code, got, "ok" if queued else "FAIL"))
+    said = [ln.strip() for ln in lines if ln.startswith("[serve] skipped")]   # on stdout too
+    queued = (code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:]) and
+              said == ["[serve] skipped %s: stopped" % scenes[k] for k in (1, 2)])
+    print("  stop   a stop with two requests queued behind a long frame: exit %s, answers %s, %d said skipped   %s"
+          % (code, got, len(said), "ok" if queued else "FAIL"))
 
     # Paths: the plain protocol (a path a line, the command line's flags), a long initial frame and two paths
     # queued behind it. Stopped in the long one, each path is said skipped, not left unanswered.
@@ -307,7 +311,8 @@ def check_stop(exe, out, scenes):
     p, lines = serve(exe, ["-in", scenes[0], "-o", png] + common)
     p.stdin.write(scenes[1] + NL + scenes[2] + NL)
     p.stdin.flush()
-    time.sleep(2.0)
+    rendering(lines, STOP_LIMIT)
+    time.sleep(0.5)
     code = end(p, ftrace_stop(exe, p.pid))
     p.drained.wait(STOP_LIMIT)
     skipped = [ln.strip() for ln in lines if ln.startswith("[serve] skipped")]
@@ -373,6 +378,69 @@ def check_queue(exe, out, scenes):
     return queue_case(exe, out, scenes, "short", False) & queue_case(exe, out, scenes, "long", True)
 
 
+def live_windows(pid, limit):
+    """The live preview windows (class FtraceLiveWindow) of process `pid`, waited for up to `limit` s: [] where none
+    appears -- a session with no desktop to make one on."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, name, 64)
+        if owner.value == pid and name.value == "FtraceLiveWindow":
+            found.append(hwnd)
+        return True
+
+    end = time.perf_counter() + limit
+    while time.perf_counter() < end:
+        del found[:]
+        user32.EnumWindows(each, 0)
+        if found:
+            return list(found)
+        time.sleep(0.2)
+    return []
+
+
+def check_window(exe, out, scenes):
+    """A -serve whose live window is closed during a long frame, two requests queued behind it: the frame stops, both
+    queued requests are answered as stopped (a closed window is a stop), and the process ends with -stop-exit's code."""
+    if os.name != "nt":
+        print("  window not Windows: skipped")
+        return True
+    status = os.path.join(out, "window_status.txt")
+    if os.path.exists(status):
+        os.remove(status)
+    pngs = [os.path.join(out, "window%d.png" % k) for k in range(3)]
+    for q in pngs:
+        clear(q)
+    common = ["-mode", "R", "-device", "cpu", "-spp", "1000000", "-window-min"] + EXTRA
+    p, lines = serve(exe, ["-serve-status", status] + common)
+    reqs = [["-in", scenes[k], "-o", pngs[k]] + (["-spp", "1"] if k else []) for k in range(3)]
+    p.stdin.write("".join("frame" + TAB + TAB.join(r) + NL for r in reqs))
+    p.stdin.flush()
+    rendering(lines, STOP_LIMIT)
+    wins = live_windows(p.pid, STOP_LIMIT)
+    if not wins:
+        end(p, ftrace_stop(exe, p.pid))
+        print("  window no live window appeared (no desktop here?): skipped")
+        return True
+    import ctypes
+    for w in wins:
+        ctypes.WinDLL("user32").PostMessageW(w, 0x0010, 0, 0)   # WM_CLOSE
+    code = end(p)
+    got = status_lines(status, 3, 0)
+    want = [("75", "1", scenes[k]) for k in range(3)]
+    good = code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:])
+    print("  window closed during a long frame, two requests queued: exit %s, answers %s   %s"
+          % (code, got, "ok" if good else "FAIL"))
+    return good
+
+
 def check_eof(exe, out, scenes):
     """A -serve whose stdin is the NUL device (a driver's DEVNULL): its initial frame rendered, it ends at once."""
     png = os.path.join(out, "eof.png")
@@ -393,42 +461,64 @@ def check_eof(exe, out, scenes):
     print("  eof    stdin the NUL device: exit %s in %.1f s, shut down %s   %s"
           % (code, took, "[serve] shutdown" in text, "ok" if good else "FAIL"))
 
-    # A request file that ends in DOS's end-of-file mark (`copy /a` writes one), a stray line after it: the
-    # requests before it are rendered, and the input ends there.
-    reqs = os.path.join(out, "eof_requests.txt")
-    with open(reqs, "w", encoding="utf-8", newline="") as f:
-        f.write(scenes[1] + NL + chr(26) + NL + os.path.join(out, "no_such_scene.ftsl") + NL)
-    with open(reqs, "rb") as fin:
-        r = subprocess.run([exe, "-serve", "-in", scenes[0], "-o", png, "-mode", "R", "-device", "cpu", "-spp", "1"]
-                           + EXTRA, stdin=fin, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           cwd=ROOT, timeout=STOP_LIMIT * 3)
-    dones = [ln.strip() for ln in r.stdout.splitlines() if ln.startswith("[serve] done")]
-    want = ["[serve] done " + s for s in scenes[:2]]
-    ctrl_z = r.returncode == 0 and dones == want
-    print("  eof    a request file ending in ^Z, a line after it: exit %d, %d request(s) rendered of 2 before it, "
-          "the line after %s   %s" % (r.returncode, len(dones), "taken" if len(dones) > 2 else "left",
-                                       "ok" if ctrl_z else "FAIL"))
+    # A request file with DOS's end-of-file mark (`copy /a` writes one) and a stray line after it: the requests
+    # before the mark are rendered, and the input ends there -- the mark on a line of its own, and at the end of
+    # the last line, where `copy /a` leaves it when that line had no newline.
+    ctrl_z = True
+    for label, body in (("on its own line", scenes[1] + NL + chr(26) + NL),
+                        ("ending the last line", scenes[1] + chr(26))):
+        reqs = os.path.join(out, "eof_requests.txt")
+        with open(reqs, "w", encoding="utf-8", newline="") as f:
+            f.write(body + os.path.join(out, "no_such_scene.ftsl") + NL)
+        with open(reqs, "rb") as fin:
+            code, text = bounded([exe, "-serve", "-in", scenes[0], "-o", png, "-mode", "R", "-device", "cpu",
+                                  "-spp", "1"] + EXTRA, fin)
+        dones = [ln.strip() for ln in text.splitlines() if ln.startswith("[serve] done")]
+        ok = code == 0 and dones == ["[serve] done " + s for s in scenes[:2]]
+        ctrl_z &= ok
+        print("  eof    a request file with ^Z %s, a line after it: exit %s, %d request(s) rendered of 2 before "
+              "it, the line after %s   %s" % (label, code, len(dones), "taken" if len(dones) > 2 else "left",
+                                              "ok" if ok else "FAIL"))
     return good and ctrl_z
 
 
-def check_channel(exe):
-    """An idle -serve's stop-channel line names no output: the cleaner (tools/clean_outputs.py) protects no
-    directory for it, the repo root above all."""
-    sys.path.insert(0, os.path.join(ROOT, "tools"))
+def check_channel(exe, out, scenes):
+    """A -serve's stop-channel .run: idle before any frame, `out -` (no output, and the cleaner, tools/clean_outputs.py,
+    protects no directory for it -- the repo root least of all); after a frame with its own -o, waiting again, still
+    naming that output, which the cleaner keeps (a resumed shot's checkpoints there are not taken between frames)."""
     import clean_outputs
-    p, _ = serve(exe, ["-stop-exit", "75"])
+    status = os.path.join(out, "channel_status.txt")
+    if os.path.exists(status):
+        os.remove(status)
+    png = os.path.join(out, "channel.png")
+    clear(png)
+    p, _ = serve(exe, ["-serve-status", status, "-mode", "R", "-device", "cpu", "-spp", "1"] + EXTRA)
     time.sleep(0.5)
-    dirs = clean_outputs.live_output_dirs()
     run_file = os.path.join(clean_outputs.stop_channel_dir(), "%d.run" % p.pid)
-    lines = open(run_file, encoding="utf-8").read().splitlines() if os.path.exists(run_file) else []
+
+    def look():
+        lines = open(run_file, encoding="utf-8").read().splitlines() if os.path.exists(run_file) else []
+        return lines, clean_outputs.live_output_dirs()
+
+    before, dirs0 = look()
+    p.stdin.write("frame" + TAB + TAB.join(["-in", scenes[0], "-o", png]) + NL)
+    p.stdin.flush()
+    status_lines(status, 1, STOP_LIMIT)
+    time.sleep(0.3)
+    after, dirs1 = look()
     p.stdin.close()
     code = end(p)
     root = os.path.normcase(ROOT)
-    good = len(lines) == 3 and lines[2] == "out -" and root not in dirs and code == 0
-    print("  channel an idle -serve's .run %r; the cleaner protects the repo root: %s; exit %s   %s"
-          % (lines, root in dirs, code, "ok" if good else "FAIL"))
+    here = os.path.normcase(os.path.dirname(os.path.abspath(png)))
+    named = len(after) == 3 and after[2].startswith("out ") and \
+        os.path.normcase(os.path.normpath(after[2][4:])) == os.path.normcase(os.path.abspath(png))
+    good = (len(before) == 3 and before[2] == "out -" and root not in dirs0 and
+            after[:1] == ["-serve -> (waiting for a request)"] and named and here in dirs1 and root not in dirs1 and
+            code == 0)
+    print("  channel before a frame %r; after one, waiting, %r; the cleaner keeps its directory %s, the repo "
+          "root %s; exit %s   %s" % (before[2:], after[2:], here in dirs1, root in dirs0 or root in dirs1, code,
+                                    "ok" if good else "FAIL"))
     return good
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split(NL)[0])
@@ -460,9 +550,11 @@ def main():
     if "eof" in parts:
         ok &= check_eof(exe, a.out, scenes)
     if "channel" in parts:
-        ok &= check_channel(exe)
+        ok &= check_channel(exe, a.out, scenes)
     if "stop" in parts:
         ok &= check_stop(exe, a.out, scenes)
+    if "window" in parts:
+        ok &= check_window(exe, a.out, scenes)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
