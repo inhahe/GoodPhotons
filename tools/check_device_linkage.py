@@ -1,7 +1,7 @@
 """Build check: no function the register-capped GPU units compile out of line can be bound, at the
 device link, to another unit's copy of it.
 
-    python tools/check_device_linkage.py [--objdir build_cuda3/ftrace.dir/Release | --objects OBJ...]
+    python tools/check_device_linkage.py [--objdir build_cuda3 | --objects OBJ...]
                                          [--warn-only] [--cuobjdump PATH]
 
 render_cuda_bdpt.cu (kBdptT, -maxrregcount=168) and render_cuda_jsurf.cu (kJSurfLightT, 128) each
@@ -73,10 +73,27 @@ def external_functions(tool, obj):
     return out
 
 
+# Where each generator puts the GPU units' objects, under the build directory: Ninja's, then Visual Studio's.
+LAYOUTS = [(os.path.join("CMakeFiles", "ftrace.dir", "src"), ".cu.obj"), (os.path.join("ftrace.dir", "Release"), ".obj")]
+
+
+def objects_in(objdir, units):
+    """{unit: object path} under `objdir`: a build directory, in either generator's layout (the one whose
+    objects are the newest, where both are there), or the directory holding the objects itself."""
+    best, newest = {}, -1.0
+    for sub, ext in [("", ".cu.obj"), ("", ".obj")] + LAYOUTS:
+        found = {n: os.path.join(objdir, sub, n + ext) for n in units}
+        if all(os.path.exists(p) for p in found.values()):
+            t = max(os.path.getmtime(p) for p in found.values())
+            if t > newest:
+                best, newest = found, t
+    return best
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split(chr(10))[0])
-    ap.add_argument("--objdir", default=os.path.join(ROOT, "build_cuda3", "ftrace.dir", "Release"),
-                    help="the directory holding <unit>.obj (the Visual Studio generator's layout)")
+    ap.add_argument("--objdir", default=os.path.join(ROOT, "build_cuda3"),
+                    help="the build directory (either generator's layout) or the directory holding the objects")
     ap.add_argument("--objects", nargs="*", default=None,
                     help="the target's object files, any generator's names (<unit>.obj, <unit>.cu.obj...)")
     ap.add_argument("--warn-only", action="store_true", help="a hit is a warning: exit 0")
@@ -93,7 +110,7 @@ def main():
         stem = lambda f: os.path.basename(f).split(".")[0]
         objs = {stem(f): f for f in a.objects if stem(f) in units}
     else:
-        objs = {n: os.path.join(a.objdir, n + ".obj") for n in units}
+        objs = objects_in(a.objdir, units)
     missing = [n for n in units if n not in objs or not os.path.exists(objs[n])]
     if missing:
         print("missing object: " + ", ".join(missing))

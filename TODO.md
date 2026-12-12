@@ -584,6 +584,13 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [x] **BUILD-LOCK** — build.bat now and then failed on a locked output (LNK1104 / C1083): the holder is
   LithicBackup's continuous backup copying the tree's fresh files; the local build.bat builds again on a
   held file (twice at most) and ends every failure on `[build] NOT UPDATED`; known-issues BUILD-LOCK.
+- [x] **BUILD-PARALLEL** (2026-12-12, at the user's question) — MSBuild ran the 22 OptiX nvcc runs and the 4 CUDA
+  units one at a time, and any header change rebuilt all of them: 15.3 min. Ninja, nvcc's depfiles and the OptiX
+  programs in a target of their own: a device-header change 2:54, a host header 54 s, nothing 6.4 s (design.md,
+  *Every step at once*). What is left: the steps slow each other (some 25 nvcc runs at once on 16 cores), so
+  the longest -- render_cuda.cu 2:05, a call graph 1:54, render_cuda_bdpt.cu 1:54 -- are close; the call graphs'
+  5 `nvcc -ptx` runs compile the motion modules a second time, to PTX, for their calls -- reading those from the
+  OptiX-IR, or building the modules from PTX, would save that work; neither tried.
 - [x] **REVIEW-0451** (0.451.1) — the Opus (max) and Fable (xhigh) reviews of 0.451.0; known-issues REVIEW-0451.
 - [x] **MODEB-PASSTHROUGH**, the direct legs (0.451.3) — modes A and B's camera legs cross gels and half
   mirrors (camLegThrough / dCamLegThrough); check_passthrough.

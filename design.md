@@ -14567,6 +14567,26 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
 
 ## Build & release
 
+- **Every step at once (BUILD-PARALLEL, 2026-12-12).** Under Visual Studio's generator MSBuild ran the 22
+  nvcc runs that make the OptiX programs (16 modules, 5 call graphs, the tracer's) and then the 4 CUDA units
+  one at a time, on a 16-core machine; and every OptiX command depended on every header in `src/` (a glob), and
+  the CUDA units on the PRE_BUILD touch, so any header change -- `ftsl.h`'s, which no device code includes --
+  rebuilt all the device code: 15.3 min (OptiX 7.5, CUDA 6.7, host 0.8, links 0.15). Over one long session 611
+  builds took 42.5 h of about 315 active. `build.bat` now configures `build_cuda3` for Ninja, which runs
+  every step at once and knows each unit's headers from the compilers' own depfiles: the CUDA units' (CMake
+  passes nvcc `-MD`) and the OptiX commands' (`-MD -MT -MF`, `DEPFILE`). Two things more keep the halves apart.
+  The touch step is Visual Studio's alone (another generator runs PRE_BUILD after the compile, where it would
+  make the next build compile every .cu again). And the OptiX programs, with `optix_render.cpp`, which includes
+  their call graphs, are a target of their own (`ftrace_optix_programs`, an object library `ftrace` links,
+  compiled with `ftrace`'s include directories, definitions and options): Ninja holds a target's every compile
+  until the custom commands that make its own sources are done, which held the CUDA and host units back until
+  the last OptiX run had finished, where a dependency's generated files, private to it (CMP0154, a file set),
+  hold back nothing. Measured (Ryzen 9 9950X, 16 cores): a `render_cuda_dev.cuh` change 2:54 (Ninja's part
+  2:47; 15.3 min before), an `ftsl.h` change 54 s (main.cpp and viewer_gui.cpp; 15.3 min), nothing to do 6.4 s
+  (13.1). The steps slow each other -- some 25 nvcc runs at once -- so the longest are close together:
+  `render_cuda.cu` 2:05, the gather graph 1:54, `render_cuda_bdpt.cu` 1:54; splitting any one buys little
+  alone. `build.bat` prints the build's time and its three longest steps (`tools/build_times.py`, from what the
+  build appended to Ninja's log). The same sources built both ways render the same (`check_bitid`).
 - **Build time (0.259.2).** Measured on the i7-8700K with ~3 cores of other load: a build
   that recompiles only `render_cuda.cu` is ~3:37 through MSBuild — CudaCompile 174 s, host
   link 30 s, device link 6 s — so the build system adds ~40 s and the rest is nvcc on one
@@ -14629,9 +14649,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   compilation (no `-rdc`) also links, ptxas then seeing every caller, but it compiled the one
   unit in 77 minutes, exhausting the machine's commit, and rendered no faster (paired against
   0.450.8: mode J 1.2x slower, modes M and S 0.82x).
-- `build.bat` → CMake x64 Release into `build_cuda3/` (VS 2026 generator first, then VS 2022,
-  then CMake's default; the CUDA toolset named explicitly from `CUDA_PATH`, or the VS generator
-  quietly configures CPU-only), copies `ftrace.exe` to the repo root, then runs
+- `build.bat` → CMake x64 Release into `build_cuda3/` (Ninja first, in Visual Studio's compiler
+  environment, which it sets with `vcvars64.bat` found by `vswhere` where the shell lacks it; a
+  directory configured for another generator it empties first, as CMake cannot switch one. Then the
+  VS 2026 generator, VS 2022, CMake's default, where there is no Ninja or no environment. The CUDA
+  compiler named explicitly from `CUDA_PATH` -- the VS generator's toolset, or it quietly configures
+  CPU-only), copies `ftrace.exe` to the repo root, then runs
   `tools/check_device_probe.py` and warns loudly if the GPU half disagrees with the host half.
   The build itself (CMakeLists.txt, POST_BUILD, whatever drives it) runs two gates after every
   link, warning rather than failing: `tools/check_rng_args.py` and, with the CUDA backend,
@@ -14640,7 +14663,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   left, to name the function behind the refusal (this machine's local build.bat does).
   The local build.bat also builds again, twice at most and 10 s apart, when a build fails on a
   file another program holds open (LNK1104 / LNK1168 / C1083 "Permission denied" / MSB3021 /
-  MSB3026 in the MSBuild file log `build_cuda3/build_last.log`; each recorded in
+  MSB3026 in the build's log `build_cuda3/build_last.log`, which `tools/tee_run.py` keeps under
+  Ninja, showing the output too, and MSBuild's file logger under a VS generator; each recorded in
   `scraps/_build_locks.txt`), and ends every failure on `[build] NOT UPDATED: ...`, every success on
   `[build] done: ...` (known-issues BUILD-LOCK).
   The "freshly-configured build dirs produce a GPU-silently-dead exe" problem (known-issues,

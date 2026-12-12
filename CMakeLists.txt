@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(forward_raytracer LANGUAGES CXX C)   # C for the vendored ufbx.c (FBX loader)
+# A target's generated files are its own (CMake 3.28): so ftrace's compiles need not wait for the OptiX
+# programs, which a target of their own makes (ftrace_optix_programs, below).
+if(POLICY CMP0154)
+    cmake_policy(SET CMP0154 NEW)
+endif()
 
 # --- Version -----------------------------------------------------------------
 # The repo-root VERSION file is the single source of truth (release.bat tags
@@ -99,10 +104,10 @@ if(MSVC)
 endif()
 set_source_files_properties(src/version.cpp PROPERTIES
     COMPILE_DEFINITIONS "FTRACE_VERSION=\"${FTRACE_VERSION}\"")
-# Host TUs compile in parallel: MSBuild's CL task runs one cl.exe with /MP over the dirty
-# items. Matters on a full rebuild, where the 24k-line main.cpp used to queue behind the
-# dozen vendored ImGui/ImPlot/imnodes files on a single core.
-if(MSVC)
+# Under Visual Studio's generator the host TUs compile in parallel only by /MP: MSBuild's CL task
+# runs one cl.exe over the dirty items. (Ninja, which build.bat uses, runs a cl.exe a TU, all at
+# once, and wants no /MP.)
+if(MSVC AND CMAKE_GENERATOR MATCHES "Visual Studio")
     target_compile_options(ftrace PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/MP>)
 endif()
 
@@ -170,7 +175,7 @@ if(CMAKE_CUDA_COMPILER)
     set_source_files_properties(src/render_cuda_bdpt.cu PROPERTIES COMPILE_OPTIONS "-maxrregcount=168")
     set_source_files_properties(src/render_cuda_jsurf.cu PROPERTIES COMPILE_OPTIONS "-maxrregcount=128")
 
-    # Header dependencies for the .cu TUs — DO NOT REMOVE.
+    # Header dependencies for the .cu TUs under Visual Studio's generator — DO NOT REMOVE.
     #
     # MSBuild's CudaCompile task does not scan #includes, so a header edit leaves the .cu
     # objects stale AND (because the .cu TUs share headers with the C++ ones) can leave the
@@ -178,10 +183,15 @@ if(CMAKE_CUDA_COMPILER)
     # does not help — the VS generator emits CudaCompile items with no metadata. Instead a
     # pre-build step bumps the mtime of any .cu older than the headers, which is the one
     # signal CudaCompile does honour. Full rationale in cmake/touch_stale_cu.cmake.
-    add_custom_command(TARGET ftrace PRE_BUILD
-        COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src" "-DSKIP=optix_trace_dev.cu;optix_render_dev.cu"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/touch_stale_cu.cmake"
-        COMMENT "Checking .cu header dependencies (MSBuild CudaCompile does not)")
+    # Ninja needs none: it reads the headers each .cu includes from nvcc's own depfile. Nor
+    # could any other generator have it: they run a PRE_BUILD step after the compile, where
+    # the touch would only make the next build compile every .cu again.
+    if(CMAKE_GENERATOR MATCHES "Visual Studio")
+        add_custom_command(TARGET ftrace PRE_BUILD
+            COMMAND "${CMAKE_COMMAND}" "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src" "-DSKIP=optix_trace_dev.cu;optix_render_dev.cu"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/touch_stale_cu.cmake"
+            COMMENT "Checking .cu header dependencies (MSBuild CudaCompile does not)")
+    endif()
 
     target_compile_definitions(ftrace PRIVATE HAVE_CUDA=1)
     # OptiX's temporal denoiser (`-denoise-shot optix`, ROADMAP 11 stage D). OptiX itself is in the
@@ -207,9 +217,10 @@ if(CMAKE_CUDA_COMPILER)
             COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir -arch=compute_75 -std=c++17 -lineinfo
                     -ccbin "${CMAKE_CXX_COMPILER}"
                     -I "${FTRACE_OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                    -MD -MT "${FTRACE_OPTIX_IR}" -MF "${FTRACE_OPTIX_IR}.d"
                     -o "${FTRACE_OPTIX_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_dev.cu"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_dev.cu"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_shared.h"
+            DEPFILE "${FTRACE_OPTIX_IR}.d"
             COMMENT "OptiX-IR of src/optix_trace_dev.cu"
             VERBATIM)
         add_custom_command(OUTPUT "${FTRACE_OPTIX_IR_CPP}"
@@ -218,13 +229,23 @@ if(CMAKE_CUDA_COMPILER)
             DEPENDS "${FTRACE_OPTIX_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
             COMMENT "Embedding the OptiX tracer's programs"
             VERBATIM)
-        target_sources(ftrace PRIVATE "${FTRACE_OPTIX_IR_CPP}")
+        # The OptiX programs -- this tracer's, and the render build's below with optix_render.cpp, which includes
+        # their call graphs -- are made in a target of their own, whose objects ftrace links. Under Ninja a target's
+        # every compile waits for the custom commands that make its own sources, as one might write a header the
+        # others include: in ftrace that held the host and CUDA units back until the last of the 22 nvcc runs had
+        # finished. A dependency's generated files hold back nothing of the target that links it where they are
+        # private (CMP0154, above; the target lists them in a file set), so the two halves compile at once. Its
+        # units compile as ftrace's do: the same include directories, definitions and options, ftrace's own.
+        add_library(ftrace_optix_programs OBJECT "${FTRACE_OPTIX_IR_CPP}")
+        target_include_directories(ftrace_optix_programs PRIVATE $<TARGET_PROPERTY:ftrace,INCLUDE_DIRECTORIES>)
+        target_compile_definitions(ftrace_optix_programs PRIVATE $<TARGET_PROPERTY:ftrace,COMPILE_DEFINITIONS>)
+        target_compile_options(ftrace_optix_programs PRIVATE $<TARGET_PROPERTY:ftrace,COMPILE_OPTIONS>)
+        target_link_libraries(ftrace PRIVATE ftrace_optix_programs)
         # The OptiX render build (optix_render_dev.cu, optix_render.h): the renderer's device code compiled a
         # second time, as OptiX programs. Relocatable, so a device global it reads but does not define stays an
-        # unresolved extern, which optixModuleCreate refuses; the same defines as the CUDA units. It depends on
-        # every header itself (the PRE_BUILD touch runs too late to drive a custom command).
-        file(GLOB FTRACE_DEVICE_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
-             "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/src/gpda/*.h")
+        # unresolved extern, which optixModuleCreate refuses; the same defines as the CUDA units. Each command
+        # depends on the headers its compile read, from the depfile nvcc writes beside its output (-MD), so a
+        # change to a header the device code does not include (ftsl.h, say) compiles none of them.
         if(FTRACE_GPU_FP32)
             set(FTRACE_OPTIX_FP32 -DFTRACE_GPU_FP32=1)
         else()
@@ -255,7 +276,8 @@ if(CMAKE_CUDA_COMPILER)
             # time is the instant (every branch on a time compiled out), and those for one that moves
             # (FT_OT_MOTION: the path's time a launch index's), each loaded only when a render first wants it.
             # Embedded as ftraceOptix<Family>[Motion]Ir (optix_render.cpp).
-            set(FTRACE_OPTIX_RENDER_GENERATED)
+            set(FTRACE_OPTIX_RENDER_GENERATED)   # each module embedded, as a .cpp
+            set(FTRACE_OPTIX_RENDER_GRAPHS)      # each family's direct-call graph, optix_render.cpp's header
             foreach(family backward forward gather bdpt vcm)
                 string(TOUPPER "${family}" FAMILY_UPPER)
                 string(SUBSTRING "${FAMILY_UPPER}" 0 1 family_initial)
@@ -318,8 +340,10 @@ if(CMAKE_CUDA_COMPILER)
                             "${CMAKE_CURRENT_BINARY_DIR}/optix_render_${family}${variant_suffix}${part_suffix}_ir.cpp")
                         add_custom_command(OUTPUT "${ir}"
                             COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir ${FTRACE_OPTIX_RENDER_FLAGS} ${family_flags}
-                                    ${variant_flags} ${part_flags} -o "${ir}" "${FTRACE_OPTIX_RENDER_SRC}"
-                            DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
+                                    ${variant_flags} ${part_flags} -MD -MT "${ir}" -MF "${ir}.d"
+                                    -o "${ir}" "${FTRACE_OPTIX_RENDER_SRC}"
+                            DEPENDS "${FTRACE_OPTIX_RENDER_SRC}"
+                            DEPFILE "${ir}.d"
                             COMMENT "OptiX-IR of src/optix_render_dev.cu, the ${family} programs${variant_says}${part_says}"
                             VERBATIM)
                         add_custom_command(OUTPUT "${ir_cpp}"
@@ -339,18 +363,25 @@ if(CMAKE_CUDA_COMPILER)
                 set(graph "${CMAKE_CURRENT_BINARY_DIR}/optix_render_${family}_graph.h")
                 add_custom_command(OUTPUT "${graph}"
                     COMMAND "${CMAKE_CUDA_COMPILER}" -ptx ${FTRACE_OPTIX_RENDER_FLAGS} ${family_flags} -DFT_OT_MOTION=1
+                            -MD -MT "${graph}" -MF "${graph}.d"
                             -o "${ptx}" "${FTRACE_OPTIX_RENDER_SRC}"
                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
                             "${ptx}" --header "${graph}"
                             --labels "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dc.h"
                             --list FT_OT_DC_LIST_${FAMILY_UPPER}
-                    DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" ${FTRACE_DEVICE_HEADERS}
+                    DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dc.h"
                             "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
+                    DEPFILE "${graph}.d"
                     COMMENT "The OptiX ${family} programs' direct-call graph (tools/optix_dc_graph.py)"
                     VERBATIM)
-                list(APPEND FTRACE_OPTIX_RENDER_GENERATED "${graph}")
+                list(APPEND FTRACE_OPTIX_RENDER_GRAPHS "${graph}")
             endforeach()
-            target_sources(ftrace PRIVATE src/optix_render.cpp ${FTRACE_OPTIX_RENDER_GENERATED})
+            target_sources(ftrace_optix_programs PRIVATE src/optix_render.cpp ${FTRACE_OPTIX_RENDER_GENERATED})
+            # The graphs are the programs target's own (a private file set), which optix_render.cpp names, so that it
+            # waits for them: a generated header in a file set holds back no compile of its own accord.
+            target_sources(ftrace_optix_programs PRIVATE FILE_SET optix_graphs TYPE HEADERS
+                           BASE_DIRS "${CMAKE_CURRENT_BINARY_DIR}" FILES ${FTRACE_OPTIX_RENDER_GRAPHS})
+            set_source_files_properties(src/optix_render.cpp PROPERTIES OBJECT_DEPENDS "${FTRACE_OPTIX_RENDER_GRAPHS}")
             target_include_directories(ftrace PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
             target_compile_definitions(ftrace PRIVATE HAVE_OPTIX_RENDER=1)
         elseif(NOT FTRACE_GPU_FP32)

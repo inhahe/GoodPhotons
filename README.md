@@ -327,6 +327,12 @@ cmake --build build --config Release --target ftrace
 
 The binary lands at `build/bin/ftrace` (`.exe` on Windows).
 
+**Faster: Ninja.** With the CUDA backend the build runs some 25 nvcc steps, which Visual Studio's generator
+runs one at a time. Ninja runs every step at once and rebuilds only what a change touches. From a Visual
+Studio Developer prompt (or after `vcvars64.bat`), `cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release`,
+then `cmake --build build --target ftrace`: a change to the shared device header rebuilds in about 3 minutes
+against 15, a host-only header in under a minute (`build.bat` does this).
+
 > **Windows + CUDA gotcha.** With the Visual Studio generator, CUDA auto-detection
 > needs the CUDA **VS integration** (MSBuild props), not just `nvcc` on `PATH`. If
 > configure prints `CUDA not found; building CPU-only`, point the toolset at the CUDA

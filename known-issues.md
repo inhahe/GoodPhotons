@@ -295,7 +295,8 @@ file and leaves its name taken until the handle closes: the incidents' "the file
 sharing mode a reader picks lets the build through; only not holding the file does.
 
 **Fixed (build.bat, local and untracked):** a build that fails on a held file (LNK1104 / LNK1168 /
-C1083 "Permission denied" / MSB3021 / MSB3026, read from MSBuild's file log `build_cuda3/build_last.log`)
+C1083 "Permission denied" / MSB3021 / MSB3026, read from MSBuild's file log `build_cuda3/build_last.log`;
+under Ninja since BUILD-PARALLEL, from the same file, which `tools/tee_run.py` writes)
 builds again, twice at most, 10 s apart, each lock appended to `scraps/_build_locks.txt`; every failure
 ends on `[build] NOT UPDATED: ftrace.exe in the repo root is still the previous build, if any.`, every
 success on `[build] done: ...`. Tested with the holder: released at the retry, the build fails once and
