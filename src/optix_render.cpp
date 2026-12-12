@@ -847,11 +847,16 @@ unsigned long long traversable(const Scene& scene, bool forMotion, std::string& 
             std::fprintf(stderr, "[rtcores] warning: OptiX's motion could not be built (%s): the RT cores test "
                                  "everything that moves one by one where a path's time has it\n",
                          mc.fellBack.c_str());
-        if (mc.software > 0 && !envSet("FTRACE_RTCORES_MOTION_SOFTWARE"))
+        if (mc.software > 0 && mc.fellBack.empty() && !envSet("FTRACE_RTCORES_MOTION_SOFTWARE"))
             std::printf("[rtcores] %d of the scene's %d moving groups of triangles or instances have keys at times "
                         "no even grid of up to %d steps holds: the RT cores test their triangles one by one where a "
                         "path's time has them\n",
-                        mc.software, mc.native + mc.software + mc.budget, optixtrace::kMaxMotionSteps);
+                        mc.software, mc.native + mc.software + mc.flattening + mc.budget,
+                        optixtrace::kMaxMotionSteps);
+        if (mc.flattening > 0)
+            std::printf("[rtcores] %d of the scene's moving groups of triangles or instances flatten along the way "
+                        "(a pose OptiX's motion cannot invert): the RT cores test their triangles one by one where "
+                        "a path's time has them\n", mc.flattening);
         if (mc.budget > 0)
             std::printf("[rtcores] %d of the scene's moving groups of triangles or instances are past the keys "
                         "OptiX's motion is given a scene: the RT cores test their triangles one by one where a "
@@ -859,11 +864,11 @@ unsigned long long traversable(const Scene& scene, bool forMotion, std::string& 
         if (debugging())
             std::printf("[rtcores] motion built in %.0f ms: %d sets on OptiX's motion transforms (up to %d keys; %d "
                         "of them on a finer grid than their own uneven keys), %d left to software (%d for the key "
-                        "budget), %d deforming triangles on motion geometry; movers tested in software: %d "
-                        "triangles, %d instances, %d spheres, isosurfaces and curve segments\n",
+                        "budget, %d flattening), %d deforming triangles on motion geometry; movers tested in "
+                        "software: %d triangles, %d instances, %d spheres, isosurfaces and curve segments\n",
                         1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                        mc.native, mc.mostKeys, mc.regridded, mc.software + mc.budget, mc.budget, mc.deformTris,
-                        mc.moverTris, mc.moverInstances, mc.moverOthers);
+                        mc.native, mc.mostKeys, mc.regridded, mc.software + mc.budget + mc.flattening, mc.budget,
+                        mc.flattening, mc.deformTris, mc.moverTris, mc.moverInstances, mc.moverOthers);
     }
     if (serial) *serial = s.accelSerial;
     return s.accel.handle(forMotion);

@@ -14474,14 +14474,17 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   the other's geometry by. The acceleration structures come in two parts:
   * **At the instant (`Accel::build`, `top`).** The world's geometry AS holds the still triangles alone: a
     moving or deforming one is there inactive (NaN corners, which OptiX never meets and which keep its
-    number). The moving and deforming triangles get geometry ASs of their own, every set's together (a build
-    for each set would cost a moving scene rendered at its instant a build a group), numbered as the scene
-    numbers them (`primitiveIndexOffset`) so a hit is still instance 0's `prim`. A moving instance stands
-    where it is. All under `kMaskInstant`; `top` holds no transform, so the programs that hold the time
-    still enter it.
-  * **Chunks.** A group of triangles is split into as few geometry ASs as keep the inactive ones between them
-    from outnumbering them (`Builder::parts`): a group whose triangles lie apart in the scene's order, around
-    another group or a large mesh, costs its own triangles' room, which a motion GAS pays once a key.
+    number). Each motion set's triangles get geometry ASs of their own -- which its transform carries at the
+    path's time, so the geometry is held once, at a build a set -- and the deforming triangles theirs, numbered
+    as the scene numbers them (`primitiveIndexOffset`) so a hit is still instance 0's `prim`. A moving
+    instance stands where it is. All under `kMaskInstant`; `top` holds no transform, so the programs that hold
+    the time still enter it. For a still scene the build keeps nothing else (`dropSources`).
+  * **Chunks.** The still world is one geometry AS, its inactive triangles at most the scene's. A group's
+    triangles are split into as few geometry ASs as bound what the inactive ones between them cost
+    (`Builder::parts`): for a motion GAS, whose room and build they take once a key, no more than its own
+    triangles and a little; at one key, where they cost the build's staging alone and a split costs every ray a
+    second walk over the same space, sixteen times its own and a million more. At most 64 a group (the
+    allowance doubling past that), so a group whose pieces lie far apart in the scene's order costs few builds.
   * **At the path's time (`Accel::buildTimed`, `topTimed`).** Built on the first route that asks for the
     programs for motion (`optixrender::traversable(scene, forMotion)`), so a moving scene rendered at its
     instant -- an animation without a shutter -- builds none of it; `top` and the build's serial stand.
@@ -14489,8 +14492,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
     loader adds keys where blending strays: ftsl.h moveChildren), and OptiX's are, so the transform takes
     `evenSteps` + 1 keys: the set's poses at the even times j / N of the fewest steps N whose grid holds
     every key time. Between two grid times the set moves linearly, as between two of its keys, so OptiX's
-    blend of the 3x4 entries is `dMotionAt`'s own and the pose is exact. Its children are built then: its
-    triangles' geometry ASs, its deforming meshes' motion geometry ASs. Where the set holds one part -- a
+    blend of the 3x4 entries is `dMotionAt`'s own and the pose is exact. Its children: its triangles' geometry
+    ASs (the instant's), its deforming meshes' motion geometry ASs (built then). Where the set holds one part -- a
     geometry AS of its triangles, a deforming mesh's motion geometry AS, one instance -- the transform is
     over that part, the part's placement taken into its keys (an instance's `toWorld`) and its instance id
     the transform's. Otherwise it is over an instance AS of the set's own, holding them all. Deforming
@@ -14505,7 +14508,12 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
     with the solid its triangle bounds (`kOtBounds`). A moving custom primitive at the instant is passed by
     in the custom intersection program (`dOtStillHere`). Where OptiX's motion cannot be built (device
     memory, say), the timed part is built again with everything that moves a mover, and a warning names
-    why (`MotionCounts::fellBack`). `FTRACE_RTCORES_MOTION_SOFTWARE=1` asks for that path.
+    why (`MotionCounts::fellBack`); that stands for the build's life, as a timed handle given out must. Where
+    even that fails, nothing is kept: the next asking tries again. `FTRACE_RTCORES_MOTION_SOFTWARE=1` asks
+    for the movers' path. A set that flattens along the way -- a pose OptiX cannot invert, which it needs to
+    take a ray into the set's space, where the CUDA walk carries corners forward -- is a mover too
+    (`keepsInverse`: the determinant sampled over the interval keeps its sign and stays above a thousandth
+    of the largest column's length cubed).
   * **The record.** A triangle hit by a timed query is rebuilt where that time has it (`dOtTriRecord`).
     The scene's own triangle is posed by `dTriNowFill`, the tail of `dIntersectTriNow`, at OptiX's
     barycentrics, which an affine map keeps. An instance's triangle is made at the instant along the ray

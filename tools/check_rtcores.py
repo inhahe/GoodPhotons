@@ -44,6 +44,8 @@ path went on differently: a few pixels, never the image's level.
                      (FTRACE_RTCORES_MOTION_SOFTWARE=1)
               motionfail MOTION2 with OptiX's motion failing half built (FTRACE_RTCORES_FAIL_MOTION=1): the build
                      warns and leaves everything that moves to the movers, the image the CUDA walk's
+              motionflat a group whose last key flattens it (MOTIONFLAT): poses OptiX cannot invert, so the movers'
+                     (a quad that stays as it was and an instance that flattens), the image the CUDA walk's
             Every case named for motion, in each family below too, must also say (FTRACE_RTCORES_DEBUG) that its
             build carried its motion so: its sets on transforms and none left to software, motion2's on a finer
             grid, motionsw's every one left to software (carried()).
@@ -334,6 +336,20 @@ MOTION2 = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                        "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
            .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
            .replace("{medium}", MOVERS2))
+# The box under a shutter with a group whose last key flattens it (scale 0 along y): a quad lying in the flattened
+# plane, which stays as it was, and an instance, which flattens onto it. OptiX cannot invert the poses near that
+# key, so the group is the movers' (optix_trace.cpp keepsInverse).
+MOTIONFLAT = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
+                          "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
+              .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
+              .replace("{medium}", """group {{ translate 0.5 0.55 0.55
+  group {{
+    motion {{ key {{ scale 1 1 1 }}  key {{ scale 1 1 1 }}  key {{ scale 1 0 1 }} }}
+    quad {{ origin -0.15 0 -0.15  u 0.3 0 0  v 0 0 0.3  material red }}
+    mesh_instance {{ of "torus"  translate 0.22 0.05 0.1  rotate 30 0 0  scale 0.12 }}
+  }}
+}}
+{medium}"""))
 # A moving camera over the moving box (both under the shutter: the programs for motion, and each photon's camera
 # posed at its time).
 MOTIONCAM = MOTION.replace("    shutter_open -0.5  shutter_close 0.5\n",
@@ -485,8 +501,8 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
 # the rest (spheres, isosurfaces and curve segments, movers always).
 MOTION_LINE = re.compile(r"\[rtcores\] motion built in \d+ ms: (\d+) sets on OptiX's motion transforms \(up to \d+ "
                          r"keys; (\d+) of them on a finer grid than their own uneven keys\), (\d+) left to software "
-                         r"\(\d+ for the key budget\), (\d+) deforming triangles on motion geometry; movers tested in "
-                         r"software: (\d+) triangles, (\d+) instances, (\d+) spheres")
+                         r"\(\d+ for the key budget, (\d+) flattening\), (\d+) deforming triangles on motion "
+                         r"geometry; movers tested in software: (\d+) triangles, (\d+) instances, (\d+) spheres")
 # A case's environment that leaves everything that moves to the movers' software test; and one where OptiX's
 # motion fails half built (FTRACE_RTCORES_FAIL_MOTION), which the build must leave to the movers, warning why.
 SOFTWARE = {"FTRACE_RTCORES_MOTION_SOFTWARE": "1"}
@@ -498,15 +514,21 @@ def carried(name, out, env):
     carried its motion as the case means to -- a case named for motion, its scene MOTION's or MOTION2's, each with a
     deforming mesh: its sets on OptiX's motion transforms (motion2's, a finer grid through its uneven keys among
     them), its deforming mesh on motion geometry, and no triangle or instance among the movers; or under SOFTWARE
-    everything that moves a mover, and under FAIL_MOTION too, the build saying OptiX's motion failed. Says so where
-    not."""
+    everything that moves a mover, and under FAIL_MOTION too, the build saying OptiX's motion failed; or, a case
+    named `flat` (MOTIONFLAT, whose one group flattens), that group left to the movers for it. Says so where not."""
     if "motion" not in name:
         return True
     found = MOTION_LINE.findall(out)
     if not found:
         print("%-7s printed no line of how its motion was carried" % name)
         return False
-    native, regridded, software, deform, tris, insts, _ = map(int, found[-1])
+    native, regridded, software, flattening, deform, tris, insts, _ = map(int, found[-1])
+    if "flat" in name:
+        good = native == 0 and flattening > 0 and tris > 0 and insts > 0
+        if not good:
+            print("%-7s carried its flattening group %d sets on transforms, %d flattening; movers %d triangles, %d "
+                  "instances" % (name, native, flattening, tris, insts))
+        return good
     failed = (env or {}).get("FTRACE_RTCORES_FAIL_MOTION") == "1"
     if failed and "[rtcores] warning: OptiX's motion could not be built (a failure asked for" not in out:
         print("%-7s did not warn that OptiX's motion could not be built" % name)
@@ -675,7 +697,7 @@ def main():
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
     for name, text in (("sphere", SPHERE), ("iso", ISO), ("glassiso", GLASS_ISO), ("curve", CURVE),
                        ("hidden", HIDDEN), ("gel", GEL),
-                       ("motion", MOTION), ("motion2", MOTION2), ("cammove", CAMMOVE)):
+                       ("motion", MOTION), ("motion2", MOTION2), ("motionflat", MOTIONFLAT), ("cammove", CAMMOVE)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])

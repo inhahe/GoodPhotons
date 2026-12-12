@@ -2396,7 +2396,7 @@ shutter=(-0.25, 0.25))` gives every moving transform and sphere of every frame i
   instances and a deforming mesh ride OptiX's own motion: the hardware test at the path's time,
   about as fast as the CUDA kernels' walk (since 0.469.0). Moving spheres, isosurfaces and curves
   are still tested one by one in software. So is a group whose keys fall at times no even grid of
-  4096 steps holds, which `[rtcores]` notes once a build.
+  4096 steps holds, or whose keys flatten it along the way, which `[rtcores]` notes once a build.
 
 ---
 

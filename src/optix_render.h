@@ -35,7 +35,9 @@ unsigned long long traversable(const Scene& scene, bool forMotion, std::string& 
                                unsigned long long* serial = nullptr);
 
 // The movers' global primitive numbers in device memory, as the traversable last built places them
-// (optixtrace::Accel::movers; DOtCommon::movers): null, with `n` 0, for a scene that holds still.
+// (optixtrace::Accel::movers; DOtCommon::movers): null, with `n` 0, where none is -- a scene that holds still, one
+// whose every moving primitive OptiX's motion carries, or a moving scene before a route asked for the programs for
+// motion (traversable's `forMotion`), which alone meet the movers.
 const int* movers(unsigned& n);
 
 // The families of programs (optix_render_dc.h's FT_OT_FAMILY_*, which optix_render.cpp asserts they are): the

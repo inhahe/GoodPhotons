@@ -45,12 +45,13 @@ void addReason(std::string& why, const char* reason);
 // transform carries (triangles, a deforming mesh, an instance): those on OptiX's matrix motion transforms (`native`,
 // the most keys one has, and `regridded` of them whose keys are not evenly spaced, their transform's keys a finer
 // grid through them), those whose keys no even grid holds or that FTRACE_RTCORES_MOTION_SOFTWARE leaves to the
-// movers (`software`), and those past the scene's budget of keys (`budget`). The deforming triangles on motion
+// movers (`software`), those whose poses flatten them, which OptiX cannot invert (`flattening`), and those past
+// the scene's budget of keys (`budget`). The deforming triangles on motion
 // geometry (`deformTris`). The movers by kind: triangles, instances, and the rest (spheres, isosurfaces, curve
 // segments, which are movers always). `fellBack`: why OptiX's motion could not be built, everything that moves
 // then a mover (empty where it was).
 struct MotionCounts {
-    int native = 0, mostKeys = 0, regridded = 0, software = 0, budget = 0;
+    int native = 0, mostKeys = 0, regridded = 0, software = 0, flattening = 0, budget = 0;
     int deformTris = 0;
     int moverTris = 0, moverInstances = 0, moverOthers = 0;
     std::string fellBack;
