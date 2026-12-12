@@ -1021,6 +1021,17 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   of its rest geometry (OptiX interpolates the matrices linearly, as dMotionAt does), a deforming mesh's keyed
   vertices as a motion GAS: moving triangles then take the hardware test. Its check: check_rtcores' motion cases
   and check_motion, and the photon passes' speed on scraps/_mv/only_sphere.ftsl against the CUDA kernel's.
+  The design: a set's keys (Scene::motionSets, motionXf, motionT) are not evenly spaced -- the loader adds keys
+  where blending would stray (ftsl.h moveChildren) -- and OptiX's motion keys are; so a set is a 2-key matrix
+  motion transform an interval between consecutive keys ([T_i, T_i+1], OPTIX_MOTION_FLAG_START_VANISH and
+  END_VANISH so a ray sees only the interval its time is in), each over one GAS of the set's triangles where
+  the instant has them (a key's transform takes them from there), placed under the timed mask (kMaskTimed) in
+  the IAS beside the still geometry. Linear blending of the 3x4 entries is dMotionAt's (keyedAffineAt's), so the
+  pose is exact. A deforming mesh (vertexKeys) the same with 2-key motion GASes. Timed queries pass the path's
+  time to optixTraverse; the programs for motion compile with usesMotionBlur, and the traversable graph is three
+  deep (IAS, motion transform, GAS). A hit on such a triangle is rebuilt in world space once (dMotionAt at the
+  ray's time, the rest triangle carried: what dIntersectTriNow builds per candidate now). Moving custom
+  primitives (spheres, isosurfaces, curves) stay the movers' software test.
 - [ ] **RT-CURVES** (order 32) — hair through OptiX's built-in curves (`OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR`)
   instead of our intersection program. The same surface: our segment is a round cone, the convex hull of a
   sphere at each end (curve.h), which is exactly OptiX's round linear curve, a sphere swept along the
