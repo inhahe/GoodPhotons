@@ -34,7 +34,8 @@ reuses -- shows as a frame that differs from its own process's. So:
             again and found the same) and with `-frame-cache off`.
   eof       a -serve whose stdin is the NUL device renders its initial frame and ends within STOP_LIMIT s; one whose
             stdin is a request file with ^Z (DOS's end-of-file mark), on a line of its own or ending the last line,
-            renders the requests before it and stops there.
+            renders the requests before it and stops there; and so does one sent ^Z with no newline, its pipe left
+            open.
   channel   a -serve's stop-channel .run: before any frame it names no output (`out -`), so tools/clean_outputs.py
             protects no directory for it (the repo root least of all); after a frame, waiting, it still names that
             frame's output, whose directory the cleaner keeps.
@@ -228,15 +229,23 @@ def ftrace_stop(exe, pid):
     return subprocess.Popen([exe, "-stop", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
 
 
-def end(p, stopper=None):
-    """Wait up to STOP_LIMIT s for `p` to end; then end it by EOF if it has not. Its exit code if it ended in time,
-    else None. `stopper` (an ftrace -stop) is reaped as well."""
+def end(p, exe, stopper=None):
+    """Wait up to STOP_LIMIT s for `p` to end; then end it by EOF if it has not, and if that does not end it within
+    3 STOP_LIMIT s either (a frame still rendering reads no EOF), by `ftrace -stop` (`exe`'s; never a kill). Its exit
+    code if it ended in time, else None. `stopper` (an ftrace -stop, which bounds its own wait) is reaped as well."""
     try:
         code = p.wait(timeout=STOP_LIMIT)
     except subprocess.TimeoutExpired:
         code = None
         p.stdin.close()   # its way out: EOF
-        p.wait()
+        try:
+            p.wait(timeout=STOP_LIMIT * 3)
+        except subprocess.TimeoutExpired:
+            ftrace_stop(exe, p.pid).wait()
+            try:
+                p.wait(timeout=STOP_LIMIT * 3)
+            except subprocess.TimeoutExpired:   # it ignores the stop too: left running, named, never killed
+                print("  ftrace pid %d did not end after EOF and `ftrace -stop`; left running" % p.pid)
     if stopper is not None:
         stopper.wait()
     return code
@@ -270,7 +279,7 @@ def check_stop(exe, out, scenes):
     p, _ = serve(exe, ["-stop-exit", "75"])
     time.sleep(0.5)   # give the stop watcher a beat to start
     t0 = time.perf_counter()
-    code = end(p, ftrace_stop(exe, p.pid))
+    code = end(p, exe, ftrace_stop(exe, p.pid))
     took = time.perf_counter() - t0
     idle = code == 75 and took < STOP_LIMIT
     print("  stop   an idle -serve by ftrace -stop: exit %s in %.1f s   %s" % (code, took, "ok" if idle else "FAIL"))
@@ -305,7 +314,7 @@ def check_stop(exe, out, scenes):
     p.stdin.flush()
     began = rendering(lines, STOP_LIMIT)
     time.sleep(0.5)
-    code = end(p, ftrace_stop(exe, p.pid))
+    code = end(p, exe, ftrace_stop(exe, p.pid))
     p.drained.wait(STOP_LIMIT)
     got = status_lines(status, 3, 0)
     want = [("75", "1", scenes[k]) for k in range(3)]
@@ -324,7 +333,7 @@ def check_stop(exe, out, scenes):
     p.stdin.flush()
     began = rendering(lines, STOP_LIMIT)
     time.sleep(0.5)
-    code = end(p, ftrace_stop(exe, p.pid))
+    code = end(p, exe, ftrace_stop(exe, p.pid))
     p.drained.wait(STOP_LIMIT)
     skipped = [ln.strip() for ln in lines if ln.startswith("[serve] skipped")]
     want = ["[serve] skipped %s: stopped" % s for s in scenes[1:3]]
@@ -344,7 +353,7 @@ def check_stop(exe, out, scenes):
         except OSError as e:
             sent = False
             print("  stop   Ctrl-Break: cannot send one here (%s); skipped" % e)
-        code = end(p)
+        code = end(p, exe)
         p.drained.wait(STOP_LIMIT)
         if sent:
             shut = any(ln.startswith("[serve] shutdown") for ln in lines)
@@ -373,7 +382,7 @@ def queue_case(exe, out, scenes, label, long_first):
     p.stdin.flush()
     got = status_lines(status, 3, STOP_LIMIT)
     p.stdin.close()
-    code = end(p)
+    code = end(p, exe)
     want = [("0", "0", scenes[k]) for k in range(3)]
     good = got == want and code == 0 and all(os.path.exists(q) for q in pngs)
     print("  queue  three requests in one write, the first %d bytes long: %d of 3 answered, exit %s   %s"
@@ -437,13 +446,13 @@ def check_window(exe, out, scenes):
     began = rendering(lines, STOP_LIMIT)
     wins = live_windows(p.pid, STOP_LIMIT)
     if not wins:
-        end(p, ftrace_stop(exe, p.pid))
+        end(p, exe, ftrace_stop(exe, p.pid))
         print("  window no live window appeared (no desktop here?): skipped")
         return True
     import ctypes
     for w in wins:
         ctypes.WinDLL("user32").PostMessageW(w, 0x0010, 0, 0)   # WM_CLOSE
-    code = end(p)
+    code = end(p, exe)
     got = status_lines(status, 3, 0)
     want = [("75", "1", scenes[k]) for k in range(3)]
     good = began and code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:])
@@ -540,24 +549,30 @@ def check_cache(exe, out):
 
 
 def check_eof(exe, out, scenes):
-    """A -serve whose stdin is the NUL device (a driver's DEVNULL): its initial frame rendered, it ends at once."""
+    """A -serve whose stdin is the NUL device (a driver's DEVNULL): its initial frame rendered, it ends at once. Then
+    DOS's end-of-file mark (^Z): in a request file, and on an open pipe with no newline after it."""
     png = os.path.join(out, "eof.png")
     clear(png)
     t0 = time.perf_counter()
-    p = subprocess.Popen([exe, "-serve", "-in", scenes[0], "-o", png, "-mode", "R", "-device", "cpu", "-spp", "1"]
-                         + EXTRA, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, encoding="utf-8", errors="replace", cwd=ROOT)
-    try:
-        text, _ = p.communicate(timeout=STOP_LIMIT)
-        code = p.returncode
-    except subprocess.TimeoutExpired:
-        code = None
-        ftrace_stop(exe, p.pid).wait()
-        text, _ = p.communicate()
+    code, text = bounded([exe, "-serve", "-in", scenes[0], "-o", png, "-mode", "R", "-device", "cpu", "-spp", "1"]
+                         + EXTRA, subprocess.DEVNULL)
     took = time.perf_counter() - t0
-    good = code == 0 and "[serve] shutdown" in text and os.path.exists(png)
+    good = code == 0 and took < STOP_LIMIT and "[serve] shutdown" in text and os.path.exists(png)
     print("  eof    stdin the NUL device: exit %s in %.1f s, shut down %s   %s"
           % (code, took, "[serve] shutdown" in text, "ok" if good else "FAIL"))
+
+    # ^Z with no newline after it, the pipe left open: the request before the mark is rendered and the input ends
+    # there, without waiting for the writer to close it.
+    p, lines = serve(exe, ["-in", scenes[0], "-o", png, "-mode", "R", "-device", "cpu", "-spp", "1"] + EXTRA)
+    p.stdin.write(scenes[1] + chr(26))
+    p.stdin.flush()
+    code = end(p, exe)   # its own end, the pipe still open; else EOF and a stop
+    p.drained.wait(STOP_LIMIT)
+    dones = [ln.strip() for ln in lines if ln.startswith("[serve] done")]
+    open_z = code == 0 and dones == ["[serve] done " + s for s in scenes[:2]]
+    good &= open_z
+    print("  eof    ^Z with no newline, the pipe left open: exit %s, %d request(s) rendered of 2   %s"
+          % (code, len(dones), "ok" if open_z else "FAIL"))
 
     # A request file with DOS's end-of-file mark (`copy /a` writes one) and a stray line after it: the requests
     # before the mark are rendered, and the input ends there -- the mark on a line of its own, and at the end of
@@ -605,7 +620,7 @@ def check_channel(exe, out, scenes):
     time.sleep(0.3)
     after, dirs1 = look()
     p.stdin.close()
-    code = end(p)
+    code = end(p, exe)
     root = os.path.normcase(ROOT)
     here = os.path.normcase(os.path.dirname(os.path.abspath(png)))
     named = len(after) == 3 and after[2].startswith("out ") and \

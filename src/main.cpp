@@ -214,6 +214,7 @@ using SceneHoldPtr = std::unique_ptr<CudaSceneHold, void (*)(CudaSceneHold*)>;
 #include <shellapi.h>         // -shot: CommandLineToArgvW
 #pragma comment(lib, "shell32.lib")
 #include <psapi.h>            // ftalloc's memStat hook: this process's own commit charge
+#include <io.h>               // _isatty: stdout unbuffered unless it is a console
 #else
 #include <unistd.h>           // -serve's stdin reader: read()
 #include <cerrno>
@@ -18131,8 +18132,9 @@ static unsigned long long processStartTicks(long pid) {
 
 // This process's .run file, three lines: `what`, the line `ftrace -stop` lists it by ("<scene> ->
 // <output>"); its start, which tells it from a process that has since inherited a dead render's pid; and
-// `out <path>`, the output it writes now (`out` as given, made absolute; `out -` for none), by which
-// tools/clean_outputs.py keeps a live render's directory. Said again as what it does changes -- a -serve
+// `out <path>`, the output it writes now (`out` as given, made absolute), by which tools/clean_outputs.py
+// keeps a live render's directory. `out -` when there is none, or when `out` is not UTF-8 (the process's
+// code page, ftrace.manifest: argv always is, a -serve request's bytes need not be) and so names no path. Said again as what it does changes -- a -serve
 // process names the frame it renders, or that it waits -- and only then; written beside (<pid>.run.tmp,
 // which -stop reaps once its owner is gone) and renamed over the last, so a reader never finds it half
 // written.
@@ -18142,7 +18144,7 @@ static void stopChannelDescribe(const std::string& what, const std::string& out)
     if (startLine.empty()) startLine = "start " + std::to_string(processStartTicks(ftraceCurrentPid()));
     std::string outLine = "out -";
     if (!out.empty()) {
-        try {   // path's narrow constructor throws on bytes the code page refuses: then no output is named
+        try {   // path's narrow constructor throws on bytes that are not UTF-8
             std::error_code ec;
             const std::u8string a = std::filesystem::absolute(std::filesystem::path(out), ec).u8string();
             if (!ec) outLine = "out " + std::string(a.begin(), a.end());
@@ -21620,7 +21622,6 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                     res, resY,
                     gpuBackward ? "GPU" : (std::to_string(nThreads) + " CPU threads").c_str(),
                     lightLabel);
-        std::fflush(stdout);   // the render has started: a log read through a pipe says so now
         auto renderChunked = [&](long long sppTarget, const SppProgress* p) -> Film {
 #ifdef HAVE_CUDA
             if (rgbFast)      return renderBackwardRGBCuda(scene, cam, res, resY, sppTarget, diffraction, p,
@@ -23626,7 +23627,6 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             std::printf("mode %c: tracing until ~%.2g%% noise in %lld-photon batches at %dx%d on %s "
                         "(light=%s)%s (Ctrl-C to stop early) ...\n",
                         mode, noiseTarget, batchN, res, resY, backend.c_str(), lightLabel, resumeTag);
-        std::fflush(stdout);   // the render has started: a log read through a pipe says so now
         if (preview) { enableAnsiTerminal(); g_previewRows = 0; }  // fresh preview per render
         // Trap Ctrl-C (and Ctrl-Break) so a long/indefinite render stops cleanly (final image +
         // checkpoint) instead of losing the batch since the last periodic save.
@@ -32353,24 +32353,27 @@ static bool serveStopPending() {
 // a stop (serveStopPending) ends the wait. A line already received is handed out before a stop is heeded,
 // so the server answers every request it has. A ^Z, DOS's end-of-file mark (`copy /a` ends a file with one,
 // after the last line's newline or in its place), ends the input where it stands, as the CRT's text mode had
-// it; a console reports its own ^Z as the end (serveInput).
+// it, whether or not a newline or the writer's close follows; a console reports its own ^Z as the end
+// (serveInput).
 static ServeWait serveNextLine(std::string& line) {
     ServeInput& in = serveInput();
     std::unique_lock<std::mutex> g(in.mu);
     for (;;) {
         if (in.eofMark) return ServeWait::ended;
         const size_t nl = in.buf.find('\n');
+        const size_t upTo = nl == std::string::npos ? in.buf.size() : nl;   // the first line, or all there is
+        const char* mark = static_cast<const char*>(std::memchr(in.buf.data(), '\x1a', upTo));
+        if (mark) {   // the input's end, the line before the mark its last request
+            line.assign(in.buf.data(), (size_t)(mark - in.buf.data()));
+            in.buf.clear();
+            in.eofMark = true;
+            if (line.find_first_not_of(" \t\r\n") == std::string::npos) return ServeWait::ended;
+            return ServeWait::line;
+        }
         if (nl != std::string::npos || (in.ended && !in.buf.empty())) {
             const size_t len = nl == std::string::npos ? in.buf.size() : nl + 1;
             line.assign(in.buf, 0, len);
             in.buf.erase(0, len);
-            const size_t eof = line.find('\x1a');
-            if (eof != std::string::npos) {
-                line.resize(eof);
-                in.buf.clear();
-                in.eofMark = true;
-                if (line.find_first_not_of(" \t\r\n") == std::string::npos) return ServeWait::ended;
-            }
             return ServeWait::line;
         }
         if (in.ended) return ServeWait::ended;
@@ -33032,6 +33035,14 @@ static int runShot(int argc, char** argv, int at) {
 // spectral-library resolver) into a clean message + non-zero exit, instead of a
 // silent fall-through to a default illuminant that would render the wrong thing.
 int main(int argc, char** argv) {
+    // stdout unbuffered unless it is a console (which is already): a driver reading it through a pipe sees
+    // each line as it is printed -- a render's start, its progress -- a crash loses none of it, and in a
+    // log that merges the two it falls in order with stderr. (MSVC has no line buffering: _IOLBF is full.)
+#ifdef _WIN32
+    if (!_isatty(_fileno(stdout))) std::setvbuf(stdout, nullptr, _IONBF, 0);
+#else
+    if (!isatty(fileno(stdout))) std::setvbuf(stdout, nullptr, _IONBF, 0);
+#endif
     // Teach the console to decode our UTF-8 and interpret our ANSI escapes, BEFORE anything
     // can print. This has to precede the -stop branch below, because that branch prints the
     // running-render list -- which contains an em dash -- and then returns without ever
