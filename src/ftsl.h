@@ -281,6 +281,7 @@ struct Block {
 // `-legacy-parser` while the grammar proved itself; it was deleted in 0.79.0 after the
 // corpus differ held at MATCH 2595/2595 across ten releases.)
 #include "gpda/ftsl_frontend.hpp"
+#include "framecache.h"   // a -serve shot's products kept from frame to frame (after Block)
 
 namespace ftsl {
 
@@ -1095,6 +1096,7 @@ public:
     }
 
     bool build(std::vector<Block>& blocks, Loaded& L) {
+        L.scene.accelStore = activeFrameCache();   // a -serve shot's world BVH and near data, by their inputs
         // FTRACE_LOADSTATS=2: each pass's time, printed as the build ends (however it ends).
         struct PassLaps {
             bool on = false;
@@ -11625,10 +11627,17 @@ inline bool expandIncludes(std::vector<Block>& blocks, const std::string& fromFi
                 return false;
             }
         std::stringstream ss; ss << f.rdbuf();
+        const std::string text = ss.str();
         std::vector<Block> sub;
-        std::string perr;
-        if (!ftsl_gpda::parse(ss.str(), sub, perr)) { err = "in included file " + path + ": " + perr; return false; }
-        detail::tagSource(sub, path);                                // nested includes retag their own below
+        // A -serve shot's frames include the same files: the parse of one (seconds, for a generated file of hair
+        // guides) is the last frame's where the file's path and bytes are its (FrameCache).
+        FrameCache* fc = activeFrameCache();
+        if (!fc || !fc->takeInclude(path, text, sub)) {
+            std::string perr;
+            if (!ftsl_gpda::parse(text, sub, perr)) { err = "in included file " + path + ": " + perr; return false; }
+            detail::tagSource(sub, path);                            // nested includes retag their own below
+            if (fc) fc->keepInclude(path, text, sub);
+        }
         chain.push_back(key);
         if (!expandIncludes(sub, path, chain, err, depth + 1)) return false;
         chain.pop_back();

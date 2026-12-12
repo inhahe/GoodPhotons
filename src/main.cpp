@@ -24528,7 +24528,9 @@ static void printHelp(const char* prog) {
 "  -serve                resident loop: re-render scene paths streamed on stdin; a line\n"
 "                        frame<TAB>arg<TAB>... renders with these args after the command line's\n"
 "                        (its -in dropped), and -serve-status <file> appends each such frame's\n"
-"                        exit code, stopped flag and -in to that file\n"
+"                        exit code, stopped flag and -in to that file; a frame's load takes the\n"
+"                        last frame's include parses, world BVH and near data where their inputs\n"
+"                        are the same, unless -frame-cache off\n"
 "  -shot <scene.py>      render a loom file as a shot, every frame (loom.shot runs it):\n"
 "                        -frames A B, -shot-length N, -fps F, -open|-loop, -shutter O C,\n"
 "                        -motion A B KEYS, -no-motion, -name, -outdir, -mp4, -func, -no-window\n"
@@ -24780,6 +24782,7 @@ static int run(int argc, char** argv) {
     bool checkTriNormalOnly = false;
     bool checkSphereQueryOnly = false;
     bool checkBoxQueryOnly = false;
+    bool checkFrameCacheOnly = false;
     bool checkSunLegOnly = false;
     bool checkBvhParallelOnly = false;
     // -roiboxes and its gates. The defaults are deliberately strict: this tool's whole
@@ -25245,6 +25248,8 @@ static int run(int argc, char** argv) {
                 bt.blas, bt.bvh, bt.primNear, bt.total - bt.blas - bt.bvh - bt.primNear, ltim.msFur,
                 ltim.msTexBlocks, ltim.msBakes, ltim.msSettle,
                 other - ltim.msFur - ltim.msTexBlocks - ltim.msBakes - ltim.msSettle);
+            if (const ftsl::FrameCache* fc = ftsl::activeFrameCache())
+                std::fprintf(stderr, "[loadstats]   frame cache: %s\n", fc->summary().c_str());
         }
         fromFtsl = true;
         std::printf("[ftsl] loaded scene from %s\n", inFile);
@@ -25904,9 +25909,11 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-resume")) resume = true;
         else if (!std::strcmp(argv[i], "-checkpoint")) wantCheckpointFlag = true;
         else if (!std::strcmp(argv[i], "-in") && i + 1 < argc) ++i; // handled in pre-scan
-        else if (!std::strcmp(argv[i], "-serve") || !std::strcmp(argv[i], "-serve-status")) {
-            // The resident loop and its status file: driven by main() and runServe, ignored here. (One branch,
-            // and no statement nested in it: this chain is at MSVC's nesting limit, C1061.)
+        else if (!std::strcmp(argv[i], "-serve") || !std::strcmp(argv[i], "-serve-status") ||
+                 !std::strcmp(argv[i], "-frame-cache")) {
+            // The resident loop, its status file and its frame cache: driven by main() and runServe, ignored here.
+            // (One branch, and no statement nested in it: this chain is at MSVC's nesting limit, C1061.) Each
+            // but -serve takes a value.
             i += (argv[i][6] != '\0' && i + 1 < argc) ? 1 : 0;
         }
         // Retired in 0.79.0 along with the hand-written parser they selected. Accepted so
@@ -25927,6 +25934,7 @@ static int run(int argc, char** argv) {
         // one once it nears ~100 links.
         if (!std::strcmp(argv[i], "-checkspherequery")) checkSphereQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checkboxquery")) checkBoxQueryOnly = true;
+        else if (!std::strcmp(argv[i], "-checkframecache")) checkFrameCacheOnly = true;
         else if (!std::strcmp(argv[i], "-checksunleg")) checkSunLegOnly = true;
         else if (!std::strcmp(argv[i], "-no-modes") || !std::strcmp(argv[i], "-nomodes")) g_noObjectModes = true;
         // Mode J's beam map (JBeams); here because segment 2 is full.
@@ -26262,6 +26270,7 @@ static int run(int argc, char** argv) {
     if (checkTriNormalOnly) return checkTriNormal(); // ditto (intersectTri's side/normal convention)
     if (checkSphereQueryOnly) return bvhSphereQuerySelfTest() ? 0 : 1;  // ditto (Bvh::traverseSphere)
     if (checkBoxQueryOnly) return bvhBoxQuerySelfTest() ? 0 : 1;        // ditto (Bvh::traverseBox)
+    if (checkFrameCacheOnly) return ftsl::FrameCache::selfTest() ? 0 : 1;   // ditto (-serve's frame cache)
     if (checkSunLegOnly)   return checkSunLeg();   // ditto (sunLegFactor's inverse, HAZE-BLUR-INVERSE-TR)
     if (checkBvhParallelOnly) return bvhParallelSelfTest() ? 0 : 1;     // parallel build == serial build
     if (checkMeshFormatsOnly) return checkMeshFormats(); // ditto (OBJ/PLY/STL agree on the same cube)
@@ -32385,10 +32394,10 @@ static ServeWait serveNextLine(std::string& line) {
 //   stdout  "[serve] shutdown"           on exit
 //
 // Every rendered scene reuses the *same* CLI flags (-mode/-n/-r/-window/-o/…) given
-// on the -serve command line; only the -in path is swapped per frame. Honest scope:
-// this delivers the resident-process win only. It does NOT yet do incremental delta
-// rendering, static-geometry/BVH caching between frames, or a reduced preview LOD —
-// each frame is a full independent render. The live window is created lazily on the
+// on the -serve command line; only the -in path is swapped per frame. Each frame is a full
+// independent render, its load made afresh but for what the frame cache (framecache.h;
+// -frame-cache on|off) holds from the last frame's, made from the same inputs: an included
+// file's parse, the world BVH, the near data. The live window is created lazily on the
 // first frame and keeps that first frame's resolution for the session.
 //
 // A SHOT's frames (loom.shot, a process a shot): a request line `frame<TAB>arg<TAB>arg…`
@@ -32409,8 +32418,22 @@ static ServeWait serveNextLine(std::string& line) {
 // renders, or as waiting.
 static int runServe(int argc, char** argv, int inValPos) {
     const char* statusPath = nullptr;   // -serve-status
-    for (int i = 1; i + 1 < argc; ++i)
-        if (!std::strcmp(argv[i], "-serve-status")) statusPath = argv[i + 1];
+    bool cacheFrames = true;            // -frame-cache on|off
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "-serve-status") && i + 1 < argc) statusPath = argv[i + 1];
+        if (!std::strcmp(argv[i], "-frame-cache")) {
+            const char* v = i + 1 < argc ? argv[i + 1] : "";
+            if (std::strcmp(v, "on") && std::strcmp(v, "off")) {
+                std::fprintf(stderr, "error: -frame-cache takes on or off, not `%s`\n", v);
+                return 2;
+            }
+            cacheFrames = !std::strcmp(v, "on");
+        }
+    }
+    // What a frame's load made, for the next frame's (framecache.h): every load in this process consults it.
+    const char* verifyEnv = std::getenv("FTRACE_CACHE_VERIFY");   // each hit made afresh too, and compared
+    ftsl::FrameCache frameCache(verifyEnv && *verifyEnv && std::strcmp(verifyEnv, "0") != 0);
+    ftsl::FrameCacheScope frameCacheScope(cacheFrames ? &frameCache : nullptr);
     readStopExitArg(argc, argv);   // now, not by a frame's parse: a stop before the first frame exits with it too
     // Ctrl-C asks for the clean stop for the server's whole life, not only while a frame's driver traps it.
     StopSignalGuard sigGuard;
@@ -32429,18 +32452,22 @@ static int runServe(int argc, char** argv, int inValPos) {
     // stopped. The stop is then cleared and Ctrl-C armed again: a Ctrl-C was that frame's, and an
     // external stop stays in g_extStopRequested, a closed window closed, either of which ends the wait
     // for the next request.
-    auto render = [](int ac, char** av, bool& stopped) {
+    // A frame that fails or is stopped keeps the frame cache as it was (FrameCache::endFrame).
+    auto render = [&](int ac, char** av, bool& stopped) {
         g_finishReason.clear();   // the live window's last word is the last frame's
+        frameCache.beginFrame();
         int frc = 1;
         try {
             frc = run(ac, av);
         } catch (const std::bad_alloc&) {
+            frameCache.clear();   // the memory it holds is the next frame's
             reportHostOutOfMemory();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[serve] error: %s\n", e.what());
             noteFinishReason("stopped by an error");
         }
         stopped = g_stopRequested != 0;
+        frameCache.endFrame(frc == 0 && !stopped);
         if (frc == 0 && g_stopExitCode != 0 && stopped) frc = g_stopExitCode;
         clearStop();
         StopSignalGuard::arm();

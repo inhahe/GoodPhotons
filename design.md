@@ -12650,8 +12650,42 @@ waits for the frame to finish, then ends the process by closing its stdin.
 a second a frame, and one live window. A frame's load is the rest (gallery_rain, 0.473.9, warm: some
 22 s, of which the primitives' near data 9.3 s, the mesh files 3.3-3.8 s, parsing an included 8 MB file of
 hair guides 3.1 s, the world BVH 2.9 s; `FTRACE_LOADSTATS=1`, `=2` for every pass), which the later stages
-of ANIM-UNIFY (TODO.md) take on in this process: caches across frames by content, the still part of the
-scene built once.
+of ANIM-UNIFY (TODO.md) take on in this process: caches across frames by content (the frame cache,
+below, holds the first of them), the still part of the scene built once.
+
+**The frame cache (ANIM-UNIFY stage b, 0.474.0).** A `-serve` server keeps what one frame's load made
+for the next frame's: `framecache.h FrameCache`, owned by `runServe` and reached through
+`activeFrameCache()` while it serves (null otherwise, so a lone render consults nothing). Each product
+is keyed by a 128-bit XXH3 hash (`contentkey.h ContentHasher`; xxHash 0.8.3, BSD-2, vendored in
+`src/third_party/`) of everything it is a function of, never by an address or a name, so a frame that
+changes an input misses and makes the product afresh:
+
+- an included file's parsed blocks, by its resolved path and its bytes (`expandIncludes`; the blocks
+  tagged with the path, before their own includes expand, so a nested file is read again each frame);
+- the world BVH, by the primitive boxes it is built over (`Scene::buildBvh`);
+- the primitives' near data, by the primitive counts, `eps`, and every primitive's box and feature size
+  (`Scene::buildPrimNear`; the neighbour query reads only those, as the tree it walks holds each box,
+  and its atomic min is order-free). The inputs reach the hasher in runs (`AccelStore::NearFeed`), so
+  they are never held whole twice.
+
+The scene reaches the cache through `AccelStore` (scene.h), an interface of raw inputs, so the hashing
+stays out of a header the device code includes. The cache shares nothing with a scene: a product is
+copied in as it is offered and out as it is taken, since later passes write into what they hold. For
+the blocks that is a deep copy (`deepCopy`): a `Value`'s nested block and array are `shared_ptr`s, and the
+loader marks every statement it reads (`Stmt::used`), so a shared nested block would carry one frame's
+reads into the next and hide its unknown-key warnings. A frame that ends well drops every entry it did
+not use, so the cache holds at most one frame's products. A failed or stopped frame drops nothing, and a
+stopped build offers nothing (a BVH whose build a stop cut short is coarse, `Bvh::stopped`; a stopped
+near-data pass returns before offering). A frame that runs out of host memory empties the cache.
+`-frame-cache off` turns it off. `FTRACE_LOADSTATS=1` reports each frame's hits and misses and what the
+cache holds. `FTRACE_CACHE_VERIFY=1` makes every hit afresh as well, compares it with what the cache held
+(blocks by content, the BVH and near data bit for bit), and reports a difference as `[framecache] VERIFY
+FAILED`: a key that misses an input. `-checkframecache` tests the cache's contract without a scene, and
+`tools/check_serve_shot.py cache` runs it, then renders frames that hit, miss and partly hit the cache.
+It requires their hit and miss counts, images byte-identical to each frame's own process (with the cache,
+under verification, and off), and verification's every hit the same. On gallery_rain the second frame of a
+`-serve` loads in 9.1 s against 22-25 s (the BVH 0.5 s against 3.0, the near data 0.4 s against 9.4, the
+guides' parse taken), and the cache holds 911 MB.
 
 ## A dispersive film index, and titania (0.402.0)
 

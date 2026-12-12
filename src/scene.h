@@ -14,6 +14,7 @@
 #include <map>
 #include <chrono>
 #include <unordered_map>
+#include <functional>
 #include "geometry.h"
 #include "rng.h"
 #include "bvh.h"
@@ -1913,6 +1914,25 @@ inline double emitterSamplePoint(const Scene& scene, const Emitter& em, double u
                                  Vec3& y, Vec3& nOut, double* areaScaleOut = nullptr,
                                  Pcg32* rng = nullptr);
 
+// Acceleration structures kept from one build to another by their INPUTS (a -serve server's frame cache, ftsl
+// FrameCache, keys them by those inputs' content): Scene::build takes the world BVH, or the primitives' near data,
+// from the store where it holds one made from exactly the inputs at hand, and builds and offers it otherwise.
+// Each is a pure function of the inputs it is offered with, so a scene built from the store is the scene built
+// afresh. Keys are the store's: the device code includes this header, and the hashing stays out of it.
+struct AccelStore {
+    virtual ~AccelStore() = default;
+    // The world BVH over `boxes` (collectPrimBoxes'): copied into `out` where the store holds one built over exactly
+    // these boxes, else false.
+    virtual bool takeBvh(const std::vector<Aabb>& boxes, Bvh& out) = 0;
+    virtual void keepBvh(const std::vector<Aabb>& boxes, const Bvh& bvh) = 0;
+    // The near data's inputs, fed to `sink` in order by a NearFeed: everything buildPrimNear reads (the primitive
+    // counts, eps, each primitive's box and feature size). In runs, so the inputs are never held whole twice.
+    using NearSink = std::function<void(const void* bytes, size_t n)>;
+    using NearFeed = std::function<void(const NearSink&)>;
+    virtual bool takePrimNear(const NearFeed& feed, std::vector<float>& out) = 0;
+    virtual void keepPrimNear(const NearFeed& feed, const std::vector<float>& nearData) = 0;   // (`near`: a windows.h macro)
+};
+
 struct Scene {
     // Distinct for every Scene constructed in the process (copies share it, being the same
     // content): a key for per-scene caches that must not mistake one load for another just
@@ -1934,6 +1954,9 @@ struct Scene {
     // Per material: whether a triangle or a sphere shows it, its compound's lobes included (surfaceMaterials).
     // Derived by build(), as the run's mode checks ask it for every camera of a flyby.
     std::vector<char> matOnSurface;
+    // Where build() takes the world BVH and the near data from, and offers them to, by their inputs (AccelStore);
+    // none outside a -serve server. Not owned.
+    AccelStore* accelStore = nullptr;
     std::vector<Tri> tris;
     std::vector<Sphere> spheres;
     std::vector<Implicit> implicits;   // isosurfaces / metaballs / (smooth) CSG
@@ -5900,12 +5923,30 @@ struct Scene {
             const MeshInstance& inst = instances[g - nC];
             return blasMin[(size_t)inst.blasId] / inst.curvScale;
         };
+        // Everything the near data is made from, for the store's key: the counts, eps, each primitive's box and size.
+        const AccelStore::NearFeed feed = [&](const AccelStore::NearSink& sink) {
+            const uint64_t head[6] = {nT, nS, nI, nC, (uint64_t)instances.size(), 0};
+            sink(head, sizeof head);
+            sink(&eps, sizeof eps);
+            struct Rec { Aabb box; double size; };
+            std::vector<Rec> run;
+            run.reserve(1 << 14);
+            for (size_t g = 0; g < n; ++g) {
+                run.push_back({primBox(g), sizeOf(g)});
+                if (run.size() == run.capacity()) { sink(run.data(), run.size() * sizeof(Rec)); run.clear(); }
+            }
+            if (!run.empty()) sink(run.data(), run.size() * sizeof(Rec));
+        };
+        if (accelStore && accelStore->takePrimNear(feed, primNear)) return;
         std::vector<int> smallFeat;   // (`small` is a macro in the Windows headers)
         for (size_t g = 0; g < n; ++g) {
             const double sz = sizeOf(g);
             if (sz > 0.0 && 1e-3 * sz < eps) smallFeat.push_back((int)g);
         }
-        if (smallFeat.empty()) return;
+        if (smallFeat.empty()) {
+            if (accelStore) accelStore->keepPrimNear(feed, primNear);
+            return;
+        }
         const auto bitsOf = [](float f) { uint32_t u; std::memcpy(&u, &f, sizeof u); return u; };
         std::vector<std::atomic<uint32_t>> nearBits(n);
         const uint32_t none = bitsOf(FLT_MAX);
@@ -5933,12 +5974,16 @@ struct Scene {
             const uint32_t u = nearBits[g].load(std::memory_order_relaxed);
             std::memcpy(&primNear[g], &u, sizeof u);
         }
+        if (accelStore) accelStore->keepPrimNear(feed, primNear);
     }
 
     void buildBvh() {
         std::vector<Aabb> boxes;
         collectPrimBoxes(boxes, /*dropHair=*/false, nullptr);
-        bvh.build(boxes);
+        if (!accelStore || !accelStore->takeBvh(boxes, bvh)) {
+            bvh.build(boxes);
+            if (accelStore && !bvh.stopped) accelStore->keepBvh(boxes, bvh);   // a stopped build is coarse
+        }
         bvhMove.clear(); movePrim.clear(); motionSegments_ = 0;
         useStillTree_ = false; bvhStill = Bvh{}; stillPrim.clear(); bvhStillNoHair = Bvh{}; stillNoHairPrim.clear();
         if (hasMotion()) buildMoveTrees();

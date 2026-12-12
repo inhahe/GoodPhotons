@@ -26,6 +26,12 @@ reuses -- shows as a frame that differs from its own process's. So:
             neither queued one, and ends the process with -stop-exit's code; the same with two plain paths queued,
             each said skipped; and Ctrl-Break at an idle server (sent to its own process group) ends it cleanly with
             -stop-exit's code. Each stop waits for the frame's render to have begun.
+  cache     the frame cache: its contract without a scene (-checkframecache), then four frames of the box scene, its
+            glass sphere in an included file, through one -serve with FTRACE_LOADSTATS on -- the include, the world
+            BVH and the near data taken from the last frame where their inputs are its, made again where not (f1 a
+            colour changed: 3 hits; f2 a sphere moved: the include only; f3 f1's geometry again, which f2 dropped) --
+            each frame identical to its own process's, with the cache, under FTRACE_CACHE_VERIFY (every hit made
+            again and found the same) and with `-frame-cache off`.
   eof       a -serve whose stdin is the NUL device renders its initial frame and ends within STOP_LIMIT s; one whose
             stdin is a request file with ^Z (DOS's end-of-file mark), on a line of its own or ending the last line,
             renders the requests before it and stops there.
@@ -41,6 +47,7 @@ Exits 1 on any failure.
 """
 import argparse
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -56,7 +63,7 @@ NL = chr(10)
 TAB = chr(9)
 FRAMES = 4
 STOP_LIMIT = 20.0
-PARTS = ("frames", "loom", "queue", "eof", "channel", "stop", "window")   # what --only names
+PARTS = ("frames", "loom", "queue", "cache", "eof", "channel", "stop", "window")   # what --only names
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from boxscene import SCENE, clear, same_pfm  # noqa: E402
 # (label, flags, budget): each configuration's render flags, every frame the same, and the flag of its budget,
@@ -186,11 +193,11 @@ def rendering(lines, limit):
     return False
 
 
-def bounded(args, stdin):
+def bounded(args, stdin, env=None):
     """ftrace `args` run to its end with `stdin`, given up to 3 STOP_LIMIT s, then stopped (`ftrace -stop`, never
     killed): (exit code, None where it had to be stopped; its output)."""
     p = subprocess.Popen(args, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         encoding="utf-8", errors="replace", cwd=ROOT)
+                         encoding="utf-8", errors="replace", cwd=ROOT, env=env)
     try:
         text, _ = p.communicate(timeout=STOP_LIMIT * 3)
         return p.returncode, text
@@ -445,6 +452,93 @@ def check_window(exe, out, scenes):
     return good
 
 
+def check_cache(exe, out):
+    """The frame cache (framecache.h). Its contract without a scene (`-checkframecache`: copies that share nothing,
+    hits by content, eviction, FTRACE_CACHE_VERIFY's report). Then frames of the box scene, its glass sphere in an
+    included file, rendered by one -serve with FTRACE_LOADSTATS on -- f0 fresh, f1 only a colour changed (the
+    include, the world BVH and the near data all taken from f0's load), f2 the diffuse sphere moved (the include
+    taken, the BVH and near data made again), f3 f1's geometry again (made again: f2's load dropped what it did not
+    use) -- each frame byte-identical to its own process, the hits and misses as stated, the include's unread
+    nested key warned of in every frame (the cache keeps a parse as parsed, before a load reads it); the same under
+    FTRACE_CACHE_VERIFY=1, every hit made again and found the same; and with `-frame-cache off`, no cache."""
+    rc, text = run(exe, ["-checkframecache"])
+    ok = rc == 0 and "[checkframecache] PASS" in text
+    print("  cache  -checkframecache   %s" % ("ok" if ok else "FAIL" + NL + text[-1500:]))
+    inc = os.path.join(out, "cache_inc.ftsl")
+    with open(inc, "w", encoding="utf-8", newline="") as f:
+        f.write('material "incmat" {' + NL + "    type layered" + NL + "    ior 1.5" + NL +
+                "    coat { roughness 0.05  bogus_nested 1 }" + NL + '    layer "white" 1.0' + NL + "}" + NL +
+                "sphere { center 0.72 0.15 0.35  radius 0.12  material glass }" + NL)
+    glass = "sphere {{ center 0.72 0.15 0.35  radius 0.12  material glass }}" + NL
+    assert SCENE.count(glass) == 1, "boxscene's glass sphere changed: rebuild this case"
+    template = SCENE.replace(glass, 'include "cache_inc.ftsl"' + NL)
+    frames = [dict(x=0.3, r=0.2, g=0.6, b=0.3), dict(x=0.3, r=0.7, g=0.2, b=0.3), dict(x=0.5, r=0.7, g=0.2, b=0.3),
+              dict(x=0.3, r=0.2, g=0.6, b=0.3)]
+    want_hits = [(0, 3), (3, 0), (1, 2), (1, 2)]   # (hits, misses) a frame
+    scenes = []
+    for k, v in enumerate(frames):
+        p = os.path.join(out, "cache%d.ftsl" % k)
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(template.format(**v))
+        scenes.append(p)
+    common = ["-mode", "R", "-device", "cpu", "-spp", "4"] + EXTRA
+    outs = {}
+    runs = (("on", [], {}), ("verify", [], {"FTRACE_CACHE_VERIFY": "1"}), ("off", ["-frame-cache", "off"], {}))
+    for label, extra, env in runs:
+        status = os.path.join(out, "cache_%s_status.txt" % label)
+        if os.path.exists(status):
+            os.remove(status)
+        pngs = [os.path.join(out, "cache_%s%d.png" % (label, k)) for k in range(len(scenes))]
+        for q in pngs:
+            clear(q)
+        reqs = os.path.join(out, "cache_%s_requests.txt" % label)
+        with open(reqs, "w", encoding="utf-8", newline="") as f:
+            f.write("".join("frame" + TAB + TAB.join(["-in", s, "-o", q]) + NL for s, q in zip(scenes, pngs)))
+        with open(reqs, "rb") as fin:
+            code, text = bounded([exe, "-serve", "-serve-status", status] + common + extra, fin,
+                                 env=dict(os.environ, FTRACE_LOADSTATS="1", **env))
+        got = [tuple(int(n) for n in m) for m in re.findall(r"frame cache: (\d+) hit\(s\), (\d+) miss\(es\)", text)]
+        outs[label] = pngs
+        if code != 0:
+            ok = False
+            print("  cache  -serve (frame cache %s) exit %s   FAIL" % (label, code))
+        warned = text.count("unknown key 'bogus_nested'")
+        good = warned == len(scenes)
+        ok &= good
+        print("  cache  frame cache %s: the include's unread nested key warned %d time(s) in %d frames   %s"
+              % (label, warned, len(scenes), "ok" if good else "FAIL"))
+        if label == "off":
+            if got:
+                ok = False
+                print("  cache  -frame-cache off still reports a cache: %s   FAIL" % got)
+            continue
+        good = got == want_hits
+        ok &= good
+        print("  cache  frame cache %s: hits and misses a frame %s (want %s)   %s"
+              % (label, got, want_hits, "ok" if good else "FAIL"))
+        if label == "verify":
+            checked = [tuple(int(n) for n in m) for m in re.findall(r"verified (\d+) hit\(s\), (\d+) FAILED", text)]
+            want = [(h, 0) for h, _ in want_hits]
+            good = checked == want and "VERIFY FAILED" not in text
+            ok &= good
+            print("  cache  FTRACE_CACHE_VERIFY: (hits made again, differing) a frame %s (want %s)   %s"
+                  % (checked, want, "ok" if good else "FAIL"))
+    sep = [os.path.join(out, "cache_sep%d.png" % k) for k in range(len(scenes))]
+    for s, q in zip(scenes, sep):
+        clear(q)
+        rc, text = run(exe, common + ["-in", s, "-o", q])
+        if rc != 0:
+            ok = False
+            print("  cache  a frame's own process failed (exit %d):%s%s" % (rc, NL, text[-400:]))
+    for label, _, _ in runs:
+        same = [same_pfm(a, b) for a, b in zip(outs[label], sep)]
+        good = all(same)
+        ok &= good
+        print("  cache  frame cache %s: frames identical to their own processes' %s   %s"
+              % (label, " ".join("yes" if s else "NO" for s in same), "ok" if good else "FAIL"))
+    return ok
+
+
 def check_eof(exe, out, scenes):
     """A -serve whose stdin is the NUL device (a driver's DEVNULL): its initial frame rendered, it ends at once."""
     png = os.path.join(out, "eof.png")
@@ -551,6 +645,8 @@ def main():
             ok &= check_loom(exe, a.out, scenes, *r_cpu)
     if "queue" in parts:
         ok &= check_queue(exe, a.out, scenes)
+    if "cache" in parts:
+        ok &= check_cache(exe, a.out)
     if "eof" in parts:
         ok &= check_eof(exe, a.out, scenes)
     if "channel" in parts:

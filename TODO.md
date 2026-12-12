@@ -275,6 +275,15 @@ Each names the section its line is in.
        and mesh inserted before the cached ones), miss (the skin moved), and a same-size rewrite of an asset
        with its mtime restored -- each byte-identical to its own process, with the hits asserted from
        `[loadstats] cache` lines.
+       **Step 1 done (0.474.0):** the cache (framecache.h, design.md *The frame cache*), keyed by XXH3-128 of the
+       inputs: an include's parsed Blocks (path and bytes), and -- moved here from stage c, as a key of the
+       primitive boxes is cheap -- the world BVH and the near data. FTRACE_CACHE_VERIFY remakes every hit and
+       compares; `-checkframecache` and check_serve_shot's `cache` part test it. gallery_rain's second frame in
+       one -serve loads in 9.1 s against 22-25 s (scene build 2.0 s against 13.6: the BVH 0.5, the near data
+       0.4; the guides' parse taken), every hit verified identical; the cache holds 911 MB. Left of that frame:
+       geometry 5.2 s (the mesh files 3.6 of it), the scene build's rest 1.1, fur 0.65, media 0.55, texture
+       blocks 0.3. Next: **2 mesh files and their textures** (file identity by bytes), then fur and texture
+       blocks; a frame where anything moves misses the BVH and near data, which is stage c's.
     c. **The still part built once**: a frame's scene split into what matches the last frame's and what does
        not, the still part's BVH, device upload and OptiX GAS kept and the rest rebuilt (rigid movers as
        instances: a transform and the top level a frame). The still flyby is this with nothing moving.
