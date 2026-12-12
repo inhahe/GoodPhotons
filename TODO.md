@@ -199,7 +199,8 @@ Each names the section its line is in.
     save a `-herosplit` render (4.5).
 29c. ~~**RT-SHADE** (4.5) — the rest of the way to ~5x: the stack was not what the shading pays; memory waits,
     instruction misses and call overhead are.~~ Done, 0.453.7-0.453.9: 3.16x the CUDA walk.
-30. **RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.
+30. ~~**RT-MODES** (4.5) — the other GPU modes on the RT cores, M first (the flyby's), then D and J, U, S, B.~~
+    Done, 0.458.0-0.468.0: every GPU mode's kernels on the RT cores (stages 1-7c in 4.5).
     Measured 2026-12-07: mode M on rtbench_meshes spends 2/3 of its GPU time in kTrace (the photon pass,
     which modes A, B, C and S share through launchForward) and 1/3 in kGather -- kTrace first serves five
     modes. The flyby's scene, gallery_rain (19 spheres, 41 isosurfaces, 16 M hair segments, a camera-hidden
@@ -920,7 +921,7 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   ~17 % call and convergence overhead, ~13 % local loads and stores. Profile again on 0.453.4, then: the
   common path's programs fused (a diffuse vertex's NEE inline in the loop), the scene's data through the
   read-only path, fewer by-value structs across direct calls; each step timed paired, check_rtcores passing.
-- [ ] **RT-MODES** (order 30) — the other modes' kernels as raygens, as kBackward's is (design.md, *The OptiX
+- [x] **RT-MODES** (order 30; 0.458.0-0.468.0, every stage below done) — the other modes' kernels as raygens, as kBackward's is (design.md, *The OptiX
   render build*): M first (its photon pass and its gather; gallery_rain's flyby is mode M), then D and J
   (BDPT's heavier call tree), U, S and B. Each needs its own direct-callable list and stack; the footprint
   walk (`dForEachCrossing`, modes M and S) an any-hit program enumerating faces.
