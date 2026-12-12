@@ -213,6 +213,26 @@ Each names the section its line is in.
 32. **RT-CURVES** (4.5) — hair through OptiX's built-in curves rather than our intersection program
     (2026-12-08, at the user's word). After RT-MODES: on this card OptiX's curve test runs in software too
     (NVIDIA's tuned one), so its gain is unmeasured, where kTrace's serves five modes for certain.
+33. **ANIM-UNIFY** (4.6) — one notion of animation instead of two (2026-12-12, at the user's word). Today a
+    still scene's flyby (`camera_path` / `camera_orbit` / `camera_curve`: many cameras, one process) is a mode
+    of its own, sharing the scene's load and acceleration structures, mode M's photon map and modes A, B and C's
+    forward flight across its frames; a scene that moves is loom's per-frame scenes, rendered by `-shot` a process
+    a frame (0.6 s of start-up and a whole load each), sharing nothing. The user found the camera array hardly
+    faster. The agenda:
+    1. ~~**Measure** what the sharing buys~~ (2026-12-12, `scraps/_anim/anim_cmp.py`): 12 frames at 640x360,
+       the same per-frame budget, one camera array against a process a frame as `-shot` runs them --
+       rtbench_meshes R 3.7x, M 6.2x, J 2.0x, B 8.0x; gallery_rain R 3.0x, M 2.1x, J 3.7x faster as an array. Even
+       mode R, which shares no light side, pays a process a frame 4 s (rtbench_meshes) to 29 s (gallery_rain) of
+       load, context and modules; the shared light side adds the rest. A long frame hides the overhead (a
+       3-minute gallery_rain frame: some 16 %), which is likely what made the array look no faster.
+    2. So the sharing stays, and animation joins it: one animation path whose frames reuse what has not changed
+       since the last -- the scene, its acceleration structures and the GPU context within the process always
+       (refit or rebuilt where the scene moved), the light side where nothing moves -- the still flyby the
+       special case of it, not a mode of its own.
+    3. FTSL keys the scene over a whole shot (frames as times), so a moving scene's animation renders in one
+       process too, rather than loom's scene a frame.
+    Camera paths' authoring (the curve editor, the timeline, `exposure_lock`, `-review`) stays: it animates the
+    camera in either design.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -1133,6 +1153,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 
 ### 4.6 Missing features and scoped follow-ups
 
+- [ ] **ANIM-UNIFY** (order 33) — one notion of animation: a still scene's flyby the special case of an animation
+  whose frames reuse what has not changed, and FTSL keying a scene over a shot. Measured first: the camera array's
+  sharing pays 2-8x over a process a frame, so it stays (4.0 has the agenda and the numbers).
 - [ ] **CURVE-CAUSTIC** — modes M and S miss a point or spot light's caustic on a `type diffuse`
   strand (0.433.3 stopped depositing there); the fix is a strand-shaped estimate on the caustic map.
 - [x] **DEFORM-LIMITS** (0.440.0) — a dynamic elastic had to be first in its mesh's stack.
