@@ -4186,9 +4186,16 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   walk at once; and a crossing that a nearly parallel axis's rounding puts behind the walk is
   passed over rather than stepped back to, so the stretches tile the segment in order.
   `-checkcellwalk` holds all of that.
-- **`geometry.h` / `bvh.h`** — primitives + SAH BVH (split plane by SAH, always
+- **`geometry.h` / `bvh.h`** — primitives + SAH BVH (split plane by binned SAH, always
   recurse to LEAF_SIZE, median fallback; front-to-back traversal, ray-slab test
-  unrolled; `tEnter` pruning). Triangles use the **Woop watertight** test (JCGT 2013):
+  unrolled; `tEnter` pruning). The SAH sweep unions its bins' boxes, and a union with an
+  empty box leaves a box as it is (`Aabb::expand`; through 0.474.0 it made the union
+  infinite, so any node with an empty bin, most nodes of clustered geometry, fell to the
+  median split). The depth is bounded: `Bvh::MAX_DEPTH` 46, as every walk keeps a fixed
+  stack (the device's BLAS walks 48, the rest 64) and needs depth + 1 entries; a SAH split
+  whose larger side could not finish within the budget even balanced gives way to the median
+  split (`levelsNeeded`), so a tree SAH keeps within it builds as it would without one, and
+  `-bvhstats` reports the depth. Triangles use the **Woop watertight** test (JCGT 2013):
   per-ray axis permutation + shear, then three scaled barycentric edge functions
   `U`/`V`/`W`. The watertight guarantee is that two triangles sharing an edge evaluate it
   from *bitwise identical operands in opposite order*, so their edge functions are exact
@@ -8140,9 +8147,12 @@ as the one at fault.
   (`Aabb::overlaps`, faces touching included), reporting every primitive in a node box meeting
   it, a superset its caller tests exactly with the same `overlaps`. The primitives' near data
   (`Scene::buildPrimNear`) asks it, for each small feature, which primitives' boxes meet its own:
-  for a hair segment's long thin box its bounding ball was some 200 times the volume. Same stack
-  budget and drop as the sphere query. `-checkboxquery` brute-force verifies the no-miss
-  invariant over hair-like and blocky boxes, point and face-touching queries.
+  for a hair segment's long thin box its bounding ball was some 200 times the volume. Its stack,
+  like every walk's, holds the tree's depth (`Bvh::MAX_DEPTH`). `-checkboxquery` brute-force
+  verifies the no-miss invariant over hair-like and blocky boxes, point and face-touching
+  queries, against a truth written axis by axis rather than through `Aabb::overlaps`, which it
+  holds to known answers; and over a tree SAH alone would build 135 deep (primitives at
+  x = -2^(500-k)), which the build must split by SAH at its root and keep within the budget.
 - **`gafootprint.h`** — `gatherFootprintArea()`: the same-facing surface area actually inside
   a gather ball, measured geometrically. Fires `kDisc` stratified rays through the tangent
   disc and MARCHES each one, resuming past every hit until the ball's chord is exhausted, so

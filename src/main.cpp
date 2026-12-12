@@ -3536,9 +3536,9 @@ static void bvhStats(const Scene& scene, long long rays) {
     long long leaves = 0, maxLeaf = 0, primsInLeaves = 0;
     for (const auto& nd : scene.bvh.nodes)
         if (nd.isLeaf()) { ++leaves; primsInLeaves += nd.count; maxLeaf = std::max<long long>(maxLeaf, nd.count); }
-    std::printf("[bvhstats] %lld prims, %lld nodes, %lld leaves (max %lld, avg %.1f prims/leaf)\n",
-                prims, (long long)scene.bvh.nodes.size(), leaves, maxLeaf,
-                leaves ? (double)primsInLeaves / leaves : 0.0);
+    std::printf("[bvhstats] %lld prims, %lld nodes, %lld leaves (max %lld, avg %.1f prims/leaf), %d deep "
+                "(the budget %d)\n", prims, (long long)scene.bvh.nodes.size(), leaves, maxLeaf,
+                leaves ? (double)primsInLeaves / leaves : 0.0, scene.bvh.depth(), Bvh::MAX_DEPTH);
     std::printf("[bvhstats] per ray: %.1f nodes, %.1f leaf-tests, %.1f%% hit\n",
                 (double)totNodes / rays, (double)totLeaf / rays, 100.0 * hits / rays);
 }

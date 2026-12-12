@@ -65,7 +65,13 @@ struct Aabb {
         lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
         hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
     }
-    void expand(const Aabb& b) { expand(b.lo); expand(b.hi); }
+    // The union with `b`. An empty `b` (default-constructed: lo +DBL_MAX, hi -DBL_MAX) leaves this box as it is:
+    // its corners would stretch it to the whole of space, and the build's SAH sweep, which unions empty bins,
+    // would find every split's cost infinite.
+    void expand(const Aabb& b) {
+        if (b.lo.x > b.hi.x || b.lo.y > b.hi.y || b.lo.z > b.hi.z) return;
+        expand(b.lo); expand(b.hi);
+    }
     Vec3 center() const { return (lo + hi) * 0.5; }
     // Whether box `o` meets this one, faces touching included; an empty box meets nothing. The box query's
     // test (Bvh::traverseBox) and its callers' exact one alike, so the two cannot disagree.
@@ -144,6 +150,37 @@ struct Bvh {
     std::vector<int> primIdx;    // permutation of [0, nPrims)
     static constexpr int LEAF_SIZE = 4;
     static constexpr int NUM_BINS = 16;
+    // The deepest a leaf may lie (the root at 0). Every walk of a tree keeps a fixed stack and pushes
+    // a node's children together, so it holds at most one pending sibling a level: a leaf at depth D
+    // needs D + 1 entries. The smallest stack is the device's BLAS walks' 48 (render_cuda_dev.cuh); the
+    // host's walks and the device's others keep 64. The build holds every tree to this, so none of
+    // them can overrun or drop a subtree.
+    static constexpr int MAX_DEPTH = 46;
+    static_assert(MAX_DEPTH + 1 <= 48, "a tree's walk must fit the smallest traversal stack");
+    static constexpr int WALK_STACK = 64;   // the host walks' stacks below: MAX_DEPTH + 1 entries and more
+
+    // How many levels below a node holding `count` primitives a median-split subtree needs before
+    // every leaf holds LEAF_SIZE or fewer: the least any split can do, as each level at most halves.
+    static int levelsNeeded(int count) {
+        int levels = 0;
+        while (count > LEAF_SIZE) { count = (count + 1) / 2; ++levels; }
+        return levels;
+    }
+    // The depth of the deepest leaf, by a walk of the nodes (0 for an empty or one-leaf tree).
+    int depth() const {
+        if (nodes.empty()) return 0;
+        int deepest = 0;
+        std::vector<std::pair<int, int>> todo{{0, 0}};
+        while (!todo.empty()) {
+            const int i = todo.back().first, d = todo.back().second;
+            todo.pop_back();
+            const BvhNode& n = nodes[(size_t)i];
+            if (n.isLeaf()) { deepest = std::max(deepest, d); continue; }
+            todo.push_back({n.left, d + 1});
+            todo.push_back({n.right, d + 1});
+        }
+        return deepest;
+    }
 
     struct BuildPrim { Aabb box; Vec3 centroid; int idx; };
 
@@ -184,7 +221,7 @@ struct Bvh {
         ctx.totalN = n;
         ctx.budget.store(threads - 1, std::memory_order_relaxed);
         unsigned tick = 0;
-        buildRange(bp, 0, n, nodes, tick, ctx);
+        buildRange(bp, 0, n, 0, nodes, tick, ctx);
         stopped = ctx.stop.load(std::memory_order_relaxed);
         primIdx.resize(n);
         for (int i = 0; i < n; ++i) primIdx[i] = bp[i].idx;
@@ -201,7 +238,7 @@ struct Bvh {
             nodes.clear(); nodes.reserve(2 * n);
             BuildCtx sctx;                       // budget 0 == never forks == the serial build
             unsigned stick = 0;
-            buildRange(bp2, 0, n, nodes, stick, sctx);
+            buildRange(bp2, 0, n, 0, nodes, stick, sctx);
             primIdx.resize(n);
             for (int i = 0; i < n; ++i) primIdx[i] = bp2[i].idx;
             size_t bad = 0;
@@ -258,7 +295,10 @@ struct Bvh {
     // reason about but balances badly: subtree sizes differ by orders of magnitude, so depth 4
     // hands one thread a tenth of the tree and eleven threads nothing. Spawning depth-first
     // while a counter allows it lets the split follow the tree's real shape, and the counter
-    // caps total threads at the build's thread count no matter how lopsided it gets.
+    // caps total threads at the build's thread count no matter how lopsided it gets. A thread
+    // gives its share back as soon as its own half is built, not when the parent joins it: SAH's
+    // splits are lopsided (a few far primitives peeled off the many), so the forked half is often
+    // the small one, whose thread would otherwise hold a share idle while the large half is built.
     // Deliberately NOT members. A std::atomic member deletes Bvh's implicit copy-assignment,
     // and scene.h:2508 assigns one Bvh to another -- so the build state lives in build()'s frame
     // and travels down the recursion by pointer instead. Caught at compile time, which is the
@@ -292,7 +332,11 @@ struct Bvh {
     // `tick` is per-call rather than a shared member so the stop poll costs no atomic in the
     // hot path. Each parallel task therefore polls on its own schedule, which changes only how
     // fast a `-stop` lands, never the tree: when nothing stops, the flag is never read true.
-    int buildRange(std::vector<BuildPrim>& bp, int start, int end,
+    // `depth`: the node's, the root's 0. Each node keeps depth + levelsNeeded(count) <= MAX_DEPTH, which the
+    // root does for any count an int holds: a SAH split whose larger side could not then finish within the
+    // budget gives way to the median split, whose sides can. A tree SAH keeps within the budget everywhere is
+    // built as it would be without one.
+    int buildRange(std::vector<BuildPrim>& bp, int start, int end, int depth,
                    std::vector<BvhNode>& outNodes, unsigned& m_pollTick, BuildCtx& ctx) {
         int nodeIdx = (int)outNodes.size();
         outNodes.push_back(BvhNode{});
@@ -375,9 +419,10 @@ struct Bvh {
             });
             midIdx = (int)(mid - bp.begin());
         }
-        if (midIdx == start || midIdx == end) {
-            // No usable SAH split (or a degenerate partition): median-split by
-            // centroid along the chosen axis.
+        const bool tooDeep = depth + 1 + levelsNeeded(std::max(midIdx - start, end - midIdx)) > MAX_DEPTH;
+        if (midIdx == start || midIdx == end || tooDeep) {
+            // No usable SAH split (or a degenerate partition), or one whose larger side would take
+            // the tree past MAX_DEPTH: median-split by centroid along the chosen axis.
             midIdx = (start + end) / 2;
             std::nth_element(bp.begin() + start, bp.begin() + midIdx, bp.begin() + end,
                              [&](const BuildPrim& a, const BuildPrim& b) {
@@ -415,17 +460,19 @@ struct Bvh {
             unsigned lt = 0, rt = 0;
             // The spawned thread takes the LEFT half and this one continues with the right, so
             // the caller's stack keeps doing useful work instead of blocking on a join.
-            std::thread th([&] { buildRange(bp, start, midIdx, lbuf, lt, ctx); });
-            buildRange(bp, midIdx, end, rbuf, rt, ctx);
+            std::thread th([&] {
+                buildRange(bp, start, midIdx, depth + 1, lbuf, lt, ctx);
+                ctx.budget.fetch_add(1, std::memory_order_relaxed);
+            });
+            buildRange(bp, midIdx, end, depth + 1, rbuf, rt, ctx);
             th.join();
-            ctx.budget.fetch_add(1, std::memory_order_relaxed);
             // `outNodes` still holds exactly this parent as its last element, so the two bases
             // below are the same positions the sequential build would have used.
             l = (int)outNodes.size(); appendRemap(outNodes, lbuf);
             r = (int)outNodes.size(); appendRemap(outNodes, rbuf);
         } else {
-            l = buildRange(bp, start, midIdx, outNodes, m_pollTick, ctx);
-            r = buildRange(bp, midIdx, end, outNodes, m_pollTick, ctx);
+            l = buildRange(bp, start, midIdx, depth + 1, outNodes, m_pollTick, ctx);
+            r = buildRange(bp, midIdx, end, depth + 1, outNodes, m_pollTick, ctx);
         }
         // outNodes may have reallocated during recursion; index by nodeIdx.
         BvhNode& node = outNodes[nodeIdx];
@@ -445,7 +492,7 @@ struct Bvh {
         // equivalent scalar prune tEnter > tMax. (hit() seeds te with tmin only, so
         // for a node that passed the push test, a retest against a since-shrunk
         // tMax passes iff tEnter <= tMax — one compare instead of a slab test.)
-        int stack[64]; double tStack[64]; int sp = 0;
+        int stack[WALK_STACK]; double tStack[WALK_STACK]; int sp = 0;
         double tRoot;
         if (!nodes[0].box.hit(r, invD, tmin, tMax, tRoot)) {
             if (stats) stats->nodeVisits++;   // the root "pop" the old loop counted
@@ -492,7 +539,7 @@ struct Bvh {
         // root once and drop the per-pop retest entirely.
         double tRoot;
         if (!nodes[0].box.hit(r, invD, tmin, tMax, tRoot)) return false;
-        int stack[64]; int sp = 0; stack[sp++] = 0;
+        int stack[WALK_STACK]; int sp = 0; stack[sp++] = 0;
         while (sp) {
             const BvhNode& n = nodes[stack[--sp]];
             if (n.isLeaf()) {
@@ -537,22 +584,15 @@ struct Bvh {
         if (nodes.empty() || !(r >= 0.0)) return false;
         const double r2 = r * r;
         if (nodes[0].box.dist2To(c) > r2) return false;
-        int stack[64]; int sp = 0; stack[sp++] = 0;
+        int stack[WALK_STACK]; int sp = 0; stack[sp++] = 0;
         while (sp) {
             const BvhNode& n = nodes[stack[--sp]];
             if (n.isLeaf()) {
                 for (int i = 0; i < n.count; ++i)
                     if (pred(primIdx[n.first + i])) return true;
             } else {
-                // Guard the push: `stack[64]` is the same depth budget the ray
-                // traversals use, but they shrink tMax and this cannot, so a pathological
-                // tree could in principle keep both children live at every level. Drop
-                // rather than overrun — a dropped subtree under-counts area, which the
-                // caller can at least detect as a coverage above 1.
-                if (sp + 2 <= 64) {
-                    if (nodes[n.left].box.dist2To(c)  <= r2) stack[sp++] = n.left;
-                    if (nodes[n.right].box.dist2To(c) <= r2) stack[sp++] = n.right;
-                }
+                if (nodes[n.left].box.dist2To(c)  <= r2) stack[sp++] = n.left;
+                if (nodes[n.right].box.dist2To(c) <= r2) stack[sp++] = n.right;
             }
         }
         return false;
@@ -560,17 +600,17 @@ struct Bvh {
     // Every primitive in a leaf whose box meets the box `q` (faces touching count): a superset of the
     // primitives whose own boxes meet it, which the caller must still test, as traverseSphere's. For a
     // long thin query -- a hair segment's box -- far tighter than its bounding ball, whose volume is
-    // hundreds of times the box's. The same stack budget and drop as traverseSphereAny.
+    // hundreds of times the box's.
     template <class LeafFn>
     void traverseBox(const Aabb& q, LeafFn&& leafFn) const {
         const auto meets = [&q](const Aabb& b) { return b.overlaps(q); };
         if (nodes.empty() || !meets(nodes[0].box)) return;
-        int stack[64]; int sp = 0; stack[sp++] = 0;
+        int stack[WALK_STACK]; int sp = 0; stack[sp++] = 0;
         while (sp) {
             const BvhNode& n = nodes[stack[--sp]];
             if (n.isLeaf()) {
                 for (int i = 0; i < n.count; ++i) leafFn(primIdx[n.first + i]);
-            } else if (sp + 2 <= 64) {
+            } else {
                 if (meets(nodes[n.left].box))  stack[sp++] = n.left;
                 if (meets(nodes[n.right].box)) stack[sp++] = n.right;
             }
@@ -691,8 +731,47 @@ inline bool bvhSphereQuerySelfTest() {
 // reported, or a thin feature's neighbour keeps the larger ray offset and a ray steps over it.
 // The primitives are hair-like as well as blocky -- long thin boxes along every axis and
 // diagonal, clustered, three decades of size -- and the queries include degenerate (zero-size)
-// and face-touching boxes, the cases a reversed comparison would get wrong.
+// and face-touching boxes, the cases a reversed comparison would get wrong. The truth is written
+// out axis by axis rather than taken from Aabb::overlaps, which traverseBox itself uses, and
+// overlaps is held to known answers. Last, a tree SAH alone would build 135 deep (primitives at
+// exponentially spaced positions: each split peels the few far ones off the many near zero, the
+// bins between them empty): the build must split its root by SAH, keep it within Bvh::MAX_DEPTH,
+// and a query over all of it must report every primitive.
 inline bool bvhBoxQuerySelfTest() {
+    bool ok = true;
+    // Closed boxes: touching faces, edges and corners meet.
+    const auto meets = [](const Aabb& a, const Aabb& b) {
+        return a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y &&
+               a.lo.z <= b.hi.z && b.lo.z <= a.hi.z;
+    };
+    {
+        const auto box = [](double x0, double y0, double z0, double x1, double y1, double z1) {
+            Aabb b; b.expand(Vec3{x0, y0, z0}); b.expand(Vec3{x1, y1, z1}); return b;
+        };
+        const Aabb unit = box(0, 0, 0, 1, 1, 1);
+        struct Case { Aabb other; bool want; const char* what; };
+        const double gap = 1e-12;
+        const Case cases[] = {
+            {box(1, 0, 0, 2, 1, 1), true, "a box touching a face"},
+            {box(-1, 0, 0, 0, 1, 1), true, "a box touching the opposite face"},
+            {box(1, 1, 0, 2, 2, 1), true, "a box touching an edge"},
+            {box(1, 1, 1, 2, 2, 2), true, "a box touching a corner"},
+            {box(0.5, 0.5, 0.5, 0.5, 0.5, 0.5), true, "a point inside"},
+            {box(1, 0.5, 0.5, 1, 0.5, 0.5), true, "a point on a face"},
+            {box(0.2, 0.2, 0.2, 0.3, 0.3, 0.3), true, "a box inside"},
+            {box(-1, -1, -1, 2, 2, 2), true, "a box around"},
+            {box(1 + gap, 0, 0, 2, 1, 1), false, "a box just past a face (x)"},
+            {box(0, -1, 0, 1, -gap, 1), false, "a box just short of a face (y)"},
+            {box(0, 0, 1 + gap, 1, 1, 2), false, "a box just past a face (z)"},
+            {box(1.5, 1.5, 1.5, 1.5, 1.5, 1.5), false, "a point outside"},
+        };
+        for (const Case& c : cases)
+            if (unit.overlaps(c.other) != c.want || c.other.overlaps(unit) != c.want) {
+                std::printf("[checkboxquery] FAIL -- Aabb::overlaps says %s %s the unit box\n", c.what,
+                            c.want ? "misses" : "meets");
+                ok = false;
+            }
+    }
     uint64_t st = 0xC2B2AE3D27D4EB4Full;
     auto rnd = [&]() {
         st ^= st << 13; st ^= st >> 7; st ^= st << 17;
@@ -738,7 +817,7 @@ inline bool bvhBoxQuerySelfTest() {
         std::fill(seen.begin(), seen.end(), (char)0);
         bvh.traverseBox(qb, [&](int p) { seen[(size_t)p] = 1; ++reported; });
         for (size_t p = 0; p < boxes.size(); ++p)
-            if (boxes[p].overlaps(qb)) { ++truth; if (!seen[p]) ++missed; }
+            if (meets(boxes[p], qb)) { ++truth; if (!seen[p]) ++missed; }
     }
     std::printf("[checkboxquery] %d queries over %d boxes: %lld true overlaps, %lld candidates reported "
                 "(%.2fx), %lld MISSED\n", kQueries, N, truth, reported,
@@ -752,6 +831,41 @@ inline bool bvhBoxQuerySelfTest() {
         std::printf("[checkboxquery] FAIL -- no overlaps generated, so the test proved nothing.\n");
         return false;
     }
+    {
+        // Scaled by 2^500 so that some 135 levels pass before the centroids left come within the
+        // build's 1e-12 of one another (a leaf then); y and z stay small, so no area overflows.
+        const int D = 1000;
+        std::vector<Aabb> deep;
+        for (int k = 0; k < D; ++k) {
+            const double x = -std::ldexp(1.0, 500 - k), h = std::ldexp(1.0, 500 - k) * 0.01;
+            Aabb b; b.expand(Vec3{x - h, -1e-3, -1e-3}); b.expand(Vec3{x + h, 1e-3, 1e-3});
+            deep.push_back(b);
+        }
+        Bvh tree; tree.build(deep);
+        Aabb all; all.expand(Vec3{-std::ldexp(1.0, 502), -1, -1}); all.expand(Vec3{1, 1, 1});
+        std::vector<char> got(deep.size(), 0);
+        tree.traverseBox(all, [&](int p) { got[(size_t)p] = 1; });
+        long long lost = 0;
+        for (char g : got) lost += g ? 0 : 1;
+        // The root's split: SAH's peels the 4 far primitives off (its bins between them are empty, which must not
+        // cost a split infinity); the median's would halve them.
+        const BvhNode& root = tree.nodes[0];
+        const int rootLeft = root.isLeaf() ? 0 : tree.nodes[(size_t)root.left].count;
+        std::printf("[checkboxquery] %d primitives at x = -2^(500-k): a tree %d deep (the budget %d), the root's "
+                    "first child a leaf of %d (0: not a leaf), %lld missed by a query over all\n", D, tree.depth(),
+                    Bvh::MAX_DEPTH, rootLeft, lost);
+        if (tree.depth() > Bvh::MAX_DEPTH || lost) {
+            std::printf("[checkboxquery] FAIL -- the build let a tree past Bvh::MAX_DEPTH, or a walk lost part "
+                        "of it.\n");
+            ok = false;
+        }
+        if (rootLeft != 4) {
+            std::printf("[checkboxquery] FAIL -- the root was not split by SAH (empty bins made every split's "
+                        "cost infinite, so the median split stood in).\n");
+            ok = false;
+        }
+    }
+    if (!ok) return false;
     std::printf("[checkboxquery] PASS\n");
     return true;
 }

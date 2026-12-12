@@ -94,6 +94,59 @@ each key a product by its content (Opus review of 5d3078e). **The fix:** build t
 format and invalidates every elastic bake on disk (each re-simulated once) -- QUESTIONS.md 10 asks whether
 that is wanted; `radcache.h`'s keeps nothing on disk and can move either way.
 
+## OPEN (2026-12-12): BVH-BUILD-SAH — gallery_rain's world BVH builds in 3.5-3.9 s since SAH works, against 2.6-2.8 s
+
+Since BVH-SAH-EMPTY (below) SAH chooses gallery_rain's splits, and they are lopsided: a few far primitives
+peeled off the many. Its rays visit 8.1 nodes rather than 34.2 and its renders are faster (mode R on the GPU's
+CUDA walk 28.0 s against 32.4), but the world BVH over its 17.6 M primitives builds in 3.5-3.9 s against
+2.6-2.8 s (`FTRACE_BVH_TIME=1`; 32 threads). The scans of the nodes of 100,000 primitives and more cost less
+than before summed (4.28 s of thread time against 5.62), so the time is in the critical path: each node's
+bounds, binning and partition run on one thread, and a chain of large nodes each peeling a few primitives
+off is scanned level after level where the median's halving shrank it at once. A forked thread giving its
+share back as soon as its half is built (0.474.1) did not change it. **The fix:** bin and partition the nodes
+of more than some 10^5 primitives on several threads -- the bounds and bins are min/max and count reductions
+over chunks, and a partition made stable (each chunk's counts, their prefix sums, a scatter) is as
+deterministic as the serial one, which must then be the same stable partition for -checkbvhparallel's
+serial-against-parallel comparison. A still scene's frames take the BVH from the frame cache meanwhile.
+
+## DONE (2026-12-12, 0.474.1): BVH-SAH-EMPTY — SAH chose no split at any node with an empty bin, so most of a tree was median splits
+
+`Aabb::expand(const Aabb&)` took the other box's corners, and an empty box's are +DBL_MAX and -DBL_MAX: a union
+with one was the whole of space. The build's SAH sweep unions its 16 bins' boxes, prefix and suffix, so one
+empty bin made every candidate split's cost infinite, `bestSplit` stayed -1, and the node fell to the median
+split. Any node whose centroids leave a gap a sixteenth of its extent wide has an empty bin, which in clustered
+geometry (hair, scattered objects, meshes) is most nodes. Found while writing BVH-DEPTH's test, whose
+exponentially spaced primitives came out 8 deep where SAH would make them 135. **Fix:** a union with an empty
+box leaves a box as it is. `-checkboxquery` requires that test's root split by SAH (4 primitives peeled off
+1000); the build without the fix fails it. Measured against 0.474.0 (`-bvhstats`, 500,000 random rays; the
+renders' minimum of three alternating runs):
+
+| scene | nodes a ray | leaf tests a ray | render |
+|---|---|---|---|
+| rtbench_meshes (2.4 M triangles), mode R CPU | 31.0 -> 6.6 | 6.3 -> 2.0 | 0.35 -> 0.15 s |
+| fur_creature, mode R CPU | 7.6 -> 2.7 | 1.4 -> 0.7 | 0.39 -> 0.26 s |
+| gallery_rain, mode R CPU (4 spp) / GPU CUDA walk (64 spp) | 34.2 -> 8.1 | 3.6 -> 3.2 | 0.75 -> 0.69 s / 32.4 -> 28.0 s |
+
+The trees are 27-36 deep. Its world BVH builds slower (BVH-BUILD-SAH, above). check_bitid against 0.474.0:
+every mode on both devices byte-identical (the GPU's photon-map modes within their usual last bits) but mode J,
+whose beam gather sums in the order its beam BVH -- built by the same builder -- walks: `fog_J_cpu` moves in the
+fourth significant digit (675 of 1024 pixels, mean +0.000 %), and one dim pixel of `shapes_J_gpu` by a fifth.
+
+## DONE (2026-12-12, 0.474.1): BVH-DEPTH — the BVH builder did not bound the tree's depth, and every traversal's stack is fixed
+
+`Bvh::buildRange` (bvh.h) split by SAH with nothing bounding the depth, while every walk keeps a fixed stack:
+the host's closest-hit walk 64 entries with no guard (a deep enough tree overran the array), `traverseAny` and
+the sphere and box queries 64 with a guard that dropped both children silently (Opus review of
+e918ae0..23f4b70: the box query's drop loses near-data neighbours), the device's BLAS walks 48 with none. A
+walk holds at most one pending sibling a level, so it needs the depth plus one. Unreachable in practice only
+while BVH-SAH-EMPTY kept most splits at the median: 1000 primitives at x = -2^(500-k) make a tree 135 deep
+under working SAH, and the box query then lost 748 of them. **Fix:** `Bvh::MAX_DEPTH` 46 (the smallest stack
+less one, static-asserted); a SAH split whose larger side could not finish within it even balanced
+(`levelsNeeded`) gives way to the median split, so a tree that fits is built as without the bound, and the
+guards, unreachable now, are gone. `-checkboxquery` holds the 135-deep case to 46 levels with nothing lost
+(the build without the bound fails it), its truth written axis by axis rather than through `Aabb::overlaps`,
+which known answers now hold; `-bvhstats` reports the depth.
+
 ## OPEN (2026-12-12): PARSE-REST — the .ftsl parser still spends 3.1 s on gallery_rain's 8 MB of hair guides
 
 What PARSE-SLOW (below) left, by the samples of its parse of `meshes/alice2_gallery_guides.ftsl` (tools/ftslbench
