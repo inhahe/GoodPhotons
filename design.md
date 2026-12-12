@@ -8136,6 +8136,13 @@ as the one at fault.
   -33.6 % with the fiber gate, +46.8 % without). Candidates are a deliberate superset — a false
   candidate costs a test, a missed one costs correctness. `-checkspherequery` brute-force
   verifies the no-miss invariant.
+- **`bvh.h` box query** — `Bvh::traverseBox(q, leafFn)`: the same traversal by a query box
+  (`Aabb::overlaps`, faces touching included), reporting every primitive in a node box meeting
+  it, a superset its caller tests exactly with the same `overlaps`. The primitives' near data
+  (`Scene::buildPrimNear`) asks it, for each small feature, which primitives' boxes meet its own:
+  for a hair segment's long thin box its bounding ball was some 200 times the volume. Same stack
+  budget and drop as the sphere query. `-checkboxquery` brute-force verifies the no-miss
+  invariant over hair-like and blocky boxes, point and face-touching queries.
 - **`gafootprint.h`** — `gatherFootprintArea()`: the same-facing surface area actually inside
   a gather ball, measured geometrically. Fires `kDisc` stratified rays through the tangent
   disc and MARCHES each one, resuming past every hit until the ball's chord is exhausted, so
@@ -12616,9 +12623,9 @@ except a console's interrupted by Ctrl-C (`ERROR_OPERATION_ABORTED` on a handle 
 so stdin at NUL ends the server after its initial frame. `runServe` traps Ctrl-C and Ctrl-Break for its
 whole life (`StopSignalGuard`) and re-arms them after each frame. It names its frame, or `-serve ->
 (waiting for a request)`, in the stop channel (`stopChannelDescribe`, which also writes the process's
-first line, and the `out` line `clean_outputs.py` reads -- the last frame's output while it waits, so the
-cleaner keeps that directory between frames -- writes only a changed description, and replaces the file
-whole, so a reader never finds it half written); an out-of-memory frame says what
+first line, and the `out` line `clean_outputs.py` reads -- the last `frame` request's output while it waits,
+so the cleaner keeps a shot's directory between its frames, and none before one or after a path request --
+writes only a changed description, and replaces the file whole, so a reader never finds it half written); an out-of-memory frame says what
 `main()`'s would (`reportHostOutOfMemory`). loom's frame runners share one interface (`_ShotServer`,
 `_FrameProcesses`, context managers): a failed frame's retry is a fresh process, a server stopped
 between frames answers the next frame as stopped (the shot is over) rather than start another, and

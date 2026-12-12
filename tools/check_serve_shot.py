@@ -196,7 +196,11 @@ def bounded(args, stdin):
         return p.returncode, text
     except subprocess.TimeoutExpired:
         ftrace_stop(args[0], p.pid).wait()
-        text, _ = p.communicate()
+        try:
+            text, _ = p.communicate(timeout=STOP_LIMIT * 3)
+        except subprocess.TimeoutExpired:   # it ignores the stop too: left running, named, never killed
+            print("  ftrace pid %d did not end after `ftrace -stop`; left running" % p.pid)
+            return None, ""
         return None, text
 
 
@@ -292,17 +296,17 @@ def check_stop(exe, out, scenes):
     reqs = [["-in", scenes[k], "-o", pngs[k]] + (["-spp", "1"] if k else []) for k in range(3)]
     p.stdin.write("".join("frame" + TAB + TAB.join(r) + NL for r in reqs))
     p.stdin.flush()
-    rendering(lines, STOP_LIMIT)
+    began = rendering(lines, STOP_LIMIT)
     time.sleep(0.5)
     code = end(p, ftrace_stop(exe, p.pid))
     p.drained.wait(STOP_LIMIT)
     got = status_lines(status, 3, 0)
     want = [("75", "1", scenes[k]) for k in range(3)]
     said = [ln.strip() for ln in lines if ln.startswith("[serve] skipped")]   # on stdout too
-    queued = (code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:]) and
+    queued = (began and code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:]) and
               said == ["[serve] skipped %s: stopped" % scenes[k] for k in (1, 2)])
-    print("  stop   a stop with two requests queued behind a long frame: exit %s, answers %s, %d said skipped   %s"
-          % (code, got, len(said), "ok" if queued else "FAIL"))
+    print("  stop   a stop with two requests queued behind a long frame (render begun %s): exit %s, answers %s, "
+          "%d said skipped   %s" % (began, code, got, len(said), "ok" if queued else "FAIL"))
 
     # Paths: the plain protocol (a path a line, the command line's flags), a long initial frame and two paths
     # queued behind it. Stopped in the long one, each path is said skipped, not left unanswered.
@@ -311,15 +315,15 @@ def check_stop(exe, out, scenes):
     p, lines = serve(exe, ["-in", scenes[0], "-o", png] + common)
     p.stdin.write(scenes[1] + NL + scenes[2] + NL)
     p.stdin.flush()
-    rendering(lines, STOP_LIMIT)
+    began = rendering(lines, STOP_LIMIT)
     time.sleep(0.5)
     code = end(p, ftrace_stop(exe, p.pid))
     p.drained.wait(STOP_LIMIT)
     skipped = [ln.strip() for ln in lines if ln.startswith("[serve] skipped")]
     want = ["[serve] skipped %s: stopped" % s for s in scenes[1:3]]
-    paths = code == 75 and skipped == want
-    print("  stop   a stop with two paths queued behind a long frame: exit %s, %d of 2 said skipped   %s"
-          % (code, len(skipped), "ok" if paths else "FAIL"))
+    paths = began and code == 75 and skipped == want
+    print("  stop   a stop with two paths queued behind a long frame (render begun %s): exit %s, %d of 2 said "
+          "skipped   %s" % (began, code, len(skipped), "ok" if paths else "FAIL"))
 
     # Ctrl-Break at an idle server (a console's, or a driver's GenerateConsoleCtrlEvent to its own process group):
     # a clean stop, as Ctrl-C's, not the default action's kill.
@@ -423,7 +427,7 @@ def check_window(exe, out, scenes):
     reqs = [["-in", scenes[k], "-o", pngs[k]] + (["-spp", "1"] if k else []) for k in range(3)]
     p.stdin.write("".join("frame" + TAB + TAB.join(r) + NL for r in reqs))
     p.stdin.flush()
-    rendering(lines, STOP_LIMIT)
+    began = rendering(lines, STOP_LIMIT)
     wins = live_windows(p.pid, STOP_LIMIT)
     if not wins:
         end(p, ftrace_stop(exe, p.pid))
@@ -435,9 +439,9 @@ def check_window(exe, out, scenes):
     code = end(p)
     got = status_lines(status, 3, 0)
     want = [("75", "1", scenes[k]) for k in range(3)]
-    good = code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:])
-    print("  window closed during a long frame, two requests queued: exit %s, answers %s   %s"
-          % (code, got, "ok" if good else "FAIL"))
+    good = began and code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:])
+    print("  window closed during a long frame (render begun %s), two requests queued: exit %s, answers %s   %s"
+          % (began, code, got, "ok" if good else "FAIL"))
     return good
 
 

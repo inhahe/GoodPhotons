@@ -1924,7 +1924,16 @@ struct Scene {
     uint64_t buildCount = 0;
     // Where the last build() spent its time, in ms: the instanced assets' BLASes, the world BVH, the
     // primitives' near data (buildPrimNear), and the whole (FTRACE_LOADSTATS's breakdown of `accel`).
-    struct BuildTimes { double blas = 0.0, bvh = 0.0, primNear = 0.0, total = 0.0; } buildTimes;
+    struct BuildTimes {
+        double blas = 0.0, bvh = 0.0, primNear = 0.0, total = 0.0;
+        BuildTimes& operator+=(const BuildTimes& o) {
+            blas += o.blas; bvh += o.bvh; primNear += o.primNear; total += o.total;
+            return *this;
+        }
+    } buildTimes;
+    // Per material: whether a triangle or a sphere shows it, its compound's lobes included (surfaceMaterials).
+    // Derived by build(), as the run's mode checks ask it for every camera of a flyby.
+    std::vector<char> matOnSurface;
     std::vector<Tri> tris;
     std::vector<Sphere> spheres;
     std::vector<Implicit> implicits;   // isosurfaces / metaballs / (smooth) CSG
@@ -5655,7 +5664,27 @@ struct Scene {
         // a glass that absorbs only between the carriers' bin centres still absorbs.
         const int nm = (int)(LAMBDA_MAX - LAMBDA_MIN);
         for (auto& m : mats) m.absorbChroma = variesOverBand([&](double L) { return m.absorb(L); }, nm);
+        matOnSurface = surfaceMaterials();   // after the coats, which append materials
         buildTimes.total = msSince(tBuild);
+    }
+    // Per material: whether a triangle or a sphere shows it -- and, as a compound's lobes are reachable at
+    // runtime, a used mix's children and a used layered stack's body lobes and coat (one level: a mix's
+    // children cannot themselves be mixes).
+    std::vector<char> surfaceMaterials() const {
+        std::vector<char> used(mats.size(), 0);
+        const auto mark = [&](int id) {
+            if (id < 0 || id >= (int)mats.size() || used[(size_t)id]) return;
+            used[(size_t)id] = 1;
+            if (mats[(size_t)id].type == MatType::Mix || mats[(size_t)id].type == MatType::Layered) {
+                for (int c : mats[(size_t)id].mixChildren)
+                    if (c >= 0 && c < (int)mats.size()) used[(size_t)c] = 1;
+                const int cc = mats[(size_t)id].coatChild;
+                if (cc >= 0 && cc < (int)mats.size()) used[(size_t)cc] = 1;
+            }
+        };
+        for (const auto& tr : tris) mark(tr.matId);
+        for (const auto& sp : spheres) mark(sp.matId);
+        return used;
     }
     void finalizeTris() { build(); }   // kept for existing call sites
 
@@ -5892,9 +5921,7 @@ struct Scene {
             bvh.traverseBox(bj, [&](int g) {
                 const double szg = sizeOf((size_t)g);
                 if (szg > 0.0 && szg <= szj) return;   // no smaller than this feature: nothing to lower
-                const Aabb bg = primBox((size_t)g);
-                if (bg.lo.x > bj.hi.x || bj.lo.x > bg.hi.x || bg.lo.y > bj.hi.y || bj.lo.y > bg.hi.y ||
-                    bg.lo.z > bj.hi.z || bj.lo.z > bg.hi.z) return;
+                if (!primBox((size_t)g).overlaps(bj)) return;
                 std::atomic<uint32_t>& a = nearBits[(size_t)g];
                 uint32_t cur = a.load(std::memory_order_relaxed);
                 while (sj < cur && !a.compare_exchange_weak(cur, sj, std::memory_order_relaxed)) {}

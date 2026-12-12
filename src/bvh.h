@@ -67,6 +67,12 @@ struct Aabb {
     }
     void expand(const Aabb& b) { expand(b.lo); expand(b.hi); }
     Vec3 center() const { return (lo + hi) * 0.5; }
+    // Whether box `o` meets this one, faces touching included; an empty box meets nothing. The box query's
+    // test (Bvh::traverseBox) and its callers' exact one alike, so the two cannot disagree.
+    bool overlaps(const Aabb& o) const {
+        return !(lo.x > o.hi.x || o.lo.x > hi.x || lo.y > o.hi.y || o.lo.y > hi.y || lo.z > o.hi.z ||
+                 o.lo.z > hi.z);
+    }
     // Squared distance from `p` to the nearest point of the box; 0 when inside. The
     // building block of the sphere-overlap traversal below, and exact rather than a
     // centre-plus-radius approximation — an approximate reject would silently drop
@@ -557,10 +563,7 @@ struct Bvh {
     // hundreds of times the box's. The same stack budget and drop as traverseSphereAny.
     template <class LeafFn>
     void traverseBox(const Aabb& q, LeafFn&& leafFn) const {
-        const auto meets = [&q](const Aabb& b) {
-            return !(b.lo.x > q.hi.x || q.lo.x > b.hi.x || b.lo.y > q.hi.y || q.lo.y > b.hi.y ||
-                     b.lo.z > q.hi.z || q.lo.z > b.hi.z);
-        };
+        const auto meets = [&q](const Aabb& b) { return b.overlaps(q); };
         if (nodes.empty() || !meets(nodes[0].box)) return;
         int stack[64]; int sp = 0; stack[sp++] = 0;
         while (sp) {
@@ -680,5 +683,75 @@ inline bool bvhSphereQuerySelfTest() {
         return false;
     }
     std::printf("[checkspherequery] PASS\n");
+    return true;
+}
+
+// `-checkboxquery`: brute-force self-test for traverseBox, which the primitives' near data
+// (Scene::buildPrimNear) rests on: every primitive whose own box meets the query box must be
+// reported, or a thin feature's neighbour keeps the larger ray offset and a ray steps over it.
+// The primitives are hair-like as well as blocky -- long thin boxes along every axis and
+// diagonal, clustered, three decades of size -- and the queries include degenerate (zero-size)
+// and face-touching boxes, the cases a reversed comparison would get wrong.
+inline bool bvhBoxQuerySelfTest() {
+    uint64_t st = 0xC2B2AE3D27D4EB4Full;
+    auto rnd = [&]() {
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        return (double)(st >> 11) * (1.0 / 9007199254740992.0);
+    };
+    std::vector<Aabb> boxes;
+    const int N = 20000;
+    boxes.reserve(N);
+    for (int i = 0; i < N; ++i) {
+        const double cluster = (i % 5 == 0) ? 0.5 : 10.0;
+        const Vec3 c{rnd() * cluster, rnd() * cluster, rnd() * cluster};
+        Aabb b;
+        if (i % 2) {   // a hair segment: a short thin round cone's box, any direction
+            const Vec3 d{rnd() - 0.5, rnd() - 0.5, rnd() - 0.5};
+            const double len = 0.002 + rnd() * 0.05, r = 0.0001 + rnd() * 0.001;
+            b.expand(c); b.expand(c + d * len);
+            b.lo = b.lo - Vec3{r, r, r}; b.hi = b.hi + Vec3{r, r, r};
+        } else {
+            const double s = 0.001 + rnd() * rnd() * 1.0;
+            b.expand(c - Vec3{s, s, s}); b.expand(c + Vec3{s * rnd(), s, s * rnd()});
+        }
+        boxes.push_back(b);
+    }
+    Bvh bvh; bvh.build(boxes);
+    long long missed = 0, reported = 0, truth = 0;
+    std::vector<char> seen(boxes.size(), 0);
+    const int kQueries = 2000;
+    for (int q = 0; q < kQueries; ++q) {
+        Aabb qb;
+        if (q % 4 == 0) {          // a primitive's own box: it meets itself at least
+            qb = boxes[(size_t)(rnd() * (N - 1))];
+        } else if (q % 4 == 1) {   // a point: zero size
+            const Vec3 p{rnd() * 10.0, rnd() * 10.0, rnd() * 10.0};
+            qb.expand(p);
+        } else if (q % 4 == 2) {   // touching a primitive's face exactly
+            const Aabb& o = boxes[(size_t)(rnd() * (N - 1))];
+            qb.expand(Vec3{o.hi.x, o.lo.y, o.lo.z}); qb.expand(Vec3{o.hi.x + 0.01, o.hi.y, o.hi.z});
+        } else {
+            const Vec3 c{rnd() * 10.0, rnd() * 10.0, rnd() * 10.0};
+            const Vec3 h{rnd() * 0.3, rnd() * 0.02, rnd() * 0.3};
+            qb.expand(c - h); qb.expand(c + h);
+        }
+        std::fill(seen.begin(), seen.end(), (char)0);
+        bvh.traverseBox(qb, [&](int p) { seen[(size_t)p] = 1; ++reported; });
+        for (size_t p = 0; p < boxes.size(); ++p)
+            if (boxes[p].overlaps(qb)) { ++truth; if (!seen[p]) ++missed; }
+    }
+    std::printf("[checkboxquery] %d queries over %d boxes: %lld true overlaps, %lld candidates reported "
+                "(%.2fx), %lld MISSED\n", kQueries, N, truth, reported,
+                truth > 0 ? (double)reported / (double)truth : 0.0, missed);
+    if (missed) {
+        std::printf("[checkboxquery] FAIL -- the traversal skipped %lld primitive(s) whose own box meets "
+                    "the query box.\n", missed);
+        return false;
+    }
+    if (truth == 0) {
+        std::printf("[checkboxquery] FAIL -- no overlaps generated, so the test proved nothing.\n");
+        return false;
+    }
+    std::printf("[checkboxquery] PASS\n");
     return true;
 }

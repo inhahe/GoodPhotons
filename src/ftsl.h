@@ -884,12 +884,11 @@ struct LoadTiming {
     double msParse  = 0.0;  // source text -> Block tree (ftsl_gpda::parse)
     double msBuild  = 0.0;  // Block tree -> Scene, INCLUDING msAssets and msAccel below
     double msAssets = 0.0;  // of msBuild: mesh files read+parsed from disk (obj/gltf/fbx)
-    double msAccel  = 0.0;  // of msBuild: BVH construction (per-asset Blas + Scene::build)
+    double msAccel  = 0.0;  // of msBuild: Scene::build, the load's every build of it
     double msTexture = 0.0; // of msAssets: decoding images referenced by imported materials
-    // msAccel's parts, from Scene::buildTimes summed over the load's builds: the instanced assets' BLASes
-    // (their builds in Scene::build; mesh_asset's first build of each is msAccel's remainder), the world
-    // BVH, the primitives' near data, and the rest of Scene::build (emitters, enclosures, ...).
-    double msBlas = 0.0, msBvh = 0.0, msPrimNear = 0.0, msBuildRest = 0.0;
+    // msAccel's parts: Scene::buildTimes summed over the load's builds (the instanced assets' BLASes, the world
+    // BVH, the primitives' near data, the whole).
+    Scene::BuildTimes sceneBuild;
     // Parts of the build outside msAssets and msAccel: fur grown (the deferred fur sweep), `texture`
     // blocks (file decode, spectral fit, stochastic planes), the deferred bakes (sdf fields, media),
     // and the settle.
@@ -1177,9 +1176,9 @@ public:
         // `grid` + `pattern` block pairs, APPENDED to `blocks`. Running it before Pass 1a
         // is what makes an inline literal work at every slot that already accepts a
         // `pattern:` — the rest of the loader never learns the syntax exists. And before
-        laps.mark("array literals");
         // Pass 1, whose maps keep pointers into `blocks`: nothing appends to it after this.
         if (!desugarArrays(blocks)) return false;
+        laps.mark("array literals");
 
         // Pass 1: collect named spectra (resolve refs lazily), materials, camera.
         for (const auto& b : blocks)
@@ -1204,7 +1203,7 @@ public:
             }
 
 
-        laps.mark("spectra, materials, camera collected");
+        laps.mark("spectra and upsamplers collected");
         // Pass 1a: N-D data tables (regular `grid`s and ragged `scatter`s). FIRST of the
         // table passes, because a procedural `texture { rgb "…" }` bakes during Pass 1b
         // and may sample `grid:<name>(…)` / `scatter:<name>(…)`.
@@ -1510,13 +1509,7 @@ public:
         }
         laps.mark("settle and its preliminaries");
         if (L.beforeBvh) L.beforeBvh(L);
-        const auto addBuildTimes = [&] {
-            const Scene::BuildTimes& b = L.scene.buildTimes;
-            detail::g_buildMs.blas += b.blas;
-            detail::g_buildMs.bvh += b.bvh;
-            detail::g_buildMs.primNear += b.primNear;
-            detail::g_buildMs.total += b.total;
-        };
+        const auto addBuildTimes = [&] { detail::g_buildMs += L.scene.buildTimes; };
         { detail::AccelTimer _ct; L.scene.build(); }
         addBuildTimes();
         laps.mark("scene build");
@@ -7294,7 +7287,7 @@ private:
         blas.tris.assign(L.scene.tris.begin() + start, L.scene.tris.end());
         L.scene.tris.resize(start);
         if (blas.tris.empty()) { fail("mesh_asset '" + b.name + "' loaded no triangles"); return false; }
-        { detail::AccelTimer _ct; blas.build(); }
+        // Built by Scene::build with the rest: nothing reads its tree or bounds before.
         int blasId = (int)L.scene.blasList.size();
         L.scene.blasList.push_back(std::move(blas));
         blasIndex_[b.name] = blasId;
@@ -11702,11 +11695,7 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
             if (!t) return;
             t->msAssets = detail::g_assetMs;
             t->msAccel  = detail::g_accelMs;
-            t->msBlas = detail::g_buildMs.blas;
-            t->msBvh = detail::g_buildMs.bvh;
-            t->msPrimNear = detail::g_buildMs.primNear;
-            t->msBuildRest = detail::g_buildMs.total - detail::g_buildMs.blas - detail::g_buildMs.bvh -
-                             detail::g_buildMs.primNear;
+            t->sceneBuild = detail::g_buildMs;
             t->msFur = detail::g_furMs;
             t->msTexBlocks = detail::g_texBlockMs;
             t->msBakes = detail::g_bakeMs;

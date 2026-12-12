@@ -18150,8 +18150,7 @@ static void stopChannelDescribe(const std::string& what, const std::string& out)
     if (startLine.empty()) startLine = "start " + std::to_string(processStartTicks(ftraceCurrentPid()));
     std::string outLine = "out -";
     if (!out.empty()) {
-        outLine = "out " + out;   // as given, where it cannot be made absolute
-        try {   // path's narrow constructor throws on bytes the code page refuses
+        try {   // path's narrow constructor throws on bytes the code page refuses: then no output is named
             std::error_code ec;
             const std::u8string a = std::filesystem::absolute(std::filesystem::path(out), ec).u8string();
             if (!ec) outLine = "out " + std::string(a.begin(), a.end());
@@ -19827,23 +19826,12 @@ static const char* bdptUnsupportedFeature(const Scene& scene) {
         if (md.enabled && md.grin())
             return "gradient-index (GRIN) media (use mode A/B/C or R)";
 
-    std::vector<char> matUsed(scene.mats.size(), 0);
-    // Mark a material and (one level, since Mix children can't themselves be Mix) its
-    // Mix children, which a used Mix can pick at runtime.
-    auto markUsed = [&](int id) {
-        if (id < 0 || id >= (int)scene.mats.size() || matUsed[id]) return;
-        matUsed[id] = 1;
-        // A compound material's lobes are reachable at runtime, so they count as used: a mix's
-        // children, and a layered stack's body lobes AND its coat (0.318.0).
-        if (scene.mats[id].type == MatType::Mix || scene.mats[id].type == MatType::Layered) {
-            for (int c : scene.mats[id].mixChildren)
-                if (c >= 0 && c < (int)scene.mats.size()) matUsed[c] = 1;
-            const int cc = scene.mats[id].coatChild;
-            if (cc >= 0 && cc < (int)scene.mats.size()) matUsed[cc] = 1;
-        }
-    };
-    for (const auto& tr : scene.tris) markUsed(tr.matId);
-    for (const auto& sp : scene.spheres) markUsed(sp.matId);
+    // The materials a triangle or a sphere shows, its compound's lobes included: build()'s record, as a run
+    // asks this for every camera of a flyby (a scan of every triangle each time); scanned here only where the
+    // scene has not been built since its materials last grew.
+    const std::vector<char> scanned =
+        scene.matOnSurface.size() == scene.mats.size() ? std::vector<char>() : scene.surfaceMaterials();
+    const std::vector<char>& matUsed = scanned.empty() ? scene.matOnSurface : scanned;
     for (size_t i = 0; i < scene.mats.size(); ++i)
         if (matUsed[i] && scene.mats[i].type == MatType::Fluorescent)
             return "fluorescent materials";
@@ -20015,15 +20003,10 @@ static char sceneCameraMode(const ftsl::Loaded& L, char camMode, bool lens, char
 // override that forces the mode for all cameras.
 static const char* sceneModeUnsupported(const ftsl::Loaded& L, char cliMode) {
     if (!L.cameras.empty()) {
-        // A verdict a (mode, projection), not a camera: a flyby's hundreds of cameras share a few, and
-        // a verdict can scan every triangle (bdptUnsupportedFeature).
-        std::set<std::pair<char, int>> passed;
         for (const auto& cs : L.cameras) {
             const char e = sceneCameraMode(L, cs.mode, cs.lens != nullptr, cliMode);
             const char m = cs.lens ? lensRoutedMode(L.scene, e) : e;
-            if (passed.count({m, cs.projection})) continue;
             if (const char* r = modeFeatureUnsupported(L.scene, m, cs.projection)) return r;
-            passed.insert({m, cs.projection});
         }
     } else {
         if (const char* r = modeFeatureUnsupported(L.scene, sceneCameraMode(L, 0, false, cliMode),
@@ -20111,38 +20094,20 @@ static bool resolveCameraModes(Scene& scene, const std::vector<CamRequest>& cams
                                std::vector<char>& out) {
     const size_t n = cams.size();
     out.assign(n, 0);
-    // Each check once per distinct (mode, projection) -- a flyby's hundreds of cameras share a few, and a
-    // check can scan every triangle (bdptUnsupportedFeature) -- held while the scene is the one checked.
-    std::map<std::pair<char, int>, const char*> verdicts;
     std::vector<const char*> why(n);
-    for (size_t i = 0; i < n; ++i) {
-        const auto [it, fresh] = verdicts.try_emplace({cams[i].mode, cams[i].projection}, nullptr);
-        if (fresh) it->second = modeFeatureUnsupported(scene, cams[i].mode, cams[i].projection);
-        why[i] = it->second;
-    }
+    for (size_t i = 0; i < n; ++i)
+        why[i] = modeFeatureUnsupported(scene, cams[i].mode, cams[i].projection);
     std::vector<char> strip(n, 0);
     int removed = 0;
     if (g_onUnsupported == OnUnsupported::Strip) {
         bool keepFire = false, keepGrin = false;
         for (;;) {
             bool kf = false, kg = false;
-            std::map<std::pair<char, int>, bool> fixes;   // stripFixes, this pass's keeps
-            std::map<int, char> fallbacks;                // fallbackModeFor
             for (size_t i = 0; i < n; ++i) {
                 const CamRequest& c = cams[i];
                 char m = c.mode;
-                if (why[i]) {
-                    const auto [fx, fxNew] = fixes.try_emplace({m, c.projection}, false);
-                    if (fxNew) fx->second = stripFixes(scene, m, c.projection, keepFire, keepGrin);
-                    strip[i] = fx->second;
-                } else {
-                    strip[i] = 0;
-                }
-                if (why[i] && !strip[i]) {
-                    const auto [fb, fbNew] = fallbacks.try_emplace(c.projection, 0);
-                    if (fbNew) fb->second = fallbackModeFor(scene, c.projection);
-                    m = fb->second;
-                }
+                strip[i] = why[i] && stripFixes(scene, m, c.projection, keepFire, keepGrin);
+                if (why[i] && !strip[i]) m = fallbackModeFor(scene, c.projection);
                 kf |= modeRendersVolumeEmission(m);
                 kg |= modeRendersGrin(m);
             }
@@ -21655,6 +21620,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                     res, resY,
                     gpuBackward ? "GPU" : (std::to_string(nThreads) + " CPU threads").c_str(),
                     lightLabel);
+        std::fflush(stdout);   // the render has started: a log read through a pipe says so now
         auto renderChunked = [&](long long sppTarget, const SppProgress* p) -> Film {
 #ifdef HAVE_CUDA
             if (rgbFast)      return renderBackwardRGBCuda(scene, cam, res, resY, sppTarget, diffraction, p,
@@ -24813,6 +24779,7 @@ static int run(int argc, char** argv) {
     bool checkCavityOnly = false;
     bool checkTriNormalOnly = false;
     bool checkSphereQueryOnly = false;
+    bool checkBoxQueryOnly = false;
     bool checkSunLegOnly = false;
     bool checkBvhParallelOnly = false;
     // -roiboxes and its gates. The defaults are deliberately strict: this tool's whole
@@ -25271,11 +25238,12 @@ static int run(int argc, char** argv) {
                 "decode %.0f) + accel %.0f + other %.0f | total %.0f ms\n",
                 ltim.msParse, ltim.msBuild, ltim.msAssets, ltim.msTexture, ltim.msAccel, other,
                 ltim.msParse + ltim.msBuild);
+            const Scene::BuildTimes& bt = ltim.sceneBuild;
             std::fprintf(stderr,
                 "[loadstats]   accel: scene build blas %.0f + bvh %.0f + near data %.0f + the rest %.0f ms; "
                 "other: fur %.0f, texture blocks %.0f, bakes (sdf, media) %.0f, settle %.0f, the rest %.0f ms\n",
-                ltim.msBlas, ltim.msBvh, ltim.msPrimNear, ltim.msBuildRest, ltim.msFur, ltim.msTexBlocks,
-                ltim.msBakes, ltim.msSettle,
+                bt.blas, bt.bvh, bt.primNear, bt.total - bt.blas - bt.bvh - bt.primNear, ltim.msFur,
+                ltim.msTexBlocks, ltim.msBakes, ltim.msSettle,
                 other - ltim.msFur - ltim.msTexBlocks - ltim.msBakes - ltim.msSettle);
         }
         fromFtsl = true;
@@ -25958,6 +25926,7 @@ static int run(int argc, char** argv) {
         // segment note at the top of the option table: append to a segment, and start a new
         // one once it nears ~100 links.
         if (!std::strcmp(argv[i], "-checkspherequery")) checkSphereQueryOnly = true;
+        else if (!std::strcmp(argv[i], "-checkboxquery")) checkBoxQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checksunleg")) checkSunLegOnly = true;
         else if (!std::strcmp(argv[i], "-no-modes") || !std::strcmp(argv[i], "-nomodes")) g_noObjectModes = true;
         // Mode J's beam map (JBeams); here because segment 2 is full.
@@ -26292,6 +26261,7 @@ static int run(int argc, char** argv) {
     if (checkCavityOnly)   return checkCavity();   // ditto (`cavity` probe; in-memory scenes only)
     if (checkTriNormalOnly) return checkTriNormal(); // ditto (intersectTri's side/normal convention)
     if (checkSphereQueryOnly) return bvhSphereQuerySelfTest() ? 0 : 1;  // ditto (Bvh::traverseSphere)
+    if (checkBoxQueryOnly) return bvhBoxQuerySelfTest() ? 0 : 1;        // ditto (Bvh::traverseBox)
     if (checkSunLegOnly)   return checkSunLeg();   // ditto (sunLegFactor's inverse, HAZE-BLUR-INVERSE-TR)
     if (checkBvhParallelOnly) return bvhParallelSelfTest() ? 0 : 1;     // parallel build == serial build
     if (checkMeshFormatsOnly) return checkMeshFormats(); // ditto (OBJ/PLY/STL agree on the same cube)
@@ -32308,6 +32278,7 @@ struct ServeInput {
     std::condition_variable cv;   // signalled as bytes arrive and when the input ends
     std::string buf;
     bool ended = false;
+    bool eofMark = false;         // a ^Z was read: nothing after it is a request, whatever the reader adds
 };
 static ServeInput& serveInput() {
     // Never destroyed: the reader may still be blocked in its read when the process exits.
@@ -32378,6 +32349,7 @@ static ServeWait serveNextLine(std::string& line) {
     ServeInput& in = serveInput();
     std::unique_lock<std::mutex> g(in.mu);
     for (;;) {
+        if (in.eofMark) return ServeWait::ended;
         const size_t nl = in.buf.find('\n');
         if (nl != std::string::npos || (in.ended && !in.buf.empty())) {
             const size_t len = nl == std::string::npos ? in.buf.size() : nl + 1;
@@ -32387,7 +32359,7 @@ static ServeWait serveNextLine(std::string& line) {
             if (eof != std::string::npos) {
                 line.resize(eof);
                 in.buf.clear();
-                in.ended = true;
+                in.eofMark = true;
                 if (line.find_first_not_of(" \t\r\n") == std::string::npos) return ServeWait::ended;
             }
             return ServeWait::line;
@@ -32474,10 +32446,11 @@ static int runServe(int argc, char** argv, int inValPos) {
         StopSignalGuard::arm();
         return frc;
     };
-    // The output the stop channel names while the server waits: the last frame's, kept so the output cleaner
-    // keeps that directory between frames (a resumed shot's checkpoints there); the command line's to begin with.
+    // The output the stop channel names while the server waits: the last `frame` request's, so that the output
+    // cleaner keeps a shot's directory between its frames (the checkpoints a resume needs); none before one, or
+    // after a path request, whose output the next request overwrites -- an idle server shields nothing more.
     const std::string baseOut = lastArgValue(argc, argv, "-o", "");
-    std::string lastOut = baseOut;
+    std::string lastOut;
     serveInput();   // read from the start: what arrives during the initial frame is held, and answered
     std::printf("[serve] ready\n");
     std::fflush(stdout);
@@ -32555,6 +32528,7 @@ static int runServe(int argc, char** argv, int inValPos) {
         pathBuf = line;
         argv[inValPos] = const_cast<char*>(pathBuf.c_str());
         stopChannelDescribe(pathBuf + " -> " + (baseOut.empty() ? "(default output)" : baseOut), baseOut);
+        lastOut.clear();
         rc = render(argc, argv, stopped);
         std::printf("[serve] done %s\n", pathBuf.c_str());
         std::fflush(stdout);

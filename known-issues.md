@@ -122,8 +122,11 @@ every pass of the build. On gallery_rain (49.7 s) that found:
   (`Bvh::traverseBox`, a superset of the overlapping boxes as the ball's was): 9.8 s, the near data identical
   (an FNV digest of all 17.6 M entries, the same with either query).
 - **The `prefer` support check** (main.cpp `sceneModeUnsupported`): 7.9 s. The flyby's 1,208 cameras each
-  asked every mode check again, and mode D's scans every triangle. One verdict per distinct (mode,
-  projection) now: 9 ms. `resolveCameraModes` asked per camera too, at render time, and now does the same.
+  asked every mode check again, and mode D's (`bdptUnsupportedFeature`) scanned every triangle for the
+  materials a surface shows. 0.473.8 kept one verdict per distinct (mode, projection) at the two call sites;
+  0.473.10 has build() record those materials once (`Scene::matOnSurface`), so every check, at every call
+  site -- lens routing and the meter's cameras included -- costs a pass over the materials, and the
+  call-site memos are gone.
 - Fur growth is 0.6 s, not the 19 s the "other" remainder suggested; the parse of an included file is 6.2 s
   (PARSE-SLOW, above).
 Then 30-34 s: near data 9.3, world BVH 2.9, parse of the guides 6.2, assets 3.6-6 (as the disk's cache allows);
