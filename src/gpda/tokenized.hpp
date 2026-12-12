@@ -514,6 +514,38 @@ private:
     std::vector<std::unique_ptr<Visited>> visited_pool_;
     std::size_t visited_in_use_ = 0;
 
+    // expand()'s work list: an epsilon-closure step still to take.  Taken from a pool like the Visited sets
+    // above, and for the same reason by pointer: expand() is called for every cursor at every token, so a
+    // vector of its own was an allocation and a free each time, and a predicate re-enters it while an outer
+    // call's list is live.
+    struct WorkItem {
+        std::uint32_t node;
+        PListPtr<StackEntry> stack;
+        PListPtr<ParseNodePtr> children;
+    };
+    std::vector<std::unique_ptr<std::vector<WorkItem>>> work_pool_;
+    std::size_t work_in_use_ = 0;
+
+    std::vector<WorkItem>& acquire_work() {
+        if (work_in_use_ >= work_pool_.size()) {
+            work_pool_.push_back(std::make_unique<std::vector<WorkItem>>());
+            work_pool_.back()->reserve(32);
+        }
+        auto& w = *work_pool_[work_in_use_++];
+        w.clear();
+        return w;
+    }
+    void release_work() { --work_in_use_; }
+
+    // dedup()'s list of the keys it has kept, cleared on each call rather than allocated (dedup runs once a
+    // token and does not re-enter itself).
+    struct DedupEntry {
+        std::uint32_t node_id;
+        std::size_t stack_hash;
+        std::size_t out_idx;
+    };
+    std::vector<DedupEntry> dedup_seen_;
+
     Visited& acquire_visited() {
         if (visited_in_use_ >= visited_pool_.size()) {
             visited_pool_.push_back(std::make_unique<Visited>());
@@ -534,6 +566,9 @@ private:
     void reset_scratch() noexcept {
         for (auto& v : visited_pool_) v->clear();
         visited_in_use_ = 0;
+        for (auto& w : work_pool_) w->clear();   // a throw can leave items, and their references, behind
+        work_in_use_ = 0;
+        dedup_seen_.clear();
         tokens_ = nullptr;
     }
 
@@ -545,6 +580,9 @@ private:
 
     std::vector<Cursor> expand_all(const std::vector<Cursor>& cursors,
                                    std::uint32_t tok_pos);
+    // expand_all into `out` (cleared first), whose storage the parse loop keeps from token to token.
+    void expand_all_into(const std::vector<Cursor>& cursors, std::uint32_t tok_pos,
+                         std::vector<Cursor>& out);
     void expand(std::uint32_t node,
                 const PListPtr<StackEntry>& stack,
                 const PListPtr<ParseNodePtr>& children,
@@ -573,6 +611,8 @@ private:
 
     bool token_matches(const Node& n, const Token& tok) const;
     std::vector<Cursor> dedup(const std::vector<Cursor>& cursors);
+    // dedup into `out` (cleared first; not `cursors` itself), whose storage the parse loop keeps.
+    void dedup_into(const std::vector<Cursor>& cursors, std::vector<Cursor>& out);
 
     // Build the ParseError for a dead cursor set.  `expanded` is the fully
     // epsilon-expanded set at the failure position (terminals only), so it is

@@ -1907,9 +1907,9 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   world BVH, its primitives' **near data** (each small feature's neighbours, for the ray offset)
   and the rest of the build; **other** into fur growth, `texture` blocks, the deferred bakes (sdf
   fields, media) and the settle, with what is left. `FTRACE_LOADSTATS=2` also prints the time of
-  every pass of the build. On `gallery_rain` (0.473.7, warm) the near data of its 16 M hair
-  segments is the largest single part, and parsing an 8 MB included file of hair guides the next
-  (known-issues PARSE-SLOW).
+  every pass of the build. On `gallery_rain` (0.473.9, warm: some 22 s) the near data of its 16 M
+  hair segments is the largest single part (9.3 s), then the mesh files, parsing an 8 MB included
+  file of hair guides (3.1 s) and the world BVH (2.9 s).
 - **`FTRACE_MSTATS=1` (diagnostic, mode `M`).** Prints one `[mstats]` line at the end of the render
   splitting the camera gather into the **surface density estimate** and the **beam gather**, with the
   call counts and the beam share. Thread-seconds, so on N threads the two sum to more than the wall

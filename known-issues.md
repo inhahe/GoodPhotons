@@ -85,19 +85,33 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-12): PARSE-SLOW — the .ftsl parser reads numeric data at about 1.4 MB/s
+## DONE (2026-12-12, 0.473.9): PARSE-SLOW — the .ftsl parser read numeric data at about 1.4 MB/s
 
 gallery_rain includes `meshes/alice2_gallery_guides.ftsl`, 8.25 MB of generated hair guides (8,125 `curve`
-blocks of `point x y z` lines inside one `group`): 6.2 s of the scene's load, against 35 ms for the 233 KB scene
+blocks of `point x y z` lines inside one `group`): 6.1 s of the scene's load, against 35 ms for the 233 KB scene
 file itself. Timed by stage: lex 0.45 s, the GPDA parse 5.1 s (2.1 M tokens: 2.4 us a token), the reduction to
-Blocks 0.26 s, freeing the tree 0.24 s. Linear in the file's size, inside a group or not (2, 4 and 8 thousand
-generated curves: 1.25, 2.5 and 5.8 s), so it is the per-token cost: each token runs the GPDA's epsilon closure
-over refcounted persistent cursor stacks and compares token types and values as strings
-(src/gpda/tokenized.hpp, `token_matches`). Fix: profile the parse loop and take the per-token cost down (token
-types and literal values interned to small integers at lex time and in the graph; whatever the profile shows
-next). A -serve shot can also keep an include's parsed Blocks by its content (ANIM-UNIFY stage b).
+Blocks 0.26 s, freeing the tree 0.24 s -- linear in the file's size (2, 4 and 8 thousand generated curves: 1.25,
+2.5 and 5.8 s), so a per-token cost.
 
-## DONE (2026-12-12, 0.473.7): LOAD-TIME — gallery_rain's load, broken down and cut by 15 s
+**Fix** (src/gpda/tokenized.*), found by sampling the parse's stacks (cdb attached non-invasively to
+tools/ftslbench, now built with debug info): dedup() and the epsilon closure each held about a third of the
+samples, the heap a third of those.
+- dedup() flattened both stacks of every pair of cursors sharing a key into fresh vectors -- a refcount bump a
+  frame -- to compare their frames' return links, which nearly always all match. It walks them in place now and
+  copies only to merge; its list of kept keys is kept from call to call.
+- expand() and find_completion() allocated a work list each call, once a cursor a token. A pool now hands them
+  out, as the closure's visited sets already were (a predicate re-enters expand() while an outer list is live).
+- The parse loop's three cursor sets (the expansion, the next set, the deduplicated one) keep their storage from
+  token to token (expand_all_into, dedup_into).
+2.2 us a token -> 1.0 (2.2x). The guides parse in 3.1 s in ftrace now; gallery_rain loads in 21-23 s (30-34
+before). Every .ftsl under scenes/, meshes/, tools/ and scraps/ -- 1,539 files -- parses to the same tree
+(a digest of every node's name, value, line and column) before and after, and the files that fail fail alike.
+
+What is left, by the samples: the lexer's std::regex (0.45 s of the 8 MB, a sixth of the rest), and the parse
+nodes the closure builds for rules completed on paths that then die. Either is a rework of its own (a matcher
+compiled from the grammar's lexer table; lazy reduction), not a local change.
+
+## DONE (2026-12-12, 0.473.8): LOAD-TIME — gallery_rain's load, broken down and cut by 15 s
 
 `FTRACE_LOADSTATS=1` now breaks `accel` into the world BVH, the primitives' near data, the BLASes and the
 rest of Scene::build, and `other` into fur, texture blocks, bakes and the settle; `FTRACE_LOADSTATS=2` times
@@ -112,7 +126,8 @@ every pass of the build. On gallery_rain (49.7 s) that found:
   projection) now: 9 ms. `resolveCameraModes` asked per camera too, at render time, and now does the same.
 - Fur growth is 0.6 s, not the 19 s the "other" remainder suggested; the parse of an included file is 6.2 s
   (PARSE-SLOW, above).
-Now 30-34 s: near data 9.3, world BVH 2.9, parse of the guides 6.2, assets 3.6-6 (as the disk's cache allows).
+Then 30-34 s: near data 9.3, world BVH 2.9, parse of the guides 6.2, assets 3.6-6 (as the disk's cache allows);
+21-23 s since PARSE-SLOW (above).
 The near data is still the largest part: a still scene's is a candidate for ANIM-UNIFY stage c's reuse.
 
 ## DONE (2026-12-12): BUILD-CLEAN-WALK — after a device build the cleaner's walk of the output roots took 2.5-3.5 min

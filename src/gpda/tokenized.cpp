@@ -32,12 +32,18 @@ std::string ParseNode::pretty(int indent) const {
 std::vector<Cursor> Parser::expand_all(const std::vector<Cursor>& cursors,
                                        std::uint32_t tok_pos) {
     std::vector<Cursor> out;
+    expand_all_into(cursors, tok_pos, out);
+    return out;
+}
+
+void Parser::expand_all_into(const std::vector<Cursor>& cursors, std::uint32_t tok_pos,
+                             std::vector<Cursor>& out) {
+    out.clear();
     for (const auto& c : cursors) {
         Visited& visited = acquire_visited();
         expand(c.node, c.stack, c.children, tok_pos, out, visited);
         release_visited();
     }
-    return out;
 }
 
 void Parser::expand(std::uint32_t initial_node,
@@ -46,17 +52,12 @@ void Parser::expand(std::uint32_t initial_node,
                     std::uint32_t tok_pos,
                     std::vector<Cursor>& out,
                     Visited& visited) {
-    struct Item {
-        std::uint32_t node;
-        PListPtr<StackEntry> stack;
-        PListPtr<ParseNodePtr> children;
-    };
-    std::vector<Item> work;
-    work.reserve(32);
+    std::vector<WorkItem>& work = acquire_work();
+    struct Release { Parser* p; ~Release() { p->release_work(); } } release{this};
     work.push_back({initial_node, initial_stack, initial_children});
 
     while (!work.empty()) {
-        Item it = std::move(work.back());
+        WorkItem it = std::move(work.back());
         work.pop_back();
 
         while (true) {
@@ -249,17 +250,12 @@ void Parser::find_completion(std::uint32_t initial_node,
                              std::uint32_t tok_pos,
                              std::vector<ParseNodePtr>& out,
                              Visited& visited) {
-    struct Item {
-        std::uint32_t node;
-        PListPtr<StackEntry> stack;
-        PListPtr<ParseNodePtr> children;
-    };
-    std::vector<Item> work;
-    work.reserve(32);
+    std::vector<WorkItem>& work = acquire_work();
+    struct Release { Parser* p; ~Release() { p->release_work(); } } release{this};
     work.push_back({initial_node, initial_stack, initial_children});
 
     while (!work.empty()) {
-        Item it = std::move(work.back());
+        WorkItem it = std::move(work.back());
         work.pop_back();
 
         while (true) {
@@ -363,6 +359,12 @@ void Parser::find_completion(std::uint32_t initial_node,
 // ============================================================================
 
 std::vector<Cursor> Parser::dedup(const std::vector<Cursor>& cursors) {
+    std::vector<Cursor> out;
+    dedup_into(cursors, out);
+    return out;
+}
+
+void Parser::dedup_into(const std::vector<Cursor>& cursors, std::vector<Cursor>& out) {
     // First-seen wins; combined with link-order traversal in expand(),
     // this implements ordered-choice disambiguation naturally.
     //
@@ -370,30 +372,28 @@ std::vector<Cursor> Parser::dedup(const std::vector<Cursor>& cursors) {
     // full rationale.  The dedup key uses (node_id, stack_merge_hash)
     // which excludes return links; on key match we union the return-
     // link sets at every stack frame.
-    struct MergeKey {
-        std::uint32_t node_id;
-        std::size_t   stack_hash;
-        bool operator==(const MergeKey& o) const {
-            return node_id == o.node_id && stack_hash == o.stack_hash;
-        }
-    };
-    struct Entry { MergeKey key; std::size_t out_idx; };
-    std::vector<Entry> seen;
-    seen.reserve(cursors.size());
-
-    std::vector<Cursor> out;
-    out.reserve(cursors.size());
+    std::vector<DedupEntry>& seen = dedup_seen_;
+    seen.clear();
+    out.clear();
 
     for (const auto& c : cursors) {
-        std::size_t sh = c.stack ? c.stack->head.merge_hash : 0;
-        MergeKey mk{c.node, sh};
+        const std::size_t sh = c.stack ? c.stack->head.merge_hash : 0;
 
         bool found = false;
         for (auto& e : seen) {
-            if (e.key == mk) {
-                auto sa = out[e.out_idx].stack;
-                auto sb = c.stack;
-                if (sa.get() != sb.get()) {
+            if (e.node_id == c.node && e.stack_hash == sh) {
+                const PList<StackEntry>* ra = out[e.out_idx].stack.get();
+                const PList<StackEntry>* rb = c.stack.get();
+                // A merge only where the two stacks are as long and some frame's return links differ: walked in
+                // place, as nearly always no frame does, before any frame is copied.
+                bool merge = false;
+                if (ra != rb && ra && rb && ra->length == rb->length) {
+                    for (auto a = ra, b = rb; a; a = a->tail.get(), b = b->tail.get())
+                        if (a->head.return_links.get() != b->head.return_links.get()) { merge = true; break; }
+                }
+                if (merge) {
+                    auto sa = out[e.out_idx].stack;
+                    auto sb = c.stack;
                     std::vector<StackEntry> fa, fb;
                     for (auto p = sa.get(); p; p = p->tail.get())
                         fa.push_back(p->head);
@@ -432,11 +432,10 @@ std::vector<Cursor> Parser::dedup(const std::vector<Cursor>& cursors) {
             }
         }
         if (!found) {
-            seen.push_back({mk, out.size()});
+            seen.push_back({c.node, sh, out.size()});
             out.push_back(c);
         }
     }
-    return out;
 }
 
 // ============================================================================
@@ -626,16 +625,16 @@ ParseNodePtr Parser::parse(const std::vector<Token>& tokens) {
     ScratchGuard scratch_guard{this};
     std::uint32_t start_node = graph.rule_starts[graph.start_rule_id];
 
-    std::vector<Cursor> cursors;
+    // The cursor sets, kept from token to token so that their storage is.
+    std::vector<Cursor> cursors, expanded, next;
     cursors.push_back({start_node, nullptr, nullptr});
 
     std::size_t n = real.size();
     for (std::size_t tok_pos = 0; tok_pos < n; ++tok_pos) {
         const Token& tok = real[tok_pos];
-        auto expanded = expand_all(cursors,
-                                    static_cast<std::uint32_t>(tok_pos));
+        expand_all_into(cursors, static_cast<std::uint32_t>(tok_pos), expanded);
 
-        std::vector<Cursor> next;
+        next.clear();
         for (const auto& e : expanded) {
             if (token_matches(graph.nodes[e.node], tok)) {
                 auto leaf = make_parse_node();
@@ -657,7 +656,7 @@ ParseNodePtr Parser::parse(const std::vector<Token>& tokens) {
             throw make_error(expanded, &tok, tok_pos);
         }
 
-        cursors = dedup(next);
+        dedup_into(next, cursors);
     }
 
     auto completions = find_completions(cursors,
