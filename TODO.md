@@ -855,6 +855,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [x] **RASTER-GPU-ISO-FLAT** (0.449.9) — `-raster-gpu` resolves pattern-driven mixes and reflect patterns.
 - [ ] **"loom preview server (`-serve`) is resident-process only"**.
 - [ ] **"HIP alias block deliberately omits `__shfl_sync`"** (HIP is untested anyway).
+- [ ] **BUILD-GRAPH-PTX** (known-issues) — the OptiX call graphs compile each family's programs for motion a
+  second time, to PTX: about a fifth of the device build's nvcc work. Next: the modules built from PTX, one compile
+  for both, measured against the OptiX-IR build (check_rtcores, check_bitid's GPU cases, the RT cores' timings).
 
 ### 4.5 Performance
 

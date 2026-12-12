@@ -1,4 +1,8 @@
-cmake_minimum_required(VERSION 3.20)
+# 3.23 for the OptiX programs' file set (FILE_SET, below), and DEPFILE under Visual Studio's generators (3.21). The
+# policies stay as 3.20 set them, under which the build's flags were settled and its output checked bit for bit;
+# a newer one it wants, it names (CMP0154).
+cmake_minimum_required(VERSION 3.23)
+cmake_policy(VERSION 3.20)
 project(forward_raytracer LANGUAGES CXX C)   # C for the vendored ufbx.c (FBX loader)
 # A target's generated files are its own (CMake 3.28): so ftrace's compiles need not wait for the OptiX
 # programs, which a target of their own makes (ftrace_optix_programs, below).
@@ -211,6 +215,17 @@ if(CMAKE_CUDA_COMPILER)
         # them to OptiX-IR, which is embedded in the executable and compiled by the driver's OptiX for
         # the card it meets, when first used. compute_75 (Turing, the first RT cores), so one binary
         # serves every RTX card.
+        # The OptiX programs' nvcc runs (22: the modules, the call graphs, the tracer's) share a pool sized to the
+        # machine's memory, so a smaller one than this project's (62 GB) does not run out of it with every one at
+        # once: each takes up to 1.7 GB (measured 2026-12-12: VCM's programs for motion, the largest; the CUDA units,
+        # outside the pool, 2.05 GB at most), 2.5 GB each beyond 4 GB kept for the rest. Ninja's alone; another
+        # generator ignores it.
+        cmake_host_system_information(RESULT FTRACE_MEM_MIB QUERY TOTAL_PHYSICAL_MEMORY)
+        math(EXPR FTRACE_NVCC_JOBS "(${FTRACE_MEM_MIB} - 4096) / 2560")
+        if(FTRACE_NVCC_JOBS LESS 1)
+            set(FTRACE_NVCC_JOBS 1)
+        endif()
+        set_property(GLOBAL APPEND PROPERTY JOB_POOLS ftrace_nvcc=${FTRACE_NVCC_JOBS})
         set(FTRACE_OPTIX_IR "${CMAKE_CURRENT_BINARY_DIR}/optix_trace_dev.optixir")
         set(FTRACE_OPTIX_IR_CPP "${CMAKE_CURRENT_BINARY_DIR}/optix_trace_dev_ir.cpp")
         add_custom_command(OUTPUT "${FTRACE_OPTIX_IR}"
@@ -221,6 +236,7 @@ if(CMAKE_CUDA_COMPILER)
                     -o "${FTRACE_OPTIX_IR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_dev.cu"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_trace_dev.cu"
             DEPFILE "${FTRACE_OPTIX_IR}.d"
+            JOB_POOL ftrace_nvcc
             COMMENT "OptiX-IR of src/optix_trace_dev.cu"
             VERBATIM)
         add_custom_command(OUTPUT "${FTRACE_OPTIX_IR_CPP}"
@@ -344,6 +360,7 @@ if(CMAKE_CUDA_COMPILER)
                                     -o "${ir}" "${FTRACE_OPTIX_RENDER_SRC}"
                             DEPENDS "${FTRACE_OPTIX_RENDER_SRC}"
                             DEPFILE "${ir}.d"
+                            JOB_POOL ftrace_nvcc
                             COMMENT "OptiX-IR of src/optix_render_dev.cu, the ${family} programs${variant_says}${part_says}"
                             VERBATIM)
                         add_custom_command(OUTPUT "${ir_cpp}"
@@ -372,6 +389,7 @@ if(CMAKE_CUDA_COMPILER)
                     DEPENDS "${FTRACE_OPTIX_RENDER_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/src/optix_render_dc.h"
                             "${CMAKE_CURRENT_SOURCE_DIR}/tools/optix_dc_graph.py"
                     DEPFILE "${graph}.d"
+                    JOB_POOL ftrace_nvcc
                     COMMENT "The OptiX ${family} programs' direct-call graph (tools/optix_dc_graph.py)"
                     VERBATIM)
                 list(APPEND FTRACE_OPTIX_RENDER_GRAPHS "${graph}")

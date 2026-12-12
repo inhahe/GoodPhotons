@@ -85,6 +85,22 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-12): BUILD-GRAPH-PTX — the OptiX call graphs compile the motion programs a second time
+
+Each family's direct-call graph (CMakeLists.txt, `optix_render_<family>_graph.h`, which sizes its stacks) is read by
+`tools/optix_dc_graph.py` from PTX: a `nvcc -ptx` of the family's programs for motion, the same unit with the same
+flags as the `-optix-ir` compile that makes its module. Five runs that repeat five others' whole front end and
+optimizer, among the build's longest steps (a graph 1:54-2:33 with everything running at once, BUILD-PARALLEL): about
+a fifth of the device build's nvcc work, on its critical path when a device header changes. Found by the Opus review
+of BUILD-PARALLEL.
+
+**The fixes, in order of preference:** (1) build the modules from PTX rather than OptiX-IR (OptiX takes either),
+so the programs for motion's PTX is both the module and the graph's input: one compile, not two. OptiX-IR is NVIDIA's
+preferred input -- the driver's compile may optimize it differently -- so it wants `check_rtcores`, `check_bitid`'s
+GPU cases and the RT cores' timings (rtbench_meshes, the glass box) against the OptiX-IR build before it goes in.
+(2) Read the call graph from the OptiX-IR itself (NVVM IR bitcode), which needs an LLVM bitcode reader the build
+does not have. To be tried next (TODO 4.4).
+
 ## DONE (2026-11-16, 0.448.2): GPU-TIR-DRIFT — on the GPU a ray held inside a glass ball by total internal reflection drifts out
 
 **Fixed:** every walk's dielectric step (`dDielectricStep`) starts its ray by `dOffsetSpecular`: as
@@ -296,7 +312,11 @@ sharing mode a reader picks lets the build through; only not holding the file do
 
 **Fixed (build.bat, local and untracked):** a build that fails on a held file (LNK1104 / LNK1168 /
 C1083 "Permission denied" / MSB3021 / MSB3026, read from MSBuild's file log `build_cuda3/build_last.log`;
-under Ninja since BUILD-PARALLEL, from the same file, which `tools/tee_run.py` writes)
+under Ninja since BUILD-PARALLEL, from the same file, which `tools/tee_run.py` writes; and Ninja's own, nvcc's,
+CMake's and Windows' messages for a held file. Under Ninja a link that fails on a held exe ends `cmake --build`
+with -1, the link wrapper's code, which `if not errorlevel 1` took for success: the old exe, still in `bin`, was
+copied to the root as the new one and the build said `done`. Found by holding the exe as LithicBackup does
+(`scraps/_hold_like_lithic.py`) after the change; build.bat tests for zero)
 builds again, twice at most, 10 s apart, each lock appended to `scraps/_build_locks.txt`; every failure
 ends on `[build] NOT UPDATED: ftrace.exe in the repo root is still the previous build, if any.`, every
 success on `[build] done: ...`. Tested with the holder: released at the retry, the build fails once and

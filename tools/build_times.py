@@ -55,12 +55,11 @@ def main():
     if not run:
         return 0
     span = max(e for _, e, _ in run) - min(s for s, _, _ in run)
-    # One step can write several outputs (a custom command's), each logged with the same times.
-    steps = {}
-    for s, e, out in run:
-        steps.setdefault((s, e), out)
-    longest = sorted(steps.items(), key=lambda kv: kv[0][0] - kv[0][1])[:a.top]
-    names = ", ".join("%s %s" % (os.path.basename(out), mmss(e - s)) for (s, e), out in longest)
+    # Ninja logs a custom command's output twice, by its path relative to the build directory and by its absolute
+    # one: one step, the same times and the same file name.
+    steps = sorted({(s, e, os.path.basename(out)) for s, e, out in run}, key=lambda st: st[0] - st[1])
+    longest = steps[:a.top]
+    names = ", ".join("%s %s" % (name, mmss(e - s)) for s, e, name in longest)
     print("%s%s for %d step%s; the longest: %s" % (a.prefix, mmss(span), len(steps), "" if len(steps) == 1 else "s",
                                                    names))
     return 0
