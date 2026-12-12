@@ -13,18 +13,18 @@
 // the walks, a copy at each of its call sites; the module compiles in about two minutes (the driver caches
 // it). What stays a program is the walks themselves: the hero loop and the single-wavelength walk, which the
 // raygen calls once a path (under `-herosplit`, once a wavelength where the path splits from its start), and
-// the split loop, which runs the hero loop for each wavelength it splits off at a dispersive vertex; a gather
-// ray's walks are compiled out with the gathers. So does each stub of what the build compiles out (hair,
-// the gathers), whose body traps: a trap that never returns, inlined into a walk or out of line in a plain
-// function, moves the warps' reconvergence points (the walks ran 2-3x slower, a few lanes in 32 active); as a
-// program of its own it does not.
+// the split loop, which runs the hero loop for each wavelength it splits off at a dispersive vertex. Mode W's
+// gathers are programs too (reach GI), and so are their rays' walks -- the same three a depth further (GiDepth 1),
+// which a gather runs a ray each: inlined, each gather would hold a second whole walk. A trap that never returns,
+// inlined into a walk or out of line in a plain function, moves the warps' reconvergence points (the walks ran 2-3x
+// slower, a few lanes in 32 active), so a stub of what a build compiled out was a program of its own.
 //
 // Every family's list holds the `cavity` probe (dCavityAt, reach CAVITY): a walk calls it where it gets a hit whose
 // material reads `cavity` (render_cuda_dev.cuh, dFillCavity), as the probe traces and a fill at the patterns'
 // reading would copy every shading helper into each walk. The families whose walks bend rays -- the backward walk's,
-// the forward trace's and the gathers', none of them split by reach -- end with the gradient-index march
-// (dGrinMarch, reach GRIN), which traces a ray a step: inlined, a copy at each of the walks' call sites; BDPT's and
-// VCM's modes refuse such a scene (main.cpp, modeRendersGrin).
+// the forward trace's and the gathers', none of them split by reach -- hold the gradient-index march (dGrinMarch,
+// reach GRIN), which traces a ray a step: inlined, a copy at each of the walks' call sites; BDPT's and VCM's modes
+// refuse such a scene (main.cpp, modeRendersGrin).
 //
 // X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
@@ -57,11 +57,14 @@
     X(bkRadianceHeroLoopSplit, (bkRadianceHeroLoop_otdc<true, 0>), SPLIT)                \
     X(bkRadiance, (bkRadiance_otdc<0>), NONE)                                            \
     X(bkInteractHair, (bkInteractHair_otdc), HAIR)                                       \
-    X(bkGiGather, (bkGiGather_otdc), NONE)                                               \
-    X(bkGiGatherHero, (bkGiGatherHero_otdc), NONE)                                       \
+    X(bkGiGather, (bkGiGather_otdc), GI)                                                 \
+    X(bkGiGatherHero, (bkGiGatherHero_otdc), GI)                                         \
     X(bkHairHeroStep, (bkHairHeroStep_otdc), HAIR)                                       \
     X(bkCavity, (dCavityAt_otdc), CAVITY)                                                \
-    X(bkGrin, (dGrinMarch_otdc), GRIN)
+    X(bkGrin, (dGrinMarch_otdc), GRIN)                                                   \
+    X(bkRadianceGi, (bkRadiance_otdc<1>), GI)                                            \
+    X(bkRadianceHeroLoopGi, (bkRadianceHeroLoop_otdc<false, 1>), GI)                     \
+    X(bkRadianceHeroLoopSplitGi, (bkRadianceHeroLoop_otdc<true, 1>), GI_SPLIT)
 
 // The forward trace's: a photon's walk, the single-wavelength one and the hero bundle's, each a program as the
 // backward walks are (shadeStep, which each calls at every bounce, inlined into it); and the splats to the

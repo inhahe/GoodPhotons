@@ -161,11 +161,12 @@ constexpr unsigned kMaxRegistersBdptMotion = 160;
 constexpr unsigned kStackBaseMargin = 8192;
 // Every reach mask is a subset of this.
 constexpr unsigned kReaches =
-    kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge | kReachCavity | kReachGrin;
+    kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge | kReachCavity | kReachGrin |
+    kReachGi;
 // The reaches a direct callable may need: the deepest chain is worked out for each mask up to these, kReachMotion
 // choosing the variant (prepare), not a chain.
 constexpr unsigned kChainReaches =
-    kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge | kReachCavity | kReachGrin;
+    kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge | kReachCavity | kReachGrin | kReachGi;
 constexpr bool needsWithin(const unsigned* needs, size_t n) {
     for (size_t k = 0; k < n; ++k)
         if ((needs[k] & ~kChainReaches) != 0) return false;
@@ -931,13 +932,13 @@ bool sizeStack(Pipeline& pl, Family family, Variant v, unsigned reach, std::stri
     pl.reserveBytes = pl.stackBytes + pl.base;
     if (debugging()) {
         std::printf("[rtcores] %s: stack a thread %.1f KB, %.1f KB reserved (%s the split loops, %s hair, %s movers, "
-                    "%s cameras, %s the deep stacks, %s the merges, %s the cavity probe, %s the GRIN march)\n",
+                    "%s cameras, %s the deep stacks, %s the merges, %s the cavity probe, %s the GRIN march, %s the gathers)\n",
                     programsName(family, v).c_str(), pl.stackBytes / 1024.0, pl.reserveBytes / 1024.0,
                     (reach & kReachSplit) ? "with" : "without",
                     (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
                     (reach & kReachCameras) ? "with" : "without", (reach & kReachDeep) ? "with" : "without",
                     (reach & kReachMerge) ? "with" : "without", (reach & kReachCavity) ? "with" : "without",
-                    (reach & kReachGrin) ? "with" : "without");
+                    (reach & kReachGrin) ? "with" : "without", (reach & kReachGi) ? "with" : "without");
         std::fflush(stdout);
     }
     return true;

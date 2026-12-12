@@ -56,6 +56,9 @@ path went on differently: a few pixels, never the image's level.
               cavitymix the steel a mix whose minor layer reads `cavity` (CAVITY_MIX): probed where the mix picks
                      that layer; M_cavitymix and D_cavitymix the same; B_cavitygel a pane before the box, a mix
                      of a gel whose transmission reads `cavity` and white, which a camera leg crosses (CAVITY_GEL)
+              W_box   mode W with its gathers (-gi), the hero bundle; W_box1 at one wavelength; W_fog a gather ray's
+                     walk through a medium; W_grin its rays bent by the GRIN ball: each gather and each gather ray's
+                     walk a direct callable the stack holds for mode W alone
               grin    a gradient-index ball over the box (GRIN): the rays through it bend, a step at a time (the march a
                      direct callable each family calls, which the stack then holds); grinfog the ball a scattering
                      haze too (GRIN_FOG), its collisions sampled along the curve; M_grin, S_grin, B_grin and
@@ -536,22 +539,22 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
               merges="without"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
     split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats, `deep` the deep BDPT
-    stacks and `merges` mode J's ("with" or "without"), and the cavity probe and the GRIN march where the case is
-    named for them: the
+    stacks and `merges` mode J's ("with" or "without"), the cavity probe and the GRIN march where the case is
+    named for them, and mode W's gathers for a case named W_: the
     last one set (the decision sizes it for -herosplit, the render then for what it can reach) of the `family`
     programs ("render", mode R's; "photon", a photon pass's; "BDPT", modes D's and J's). Says so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB, "
                        r"[\d.]+ KB reserved \((with|without) the split loops, (with|without) hair, "
                        r"(with|without) movers, (with|without) cameras, (with|without) the deep stacks, "
-                       r"(with|without) the merges, (with|without) the cavity probe, (with|without) the GRIN march\)",
-                       out)
+                       r"(with|without) the merges, (with|without) the cavity probe, (with|without) the GRIN march, "
+                       r"(with|without) the gathers\)", out)
     want = (split, hair, movers, cameras, deep, merges, "with" if "cavity" in name else "without",
-            "with" if "grin" in name else "without")
+            "with" if "grin" in name else "without", "with" if name.startswith("W_") else "without")
     got = sized[-1] if sized else None
     if got == want:
         return True
     says = ("%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks, %s the merges, %s the cavity "
-            "probe and %s the GRIN march")
+            "probe, %s the GRIN march and %s the gathers")
     print("%-7s rendered with the stack %s, not %s" % (name, says % got if got else "(none printed)", says % want))
     return False
 
@@ -889,7 +892,18 @@ def main():
         "U_motion2": (scenes["motion2"][0], ["-spp", "16"]),
         "U_meshes": (scenes["meshes"][0], ["-spp", "16", "-r", "320", "180"]),
     }
-    unknown = (only - set(scenes) - set(photon) - set(bdpt) - set(vcm) - {h[0] for h in HAIR_CASES} -
+    # Mode W: the deterministic walk with its one-bounce gathers (-gi), each gather ray a walk of its own (a direct
+    # callable a depth further), against the CUDA walk -- the hero bundle and its split loops (W_box: mode W always
+    # splits at dispersion where it carries a bundle), one wavelength (W_box1), a medium (W_fog: a gather ray's walk
+    # through it), the GRIN ball (W_grin: its rays bend, at one wavelength). The image is a quadrature, the same lattice on both
+    # routes, so the two agree as mode R's do.
+    whitted = {
+        "W_box": (scenes["box"][0], ["-spp", "4", "-gi", "8", "-heroc", "4"]),
+        "W_box1": (scenes["box"][0], ["-spp", "4", "-gi", "8", "-heroc", "1"]),
+        "W_fog": (scenes["fog"][0], ["-spp", "4", "-gi", "6"]),
+        "W_grin": (scenes["grin"][0], ["-spp", "4", "-gi", "6"]),
+    }
+    unknown = (only - set(scenes) - set(photon) - set(bdpt) - set(vcm) - set(whitted) - {h[0] for h in HAIR_CASES} -
                {"refuse", "fail"})
     if unknown:
         print("--only: no such case: %s" % ", ".join(sorted(unknown)))
@@ -939,6 +953,40 @@ def main():
     if rows:
         print("match:")
     for r in rows:
+        print("  " + r)
+
+    wrows = []
+    for name, (scene, extra) in whitted.items():
+        if not wanted(name):
+            continue
+        imgs, times = {}, {}
+        for mode in ("on", "off"):
+            png = os.path.join(a.out, "%s_%s.png" % (name, mode))
+            r = run(exe, scene, png, extra + ["-rtcores", mode], {"FTRACE_RTCORES_DEBUG": "1"} if mode == "on" else None,
+                    mode="W")
+            out = r.stdout + r.stderr
+            if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
+                print("%-7s -rtcores %s failed (exit %d)%s%s" % (name, mode, r.returncode, NL, out[-600:]))
+                ok = False
+                break
+            if mode == "on" and "[rtcores] mode W traces on the RT cores" not in out:
+                print("%-7s -rtcores on did not trace on the RT cores:%s%s" % (name, NL, out[-600:]))
+                ok = False
+            if mode == "on" and not sized_for(name, out, "with" if name in ("W_box", "W_fog") else "without",
+                                              "without"):
+                ok = False
+            imgs[mode] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
+            times[mode] = seconds(out)
+        if len(imgs) < 2:
+            continue
+        total, frac, _ = compare(imgs["off"], imgs["on"])
+        good = abs(total) <= 0.002 and frac <= 0.005
+        ok &= good
+        wrows.append("%-7s light %+.4f%%, pixels off by >1%% %.3f%%   CUDA %.2f s, RT cores %.2f s   %s"
+                     % (name, 100.0 * total, 100.0 * frac, times["off"], times["on"], "ok" if good else "FAIL"))
+    if wrows:
+        print("mode W:")
+    for r in wrows:
         print("  " + r)
 
     photon = {k: v for k, v in photon.items() if wanted(k)}

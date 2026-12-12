@@ -62,9 +62,10 @@ enum : unsigned {
     kReachMerge = FT_OT_REACH_MERGE,       // BDPT's merges: mode J's samples
     kReachCavity = FT_OT_REACH_CAVITY,     // the `cavity` probe: a material reads it
     kReachGrin = FT_OT_REACH_GRIN,         // the gradient-index march: a medium bends rays
+    kReachGi = FT_OT_REACH_GI,             // mode W's gathers and their rays' walks (the backward route's to add)
 };
 static_assert((kReachMotion & (FT_OT_REACH_SPLIT | FT_OT_REACH_HAIR | FT_OT_REACH_CAMERAS | FT_OT_REACH_DEEP |
-                               FT_OT_REACH_MERGE | FT_OT_REACH_CAVITY | FT_OT_REACH_GRIN)) == 0,
+                               FT_OT_REACH_MERGE | FT_OT_REACH_CAVITY | FT_OT_REACH_GRIN | FT_OT_REACH_GI)) == 0,
               "the programs for motion's bit is the host's alone");
 
 // The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`,

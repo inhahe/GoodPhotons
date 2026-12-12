@@ -1835,7 +1835,8 @@ enum : unsigned { kOtReachSplit = FT_OT_REACH_SPLIT,       // the split loops (-
                   kOtReachDeep = FT_OT_REACH_DEEP,         // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
                   kOtReachMerge = FT_OT_REACH_MERGE,       // the BDPT sample's merges (mode J's)
                   kOtReachCavity = FT_OT_REACH_CAVITY,     // the `cavity` probe (dCavityAt)
-                  kOtReachGrin = FT_OT_REACH_GRIN };       // the gradient-index march (dGrinMarch)
+                  kOtReachGrin = FT_OT_REACH_GRIN,         // the gradient-index march (dGrinMarch)
+                  kOtReachGi = FT_OT_REACH_GI };           // mode W's gathers and their rays' walks (GiDepth 1)
 #ifdef FT_OPTIX
 __device__ static DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
@@ -20129,8 +20130,11 @@ template<int GiDepth>
 __device__ static double bkRadiance(const DScene& sc, int diffraction, DVec3 ro, DVec3 rd, Real lambda, double invPdfLambda, DRng& rng, const DMediumStack& stk0, DGiCtx gi) {
     static_assert(cuda::std::is_same<decltype(&bkRadiance<GiDepth>), decltype(&bkRadiance_otdc<GiDepth>)>::value,
                   "the dispatcher's signature is its body's");
-    static_assert(GiDepth == 0, "a gather ray's walk: the OptiX build's gathers are compiled out");
-    return dOtCall(kOtDc_bkRadiance, &bkRadiance_otdc<GiDepth>, sc, diffraction, ro, rd, lambda, invPdfLambda, rng, stk0, gi);
+    static_assert(GiDepth <= 1, "a gather ray gathers no further: a walk at depth 0 or 1");
+    // A gather ray's walk (GiDepth 1) is mode W's: a launch whose stack leaves its frame out must never get here.
+    if (GiDepth == 1 && !dOtReaches(kOtReachGi)) __trap();
+    return dOtCall(GiDepth == 0 ? kOtDc_bkRadiance : kOtDc_bkRadianceGi, &bkRadiance_otdc<GiDepth>, sc, diffraction,
+                   ro, rd, lambda, invPdfLambda, rng, stk0, gi);
 }
 #endif
 
@@ -20741,8 +20745,11 @@ __device__ static void bkRadianceHeroLoop(const DScene& sc, int diffraction, DVe
                   "the dispatcher's signature is its body's");
     // A split loop nests a whole loop in its frame; a launch whose stack leaves that out must never get here.
     if (AllowSplit && !dOtReaches(kOtReachSplit)) __trap();
-    static_assert(GiDepth == 0, "a gather ray's loop: the OptiX build's gathers are compiled out");
-    dOtCall(AllowSplit ? kOtDc_bkRadianceHeroLoopSplit : kOtDc_bkRadianceHeroLoop, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
+    static_assert(GiDepth <= 1, "a gather ray gathers no further: a loop at depth 0 or 1");
+    if (GiDepth == 1 && !dOtReaches(kOtReachGi)) __trap();   // a gather ray's loop: mode W's (above)
+    const int id = GiDepth == 0 ? (AllowSplit ? kOtDc_bkRadianceHeroLoopSplit : kOtDc_bkRadianceHeroLoop)
+                                : (AllowSplit ? kOtDc_bkRadianceHeroLoopSplitGi : kOtDc_bkRadianceHeroLoopGi);
+    dOtCall(id, &bkRadianceHeroLoop_otdc<AllowSplit, GiDepth>, sc, diffraction, ro, rd, stk, lamIn, invPdfIn, thrIn, C, secAlive, specularArrival, contBsdfPdf, bounce0, Lout, rng, gi, gmis0, curveTmin0, contSoft0);
 }
 #endif
 
@@ -20819,13 +20826,6 @@ __device__ static void FT_OT_DC(bkGiGatherHero)(const DScene& sc, int diffractio
                                       const Real* rho, double* L, const double* thr,
                                       const Real* lam, const double* invPdf, int nUp,
                                       DRng& rng, DGiCtx gi) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no mode W (its gathers) (optixrender::supports, renderBackwardCuda): compiled
-    // out, since its frames would join the deepest chain of direct calls every thread's stack holds.
-    (void)sc; (void)diffraction; (void)h; (void)rho; (void)L; (void)thr; (void)lam; (void)invPdf; (void)nUp;
-    (void)rng; (void)gi;
-    __trap();
-#else
     const DVec3 ngo = dShadedNg(h);
     const int n = sc.bkGiDirs * 2;                 // full-sphere lattice; ~half faces outward
     double p1, p2; dGiPhases(gi.sIdx, p1, p2);
@@ -20859,13 +20859,14 @@ __device__ static void FT_OT_DC(bkGiGatherHero)(const DScene& sc, int diffractio
     if (wSum <= 0.0) return;
     const double inv = 1.0 / wSum;
     for (int i = 0; i < nUp; ++i) L[i] += thr[i] * (double)rho[i] * (acc[i] * inv);
-#endif
 }
 #ifdef FT_OPTIX
-// bkGiGatherHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+// bkGiGatherHero's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h), whose frame
+// a stack holds only for mode W (kOtReachGi).
 __device__ static void bkGiGatherHero(const DScene& sc, int diffraction, const DHit& h, const Real* rho, double* L, const double* thr, const Real* lam, const double* invPdf, int nUp, DRng& rng, DGiCtx gi) {
     static_assert(cuda::std::is_same<decltype(&bkGiGatherHero), decltype(&bkGiGatherHero_otdc)>::value,
                   "the dispatcher's signature is its body's");
+    if (!dOtReaches(kOtReachGi)) __trap();   // the host's backwardOnRtCores sets it for mode W
     dOtCall(kOtDc_bkGiGatherHero, &bkGiGatherHero_otdc, sc, diffraction, h, rho, L, thr, lam, invPdf, nUp, rng, gi);
 }
 #endif
@@ -20874,13 +20875,6 @@ __device__ static void bkGiGatherHero(const DScene& sc, int diffraction, const D
 // physical lens, -heroc 1). Device twin of BackwardRenderer::giGather.
 __device__ static double FT_OT_DC(bkGiGather)(const DScene& sc, int diffraction, const DHit& h, Real rho,
                                     Real lambda, double invPdfLambda, DRng& rng, DGiCtx gi) {
-#ifdef FT_OPTIX
-    // The OptiX build renders no mode W (its gathers) (optixrender::supports, renderBackwardCuda): compiled
-    // out, since its frames would join the deepest chain of direct calls every thread's stack holds.
-    (void)sc; (void)diffraction; (void)h; (void)rho; (void)lambda; (void)invPdfLambda; (void)rng; (void)gi;
-    __trap();
-    return 0.0;
-#else
     const DVec3 ngo = dShadedNg(h);
     const int n = sc.bkGiDirs * 2;
     double p1, p2; dGiPhases(gi.sIdx, p1, p2);
@@ -20899,13 +20893,14 @@ __device__ static double FT_OT_DC(bkGiGather)(const DScene& sc, int diffraction,
         acc += c * Lg * gi.coat.f(sc, h, d, lambda);   // see the hero twin
     }
     return (wSum > 0.0) ? (double)rho * (acc / wSum) : 0.0;
-#endif
 }
 #ifdef FT_OPTIX
-// bkGiGather's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h).
+// bkGiGather's dispatcher in the OptiX build: its body above as direct callable (optix_render_dc.h), whose frame a
+// stack holds only for mode W (kOtReachGi).
 __device__ static double bkGiGather(const DScene& sc, int diffraction, const DHit& h, Real rho, Real lambda, double invPdfLambda, DRng& rng, DGiCtx gi) {
     static_assert(cuda::std::is_same<decltype(&bkGiGather), decltype(&bkGiGather_otdc)>::value,
                   "the dispatcher's signature is its body's");
+    if (!dOtReaches(kOtReachGi)) __trap();   // the host's backwardOnRtCores sets it for mode W
     return dOtCall(kOtDc_bkGiGather, &bkGiGather_otdc, sc, diffraction, h, rho, lambda, invPdfLambda, rng, gi);
 }
 #endif

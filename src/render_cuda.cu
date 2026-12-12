@@ -5398,10 +5398,10 @@ bool cudaMemInfo(size_t* freeB, size_t* totalB) {
 // The local memory a launch of the most demanding of kernels `ks` reserves: its per-thread local size
 // on every resident thread (0 for a kernel the runtime cannot describe; a null entry is skipped).
 #ifdef HAVE_OPTIX_RENDER
-// Whether mode R's walk takes the OptiX render build for `scene` (-rtcores; GPU-RT-CORES): not barred
-// (rtCoresBarred: off, or the VRAM preflight's step down), not mode W (`whitted`: its gathers are compiled out of
-// that build), a scene it renders, and its programs prepared -- the driver's compile, before any chunk is timed,
-// and a failure the CUDA kernel takes over from -- those for motion where its paths carry a time (`timed`,
+// Whether mode R's walk -- or mode W's (`whitted`), whose stack holds its gathers (kReachGi) -- takes the OptiX
+// render build for `scene` (-rtcores; GPU-RT-CORES): not barred (rtCoresBarred: off, or the VRAM preflight's step
+// down), a scene it renders, and its programs prepared -- the driver's compile, before any chunk is timed, and a
+// failure the CUDA kernel takes over from -- those for motion where its paths carry a time (`timed`,
 // cudaCameraTimed). False with why. renderBackwardCuda and the
 // VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part. The programs in `prog`, where given
 // (the traversable they may enter is their variant's).
@@ -5411,17 +5411,16 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std:
         why = no;
         return false;
     }
-    if (whitted) {
-        why = "mode W's gathers are not in the OptiX build";
-        return false;
-    }
-    // Its stack sized for the split loops if the render may split at dispersion (-herosplit: outside mode W,
-    // DScene::bkHeroSplit), and for the hair code if the scene has hair: the most it can need, which the VRAM
-    // preflight weighs. renderBackwardCuda sizes it for what the render can reach once its hero bundle is known.
+    // Its stack sized for the split loops if the render may split at dispersion (-herosplit, or mode W's own
+    // DScene::bkHeroSplit), for the hair code if the scene has hair, and for the gathers in mode W: the most it can
+    // need, which the VRAM preflight weighs. renderBackwardCuda sizes it for what the render can reach once its hero
+    // bundle is known.
     optixrender::Prepared own;   // the most a render of the scene can need; the render readies its own
     return optixrender::supports(scene, why) &&
            optixrender::prepare(optixrender::kBackward, sizeof(gpu::DOtLaunch),
-                                optixrender::reachOf(scene, hero::gSplit, timed), prog ? *prog : own, why);
+                                optixrender::reachOf(scene, hero::gSplit || whitted, timed) |
+                                    (whitted ? optixrender::kReachGi : 0u),
+                                prog ? *prog : own, why);
 }
 // Whether launches of OptiX family `family` -- the photon passes' (forward) or the gathers' -- trace on the RT
 // cores (-rtcores; RT-MODES): not barred (rtCoresBarred), a scene the build renders, and the family's programs
@@ -6624,11 +6623,12 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         std::string why;
         if (backwardOnRtCores(scene, whitted != nullptr, cudaCameraTimed(scene, cam), why, &otDecided))
             otHandle = optixrender::traversable(scene, otDecided.variant == 1, why);
+        const std::string mode = whitted ? "mode W" : "mode R";
         if (!otHandle && g_rtCores == 2)
-            throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
+            throw std::runtime_error("-rtcores on: " + mode + " cannot trace this scene on the RT cores: " + why);
         static std::string told;
-        const std::string now = otHandle ? std::string("mode R traces on the RT cores (OptiX)")
-                                         : "mode R takes the CUDA walk: " + why;
+        const std::string now = otHandle ? mode + " traces on the RT cores (OptiX)"
+                                         : mode + " takes the CUDA walk: " + why;
         if (g_rtCores != 0 && now != told) {
             told = now;
             std::printf("[rtcores] %s\n", now.c_str());
@@ -6727,12 +6727,13 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     };
     // The stack for what this render can reach: the split loops only where it splits at dispersion and carries
     // a hero bundle (bkSamples takes bkRadianceHero for a bundle alone; a lens or a medium that varies with the
-    // wavelength leaves one wavelength a path), the hair code where the scene has hair.
+    // wavelength leaves one wavelength a path), the hair code where the scene has hair, mode W's gathers.
     if (otHandle) {
         std::string why;
         if (!optixrender::prepare(optixrender::kBackward, sizeof(gpu::DOtLaunch),
                                   optixrender::reachOf(scene, up.sc.bkHeroSplit != 0 && effHeroC > 1,
-                                                       cudaCameraTimed(scene, cam)),
+                                                       cudaCameraTimed(scene, cam)) |
+                                      (whitted ? optixrender::kReachGi : 0u),
                                   otProg, why))
             rtFallBack("its stack: " + why);
         else if (otProg.variant != otDecided.variant)   // its traversable is the decided programs' variant's

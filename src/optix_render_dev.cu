@@ -225,11 +225,22 @@ static_assert((FT_OT_REACH_IN_BASE & FT_OT_REACH_CAVITY) != 0, "the cavity probe
 #else
 #define FT_OT_EMIT_CAVITY(...)
 #endif
-// The gradient-index march's: the families that have it are not split (BDPT's walks bend no ray).
+// The gradient-index march's and mode W's gathers': the families that have them are not split (BDPT's walks bend
+// no ray and gather nothing).
 #if FT_OT_IN_PART(FT_OT_REACH_GRIN)
 #define FT_OT_EMIT_GRIN(...) __VA_ARGS__
 #else
 #define FT_OT_EMIT_GRIN(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_GI)
+#define FT_OT_EMIT_GI(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_GI(...)
+#endif
+#if FT_OT_IN_PART(FT_OT_REACH_GI_SPLIT)
+#define FT_OT_EMIT_GI_SPLIT(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_GI_SPLIT(...)
 #endif
 
 // The direct callables, in FT_OT_DC_LIST's order (the shader binding table's), each in its reach's module.

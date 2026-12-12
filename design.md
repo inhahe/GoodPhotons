@@ -14282,12 +14282,11 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   KB, 10.8 GB (17.6).
 
 - **What the build renders.** A scene OptiX traces whole (`optixrender::supports`; what still keeps one off is
-  listed below), not mode W, and only the float configuration's build (`FTRACE_GPU_FP32`: OptiX traces in float,
-  where the FP64 build is the host's exact twin). It began with triangles and instances holding still and compiled
-  out what would swell it (below) -- hair, `cavity`, GRIN -- each a stub that trapped if reached; each is now a
-  direct callable whose frame a reach puts on a stack only where the scene needs it (hair since 0.455.0, `cavity`
-  0.470.0, GRIN 0.471.0). Mode W's gathers (`bkGiGather`, `bkGiGatherHero`) are the build's still: mode W goes to the
-  CUDA kernel.
+  listed below), and only the float configuration's build (`FTRACE_GPU_FP32`: OptiX traces in float, where the
+  FP64 build is the host's exact twin). It began with triangles and instances holding still and compiled out what
+  would swell it (below) -- hair, `cavity`, GRIN, mode W's gathers -- each a stub that trapped if reached; each is
+  now a direct callable whose frame a reach puts on a stack only where the render needs it (hair since 0.455.0,
+  `cavity` 0.470.0, GRIN 0.471.0, mode W 0.472.0).
 - **One decision, made first.** `backwardOnRtCores` (render_cuda.cu) decides, and both the VRAM preflight's
   route (`cudaBackwardRoute`, given the scene) and `renderBackwardCuda` ask it: not `-rtcores off`, not mode
   W, a scene `supports` takes, and the programs prepared (`optixrender::prepare`: the driver's compile, before
@@ -14564,8 +14563,18 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   drives the march a step a call (one direct call each, a straight sub-segment for the beam estimator), the
   walks a whole march a call; through `scenes/grin_lens.ftsl`'s 0.9-radius ball at 512x512 the gather still runs
   1.6 times as fast as the CUDA kernel's (64 spp: 2.48 s against 3.11; at 8 spp OptiX's setup hides it).
-- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): mode W; `cavity` read
-  where no walk makes the hit (above).
+- **Mode W** (since 0.472.0). Its one-bounce gathers (`-gi`: `bkGiGather`, `bkGiGatherHero`) trace a ray in each of
+  a lattice of directions and run a whole walk along it, a depth further (`GiDepth` 1: no gather of its own). Inlined,
+  each gather would hold a second copy of the walk, so its rays' walks are direct callables of their own as the
+  camera's are (`bkRadianceGi`, `bkRadianceHeroLoopGi`, `bkRadianceHeroLoopSplitGi`), and the gathers and those walks
+  are at reach `GI` (the split loop at `GI_SPLIT`, both bits): their frames join a stack only in mode W
+  (`backwardOnRtCores` adds `kReachGi` for it), whose deepest chain is 6 calls against mode R's 3. The walks'
+  dispatchers pick the callable by `GiDepth`. Measured against the CUDA walk (the image a quadrature, the same
+  lattice on both): the box at 512x512, 16 spp, `-gi 8` 1.52 s against 4.01; rtbench_meshes at 640x360, 8 spp,
+  `-gi 8` 1.80 against 2.08, without `-gi` alike (1.54, 1.52); a small render is slower, OptiX's setup its time
+  (check_rtcores' 192x192 W cases, 0.3-0.5 s against 0.2-0.4).
+- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): `cavity` read where no
+  walk makes the hit (above).
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported
