@@ -64,6 +64,7 @@ __device__ static DOtThread& dOtThread() { return params.c.threads[threadIdx.x];
 __device__ static bool dOtReaches(unsigned bit) { return (params.c.reach & bit) != 0; }
 
 __device__ static int* dOtStopFlag() { return params.c.stopFlag; }
+__device__ static int* dOtCavityFault() { return params.c.cavityFault; }
 __device__ static int* dOtStopSeen() { return params.c.stopSeen; }
 __device__ static unsigned long long* dOtGatherDone() { return params.c.gatherDone; }
 

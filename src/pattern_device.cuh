@@ -23,8 +23,9 @@
 
 // One flat postfix PatNode pool holds every pattern in the scene back-to-back; a DPattern
 // slices it by [off, off+n). Materials/primitives index patterns by their scene index, so
-// the DPattern table is parallel to Scene::patterns.
-struct DPattern { int off, n; };
+// the DPattern table is parallel to Scene::patterns. `readsCavity`: the program reads `cavity`, so its
+// evaluation at a hit asks for the probe (render_cuda_dev.cuh, dPatternScalarAt) -- one that does not, none.
+struct DPattern { int off, n; int readsCavity; };
 
 // Everything the VM needs beyond the scalar variables: the scene's texture / grid /
 // scatter tables and the flat float pool the latter two read their samples from. Bundled

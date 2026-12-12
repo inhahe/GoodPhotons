@@ -1711,9 +1711,10 @@ public:
         const size_t nm = sc.mats.size();
         std::vector<PatOp> vars;
         for (size_t i = 0; i < nm; ++i) {
-            materialFreeInputs(sc.mats[i], L, vars);
+            materialReadVars(sc.mats[i], L, vars);
             for (PatOp o : vars)
                 if (o == PatOp::VarCavity) { sc.mats[i].readsCavity = true; break; }
+            sc.mats[i].readsCavitySelf = sc.mats[i].readsCavity;
         }
         // A `mix` is referenced by geometry by NAME, not by its layers, so a cavity-
         // reading LAYER has to lift to its parent: the probe is triggered off the hit's
@@ -1759,7 +1760,7 @@ public:
         std::vector<PatOp> vars;
         bool any = false;
         for (size_t i = 0; i < nm; ++i) {
-            materialFreeInputs(sc.mats[i], L, vars);
+            materialReadVars(sc.mats[i], L, vars);
             for (PatOp o : vars)
                 if (o == PatOp::VarCurv) { readsCurv[i] = 1; any = true; break; }
         }
@@ -2149,6 +2150,21 @@ private:
             if (pi >= 0 && pi < (int)L.scene.patterns.size())
                 patternCollectVars(L.scene.patterns[pi].nodes, out);
         for (const RecBinding& rb : m.recBindings) patternCollectVars(rb.driver, out);
+    }
+    // Every variable the material's shading reads at a hit: its free inputs (materialFreeInputs) and the
+    // expressions of the record stops its bindings sample, which a hit evaluates too (a `cavity` or `curv` in a
+    // stop needs the probe or the Hessian as one in a slot does). Not an application's inputs: a record is shared,
+    // and an application binds what the material holds alone.
+    static void materialReadVars(const Material& m, const Loaded& L, std::vector<PatOp>& out) {
+        materialFreeInputs(m, L, out);
+        for (const RecBinding& rb : m.recBindings) {
+            if (rb.recordIndex < 0 || rb.recordIndex >= (int)L.scene.records.size()) continue;
+            const Record& rec = L.scene.records[(size_t)rb.recordIndex];
+            if (rb.channel < 0 || rb.channel >= (int)rec.channels.size()) continue;
+            const RecChannel& ch = rec.channels[(size_t)rb.channel];
+            for (size_t k = 0; k < ch.stops.size(); ++k)
+                if (rb.selStop < 0 || (size_t)rb.selStop == k) patternCollectVars(ch.stops[k].expr, out);
+        }
     }
 
     // An argument list MAY contain spaces (`f(0.5*u + 0.5*v)`, `gold(a=1, u=v)`): the

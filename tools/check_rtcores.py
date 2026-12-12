@@ -53,6 +53,8 @@ path went on differently: a few pixels, never the image's level.
               cavity the box with its glossy steel's roughness read from `cavity` (CAVITY): the probe a direct
                      callable each walk calls where it meets the steel, which the stack then holds; M_cavity,
                      S_cavity, B_cavity, D_cavity, J_cavity and U_cavity the same in the other families' modes
+              cavitymix the steel a mix whose minor layer reads `cavity` (CAVITY_MIX): probed where the mix picks
+                     that layer; M_cavitymix and D_cavitymix the same
   hair    hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
             through a coat bounces off dozens. So the walks agree in law, not sample by sample: each case
             renders over 8 seeds a walk, and the mean images agree -- the whole image's light within 4
@@ -175,10 +177,11 @@ path went on differently: a few pixels, never the image's level.
   reserve   every -rtcores on run under FTRACE_RTCORES_DEBUG: no launch took more of the card's memory than ftrace
             weighs it at (Prepared::reserveBytes: its stack and its module's largest frame beside it), which the
             VRAM preflight would otherwise underestimate
-  refuse   a scene whose hair material reads `cavity` (its opacity read in the intersection program, which cannot
+  refuse   a scene whose hair material's opacity reads `cavity` (read in the intersection program, which cannot
            trace the probe: optixrender::supports): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, in mode M (its photon
-            passes, refused before the render allocates anything), in mode D and in mode J. Modes D and B whose
+            passes, refused before the render allocates anything), in mode D and in mode J; and a glowing sphere whose
+            emission reads `cavity` (read at its sample point, where no walk is), in mode R. Modes D and B whose
             stack does not fit beside the render where their CUDA kernels' local memory does (FTRACE_VRAMFREE
             between the two): -rtcores auto takes the CUDA kernels, saying why, on the GPU. And mode B on the
             wavefront backend
@@ -463,6 +466,19 @@ camera "cam" {{
 CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
                      'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
+# The CAVITY box's steel a mix -- white the most of it, the cavity-reading glossy the rest: the RT cores probe the hits
+# whose pick is the glossy layer (dFillCavityAs, where the compound picks it), the CUDA walk those that read it.
+CAVITY_MIX = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
+                         'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
+                         'material "cavsteel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}\n'
+                         'material "steel" {{ type mix layer "white" 0.7 layer "cavsteel" 0.3 }}')
+# A glowing sphere whose emission reads `cavity`: read at its sample point, where no walk is, so the scene stays the
+# CUDA walk's (optixrender::supports).
+GLOW_CAVITY = BOX.replace("{medium}",
+                          'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
+                          'material "lamp" {{ type diffuse  reflect 0.05  emit blackbody 3200  emit_map pattern:cav }}\n'
+                          'sphere {{ center 0.75 0.6 0.75  radius 0.08  material lamp }}\n'
+                          '{medium}')
 # A hair fibre whose opacity reads `cavity`: read in the intersection program, which cannot trace the probe, so the
 # scene stays the CUDA walk's (optixrender::supports).
 HAIR_CAVITY = BOX.replace('material "steel"',
@@ -714,7 +730,7 @@ def main():
     for name, text in (("sphere", SPHERE), ("iso", ISO), ("glassiso", GLASS_ISO), ("curve", CURVE),
                        ("hidden", HIDDEN), ("gel", GEL),
                        ("motion", MOTION), ("motion2", MOTION2), ("motionflat", MOTIONFLAT), ("cammove", CAMMOVE),
-                       ("cavity", CAVITY)):
+                       ("cavity", CAVITY), ("cavitymix", CAVITY_MIX)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
@@ -744,6 +760,7 @@ def main():
         "M_curve": (foot["curve"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
         "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_cavity": (scenes["cavity"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_cavitymix": (scenes["cavitymix"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "S_cavity": (scenes["cavity"][0], "S", ["-spp", "8"]),
         "B_cavity": (scenes["cavity"][0], "B", ["-n", "2000000"]),
         "M_motion2": (scenes["motion2"][0], "M", ["-n", "2000000", "-spp", "8"]),
@@ -800,6 +817,7 @@ def main():
         "D_gel": (scenes["gel"][0], d_args, False),
         "D_motion": (scenes["motion"][0], d_args, False),
         "D_cavity": (scenes["cavity"][0], d_args, False),
+        "D_cavitymix": (scenes["cavitymix"][0], d_args, False),
         # 64 spp: at 32, seed 7 (the cases' own), a glossy sample off the steel torus that the RT cores' walk turns
         # -- as much with the movers' path as with OptiX's motion -- holds 3.5 % of its block.
         "D_motion2": (scenes["motion2"][0], ["-spp", "64", "-heroc", "4"], False),
@@ -1108,8 +1126,9 @@ def main():
         open(cav, "w", encoding="utf-8").write(HAIR_CAVITY.format(torus=torus, medium=""))
         on = run(exe, cav, os.path.join(a.out, "cavity_on.png"), ["-spp", "1", "-rtcores", "on"])
         auto = run(exe, cav, os.path.join(a.out, "cavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
-        refused = on.returncode != 0 and "cavity" in (on.stdout + on.stderr)
-        fell = auto.returncode == 0 and "takes the CUDA walk: a hair material reads `cavity`" in (auto.stdout + auto.stderr)
+        why = "a hair material's opacity reads `cavity`"
+        refused = on.returncode != 0 and why in (on.stdout + on.stderr)
+        fell = auto.returncode == 0 and "takes the CUDA walk: " + why in (auto.stdout + auto.stderr)
         print("refuse:  mode R: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA walk" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
@@ -1118,18 +1137,18 @@ def main():
         m_auto = run(exe, cav, os.path.join(a.out, "cavity_M_auto.png"),
                      ["-n", "100000", "-spp", "1", "-rtcores", "auto"], mode="M")
         m_text = m_on.stdout + m_on.stderr
-        refused = m_on.returncode != 0 and "photon passes cannot trace this scene" in m_text and "cavity" in m_text
+        refused = m_on.returncode != 0 and "photon passes cannot trace this scene" in m_text and why in m_text
         fell = (m_auto.returncode == 0 and
-                "photon passes take the CUDA kernel: a hair material reads `cavity`" in (m_auto.stdout + m_auto.stderr))
+                "photon passes take the CUDA kernel: " + why in (m_auto.stdout + m_auto.stderr))
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
         d_on = run(exe, cav, os.path.join(a.out, "cavity_D_on.png"), ["-spp", "1", "-rtcores", "on"], mode="D")
         d_auto = run(exe, cav, os.path.join(a.out, "cavity_D_auto.png"), ["-spp", "1", "-rtcores", "auto"], mode="D")
         d_text = d_on.stdout + d_on.stderr
-        refusedD = d_on.returncode != 0 and "mode-D samples cannot trace this scene" in d_text and "cavity" in d_text
+        refusedD = d_on.returncode != 0 and "mode-D samples cannot trace this scene" in d_text and why in d_text
         fellD = (d_auto.returncode == 0 and
-                 "mode-D samples take the CUDA kernel: a hair material reads `cavity`" in (d_auto.stdout + d_auto.stderr))
+                 "mode-D samples take the CUDA kernel: " + why in (d_auto.stdout + d_auto.stderr))
         print("         mode D: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refusedD else "DID NOT REFUSE", "took the CUDA kernel" if fellD else "DID NOT FALL BACK"))
         if not (refusedD and fellD):
@@ -1139,15 +1158,25 @@ def main():
         j_on = run(exe, cav, os.path.join(a.out, "cavity_J_on.png"), ["-spp", "1", "-rtcores", "on"], mode="J")
         j_auto = run(exe, cav, os.path.join(a.out, "cavity_J_auto.png"), ["-spp", "1", "-rtcores", "auto"], mode="J")
         j_text = j_on.stdout + j_on.stderr
-        refusedJ = j_on.returncode != 0 and "mode-J samples cannot trace this scene" in j_text and "cavity" in j_text
+        refusedJ = j_on.returncode != 0 and "mode-J samples cannot trace this scene" in j_text and why in j_text
         fellJ = (j_auto.returncode == 0 and
-                 "mode-J samples take the CUDA kernel: a hair material reads `cavity`" in (j_auto.stdout + j_auto.stderr))
+                 "mode-J samples take the CUDA kernel: " + why in (j_auto.stdout + j_auto.stderr))
         print("         mode J: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refusedJ else "DID NOT REFUSE", "took the CUDA kernel" if fellJ else "DID NOT FALL BACK"))
         if not (refusedJ and fellJ):
             print("  (exit %d / %d)%s%s%s%s" % (j_on.returncode, j_auto.returncode, NL, j_text[-400:], NL,
                                                (j_auto.stdout + j_auto.stderr)[-400:]))
         ok &= refusedJ and fellJ
+        glow = os.path.join(a.out, "glowcavity.ftsl")
+        open(glow, "w", encoding="utf-8").write(GLOW_CAVITY.format(torus=torus, medium=""))
+        g_on = run(exe, glow, os.path.join(a.out, "glowcavity_on.png"), ["-spp", "1", "-rtcores", "on"])
+        g_auto = run(exe, glow, os.path.join(a.out, "glowcavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
+        gwhy = "a glowing primitive's emission reads `cavity`"
+        refusedG = g_on.returncode != 0 and gwhy in (g_on.stdout + g_on.stderr)
+        fellG = g_auto.returncode == 0 and "takes the CUDA walk: " + gwhy in (g_auto.stdout + g_auto.stderr)
+        print("         mode R, a glow reading `cavity`: -rtcores on %s, -rtcores auto %s"
+              % ("refused" if refusedG else "DID NOT REFUSE", "took the CUDA walk" if fellG else "DID NOT FALL BACK"))
+        ok &= refusedG and fellG
         # A render whose RT cores' stack does not fit beside it where its CUDA kernels' smaller local memory does
         # (vramPreflight's step down): the card made to read as having room between the two (FTRACE_VRAMFREE; each
         # route's reservation off its [vram] line), -rtcores auto takes the CUDA kernels, says why, and renders on the

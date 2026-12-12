@@ -474,6 +474,10 @@ struct Material {
     // a patterned material that never says `cavity` fires none. See the long note on
     // markCavityReaders for why a scene-wide flag would not do.
     bool readsCavity = false;
+    // Whether its OWN slots read `cavity` -- readsCavity before it is lifted from a compound's layers: what the RT
+    // cores' walks probe a hit for where they get it (render_cuda_dev.cuh, dFillCavity), the layer a compound
+    // picks probed when it is picked (dResolveCompound).
+    bool readsCavitySelf = false;
     // Light can cross this surface: a dielectric (plain or coated), half mirror, filter,
     // translucent, a thin film or multilayer stack entered somewhere in the band (one on an
     // absorbing substrate or with an absorbing layer throughout is not: coatOpaque), or a
@@ -567,9 +571,11 @@ struct Material {
         return {&roughnessPat, &filmThicknessPat, &mixWeightPat, &reflectPat,
                 &transmitPat,  &emitPat,          &hairOpacityPat, &hairSpecPat};
     }
-    std::array<int, kPatSlots> patSlotValues() const {
-        return {roughnessPat, filmThicknessPat, mixWeightPat, reflectPat,
-                transmitPat,  emitPat,          hairOpacityPat, hairSpecPat};
+    std::array<int, kPatSlots> patSlotValues() const {   // patSlots' values, from that one list
+        std::array<int, kPatSlots> v{};
+        const std::array<int*, kPatSlots> s = const_cast<Material*>(this)->patSlots();
+        for (size_t k = 0; k < kPatSlots; ++k) v[k] = *s[k];
+        return v;
     }
 };
 

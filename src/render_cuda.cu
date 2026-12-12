@@ -1202,6 +1202,8 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
         const Pattern& p = scene.patterns[i]; DPattern& d = dpat[i];
         d.off = (int)patNodes.size();
         d.n   = (int)p.nodes.size();
+        d.readsCavity = 0;
+        for (const PatNode& nd : p.nodes) d.readsCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
         patNodes.insert(patNodes.end(), p.nodes.begin(), p.nodes.end());
     }
 
@@ -1319,6 +1321,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
             coatTbarAll.insert(coatTbarAll.end(), m.coatTbar.begin(), m.coatTbar.end());
         }
         d.readsCavity = m.readsCavity ? 1 : 0;
+        d.readsCavitySelf = m.readsCavitySelf ? 1 : 0;
         d.patOwnSide = m.patOwnSide ? 1 : 0;
         d.roughnessPat = m.roughnessPat;
         d.filmThicknessPat = m.filmThicknessPat;
@@ -1345,7 +1348,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
         // its driver program, and dRecordReflect samples them. Scalar (roughness) record
         // bindings are gated to CPU (stage 6b) — cudaForwardSupported rejects them.
         d.recReflDriven = 0; d.recReflOff = 0;
-        d.recReflDrvOff = 0; d.recReflDrvN = 0;
+        d.recReflDrvOff = 0; d.recReflDrvN = 0; d.recReflDrvCavity = 0;
         d.recReflLo = 0.0f;  d.recReflHi = 1.0f;
         if (const RecBinding* rb = m.recBindingFor(REC_SLOT_REFLECT)) {
             if (rb->recordIndex >= 0 && rb->recordIndex < (int)scene.records.size()) {
@@ -1363,6 +1366,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
                     }
                     d.recReflDrvOff = (int)recDrvPool.size();
                     d.recReflDrvN   = (int)rb->driver.size();
+                    for (const PatNode& nd : rb->driver) d.recReflDrvCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
                     recDrvPool.insert(recDrvPool.end(), rb->driver.begin(), rb->driver.end());
                     d.recReflLo = (float)rec.lo; d.recReflHi = (float)rec.hi;
                 }
@@ -1379,7 +1383,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
             recDrvPool.insert(recDrvPool.end(), prog.begin(), prog.end());
         };
         d.recRoughMode = -1;
-        d.recRoughDrvOff = 0; d.recRoughDrvN = 0;
+        d.recRoughDrvOff = 0; d.recRoughDrvN = 0; d.recRoughDrvCavity = 0;
         d.recRoughStopOff = 0; d.recRoughStopN = 0;
         d.recRoughInterp = (int)RecInterp::Linear;
         d.recRoughLo = 0.0f; d.recRoughHi = 1.0f;
@@ -1387,12 +1391,15 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
             if (rb->recordIndex < 0) {                                   // direct scalar expr
                 d.recRoughMode = 0;
                 appendProg(rb->driver, d.recRoughDrvOff, d.recRoughDrvN);
+                for (const PatNode& nd : rb->driver) d.recRoughDrvCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
             } else if (rb->recordIndex < (int)scene.records.size()) {
                 const Record& rec = scene.records[rb->recordIndex];
                 const RecChannel& ch = rec.channels[rb->channel];
                 auto pushStop = [&](const RecStop& s) {
                     DRecScalarStop ds; ds.pos = s.pos;
                     appendProg(s.expr, ds.exprOff, ds.exprN);
+                    ds.readsCavity = 0;
+                    for (const PatNode& nd : s.expr) ds.readsCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
                     recStopPool.push_back(ds);
                 };
                 if (rb->selStop >= 0 && rb->selStop < (int)ch.stops.size()) {
@@ -1403,6 +1410,7 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
                 } else {                                                 // per-hit driven
                     d.recRoughMode = 2;
                     appendProg(rb->driver, d.recRoughDrvOff, d.recRoughDrvN);
+                    for (const PatNode& nd : rb->driver) d.recRoughDrvCavity |= nd.op == PatOp::VarCavity ? 1 : 0;
                     d.recRoughStopOff = (int)recStopPool.size();
                     d.recRoughStopN   = (int)ch.stops.size();
                     for (const RecStop& s : ch.stops) pushStop(s);
@@ -5459,6 +5467,7 @@ struct OtCommon {
     ~OtCommon() { release(); }
     gpu::DOtThread* threads = nullptr;
     gpu::DOtSlot* slots = nullptr;   // where the scene has isosurfaces or movers (dOtSlot)
+    int* cavityFault = nullptr;      // where the scene reads `cavity` (DOtCommon::cavityFault)
     gpu::DScene* sc = nullptr;
     const int* movers = nullptr;     // optixrender::movers, the traversable's
     unsigned long long handle = 0;
@@ -5474,6 +5483,8 @@ struct OtCommon {
         if (cudaMalloc(&threads, (size_t)indices * sizeof(gpu::DOtThread)) != cudaSuccess ||
             ((scene.nImplicits > 0 || nMovers > 0) &&
              cudaMalloc(&slots, (size_t)indices * sizeof(gpu::DOtSlot)) != cudaSuccess) ||
+            (scene.needsCavity && (cudaMalloc(&cavityFault, sizeof(int)) != cudaSuccess ||
+                                   cudaMemset(cavityFault, 0, sizeof(int)) != cudaSuccess)) ||
             cudaMalloc(&sc, sizeof(gpu::DScene)) != cudaSuccess || !setScene(scene)) {
             cudaGetLastError();
             release();
@@ -5488,10 +5499,16 @@ struct OtCommon {
         copy.otHandle = handle;
         return cudaMemcpy(sc, &copy, sizeof copy, cudaMemcpyHostToDevice) == cudaSuccess;
     }
-    gpu::DOtCommon common(unsigned reach) const { return gpu::DOtCommon{sc, threads, reach, slots, movers}; }
+    gpu::DOtCommon common(unsigned reach) const {
+        gpu::DOtCommon c{sc, threads, reach, slots, movers};
+        c.cavityFault = cavityFault;
+        return c;
+    }
     void release() {
         cudaFree(threads);
         cudaFree(slots);
+        cudaFree(cavityFault);
+        cavityFault = nullptr;
         cudaFree(sc);
         threads = nullptr;
         slots = nullptr;
@@ -5817,6 +5834,16 @@ static bool otFailAsked(const char* env, long long at, long long& count, std::st
 // FTRACE_RTCORES_FAIL_<...>_LAUNCH (`failEnv`, its value `failAt`, `launches` the family's count) names this one --
 // its kernel check `label`'s, counted in `taken`. False, with `why` ("<what>: ..."), where it failed: its caller
 // then fails the route (otRouteFailed). Every route's launch is this one protocol.
+// A launch that met a hit whose material reads `cavity` with no probe filled (render_cuda_dev.cuh dCavityOf: a way
+// to the patterns the walks' fill, dFillCavity, misses -- a bug). Its samples read 0 there and are in the film
+// already, so no route can take the launch back: the render stops, saying what happened and what renders the scene.
+static void otCavityCheck(const gpu::DOtCommon& c, const char* what) {
+    if (!c.cavityFault) return;
+    int met = 0;
+    if (cudaMemcpy(&met, c.cavityFault, sizeof met, cudaMemcpyDeviceToHost) != cudaSuccess || met == 0) return;
+    throw std::runtime_error(std::string(what) + " on the RT cores met a hit whose material reads `cavity` and "
+                             "could not probe it (a bug: please report it; -rtcores off renders the scene)");
+}
 template <class P>
 static bool otLaunch(const optixrender::Prepared& prog, const char* raygen, const P& p, unsigned width,
                      const char* label, const char* failEnv, long long failAt, long long& launches, long long& taken,
@@ -5824,6 +5851,7 @@ static bool otLaunch(const optixrender::Prepared& prog, const char* raygen, cons
     if (!otFailAsked(failEnv, failAt, launches, why)) {
         if (optixrender::launch(prog, raygen, &p, sizeof p, width, why)) {
             cudaCheckKernel(label);
+            otCavityCheck(p.c, what);
             ++taken;
             return true;
         }
@@ -6745,6 +6773,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             std::string err;
             if (optixrender::launch(otProg, "__raygen__backward", &p, sizeof p, kBlocks * kThreads, err)) {
                 cudaCheckKernel("backward (OptiX)");
+                otCavityCheck(p.c, "mode R");
                 return;
             }
             rtFallBack("its launch: " + err);   // the chunk is rendered below, by the CUDA kernel

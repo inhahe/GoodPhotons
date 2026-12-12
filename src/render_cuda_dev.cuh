@@ -650,6 +650,7 @@ struct DMaterial {
     // note there and on ftsl::markCavityReaders: without it, one cavity-driven material would
     // charge cavitySamples occlusion rays to every OTHER patterned surface in the scene.
     int    readsCavity;
+    int    readsCavitySelf; // Material::readsCavitySelf: its own slots read it (the RT cores' fill, dFillCavity)
     int    patOwnSide;      // Material::patOwnSide: patterns see the surface's own side
     DSpec  reflect;     // baked reflect spectrum
     DSpec  ior;         // baked index spectrum
@@ -818,6 +819,7 @@ struct DMaterial {
     int    recReflDriven;
     int    recReflOff;
     int    recReflDrvOff, recReflDrvN;
+    int    recReflDrvCavity;   // its driver reads `cavity` (as DPattern::readsCavity)
     float  recReflLo, recReflHi;
     // Parametric-record ROUGHNESS binding (scalar slot — §records stage 6b, device twin of
     // the CPU materialRoughness record path). recRoughMode: -1 none; 0 direct scalar
@@ -829,6 +831,7 @@ struct DMaterial {
     // consulted first by dMatRoughness. BDPT rejects record materials to CPU.
     int    recRoughMode;
     int    recRoughDrvOff, recRoughDrvN;
+    int    recRoughDrvCavity;  // its driver or direct expression reads `cavity` (as DPattern::readsCavity)
     int    recRoughStopOff, recRoughStopN;
     int    recRoughInterp;
     float  recRoughLo, recRoughHi;
@@ -1485,7 +1488,8 @@ struct DEnvMap {
 
 // One scalar-record stop on the device (§records stage 6b): its domain position + a slice
 // of the shared recDrivers PatNode pool holding the stop's per-hit expression program.
-struct DRecScalarStop { double pos; int exprOff; int exprN; };
+// `readsCavity`: its expression reads `cavity` (as DPattern's).
+struct DRecScalarStop { double pos; int exprOff; int exprN; int readsCavity; };
 
 // One emissive ("fire") volume (device twin of Scene::EmissiveVolume, ROADMAP C3). A
 // photon born inside carries beta = grandTotal*emissionAt(x,lambda)/(meanKe*dLam*p(lambda)),
@@ -6242,16 +6246,19 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
 #ifdef FT_OPTIX
 // dCavityAt's dispatcher (defined with the probe, below).
 __device__ static double dCavityAt(const DScene& sc, const DHit& h);
-// A walk's hit `h`, its cavity probed now where its material reads one (DHit::cavity): what dCavityOf reads in the
-// OptiX build. The probe traces, and OptiX copies a function on the way to a trace into each of its callers, so a fill
-// at the patterns' reading (the CUDA walk's, dCavityOf) would copy every shading helper into each walk; here, where
-// the walk has traced already, it costs a direct call (dCavityAt's).
-__device__ static inline void dFillCavity(const DScene& sc, const DHit& h) {
-    if (sc.needsCavity && h.valid && !h.cavityDone && h.matId >= 0 && sc.mats[h.matId].readsCavity) {
+// A walk's hit `h`, its cavity probed now where material `mat`'s own slots read it (DHit::cavity): what dCavityOf
+// reads in the OptiX build. The probe traces, and OptiX copies a function on the way to a trace into each of its
+// callers, so a fill at the patterns' reading (the CUDA walk's, dCavityOf) would copy every shading helper into each
+// walk; here, where the walk has traced already, it costs a direct call (dCavityAt's). The hit's material where it
+// is met (dFillCavity); a compound's layer where the compound picks it (dResolveCompound), so a mix whose one layer
+// reads cavity probes the hits that take that layer alone.
+__device__ static inline void dFillCavityAs(const DScene& sc, const DHit& h, int mat) {
+    if (sc.needsCavity && h.valid && !h.cavityDone && mat >= 0 && sc.mats[mat].readsCavitySelf) {
         h.cavity = (Real)dCavityAt(sc, h);
         h.cavityDone = true;
     }
 }
+__device__ static inline void dFillCavity(const DScene& sc, const DHit& h) { dFillCavityAs(sc, h, h.matId); }
 // The OptiX build's (dOtClosest): what hides from a camera ray is passed by the filtered triangles' any-hit
 // program and the custom primitives' intersection program, as the CUDA walk passes it (kOtCamHide, set only
 // where the scene has any: it turns any-hit on); a query at the path's time meets the movers where it has them
@@ -6274,12 +6281,12 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
     return h;
 }
 #else
-// `kShade`: the OptiX build's (its cavity filled there); the CUDA walk's patterns probe it as they read it.
-template <bool kTri = false, bool kShade = true>
-__device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
-                                   Real tmin = RAY_TMIN, Real tCap = BIG,
-                                   bool camHide = false, Real curveTmin = (Real)0, int* boundsOut = nullptr,
-                                   int skipSph = -1) {
+// The CUDA walk's traversal; closestHit (below) takes it whatever kShade, so one instantiation a kTri.
+template <bool kTri = false>
+__device__ static DHit closestHitWalk(const DScene& sc, const DVec3& ro, const DVec3& rd,
+                                       Real tmin = RAY_TMIN, Real tCap = BIG,
+                                       bool camHide = false, Real curveTmin = (Real)0, int* boundsOut = nullptr,
+                                       int skipSph = -1) {
     if (tmin < (Real)0) tmin = dEpsAt(ro);
     DHit h; h.t = tCap; h.valid = false; h.matId = 0; h.sensorId = -1; h.emitter = -1;
     if (sc.nNodes == 0) return h;
@@ -6379,6 +6386,14 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
     if (hInst >= 0) instanceHitToWorld(sc, sc.instances[hInst], h);
     dFinishHit(sc, h);
     return h;
+}
+// `kShade`: the OptiX build's (its cavity filled there); the CUDA walk's patterns probe it as they read it.
+template <bool kTri = false, bool kShade = true>
+__device__ __forceinline__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
+                                                  Real tmin = RAY_TMIN, Real tCap = BIG, bool camHide = false,
+                                                  Real curveTmin = (Real)0, int* boundsOut = nullptr,
+                                                  int skipSph = -1) {
+    return closestHitWalk<kTri>(sc, ro, rd, tmin, tCap, camHide, curveTmin, boundsOut, skipSph);
 }
 #endif
 
@@ -6978,15 +6993,17 @@ __device__ static double dCavityAt(const DScene& sc, const DHit& h) {
 // the DHit because one shading point builds several pattern contexts (mix weight,
 // roughness, film thickness, a driven reflect record) and each probe costs N rays.
 #ifdef FT_OPTIX
-// The OptiX build's reads what the walk filled where it got the hit (dFillCavity) or what a path vertex kept of it
-// (dRestoreHitState): the probe cannot run here (dFillCavity says why). A hit whose material reads cavity and holds
-// none came by a way neither takes -- the host keeps off the scenes it knows of (optixrender::supports: a glowing
-// primitive's sample, a soft fibre's opacity) -- and traps, failing the launch, whose route the CUDA kernel takes.
+// The OptiX build's reads what the walk filled where it got the hit or picked its layer (dFillCavity,
+// dFillCavityAs) or what a path vertex kept of it (dRestoreHitState): the probe cannot run here (dFillCavityAs says
+// why). Only a pattern that reads cavity asks (dPatternScalarAt). One that finds none came by a way the fills miss
+// -- the host keeps off the scenes it knows of (optixrender::supports: a glowing primitive's emission, a soft
+// fibre's opacity, read where no walk is) -- and reads 0, raising the launch's fault (DOtCommon::cavityFault),
+// which stops the render saying so (render_cuda.cu, otCavityCheck): a trap would end the process unexplained.
+__device__ static int* dOtCavityFault();
 __device__ static inline double dCavityOf(const DScene& sc, const DHit& h) {
     if (!sc.needsCavity) return 0.0;
     if (h.cavityDone) return (double)h.cavity;
-    if (h.matId < 0 || !sc.mats[h.matId].readsCavity) return 0.0;
-    __trap();
+    if (int* fault = dOtCavityFault()) *fault = 1;
     return 0.0;
 }
 #else
@@ -9669,9 +9686,6 @@ __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const 
                 continue;
             }
             if (hm.type == D_HAIR && h.fiberRadius > (Real)0) {
-#ifdef FT_OPTIX
-                dFillCavity(sc, h);   // its opacity's pattern may read cavity (closestHit's kShade, above)
-#endif
                 const double op = dHairOpacityAt(sc, hm, h);
                 if (op >= 1.0 || (double)rng.uniform() < op) { found = ended = true; break; }   // the strand IS here
                 tAcc = h.t; o = h.p; relTmin = dHitEps(h); curveTmin = (Real)2.5 * h.fiberRadius;
@@ -10203,7 +10217,7 @@ __device__ __noinline__ static DSkyEntry dSkyEntryPastHazeOut(const DScene& sc, 
     if (!outside && !(toPlane > 0.0)) return DSkyEntry{origin, true};
     if (!outside && !occluded(sc, origin, dir, (Real)toPlane, (Real)0))   // nothing upstream
         return DSkyEntry{origin + dir * (Real)toPlane, true};
-    const DHit h = closestHit(sc, origin, dir, (Real)0);
+    const DHit h = closestHit<false, false>(sc, origin, dir, (Real)0);   // its distance alone
     if (outside && !h.valid) return DSkyEntry{origin, false};
     const double back = 1e-3 * sc.sceneRadius;   // haze that short a way is none to speak of
     const double t = (h.valid && (outside || (double)h.t < toPlane)) ? fmax(0.0, (double)h.t - back) : toPlane;
@@ -12810,11 +12824,15 @@ __device__ static bool dMirrorSeenAt(const DScene& sc, const D3& eye, const D3& 
     // This leg starts AT THE EYE, so it is a camera ray and a `hide_camera` flat must not
     // answer either of the two questions above — it is neither the mirror nor a legitimate
     // blocker of the view. Twin of Renderer::mirrorSeenAt. See DMaterial::hideCamera.
-    hm = closestHit(sc, eye.toR(), wE.toR(), RAY_TMIN, BIG, /*camHide=*/true);
+    hm = closestHit<false, false>(sc, eye.toR(), wE.toR(), RAY_TMIN, BIG, /*camHide=*/true);
     if (!hm.valid) return false;
     if (fabs((double)hm.t - dE) > 1e-4 * (1.0 + dE)) return false;   // something in front
     if (dCrossesGrin(sc, eye.toR(), wE.toR(), hm.t)) return false;    // a bending region in front
-    return dMirrorConnectsMat(sc.mats[hm.matId]);
+    if (!dMirrorConnectsMat(sc.mats[hm.matId])) return false;
+#ifdef FT_OPTIX
+    dFillCavity(sc, hm);   // the mirror the caller shades
+#endif
+    return true;
 }
 
 // Splat the `nUp` live wavelengths of a photon vertex through one connection whose
@@ -13866,7 +13884,7 @@ __device__ __forceinline__ static double dPatternScalarAt(const DScene& sc, int 
     const DPattern& p = sc.patterns[pat];
     const DPatIn in = dPatIn(sc, h);
     return dPatternEval(sc.patNodes + p.off, p.n, in.x, in.y, in.z, 0.0, in.nx, in.ny, in.nz, in.r, h.u, h.v,
-                        in.curv, dCavityOf(sc, h), in.fw, dPatEnvOf(sc));
+                        in.curv, p.readsCavity ? dCavityOf(sc, h) : 0.0, in.fw, dPatEnvOf(sc));
 }
 
 // Fritsch-Carlson monotone-cubic tangent at node k (device twin of recFCTangent).
@@ -13885,7 +13903,7 @@ __device__ static double dRecStopVal(const DScene& sc, const DRecScalarStop& s, 
     if (s.exprN <= 0) return 0.0;
     const DPatIn in = dPatIn(sc, h);
     return dPatternEval(sc.recDrivers + s.exprOff, s.exprN, in.x, in.y, in.z, 0.0, in.nx, in.ny, in.nz, in.r,
-                        h.u, h.v, in.curv, dCavityOf(sc, h), in.fw, dPatEnvOf(sc));
+                        h.u, h.v, in.curv, s.readsCavity ? dCavityOf(sc, h) : 0.0, in.fw, dPatEnvOf(sc));
 }
 // Sample a scalar record channel at driver position `d` (device twin of recSampleScalar):
 // evaluate each stop's per-hit expression, then interpolate by the record's interp mode.
@@ -13941,13 +13959,15 @@ __device__ __forceinline__ static bool dRecordRoughness(const DScene& sc, const 
     if (m.recRoughMode == 0) {                             // direct scalar expression
         const DPatIn in = dPatIn(sc, h);
         v = dPatternEval(sc.recDrivers + m.recRoughDrvOff, m.recRoughDrvN, in.x, in.y, in.z, 0.0,
-                         in.nx, in.ny, in.nz, in.r, h.u, h.v, in.curv, dCavityOf(sc, h), in.fw, dPatEnvOf(sc));
+                         in.nx, in.ny, in.nz, in.r, h.u, h.v, in.curv, m.recRoughDrvCavity ? dCavityOf(sc, h) : 0.0,
+                         in.fw, dPatEnvOf(sc));
     } else if (m.recRoughMode == 1) {                      // constant selStop (one stop, per-hit)
         v = dRecStopVal(sc, sc.recScalarStops[m.recRoughStopOff], h);
     } else {                                               // per-hit driven
         const DPatIn in = dPatIn(sc, h);
         double d = dPatternEval(sc.recDrivers + m.recRoughDrvOff, m.recRoughDrvN, in.x, in.y, in.z, 0.0,
-                                in.nx, in.ny, in.nz, in.r, h.u, h.v, in.curv, dCavityOf(sc, h), in.fw, dPatEnvOf(sc));
+                                in.nx, in.ny, in.nz, in.r, h.u, h.v, in.curv,
+                                m.recRoughDrvCavity ? dCavityOf(sc, h) : 0.0, in.fw, dPatEnvOf(sc));
         v = dRecSampleScalar(sc, sc.recScalarStops + m.recRoughStopOff, m.recRoughStopN,
                              m.recRoughInterp, h, d);
     }
@@ -14052,9 +14072,18 @@ __device__ static int dResolveCompound(const DScene& sc, const DMaterial& m, con
         if (uOut) *uOut = u;
         const bool coat = u < R;
         if (coatPick) *coatPick = coat ? 1 : 0;
-        if (coat) return m.coatChild;
+        if (coat) {
+#ifdef FT_OPTIX
+            dFillCavityAs(sc, h, m.coatChild);
+#endif
+            return m.coatChild;
+        }
     }
-    return dMixResolveChild(sc, m, h, rng.uniform());
+    const int child = dMixResolveChild(sc, m, h, rng.uniform());
+#ifdef FT_OPTIX
+    dFillCavityAs(sc, h, child);   // the layer that shades this hit, where it reads cavity
+#endif
+    return child;
 }
 // dLayeredCoatReflectance at another wavelength from what its lambda_c call captured (the
 // incidence cosine and the film thickness), with no texture or pattern read (JSPEC, 0.386.2).
@@ -14118,7 +14147,8 @@ __device__ static bool dRecordReflect(const DScene& sc, const DMaterial& m,
     if (m.recReflDriven != 1) return false;
     const DPatIn in = dPatIn(sc, h);
     double d = dPatternEval(sc.recDrivers + m.recReflDrvOff, m.recReflDrvN, in.x, in.y, in.z, 0.0,
-                            in.nx, in.ny, in.nz, in.r, h.u, h.v, in.curv, dCavityOf(sc, h), in.fw, dPatEnvOf(sc));
+                            in.nx, in.ny, in.nz, in.r, h.u, h.v, in.curv,
+                            m.recReflDrvCavity ? dCavityOf(sc, h) : 0.0, in.fw, dPatEnvOf(sc));
     if (dOut) *dOut = d;                                                     // JSPEC shape
     out = dRecReflAt(sc.recCoeff + m.recReflOff, REC_LUT_N,
                      (double)m.recReflLo, (double)m.recReflHi, d, lambda);
@@ -14353,8 +14383,9 @@ __device__ static DStraightWalk dWalkStraight(const DScene& sc, const DVec3& o, 
     Real left = maxDist, tq = tmin, cq = curveTmin;
     bool lastSpecular = false, hiddenBlocks = false;   // a hidden surface met since the last crossing
     for (int steps = 0; steps < kStepsMax; ++steps) {
-        const DHit h = closestHit(sc, w.from, dir, tq, left, /*camHide=*/hideOn && camAtStart && w.crossings == 0,
-                                  cq, nullptr, skipSph);
+        const DHit h = closestHit<false, false>(sc, w.from, dir, tq, left,
+                                                /*camHide=*/hideOn && camAtStart && w.crossings == 0, cq, nullptr,
+                                                skipSph);
         if (!grinClear && dCrossesGrin(sc, w.from, dir, h.valid && h.t < left ? h.t : left)) {
             w.end = StraightEnd::Stopped;
             return w;
@@ -14367,6 +14398,9 @@ __device__ static DStraightWalk dWalkStraight(const DScene& sc, const DVec3& o, 
         if (hideOn && !camAtStart && m.hideCamera) {
             hiddenBlocks = true;
         } else {
+#ifdef FT_OPTIX
+            dFillCavity(sc, h);   // what the crossing reads of it (a gel's transmit) or the caller of w.met
+#endif
             if (!dPassesStraight(m)) { w.end = StraightEnd::Met; w.met = h; return w; }
             if (hiddenBlocks || (leg.split && camAtStart && w.crossings == 0 && dIsSpecularType(m.type))) {
                 w.end = StraightEnd::Stopped;
@@ -17024,7 +17058,11 @@ struct DVertHitState {
 // The state of the walk's hit `h` (DVertHitState), its cavity probed now if its material reads one.
 __device__ static inline DVertHitState dHitStateOf(const DScene& sc, const DHit& h) {
     DVertHitState s;
+#ifdef FT_OPTIX
+    if (h.cavityDone) s.cavity = h.cavity;   // the walk's fill, where the hit or its picked layer reads cavity
+#else
     if (sc.needsCavity && h.matId >= 0 && sc.mats[h.matId].readsCavity) s.cavity = (Real)dCavityOf(sc, h);
+#endif
     s.motionRef = h.motionRef;
     return s;
 }
@@ -20910,6 +20948,9 @@ struct DOtCommon {
     int* stopFlag;
     int* stopSeen;
     unsigned long long* gatherDone;
+    // Where the scene reads `cavity`: raised by a hit whose pattern asked for the probe unfilled (dCavityOf), which
+    // the host reads after the launch (render_cuda.cu, otCavityCheck); null otherwise.
+    int* cavityFault;
 };
 // DOtLaunch is the backward family's launch (optix_render_dev.cu, __raygen__backward), which renderBackwardCuda
 // fills: the common part, the camera in device memory, and kBackward's arguments.

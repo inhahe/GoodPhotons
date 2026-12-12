@@ -816,22 +816,23 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
 bool supports(const Scene& scene, std::string& why) {
     optixtrace::supports(scene, why, /*renderBuild=*/true);   // every reason, this build's added
     using optixtrace::addReason;
-    // `cavity` where no walk makes the hit that reads it (render_cuda_dev.cuh, dFillCavity, which the walks run where
-    // they get a hit): a glowing primitive's sample point (dGlowSamplePoint, inside the light sampler, which a trace
-    // would copy into every caller), and a soft hair fibre's opacity (read in the intersection program, which cannot
-    // trace) -- any hair material's that reads it, as a fibre's softness is its own.
+    // `cavity` read where no walk makes the hit (render_cuda_dev.cuh, dFillCavity, which the walks run where they get
+    // a hit or pick a compound's layer): a glowing primitive's emission at its sample point (dGlowSamplePoint, inside
+    // the light sampler, which a trace would copy into every caller), and a soft hair fibre's opacity (read in the
+    // intersection program, which cannot trace). Only the pattern that reads it there counts: a pattern that does not
+    // never asks for the probe (dPatternScalarAt).
     if (scene.needsCavity) {
+        auto readsCavity = [&](int pat) {
+            if (pat < 0 || (size_t)pat >= scene.patterns.size()) return false;
+            for (const PatNode& n : scene.patterns[(size_t)pat].nodes)
+                if (n.op == PatOp::VarCavity) return true;
+            return false;
+        };
         bool glow = false, hair = false;
-        for (const Emitter& e : scene.emitters) {
-            if (e.shape != EmitterShape::Glow || e.glowPrim < 0) continue;
-            const int m = e.glowSphere ? ((size_t)e.glowPrim < scene.spheres.size() ? scene.spheres[e.glowPrim].matId : -1)
-                                       : ((size_t)e.glowPrim < scene.implicits.size() ? scene.implicits[e.glowPrim].matId
-                                                                                      : -1);
-            glow = glow || (m >= 0 && (size_t)m < scene.mats.size() && scene.mats[(size_t)m].readsCavity);
-        }
-        for (const Material& m : scene.mats) hair = hair || (m.type == MatType::Hair && m.readsCavity);
-        if (glow) addReason(why, "a glowing primitive's material reads `cavity`");
-        if (hair) addReason(why, "a hair material reads `cavity`");
+        for (const Emitter& e : scene.emitters) glow = glow || (e.shape == EmitterShape::Glow && readsCavity(e.emitPat));
+        for (const Material& m : scene.mats) hair = hair || (m.type == MatType::Hair && readsCavity(m.hairOpacityPat));
+        if (glow) addReason(why, "a glowing primitive's emission reads `cavity`");
+        if (hair) addReason(why, "a hair material's opacity reads `cavity`");
     }
     // What the build compiles out (render_cuda_dev.cuh, FT_OPTIX): OptiX copies a helper that reaches a trace into
     // every caller, each copy with stack of its own, so what these scenes need would swell every program's stack.

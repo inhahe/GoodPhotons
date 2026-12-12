@@ -1024,13 +1024,16 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   dPatternScalarAt, with what hit:
   * light samples read their emission pattern with cavity 0 (dEmitterPatMulAt), as the host does;
   * vertex records carry the walk's reading (DVertex::cavity);
-  * a composite material reads cavity where a component does (ftsl.h markCavityReaders), so the fill at the hit
-    covers a layered material's resolved body;
-  * a Glow emitter's sample point (dGlowSamplePoint) is a hit no walk made: its material reading cavity keeps
-    the scene off (supports), as filling it there would force the out-of-line sampler inline everywhere;
+  * a composite material fills where it picks a layer whose own slots read cavity (dResolveCompound,
+    dFillCavityAs; 0.470.1), so a mix probes only the hits that take that layer;
+  * a Glow emitter's sample point (dGlowSamplePoint) is a hit no walk made: its emission pattern reading cavity
+    keeps the scene off (supports), as filling it there would force the out-of-line sampler inline everywhere;
+    a soft fibre's opacity pattern, read in the intersection program, likewise;
   * the specular connections' hits are kSphConnect's, a CUDA kernel's, which fills cavity lazily as it does now.
-  dCavityOf in the OptiX build then reads the filled value, trapping where one went unfilled (a path the audit
-  missed). check_rtcores gets a cavity scene in each family's modes.
+  dCavityOf in the OptiX build then reads the filled value; one unfilled (a path the audit missed) reads 0 and
+  raises the launch's fault, and the host stops the render saying so (0.470.1: a trap would have ended the
+  process unexplained). Only a pattern that reads cavity asks for it (DPattern::readsCavity, 0.470.1).
+  check_rtcores gets a cavity scene in each family's modes, and a mix whose minor layer reads it.
 - [x] **RT-MOTION-NATIVE** (0.469.0) — the RT cores' moving triangles, instances and deforming meshes on OptiX's
   own motion (known-issues RT-MOTION-LIGHTS, DONE). The planned design -- a 2-key transform an interval between
   a set's keys, each vanishing outside it -- would have had a ray through a spinning group (up to 1025 keys) visit

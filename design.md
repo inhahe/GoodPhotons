@@ -14530,18 +14530,25 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   * **Measured.** See known-issues RT-MOTION-LIGHTS (DONE).
 - **`cavity`** (since 0.470.0). The CUDA walk probes a hit's cavity where a pattern first reads it (`dCavityOf`,
   cached on the hit). The probe traces, so in the OptiX build that would copy every shading helper into each walk
-  (above). The walks fill it where they get the hit instead: `closestHit`, after `dFinishHit`, runs `dFillCavity`,
-  which calls the probe (`dCavityAt`) as a direct callable where the hit's material reads cavity. `closestHit` has
-  traced already, so the call adds no copying. `kShade` false (its second template switch) skips the fill for a
-  query that only looks: the footprint's probes (which fill before reading a fibre's opacity) and the
-  enclosure's walk. `dCavityOf` then reads the filled value, or a path vertex's (`DVertHitState`); one unfilled
-  where the material reads cavity traps, failing the launch, whose route the CUDA kernel takes. The callable is
-  every family's (`bkCavity`, `fwCavity`, `gaCavity`, `bdCavity`, `vcCavity`) at reach `CAVITY`, so its frame
-  joins a stack only where the scene reads cavity (`reachOf`); a family split by reach keeps it in its base
-  module (`FT_OT_REACH_IN_BASE`, `partOf`). Two hits no walk makes keep a scene off: a glowing primitive's
-  sample point (`dGlowSamplePoint`, inside the light sampler, which a trace would copy into every caller) and a
-  soft hair fibre's opacity, read in the intersection program, which cannot trace -- a hair material or a
-  glowing primitive's material reading cavity.
+  (above). The walks fill it instead where they get the hit, or pick a compound's layer. `closestHit`, after
+  `dFinishHit`, runs `dFillCavity`, which calls the probe (`dCavityAt`) as a direct callable where the hit
+  material's own slots read cavity (`readsCavitySelf`). `dResolveCompound` does the same for the layer it picks
+  (`dFillCavityAs`), so a mix whose one layer reads cavity probes only the hits that take that layer. Both places
+  have traced already, so the call adds no copying. `kShade` false (`closestHit`'s second switch) skips the fill
+  for a query that only looks: the footprint's probes, the enclosure's walk, the sky's entry past haze. The mirror
+  seen from the eye fills once it is accepted, the straight walk through gels before what it crosses or meets.
+  Only a pattern that reads cavity asks for it (`DPattern::readsCavity`, a record stop's and a record driver's
+  likewise), and the CUDA walk with it: its probe runs where a pattern reads cavity, not wherever a material that
+  reads it somewhere is evaluated -- the same value, deterministic, for fewer rays. `dCavityOf` then reads the
+  filled value or a path vertex's (`DVertHitState`, which keeps what the walk filled). One found unfilled reads 0
+  and raises the launch's fault (`DOtCommon::cavityFault`), and the host stops the render saying so
+  (`otCavityCheck`): the launch's samples are in the film already, so no route can take it back, and a trap would
+  end the process unexplained. The callable is the families' that shade (`bkCavity`, `fwCavity`, `gaCavity`,
+  `bdCavity`, `vcCavity`) at reach `CAVITY`, so its frame (0.5 KB) joins a stack only where the scene reads cavity
+  (`reachOf`); a family split by reach keeps it in its base module (`FT_OT_REACH_IN_BASE`, `partOf`). Two reads no
+  walk makes keep a scene off: a glowing primitive's emission at its sample point (`dGlowSamplePoint`, inside the
+  light sampler, which a trace would copy into every caller) and a soft hair fibre's opacity, read in the
+  intersection program, which cannot trace -- the emission or the opacity pattern reading cavity.
 - What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): GRIN; mode W; `cavity`
   read where no walk makes the hit (above).
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved

@@ -10599,6 +10599,20 @@ static int checkCavity() {
             chkb((std::string("S9 a hair material's ") + slot + " reading `cavity` arms the probe").c_str(),
                  L.scene.needsCavity && hairFlagged);
         }
+        // (b4) and so do the expressions of the record stops a material samples (ftsl.h materialReadVars): a stop
+        // reading `cavity` is evaluated at the hit as a slot's pattern is.
+        {
+            ftsl::Loaded L; std::string e;
+            if (!loadSrc("R = range 0-1 [\n  roughness  [0.1+0.5*cavity] 0.6\n]\n"
+                         "material \"probe\" {\n    type glossy\n    from R(v)\n}", L, e)) {
+                std::printf("[checkcavity] S9 record load FAILED: %s\n", e.c_str());
+                ok = false;
+            } else {
+                const int mi = L.scene.tris.empty() ? -1 : L.scene.tris[0].matId;
+                chkb("S9 a record stop reading `cavity` arms the probe",
+                     L.scene.needsCavity && mi >= 0 && L.scene.mats[(size_t)mi].readsCavity);
+            }
+        }
         // (c) explicit overrides win
         {
             ftsl::Loaded L; std::string e;
@@ -12892,6 +12906,32 @@ static int checkProp() {
             chk("a record wins a name clash with a material",
                 std::fabs(probeOf(A).roughness - 0.2) < 1e-9);
         } else ok = false;
+    }
+
+    // A material application binds into a hair material's own slots too (Material::patSlots): `fur(u=v)` on a curve
+    // gives its opacity and specular programs v where they read u.
+    {
+        ftsl::Loaded L;
+        if (loadMats("pattern \"p\" { expr \"0.2 + 0.6*u\" }\n"
+                     "material \"probe\" { type diffuse  reflect 0.5 }\n"
+                     "material \"fur\" { type hair  reflect rgb 0.72 0.55 0.28  opacity pattern:p  specular pattern:p }\n"
+                     "curve { material fur(u=v)  radius 0.01  segments 4  point 0.2 0.3 0.2  point 0.8 0.3 0.2 }",
+                     L) && !L.scene.curveSegs.empty()) {
+            const Material& m = L.scene.mats[(size_t)L.scene.curveSegs[0].matId];
+            auto bound = [&](int pat) {
+                if (pat < 0 || (size_t)pat >= L.scene.patterns.size()) return false;
+                bool u = false, v = false;
+                for (const PatNode& n : L.scene.patterns[(size_t)pat].nodes) {
+                    u = u || n.op == PatOp::VarU;
+                    v = v || n.op == PatOp::VarV;
+                }
+                return v && !u;
+            };
+            chk("an application binds into a hair material's opacity", bound(m.hairOpacityPat));
+            chk("an application binds into a hair material's specular", bound(m.hairSpecPat));
+        } else {
+            chk("an application on a hair material loads", false);
+        }
     }
 
     std::printf("[checkprop] %s\n", ok ? "PASS" : "FAIL");
