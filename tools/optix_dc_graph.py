@@ -53,7 +53,9 @@ def launch_index_readers(funcs, calls, programs):
     OptiX copies such a function into each program that calls it, and the module then fails to link, an unresolved
     copy of it in each (render_cuda_dev.cuh, FT_OT_INLINE). A function that makes an OptiX call OptiX inlines
     itself; one only the intersection programs reach links (the movers' tests, dOtIntersectMover)."""
-    optix = {n for n, b in funcs.items() if re.search(r"call(?:\.uni)?\s+(?:\([^)]*\),\s*)?_optix_", b)}
+    # An OptiX call is inline assembly from OptiX's headers, written `call(%r1, ...), _optix_...` without a space,
+    # where nvcc's own are `call.uni (...), name`.
+    optix = {n for n, b in funcs.items() if re.search(r"call(?:\.uni)?\s*(?:\([^)]*\),\s*)?_optix_", b)}
     changed = True
     while changed:
         changed = False
