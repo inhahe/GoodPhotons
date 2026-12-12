@@ -440,12 +440,10 @@ __device__ __forceinline__ static void FT_OT_DC(bdSample)(const DScene& sc, cons
         if (kappaSurf > 0.0 && sm.nPts > 0 && (!routeOn || routeR == 1)) {
             const double vmNorm = 1.0 / kappaSurf;
             const int kEnd = (nE < maxDepth + 1) ? nE : maxDepth + 1;   // past it every merge is capped
-            // -checkjsurfw: this sample's subpath and each half below, as built here, where it is its
-            // pixel's first and the pixel one of the tap's.
-            const long long tapPix = (long long)py * resX + px;
-            const bool tapped = MERGE && c_surfTap.n > 0 && sub == 0 && tapPix < c_surfTap.n &&
-                                gidx == tapPix * kSampleStride;
-            if (tapped) dSurfTapPath(tapPix, eye, nE, (double)lambda);
+            // -checkjsurfw: this sample's subpath and each half below, as built here, where its key is
+            // one of the tap's first n (sampleKey: the first sample of each of the first n pixels).
+            const bool tapped = MERGE && c_surfTap.n > 0 && sub == 0 && gidx < c_surfTap.n;
+            if (tapped) dSurfTapPath(gidx, eye, nE, (double)lambda);
             if (chromaOn) crun.reset();
             for (int k = 1; k < kEnd; ++k) {
                 if (chromaOn) crun.advanceTo(k, sc, eye, mergeKappa, kappaSurf, envC);
@@ -479,7 +477,7 @@ __device__ __forceinline__ static void FT_OT_DC(bdSample)(const DScene& sc, cons
                 if (chromaOn) { sw.chromaM = crun.mPrev; sw.chromaKm1 = crun.e1; }
                 sw.camVert      = k;
                 sw.maxDepth     = maxDepth;
-                if (tapped) dSurfTapHalf(tapPix, k, sw);
+                if (tapped) dSurfTapHalf(gidx, k, sw);
                 // JSPEC: the carrier arriving at eye[k] (the walk's snapshot), coin included;
                 // eye[k]'s own BSDF is evaluated at the photon's wavelength by the merge.
                 const DJSpec* vks = (jSpecOn && vspec[k].on()) ? &vspec[k] : nullptr;
@@ -565,7 +563,7 @@ __device__ static void bdSample(const DScene& sc, const DCamera& cam, double* ca
 // arguments. The caller has set the thread's time (D_MOTION_CLEAR).
 template <int NS, int MAXD, bool MERGE, bool STRAT>
 __device__ __forceinline__ static void bdSamples(const DScene& sc, const DCamera& cam, double* camFilm,
-                                                 double* splatFilm, long long chunkSpp, long long sppTotal,
+                                                 double* splatFilm, long long chunkSpp, long long nPix,
                                                  long long sampleBase, int resX, int maxDepth, int diffraction,
                                                  unsigned long long seedBase, int heroC, const DBeamMap& bm,
                                                  const DSurfMap& sm, const DWfQueue& wq, long long idxBegin,
@@ -594,7 +592,7 @@ __device__ __forceinline__ static void bdSamples(const DScene& sc, const DCamera
             if (px0 >= resX) continue;           // padding slot of a partial run
             pix = (long long)row * (long long)resX + px0;
         }
-        const long long gidxBase = pix * sppTotal + sampleBase + (idx - slot * chunkSpp);
+        const long long gidxBase = sampleKey(sampleBase + (idx - slot * chunkSpp), nPix, pix);
         const int px = (int)(pix % resX);
         const int py = (int)(pix / resX);
         // PER-MODE SAMPLE COUNTS (see c_routeSppD): kD / kJ sub-samples of this base sample. Sub-sample

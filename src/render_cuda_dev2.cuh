@@ -1167,7 +1167,7 @@ static constexpr int kGatherBlock = 128;
 // cores, so the two draw the same random numbers. The caller has set the thread's time (D_MOTION_CLEAR).
 __device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const DPhotonMap& pmC, const DBeamMap* bmp,
                                  const DCamera& cam, double* film, double* hits, long long idxBase, long long idxEnd,
-                                 long long chunkSpp, long long sppTotal, long long sampleBase, int resX,
+                                 long long chunkSpp, long long nPix, long long sampleBase, int resX,
                                  int diffraction, int fgRays, unsigned long long seedBase, long long g, long long G) {
     int poll = 0;
     for (long long idx = idxBase + g; idx < idxEnd; idx += G) {
@@ -1195,7 +1195,7 @@ __device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const D
         // the host's `chunkDone = false` discard path already exists to throw away.
         if ((poll++ & 3) == 0 && dGatherStopped()) return;
         long long pix  = idx / chunkSpp;
-        long long gidx = pix * sppTotal + sampleBase + (idx - pix * chunkSpp);
+        long long gidx = sampleKey(sampleBase + (idx - pix * chunkSpp), nPix, pix);
         DRng rng; rng.seedUnit((unsigned long long)gidx, seedBase);
         int px = (int)(pix % resX);
         int py = (int)(pix / resX);
@@ -1212,7 +1212,7 @@ __device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const D
         // chunks keeps a tilt-free spectrum. `s` counts from this call's first sample, the call
         // being one epoch under its own salt (the shared path's refresh loop). Host twin:
         // renderPhotonCamera (photonmap_render.h).
-        const unsigned long long sIdx = (unsigned long long)(gidx - pix * sppTotal);
+        const unsigned long long sIdx = (unsigned long long)(sampleBase + (idx - pix * chunkSpp));
         DRng rrot;
         rrot.seedUnit((unsigned long long)pix, seedBase ^ 0x5851F42D4C957F2DULL);
         double u = (double)rrot.uniform() + goldenFrac(sIdx);
@@ -1250,10 +1250,10 @@ __device__ static void gaSamples(const DScene& sc, const DPhotonMap& pm, const D
 #ifndef FT_FAMILY_TU
 __global__ void kGather(const __grid_constant__ DScene sc, DPhotonMap pm, DPhotonMap pmC, DBeamMap bm,
                         const __grid_constant__ DCamera cam, double* film, double* hits, long long idxBase,
-                        long long idxEnd, long long chunkSpp, long long sppTotal, long long sampleBase, int resX,
+                        long long idxEnd, long long chunkSpp, long long nPix, long long sampleBase, int resX,
                         int diffraction, int fgRays, unsigned long long seedBase) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    gaSamples(sc, pm, pmC, bm.on ? &bm : nullptr, cam, film, hits, idxBase, idxEnd, chunkSpp, sppTotal, sampleBase,
+    gaSamples(sc, pm, pmC, bm.on ? &bm : nullptr, cam, film, hits, idxBase, idxEnd, chunkSpp, nPix, sampleBase,
               resX, diffraction, fgRays, seedBase, (long long)blockIdx.x * blockDim.x + threadIdx.x,
               (long long)gridDim.x * blockDim.x);
 }

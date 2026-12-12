@@ -15956,7 +15956,7 @@ static void printDeviceGpu(bool wantAuto, const char* suffix = "") {
 }
 #endif
 // The spp target a time / noise / forever budget renders against (runSppProgressive): no real
-// total, only a cap that keeps pixel * sppTotal seed indices well inside int64. A renderer that
+// total, only a cap that keeps the samples' keys (sampleKey) well inside int64. A renderer that
 // splits its target into parts asks for it, since a share of it is no share of the render.
 static constexpr long long kUnboundedSpp = 1'000'000'000LL;
 // Whether mode `m` carries motion blur: each of its paths, or photons, is one time in the
@@ -16343,7 +16343,7 @@ static bool g_misAudit = false;
 // against the host's, and the verdict is printed at the end like -misaudit's. -2: not asked;
 // -1: asked, not run (no mode-J device call, or nothing recorded); else the number of failures.
 static int g_checkJSurfWRc = -2;
-static constexpr int kCheckJSurfWSamples = 4096;   // samples recorded: the first of each of these first pixels
+static constexpr int kCheckJSurfWSamples = 4096;   // samples recorded: the first keys (sampleKey), a pixel's first each
 
 #ifdef HAVE_CUDA
 // The device's halves against the host's, rebuilt from the device's own vertices: the scalar
@@ -20289,7 +20289,7 @@ static int runSppProgressive(
         uint64_t guard = 0, char mode = '?') {
     using clk = std::chrono::steady_clock;
     // A time/noise/forever budget renders "until the budget", so open the spp target to a
-    // large-but-safe cap (keeps pixel*sppTotal seed indices well inside int64). A plain
+    // large-but-safe cap (keeps the samples' keys, sampleKey, well inside int64). A plain
     // fixed-spp render just targets sppReq and still shows progress along the way.
     //
     // -noise alone is a sample count here -- the noise figure below is 100/sqrt(spp) -- so it
@@ -20637,7 +20637,7 @@ static int runCompositeProgressive(
         }
         // The next batch, adapted toward ~0.5 s so early frames appear fast, a stop or a save
         // lands soon, and overhead stays low. Both layers draw each photon and each sample by its
-        // absolute index (stableSeed, kSampleStride; the host always does), so where the clock ends a
+        // absolute index (stableSeed, sampleKey; the host always does), so where the clock ends a
         // batch changes nothing in the image: one seed, one image.
         {   // toward ~0.5 s, from the batch it ran (a cut one included)
             double dt = std::chrono::duration<double>(clk::now() - tb).count();
@@ -22528,9 +22528,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             // samples, sample n belongs to epoch n/S and draws that epoch's realization (salt
             // n/S). The layout depends on T alone, so a frame stopped and resumed to the same T
             // draws the light-side realizations a straight render of it would -- the ones every
-            // other frame of the flyby uses. (Its pixels are not bit-identical: the camera seed and
-            // the device's surface photons are keyed to where each call starts, and the
-            // beam split to the run's spp.) Otherwise an epoch ends on work counts at a fixed -spp
+            // other frame of the flyby uses. (Its pixels are not bit-identical: the device's surface
+            // photons are keyed to where each call starts, and the beam split to the run's spp.) Otherwise an epoch ends on work counts at a fixed -spp
             // (countEpochs, below), on the clock under a budget.
             const long long base   = prog ? prog->sampleBase : 0;
             const long long total  = base + sppTarget;

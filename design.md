@@ -3364,7 +3364,8 @@ recomputed every camera-side term at the beam's exact wavelength for each hit.
 image can hold them: they matter where beams and point merges compete for one path, and there
 the point merges carry well under a seed's scatter of the frame (JCHROMA-JSURF-WEAK). So a mode-J
 GPU render under `-checkjsurfw` arms a tap (`jsurf_tap.h`, `DSurfTap`): kBdptT records the camera
-subpaths of its first call's first 4096 samples and, at every point-merge site, the camera half
+subpaths of its first call's first sample of each of the first 4096 pixels and, at every point-merge
+site, the camera half
 of the weight as it built it, its bins read through the weight's own pointers so the wiring is
 held too. The host (`checkJSurfTap`) turns the device's vertices into its own, rebuilds each half
 with the code `renderRows` uses (`cameraSideSums`, `cameraSideSumsChroma`, `surfMergeWeightAt`),
@@ -5873,7 +5874,7 @@ as the one at fault.
   `whittedWeight` out-param contract.
 
   Two details of the port are load-bearing. (1) **`sIdx` is not `gidx`.** The device seeds
-  its rng on `gidx = pix*kSampleStride + sampleBase + local`, which deliberately *includes* the
+  its rng on `gidx = sampleKey(sampleBase + local, nPix, pix)`, which deliberately *includes* the
   pixel; mode `W`'s lattices must use the pixel-**free** `sIdx = sampleBase + local`, or
   invariant (1) above — every pixel shares the offsets — is broken and the "noise-free"
   mode comes out noisy. (2) **The u1/u2 emitter-sample coordinates are now caller-supplied.**
@@ -11083,7 +11084,7 @@ as the one at fault.
   a resident `BackwardRGBSession` (render_cuda.cu) bakes/uploads the scene ONCE
   (`buildUploadScene`) and keeps a persistent SUM film; while the camera holds still the
   main loop calls `backwardRGBSessionAccumulate(batch)` each idle tick (advancing the RNG
-  `sampleBase`; every sample keyed by `kSampleStride`, so streams stay unique) and presents the converging
+  `sampleBase`; every sample keyed by `sampleKey`, so streams stay unique) and presents the converging
   image via the shared `filmToRgb8` (auto-exposure anchor locked per pose); a camera move
   shows the responsive raster and marks the session for a `setCamera()` re-aim (which
   re-bakes only the cheap POD `bakeCamera` and zeroes the film). Availability mirrors the
@@ -12234,8 +12235,9 @@ sees the instant, exactly as a static scene with those transforms would show it.
   each sample by its absolute index, so where the clock ends a batch changes nothing in the image:
   the host always does, and the device does through `renderForwardCuda`'s `stableSeed` (each
   photon seeded from its absolute index under one seed, on the megakernel) and the key every
-  device camera sample has (`pix * kSampleStride +` its absolute index, render_progress.h, no seed
-  mixed from the call's base -- the same key that makes a resumed render the uninterrupted one).
+  device camera sample has (`sampleKey`, render_progress.h: its absolute index times the pixel count,
+  plus the pixel, no seed mixed from the call's base -- the same key that makes a resumed render the
+  uninterrupted one).
   One seed renders one image on either device, the CPU's `-radcache`
   included: it advances only at its schedule's boundaries (`RadCacheSchedule`, over the absolute
   samples, from the fixed budget's total), and a batch is cut at each. The batches share one

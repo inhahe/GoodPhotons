@@ -809,7 +809,8 @@ std::vector<uint8_t> renderIsoPreviewCuda(const Scene& scene, const Camera& cam,
 bool cudaLatticeProbe(const unsigned long long* idx, int n, double* out);
 
 // `-checkjsurfw` (jsurf_tap.h): mode J's point-merge weights, held against the host's.
-// Arm: the next renderBdptCuda call records its first `n` samples (absolute indices below `n`):
+// Arm: the next renderBdptCuda call records its samples whose key is below `n` (sampleKey: the first
+// sample of each of the first `n` pixels):
 // each one's camera subpath, up to `stride` vertices (at most kJSurfTapMaxV; its walk holds its
 // depth + 3), and the camera half of every point merge's weight it built on it.
 // Take: hands the record back and disarms -- per sample its vertices (`stride` apart), their

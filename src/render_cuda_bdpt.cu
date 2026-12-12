@@ -14,8 +14,8 @@ namespace gpu {
 // t==1 splats land on the projected raster pixel (splatFilm). Both are normalised by
 // 1/spp on the host (bdpt.h renderBdpt convention).
 // Chunked exactly like kBackward: renders `chunkSpp` samples-per-pixel starting at
-// `sampleBase`, seeding on the global sample index (pixel*sppTotal + sampleBase + local)
-// so any chunking is bit-identical to a single sppTotal pass.
+// `sampleBase`, seeding on the sample's key (sampleKey: its absolute index times `nPix`, plus the
+// pixel), so any chunking, and any resume, is bit-identical to a single pass.
 // __launch_bounds__(128, 3): unconstrained the kernel compiles to 254 regs -> only 2
 // blocks (256 threads) resident per SM. Capping at 3 blocks/SM (<=170 regs) trades a few
 // extra spills for +50% latency hiding; the kernel is latency-bound on spilled/local
@@ -47,14 +47,14 @@ namespace gpu {
 template <int NS, int MAXD, bool MERGE, bool STRAT>
 __global__ void __launch_bounds__(128, 3)
 kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* splatFilm,
-                      long long totalSamples, long long chunkSpp, long long sppTotal,
+                      long long totalSamples, long long chunkSpp, long long nPix,
                       long long sampleBase, int resX, int maxDepth,
                       int diffraction, unsigned long long seedBase, int heroC,
                       DBeamMap bm, DSurfMap sm, DWfQueue wq, long long idxBegin, long long idxEnd,
                       DSurfQueue sq) {
     (void)totalSamples;   // [idxBegin, idxEnd) is the wave the host is running: idxEnd <= totalSamples
     D_MOTION_CLEAR();     // this thread's time: the launch's (passU) until a path sets one
-    bdSamples<NS, MAXD, MERGE, STRAT>(sc, cam, camFilm, splatFilm, chunkSpp, sppTotal, sampleBase, resX, maxDepth,
+    bdSamples<NS, MAXD, MERGE, STRAT>(sc, cam, camFilm, splatFilm, chunkSpp, nPix, sampleBase, resX, maxDepth,
                                       diffraction, seedBase, heroC, bm, sm, wq, idxBegin, idxEnd, sq,
                                       (long long)blockIdx.x * blockDim.x + threadIdx.x,
                                       (long long)gridDim.x * blockDim.x);

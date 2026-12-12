@@ -265,7 +265,7 @@ extern "C" __global__ void __raygen__gather() {
     const gpu::DOtMapGatherArgs& p = params.m;
     const gpu::DScene& sc = gpu::otScene();
     D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
-    gpu::gaSamples(sc, *p.pm, *p.pmC, p.bm, *p.cam, p.film, p.hits, p.idxBase, p.idxEnd, p.chunkSpp, p.sppTotal,
+    gpu::gaSamples(sc, *p.pm, *p.pmC, p.bm, *p.cam, p.film, p.hits, p.idxBase, p.idxEnd, p.chunkSpp, p.nPix,
                    p.sampleBase, p.resX, p.diffraction, p.fgRays, p.seedBase, (long long)optixGetLaunchIndex().x,
                    (long long)optixGetLaunchDimensions().x);
 }
@@ -323,7 +323,7 @@ extern "C" __global__ void __raygen__bdpt() {
     const gpu::DWfQueue& wq = *p.wq;
     const gpu::DSurfQueue& sq = *p.sq;
 #define FT_OT_BDPT_RUN(NS, MAXD, MERGE, STRAT)                                                                    \
-    gpu::bdSamples<NS, MAXD, MERGE, STRAT>(sc, *p.cam, p.camFilm, p.splatFilm, p.chunkSpp, p.sppTotal,           \
+    gpu::bdSamples<NS, MAXD, MERGE, STRAT>(sc, *p.cam, p.camFilm, p.splatFilm, p.chunkSpp, p.nPix,           \
                                            p.sampleBase, p.resX, p.maxDepth, p.diffraction, p.seedBase, p.heroC, \
                                            bm, sm, wq, p.idxBegin, p.idxEnd, sq, g, G)
     if (p.merge) {
@@ -401,7 +401,7 @@ extern "C" __global__ void __raygen__backward() {
     const gpu::DScene& sc = gpu::otScene();
     D_MOTION_CLEAR();   // this launch index's time: the launch's (passU) until a path sets one
     gpu::bkSamples(sc, *p.cam, p.film, p.hits, p.totalSamples,
-                   p.chunkSpp, p.sppTotal, p.sampleBase, p.resX, p.diffraction, p.seedBase, p.heroC, p.filmSpec,
+                   p.chunkSpp, p.nPix, p.sampleBase, p.resX, p.diffraction, p.seedBase, p.heroC, p.filmSpec,
                    (long long)optixGetLaunchIndex().x, (long long)optixGetLaunchDimensions().x);
 }
 #endif

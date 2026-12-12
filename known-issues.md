@@ -102,7 +102,7 @@ After a forced device build (render_cuda_dev.cuh touched, 3:07 of compiles) the 
 directory reads. And build.bat (local, untracked) now runs the cleaner before the compile rather than after it,
 where neither the eviction nor the write-back has happened yet. `tools/check_clean_outputs.py` passes.
 
-## DONE (2026-12-12, 0.473.2): GPU-R-RESUME — on the GPU, modes R and D stopped and resumed were not the uninterrupted render
+## DONE (2026-12-12, 0.473.2, 0.473.4): GPU-R-RESUME — on the GPU, modes R and D stopped and resumed were not the uninterrupted render
 
 Found by `tools/check_serve_shot.py` (ANIM-UNIFY stage a), whose first version compared a frame rendered in
 two halves (`-spp 8`, then `-resume -spp 8`) with one render of it at `-spp 16`. On the CPU the two were
@@ -119,11 +119,14 @@ insurance against key collisions while the stride still changed between calls; t
 left the fix for todo N4a. Mode P's batches had already been given a fixed stride, `SppProgress::sampleStride`,
 for the same reason.)
 
-**Fix.** One key for every call: `pix * kSampleStride + the sample's absolute index`, `kSampleStride = 10^9`
-(render_progress.h), and no seed mixing -- in `renderBackwardCuda` (modes R and W, the CUDA walk and the RT
-cores), `renderBdptCuda` (mode D), `renderBackwardRGBCuda` and its session, and mode M's final gather.
-`SppProgress::sampleStride` went with it: every call is now what mode P's batches were. A pixel's samples must
-stay below 10^9, the unbounded budgets' cap (`kUnboundedSpp`).
+**Fix.** One key for every call, `sampleKey` (render_progress.h): the sample's absolute index times the image's
+pixel count, plus the pixel -- the host's key (backward.h) -- with no seed mixing, in `renderBackwardCuda`
+(modes R and W, the CUDA walk and the RT cores), `renderBdptCuda` (mode D), `renderBackwardRGBCuda` and its
+session, and mode M's final gather; the kernels' `sppTotal` parameter became the key's `nPix`. A render whose
+keys would pass the int64 range is refused (`sampleKeyPixels`) rather than given colliding streams. (0.473.2
+first keyed a sample `pixel * 10^9 +` its index, which capped a pixel's samples at 10^9 with nothing enforcing
+it; the review of 189b600 proposed the host's sample-major key, which needs no cap. `SppProgress::sampleStride`,
+which had given mode P's batches the fixed stride, went with the first version.)
 
 **Checked.** `tools/check_resume.py`: modes R, W and D on the CPU and the GPU (R and D through the CUDA walk
 and the RT cores), each rendered whole twice (the control: it must be deterministic) and in two halves, the
@@ -132,11 +135,11 @@ and the rest passed; after it every case passes. `tools/check_bitid.py` against 
 identical in every mode; on the GPU modes R, D, J and M draw other streams (another realization of the same
 image, as a change of seed gives), B and U identical, S within its own run-to-run scatter.
 
-**What else read the key.** `-checkjsurfw`'s tap recorded "samples gidx < n", the first n of a dense
-pixel-major order while the stride was the call's spp; with the fixed stride that is pixel 0's alone, and
-`tools/check_jsurfw.py` failed with one camera path recorded. It now records the first sample of each of the
-first n pixels by pixel (at the check's one sample a pixel, the same paths as before): 4096 paths again.
-Nothing else on the device reads the stride: mode M's stratified wavelength reads the sample's absolute index.
+**What else read the key.** `-checkjsurfw`'s tap records "samples gidx < n" as dense slots. Under the 10^9
+stride that was pixel 0's alone, and `tools/check_jsurfw.py` failed with one camera path recorded; under the
+sample-major key the first n keys are the first sample of each of the first n pixels (at the check's one sample
+a pixel, the paths it always recorded): 4096 paths. Nothing else on the device reads the key's shape: mode M's
+stratified wavelength reads the sample's absolute index.
 
 ## DONE (2026-12-12): BUILD-EMBED, BUILD-CLEAN-COLD — a device change's build spent 1:40 outside its compiles
 
@@ -38423,8 +38426,8 @@ realization", not a wrong one. Removing it entirely would mean switching the dev
 CPU's sample-major index `(sampleBase + local) * npix + pix`, which is total-independent
 *and* would move mode R/D closer to host/device bit-exactness (todo N4a) — but it changes
 the noise realization of every existing GPU render, so it belongs with N4a, not here. **Gone since 0.473.2**
-(GPU-R-RESUME): the device keys every sample `pix * 10^9 +` its absolute index, whatever the call, with
-no seed mixed in.
+(GPU-R-RESUME, 0.473.4): the device keys every sample by its absolute index times the pixel count, plus the
+pixel (`sampleKey`, the host's key), whatever the call, with no seed mixed in.
 
 ## DONE (2026-07-28, 0.92.0): the DAG panel crashed in `PrimReserve` — imgui #7543 vs. imnodes node rects
 

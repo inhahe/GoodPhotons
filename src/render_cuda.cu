@@ -10,7 +10,7 @@ namespace gpu {
 template <int NS, int MAXD, bool MERGE, bool STRAT>
 __global__ void __launch_bounds__(128, 3)
 kBdptT(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* camFilm, double* splatFilm,
-                      long long totalSamples, long long chunkSpp, long long sppTotal,
+                      long long totalSamples, long long chunkSpp, long long nPix,
                       long long sampleBase, int resX, int maxDepth,
                       int diffraction, unsigned long long seedBase, int heroC,
                       DBeamMap bm, DSurfMap sm, DWfQueue wq, long long idxBegin, long long idxEnd,
@@ -4412,7 +4412,7 @@ struct OtBdpt;
 static std::shared_ptr<OtBdpt> otBdptRoute(const Scene& scene, const BdptPick& pick, bool timed, bool merge);
 static void otBdptMake(OtBdpt& b, const DUpload& up);
 static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, double* camFilm,
-                         double* splatFilm, long long chunkSpp, long long sppTotal, long long sampleBase,
+                         double* splatFilm, long long chunkSpp, long long nPix, long long sampleBase,
                          long long idxBegin, long long idxEnd, int resX, int maxDepth, int diffraction,
                          unsigned long long seedBase, int heroC, bool merge, bool strat, const gpu::DBeamMap& bm,
                          const gpu::DSurfMap& sm, const gpu::DWfQueue& wq, const gpu::DSurfQueue& sq, int* stopDev);
@@ -4582,10 +4582,9 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         return abortable && (ft::stopRequested() || *(volatile int*)deviceStopFlag().host != 0);
     };
     // Resume (mode D disk resume): fresh samples carry ABSOLUTE indices [sppBase, sppBase + spp),
-    // each keyed pix * kSampleStride + its index, so a resumed render is the uninterrupted one
-    // (renderBackwardCuda).
+    // each keyed by sampleKey, so a resumed render is the uninterrupted one (renderBackwardCuda).
     const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    const long long sppTotal = kSampleStride;
+    const long long nPix = sampleKeyPixels((long long)npix, sppBase + spp);
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 
@@ -5166,7 +5165,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
                 }
                 if (sq.reqs) CUDA_CHECK(cudaMemsetAsync(sq.nReqs, 0, sizeof(int)));
 #ifdef HAVE_OPTIX_RENDER
-                const bool onRtJ = ob && otBdptLaunch(*ob, up, knobs, d_cam, d_splat, c, sppTotal, base, b0, b1, resX,
+                const bool onRtJ = ob && otBdptLaunch(*ob, up, knobs, d_cam, d_splat, c, nPix, base, b0, b1, resX,
                                                       maxDepth, diffraction ? 1 : 0, seed, 1, true, wq.runMul != 0u,
                                                       dbm, dsm, wq, sq, abortable ? deviceStopFlag().dev : nullptr);
                 rtSeen = rtSeen || (onRtJ && abortable && otBdptSeen(*ob));   // a stop only where one is heard
@@ -5175,7 +5174,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
 #endif
                 if (!onRtJ)
                     bdptKernelFor(pick, true, wq.runMul != 0u)<<<kBdptGrid, kBdptBlock>>>(
-                        up.sc, up.dc, d_cam, d_splat, totalSamples, c, sppTotal, base, resX, maxDepth,
+                        up.sc, up.dc, d_cam, d_splat, totalSamples, c, nPix, base, resX, maxDepth,
                         diffraction ? 1 : 0, seed, 1, dbm, dsm, wq, b0, b1, sq);
                 if (wq.segs) {
                     cudaCheckKernel("bdpt");
@@ -5256,7 +5255,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
         }
         else {
 #ifdef HAVE_OPTIX_RENDER
-            const bool onRt = ob && otBdptLaunch(*ob, up, knobs, d_cam, d_splat, c, sppTotal, base, 0, totalSamples,
+            const bool onRt = ob && otBdptLaunch(*ob, up, knobs, d_cam, d_splat, c, nPix, base, 0, totalSamples,
                                                  resX, maxDepth, diffraction ? 1 : 0, seed, pick.hero ? C : 1, false,
                                                  false, dbm, dsm, DWfQueue{}, DSurfQueue{},
                                                  abortable ? deviceStopFlag().dev : nullptr);
@@ -5266,7 +5265,7 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
 #endif
             if (!onRt)
                 bdptKernelFor(pick, false, false)<<<kBdptGrid, kBdptBlock>>>(
-                    up.sc, up.dc, d_cam, d_splat, totalSamples, c, sppTotal, base, resX, maxDepth,
+                    up.sc, up.dc, d_cam, d_splat, totalSamples, c, nPix, base, resX, maxDepth,
                     diffraction ? 1 : 0, seed, pick.hero ? C : 1, dbm, dsm, DWfQueue{}, 0, totalSamples, DSurfQueue{});
         }
         cudaCheckKernel("bdpt");
@@ -5929,7 +5928,7 @@ static bool otForwardLaunch(OtForward& f, const DUpload& up, const gpu::DCamSet&
 // stderr; under -rtcores on a failure fails the render (thrown: its owner's guards free what it holds).
 static bool otGatherLaunch(OtGather& g, const DUpload& up, const gpu::DPhotonMap& pm, const gpu::DPhotonMap& pmC,
                            const gpu::DBeamMap* bm, const gpu::DCamera& cam, double* film, double* hits,
-                           long long idxBase, long long idxEnd, long long chunkSpp, long long sppTotal,
+                           long long idxBase, long long idxEnd, long long chunkSpp, long long nPix,
                            long long sampleBase, int resX, int diffraction, int fgRays, unsigned long long seedBase,
                            int* stopDev, unsigned long long* doneDev) {
     if (!g.on) return false;
@@ -5955,7 +5954,7 @@ static bool otGatherLaunch(OtGather& g, const DUpload& up, const gpu::DPhotonMap
         p.m.idxBase = idxBase;
         p.m.idxEnd = idxEnd;
         p.m.chunkSpp = chunkSpp;
-        p.m.sppTotal = sppTotal;
+        p.m.nPix = nPix;
         p.m.sampleBase = sampleBase;
         p.m.seedBase = seedBase;
         p.m.resX = resX;
@@ -6088,7 +6087,7 @@ static bool otBdptRun(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs
 // stop, else null), the launch's record that it saw a stop the route's (otBdptSeen). A launch with merges holds the
 // programs' stack first: the queues' CUDA kernels run between its launches.
 static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& knobs, double* camFilm,
-                         double* splatFilm, long long chunkSpp, long long sppTotal, long long sampleBase,
+                         double* splatFilm, long long chunkSpp, long long nPix, long long sampleBase,
                          long long idxBegin, long long idxEnd, int resX, int maxDepth, int diffraction,
                          unsigned long long seedBase, int heroC, bool merge, bool strat, const gpu::DBeamMap& bm,
                          const gpu::DSurfMap& sm, const gpu::DWfQueue& wq, const gpu::DSurfQueue& sq, int* stopDev) {
@@ -6099,7 +6098,7 @@ static bool otBdptLaunch(OtBdpt& b, const DUpload& up, const gpu::DBdptKnobs& kn
                          p.camFilm = camFilm;
                          p.splatFilm = splatFilm;
                          p.chunkSpp = chunkSpp;
-                         p.sppTotal = sppTotal;
+                         p.nPix = nPix;
                          p.sampleBase = sampleBase;
                          p.idxBegin = idxBegin;
                          p.idxEnd = idxEnd;
@@ -6682,11 +6681,11 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         CUDA_CHECK(cudaMemset(d_filmSpec, 0, npix * 3 * sizeof(double)));
     }
     // Fresh samples carry ABSOLUTE indices [sppBase, sppBase + spp) (a resume's, mode P's batches'),
-    // each keyed pix * kSampleStride + its index: a sample draws the same stream however the render
-    // is split, so a resumed frame is the uninterrupted one, in mode W's deterministic lattice and in
-    // the Monte-Carlo modes alike, and no key meets another pixel's or a loaded sample's.
+    // each keyed by sampleKey: a sample draws the same stream however the render is split, so a
+    // resumed frame is the uninterrupted one, in mode W's deterministic lattice and in the
+    // Monte-Carlo modes alike, and no key meets another pixel's or a loaded sample's.
     const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    const long long sppTotal = kSampleStride;
+    const long long nPix = sampleKeyPixels((long long)npix, sppBase + spp);
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 
@@ -6752,7 +6751,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             p.filmSpec = d_filmSpec;
             p.totalSamples = totalSamples;
             p.chunkSpp = c;
-            p.sppTotal = sppTotal;
+            p.nPix = nPix;
             p.sampleBase = base;
             p.seedBase = seed;
             p.resX = resX;
@@ -6767,7 +6766,7 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
             rtFallBack("its launch: " + err);   // the chunk is rendered below, by the CUDA kernel
         }
 #endif
-        kBackward<<<kBlocks, kThreads>>>(up.sc, up.dc, d_film, d_hits, totalSamples, c, sppTotal, base, resX,
+        kBackward<<<kBlocks, kThreads>>>(up.sc, up.dc, d_film, d_hits, totalSamples, c, nPix, base, resX,
                                          diffraction ? 1 : 0, seed, effHeroC, d_filmSpec);
         cudaCheckKernel("backward");
     };
@@ -6842,9 +6841,9 @@ Film renderBackwardRGBCuda(const Scene& scene, const Camera& cam, int resX, int 
     double* d_hits = nullptr; CUDA_CHECK(cudaMalloc(&d_hits, npix * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_film, 0, npix * 3 * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_hits, 0, npix * sizeof(double)));
-    // Same absolute-sample-index keys as renderBackwardCuda (kSampleStride).
+    // Same keys as renderBackwardCuda (sampleKey).
     const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    const long long sppTotal = kSampleStride;
+    const long long nPix = sampleKeyPixels((long long)npix, sppBase + spp);
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 
@@ -6857,7 +6856,7 @@ Film renderBackwardRGBCuda(const Scene& scene, const Camera& cam, int resX, int 
     };
     auto launch = [&](long long c, long long base) {
         long long totalSamples = (long long)npix * c;
-        kBackwardRGB<<<2048, 128>>>(up.sc, up.dc, d_film, d_hits, totalSamples, c, sppTotal, base, resX,
+        kBackwardRGB<<<2048, 128>>>(up.sc, up.dc, d_film, d_hits, totalSamples, c, nPix, base, resX,
                                     diffraction ? 1 : 0, seed);
         cudaCheckKernel("backwardRGB");
     };
@@ -6875,7 +6874,7 @@ Film renderBackwardRGBCuda(const Scene& scene, const Camera& cam, int resX, int 
 // begin() and kept in `up`; each setCamera() re-bakes only the pinhole DCamera (bakeCamera
 // records nothing for a lensless camera, so there is no per-aim leak) and zeroes the SUM
 // film. accumulate() advances `base`, each batch's samples keyed by their absolute index
-// (pix * kSampleStride + base + local), so every batch draws streams of its own across the
+// (sampleKey), so every batch draws streams of its own across the
 // whole idle convergence.
 struct BackwardRGBSession {
     DUpload up;                   // resident baked scene (+ current camera in up.dc)
@@ -6926,7 +6925,7 @@ long long backwardRGBSessionAccumulate(BackwardRGBSession* s, long long spp, boo
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
     long long totalSamples = (long long)s->npix * spp;
     kBackwardRGB<<<2048, 128>>>(s->up.sc, s->up.dc, s->d_film, s->d_hits,
-                                totalSamples, spp, kSampleStride, base,
+                                totalSamples, spp, sampleKeyPixels((long long)s->npix, base + spp), base,
                                 s->resX, diffraction ? 1 : 0, seed);
     cudaCheckKernel("backwardRGB-session");
     s->accum += spp;
@@ -8039,6 +8038,7 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
         // gather takes too (a camera moving over a still scene keeps its own, kGather).
         DCamera hc = bakeCamera(scene, cams[c], resX[c], resY[c], up, up.sc.mo.passU >= 0.0f);
         const size_t npix = (size_t)resX[c] * resY[c];
+        const long long nPix = sampleKeyPixels((long long)npix, spp);   // the samples' keys (sampleKey)
         double* d_film = nullptr; CUDA_CHECK(cudaMalloc(&d_film, npix * 3 * sizeof(double)));
         double* d_hits = nullptr; CUDA_CHECK(cudaMalloc(&d_hits, npix * sizeof(double)));
         CUDA_CHECK(cudaMemset(d_film, 0, npix * 3 * sizeof(double)));
@@ -8179,7 +8179,7 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
                 DeviceStopScope::clearSeen();
 #ifdef HAVE_OPTIX_RENDER
                 const bool onRt = otGatherLaunch(og, up, dpm, dpmC, dbm.on ? &dbm : nullptr, hc, s_film, s_hits, i,
-                                                 hi, cs2, kSampleStride, base, resX[c], diffraction ? 1 : 0, fgRays,
+                                                 hi, cs2, nPix, base, resX[c], diffraction ? 1 : 0, fgRays,
                                                  seed,
                                                  deviceStopFlag().dev, d_gatherDone);
 #else
@@ -8187,7 +8187,7 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
 #endif
                 if (!onRt) {
                     kGather<<<kGatherGrid, kGatherBlock>>>(
-                                           up.sc, dpm, dpmC, dbm, hc, s_film, s_hits, i, hi, cs2, kSampleStride,
+                                           up.sc, dpm, dpmC, dbm, hc, s_film, s_hits, i, hi, cs2, nPix,
                                            base, resX[c], diffraction ? 1 : 0, fgRays, seed);
                     cudaCheckKernel("photon-gather");
                 }

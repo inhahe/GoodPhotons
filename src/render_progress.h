@@ -15,9 +15,12 @@
 // which is the historical, bit-identical path.
 #pragma once
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include "scene_film.h"
 
 // A progress poller's pause between reports, which its owner ends at once: wait() sleeps up to
@@ -44,12 +47,26 @@ private:
     bool stopped_ = false;
 };
 
-// The device's key for a pixel's camera sample: pixel * kSampleStride + the sample's ABSOLUTE index
-// (the count of the pixel's samples before it, in this render and any it resumes), so a sample draws
-// the same stream however the render is split into calls, resumes and chunks -- a resumed render is
-// the uninterrupted one, as the host's always was -- and no two keys meet. A pixel's samples must
-// stay below it (the unbounded budgets' cap, main.cpp kUnboundedSpp, is the same 10^9).
-constexpr long long kSampleStride = 1'000'000'000LL;
+// The key of a pixel's camera sample, which seeds its random stream on the device as on the host
+// (backward.h): the sample's ABSOLUTE index -- the count of the pixel's samples before it, in this
+// render and any it resumes -- times the image's pixel count, plus the pixel. However a render is
+// split into calls, resumes and chunks, a sample keeps its key, so a resumed render is the
+// uninterrupted one; no two samples of an image share one; and every pixel's first sample comes
+// before any pixel's second (-checkjsurfw's tap records the first n keys).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline long long sampleKey(long long absIdx, long long nPix, long long pix) { return absIdx * nPix + pix; }
+
+// `nPix`, the key's multiplier for an image of that many pixels whose samples' absolute indices run
+// below `sampleEnd`, checked: a render whose keys would pass the int64 range is refused rather than
+// given streams that collide.
+inline long long sampleKeyPixels(long long nPix, long long sampleEnd) {
+    if (nPix <= 0 || sampleEnd < 0 || sampleEnd > LLONG_MAX / nPix)
+        throw std::runtime_error("the render's sample keys would overflow: " + std::to_string(sampleEnd) +
+                                 " samples a pixel at " + std::to_string(nPix) + " pixels");
+    return nPix;
+}
 
 struct SppProgress {
     // report(sumFilm, sppDone, final) -> stop?
@@ -61,7 +78,7 @@ struct SppProgress {
 
     // The absolute index of the call's first sample (mode R / D / W / P disk resume, mode P's
     // batches): the count of samples a pixel already holds, so the call draws the samples after
-    // them -- the CPU's per-chunk seed offset, the device's key (kSampleStride). 0 = fresh render.
+    // them -- the samples' keys (sampleKey). 0 = fresh render.
     long long sampleBase = 0;
 
     // Where a mode-J render under the wall-clock refresh keeps the count of light-side

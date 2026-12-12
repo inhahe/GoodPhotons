@@ -20934,10 +20934,10 @@ struct DSppmState {
 // estimates radiance, and accumulates cieXYZ * (L * lensWeight) into the film. The film
 // holds the SUM over spp (writeFilm divides by spp), matching renderForwardCuda.
 // Renders `chunkSpp` samples-per-pixel for the chunk starting at sample `sampleBase`,
-// accumulating (atomicAdd) into `film`/`hits`. The RNG is seeded on the GLOBAL sample
-// key (pixel * sppTotal + sampleBase + localSample, sppTotal the host's kSampleStride, the
-// sample's index absolute) so a render split into any number of chunks, calls or resumes
-// draws exactly the streams one single-shot pass draws -- bit-identical to it.
+// accumulating (atomicAdd) into `film`/`hits`. The RNG is seeded on the sample's key
+// (sampleKey: its absolute index sampleBase + localSample, times `nPix`, plus the pixel), so a
+// render split into any number of chunks, calls or resumes draws exactly the streams one
+// single-shot pass draws -- bit-identical to it.
 // `heroC` > 1 selects the hero-wavelength bundle (bkRadianceHero): one stratified base
 // draw yields C wavelengths that share a single BVH walk, each splatting L/C. heroC == 1
 // runs the classic single-λ estimator bit-for-bit (the host gates heroC to 1 whenever the
@@ -20977,7 +20977,7 @@ struct DOtLaunch {
     double* film;
     double* hits;
     double* filmSpec;
-    long long totalSamples, chunkSpp, sppTotal, sampleBase;
+    long long totalSamples, chunkSpp, nPix, sampleBase;
     unsigned long long seedBase;
     int resX, diffraction, heroC;
 };
@@ -21003,7 +21003,7 @@ struct DOtMapGatherArgs {
     const DBeamMap* bm;
     double* film;
     double* hits;
-    long long idxBase, idxEnd, chunkSpp, sppTotal, sampleBase;
+    long long idxBase, idxEnd, chunkSpp, nPix, sampleBase;
     unsigned long long seedBase;
     int resX, diffraction, fgRays;
 };
@@ -21030,13 +21030,13 @@ struct DOtGatherLaunch {
 // CUDA kernel's, and the OptiX build's raygen's (optix_render_dev.cu, __raygen__backward), which traces
 // on the RT cores. The caller has set the thread's time (D_MOTION_CLEAR).
 __device__ __forceinline__ static void bkSamples(const DScene& sc, const DCamera& cam, double* film, double* hits,
-                                                 long long totalSamples, long long chunkSpp, long long sppTotal,
+                                                 long long totalSamples, long long chunkSpp, long long nPix,
                                                  long long sampleBase, int resX, int diffraction,
                                                  unsigned long long seedBase, int heroC, double* filmSpec,
                                                  long long g, long long G) {
     for (long long idx = g; idx < totalSamples; idx += G) {
         long long pix = idx / chunkSpp;
-        long long gidx = pix * sppTotal + sampleBase + (idx - pix * chunkSpp);
+        long long gidx = sampleKey(sampleBase + (idx - pix * chunkSpp), nPix, pix);
         DRng rng; rng.seedUnit((unsigned long long)gidx, seedBase);
         int px = (int)(pix % resX);
         int py = (int)(pix / resX);
@@ -21145,11 +21145,11 @@ __device__ __forceinline__ static void bkSamples(const DScene& sc, const DCamera
 #endif
 #ifndef FT_FAMILY_TU
 __global__ void kBackward(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
-                          long long totalSamples, long long chunkSpp, long long sppTotal,
+                          long long totalSamples, long long chunkSpp, long long nPix,
                           long long sampleBase, int resX,
                           int diffraction, unsigned long long seedBase, int heroC, double* filmSpec) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
-    bkSamples(sc, cam, film, hits, totalSamples, chunkSpp, sppTotal, sampleBase, resX, diffraction, seedBase, heroC,
+    bkSamples(sc, cam, film, hits, totalSamples, chunkSpp, nPix, sampleBase, resX, diffraction, seedBase, heroC,
               filmSpec, (long long)blockIdx.x * blockDim.x + threadIdx.x, (long long)gridDim.x * blockDim.x);
 }
 #endif
@@ -21428,7 +21428,7 @@ __device__ static DVec3 bkRadianceRGB(const DScene& sc, int diffraction, DVec3 r
 // wavelength (LREP_RGB); the camera lens ray uses it too (RGB drops lens dispersion).
 #ifndef FT_FAMILY_TU
 __global__ void kBackwardRGB(const __grid_constant__ DScene sc, const __grid_constant__ DCamera cam, double* film, double* hits,
-                             long long totalSamples, long long chunkSpp, long long sppTotal,
+                             long long totalSamples, long long chunkSpp, long long nPix,
                              long long sampleBase, int resX,
                              int diffraction, unsigned long long seedBase) {
     D_MOTION_CLEAR();   // this thread's time: the launch's (passU) until a path sets one
@@ -21436,7 +21436,7 @@ __global__ void kBackwardRGB(const __grid_constant__ DScene sc, const __grid_con
     long long G = (long long)gridDim.x * blockDim.x;
     for (long long idx = g; idx < totalSamples; idx += G) {
         long long pix = idx / chunkSpp;
-        long long gidx = pix * sppTotal + sampleBase + (idx - pix * chunkSpp);
+        long long gidx = sampleKey(sampleBase + (idx - pix * chunkSpp), nPix, pix);
         DRng rng; rng.seedUnit((unsigned long long)gidx, seedBase);
         int px = (int)(pix % resX);
         int py = (int)(pix / resX);
@@ -23348,9 +23348,9 @@ struct DSurfMergeW {
 };
 
 // -checkjsurfw (jsurf_tap.h, known-issues JCHROMA-JSURF-WEAK): where `n` > 0 (cudaJSurfTapArm),
-// kBdptT records the camera subpath of the first sample of each of the first n pixels, in the
-// pixel's slot, and the camera half of every point merge's weight it builds on it, for the host to
-// rebuild from the same vertices.
+// kBdptT records the camera subpath of each sample whose key is below n (sampleKey: the first
+// sample of each of the first n pixels), in the key's slot, and the camera half of every point
+// merge's weight it builds on it, for the host to rebuild from the same vertices.
 struct DSurfTap {
     int n;
     int stride;              // vertices kept a sample (<= kJSurfTapMaxV)
@@ -23463,7 +23463,7 @@ struct DOtBdptLaunch {
     DBdptKnobs knobs;
     double* camFilm;
     double* splatFilm;
-    long long chunkSpp, sppTotal, sampleBase, idxBegin, idxEnd;
+    long long chunkSpp, nPix, sampleBase, idxBegin, idxEnd;
     unsigned long long seedBase;
     int resX, maxDepth, diffraction, heroC, hero, deep, merge, strat;
     DJSurfOut jsOut;
