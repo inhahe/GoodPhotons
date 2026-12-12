@@ -1831,7 +1831,10 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   render's time steps sharply with it (on the 4090, 128 took 20 % more time than 176 on
   `scenes/rtbench_meshes.ftsl`, 160 12 %, 192 the same). A new budget compiles anew (about two minutes),
   once. `FTRACE_RTCORES_MOTION=1` renders any scene with the programs for motion, which a moving scene alone
-  takes otherwise (on the 4090 they cost a still scene up to 2.5 %). `FTRACE_RTCORES_JLIGHT=0` keeps mode `J`'s
+  takes otherwise (on the 4090 they cost a still scene up to 2.5 %). `FTRACE_RTCORES_MOTION_SOFTWARE=1` leaves
+  everything that moves to the movers' software test, as before 0.469.0, rather than OptiX's motion transforms, to
+  measure what they gain; under `FTRACE_RTCORES_DEBUG` a build says how it carried the scene's motion (`[rtcores]
+  motion: ...`). `FTRACE_RTCORES_JLIGHT=0` keeps mode `J`'s
   device light pass on its CUDA kernel where its samples take the RT cores, so the two routes merge against one
   surface map (`tools/check_rtcores.py` compares the samples' routes so).
 - **`FTRACE_JDEVLIGHT` / `FTRACE_JBAND` (mode `J` light-side diagnostics).**
@@ -2389,7 +2392,11 @@ shutter=(-0.25, 0.25))` gives every moving transform and sphere of every frame i
   of the scene, a tree of the rest) and a tree of the moving geometry boxed over just its stretch
   of the shutter — 1 to 16 stretches, as many as the movers' travel calls for — so a fast mover
   (a spinning wheel) costs a ray only near where it is at that time; a render without a shutter
-  walks the scene's ordinary tree.
+  walks the scene's ordinary tree. On the RT cores (`-rtcores`), a moving group's triangles and
+  instances and a deforming mesh ride OptiX's own motion: the hardware test at the path's time,
+  about as fast as the CUDA kernels' walk (since 0.469.0). Moving spheres, isosurfaces and curves
+  are still tested one by one in software. So is a group whose keys fall at times no even grid of
+  4096 steps holds, which `[rtcores]` notes once a build.
 
 ---
 

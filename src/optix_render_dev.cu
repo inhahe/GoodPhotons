@@ -77,27 +77,32 @@ __device__ static DBdptKnobs dOtBdptKnobs() { return params.knobs; }
 
 __device__ static DOtSlot& dOtSlot() { return params.c.slots[threadIdx.x]; }
 
-// A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide)
-// and a query at the path's time (kOtTimed), whose any-hit program passes a camera-hidden or a moving triangle
-// (__anyhit__triFilter). The geometry with an any-hit program to run says so in its own flags
-// (Accel::build); the rest keeps it off there. A crossing query (kOtCrossing) enforces it on every primitive,
-// whose any-hit program passes a face light passes or counts it, and so does a camera leg's through the faces light
-// passes straight on (kOtPassStraight).
+// A query's ray flags: any-hit off but for a camera ray's in a scene with something camera-hidden (kOtCamHide),
+// whose any-hit program passes a camera-hidden triangle (__anyhit__triFilter). The geometry with an any-hit
+// program to run says so in its own flags (Accel::build); the rest keeps it off there. A crossing query
+// (kOtCrossing) enforces it on every primitive, whose any-hit program passes a face light passes or counts it, and
+// so does a camera leg's through the faces light passes straight on (kOtPassStraight).
 __device__ static inline unsigned dOtRayFlags(unsigned flags) {
     if (flags & (kOtCrossing | kOtPassStraight)) return OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
-    return (flags & (kOtCamHide | kOtTimed)) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
+    return (flags & kOtCamHide) ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT;
 }
-// A query's visibility mask: at the path's time, the movers' geometry for the moving instances where they stand
-// at the instant (optix_trace_shared.h).
+// A query's visibility mask: at the path's time, what moves where that time has it in place of where it stands at
+// the instant (optix_trace_shared.h).
 __device__ static inline OptixVisibilityMask dOtRayMask(unsigned flags) {
     return OptixVisibilityMask((flags & kOtTimed) ? optixtrace::kRayMaskTimed : optixtrace::kRayMaskInstant);
+}
+// A query's time on OptiX's motion (the motion transforms and motion geometry under kMaskTimed: Accel::build):
+// the path's (dMotionU, a fraction of the interval, as their keys are spread) at the path's time, 0 otherwise --
+// such a query sees no motion (its mask), and the programs that hold the time still pass nothing else.
+__device__ static inline float dOtRayTime(unsigned flags) {
+    return (kMotionLive && (flags & kOtTimed)) ? dMotionU() : 0.0f;
 }
 
 __device__ static DOtHit dOtTraceClosest(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                          unsigned flags, float curveTmin, int skipSph) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags), dOtRayFlags(flags), 0,
-                  1, 0, p0, p1, p2);
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, dOtRayTime(flags), dOtRayMask(flags),
+                  dOtRayFlags(flags), 0, 1, 0, p0, p1, p2);
     DOtHit r;
     if (!optixHitObjectIsHit()) {
         r.t = -1.0f;
@@ -127,7 +132,7 @@ __device__ static DOtHit dOtTraceClosest(unsigned long long handle, float3 o, fl
 __device__ static bool dOtTraceAny(unsigned long long handle, float3 o, float3 d, float tmin, float tmax,
                                    unsigned flags, float curveTmin, int skipSph, unsigned* flagsOut) {
     unsigned p0 = flags, p1 = __float_as_uint(curveTmin), p2 = (unsigned)skipSph;
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, dOtRayTime(flags), dOtRayMask(flags),
                   dOtRayFlags(flags) | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2);
     if (flagsOut) *flagsOut = p0;
     return optixHitObjectIsHit();
@@ -141,8 +146,8 @@ __device__ static FaceCounts dOtTraceFaceKinds(unsigned long long handle, float3
     static_assert(kFaceKinds == 5, "four kinds in one payload value, the fifth in the next");
     flags |= kOtCrossing | kOtCountFaces;
     unsigned p0 = flags, p1 = __float_as_uint(0.0f), p2 = (unsigned)-1, p3 = 0, p4 = 0;
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags), dOtRayFlags(flags), 0,
-                  1, 0, p0, p1, p2, p3, p4);
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, dOtRayTime(flags), dOtRayMask(flags),
+                  dOtRayFlags(flags), 0, 1, 0, p0, p1, p2, p3, p4);
     FaceCounts k;
     for (int f = 0; f < 4; ++f) k.n[f] = (int)((p3 >> (8 * f)) & 0xFFu);
     k.n[4] = (int)p4;
@@ -156,7 +161,7 @@ __device__ static bool dOtTraceTransmit(unsigned long long handle, float3 o, flo
     unsigned p3 = (unsigned)__double2loint(T), p4 = (unsigned)__double2hiint(T);
     // Any-hit on (__anyhit__softFibre): only the curves' and the movers' build inputs run it, and the filtered
     // triangles' (__anyhit__triFilter), the rest disabling it in their geometry flags (Accel::build).
-    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, 0.0f, dOtRayMask(flags),
+    optixTraverse((OptixTraversableHandle)handle, o, d, tmin, tmax, dOtRayTime(flags), dOtRayMask(flags),
                   OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0, 1, 0, p0, p1, p2, p3, p4);
     T = __hiloint2double((int)p4, (int)p3);
     return optixHitObjectIsHit();
@@ -422,7 +427,8 @@ __device__ __forceinline__ void otCountFace(int fk) {
     }
 }
 // A crossing query's triangle (any-hit, kOtCrossing): its record made as a closest query's would be
-// (dOtTriRecord), a face light passes ignored, and under a count every face counted and none accepted.
+// (dOtTriRecord: where the path's time has it, for a query at that time), a face light passes ignored, and under a
+// count every face counted and none accepted.
 __device__ __forceinline__ void otTriangleCrossing(const gpu::DScene& sc, unsigned flags) {
     gpu::DHit h;
     h.valid = false;
@@ -432,7 +438,7 @@ __device__ __forceinline__ void otTriangleCrossing(const gpu::DScene& sc, unsign
     const float3 d = optixGetWorldRayDirection();
     const float2 bc = optixGetTriangleBarycentrics();
     gpu::dOtTriRecord(sc, optixGetPrimitiveIndex(), optixGetInstanceId(), bc.x, bc.y, optixGetRayTmax(),
-                      gpu::DVec3{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z}, h);
+                      gpu::DVec3{(gpu::Real)d.x, (gpu::Real)d.y, (gpu::Real)d.z}, flags, h);
     const int fk = gpu::dFaceKind(sc, h);
     if (flags & gpu::kOtCountFaces) {
         if (fk >= 0) otCountFace(fk);
@@ -644,15 +650,14 @@ extern "C" __global__ void __anyhit__softFibre() {
     if (T > 1e-4) optixIgnoreIntersection();
 }
 
-// A filtered triangle's hit (the scene's own triangles a query may pass by; Accel::build gives them this record):
-// not there for a camera ray (kOtCamHide) if its material hides from the camera -- there for any other ray, which
-// it shadows and shows itself to -- nor, if it moves, for a query at the path's time (kOtTimed), which meets it
-// in the movers' geometry. Instanced triangles are not hidden, as in the CUDA walk.
+// A filtered triangle's hit (the scene's own triangles a camera ray passes by; Accel::build gives them this
+// record, wherever it places them): not there for a camera ray (kOtCamHide) if its material hides from the camera
+// -- there for any other ray, which it shadows and shows itself to. Instanced triangles are not hidden, as in the
+// CUDA walk.
 extern "C" __global__ void __anyhit__triFilter() {
     const gpu::DScene& sc = gpu::otScene();
     const unsigned flags = optixGetPayload_0();
-    const unsigned prim = optixGetPrimitiveIndex();   // the scene's own triangle (instance 0)
-    if ((flags & gpu::kOtTimed) && sc.mo.primMoves && sc.mo.primMoves[prim]) optixIgnoreIntersection();
+    const unsigned prim = optixGetPrimitiveIndex();   // the scene's own triangle (instance 0), numbered as it is
     if ((flags & gpu::kOtCamHide) && sc.mats[sc.tris[prim].matId].hideCamera != 0) optixIgnoreIntersection();
 #if FT_OT_CROSSINGS
     if (flags & gpu::kOtCrossing) otTriangleCrossing(sc, flags);

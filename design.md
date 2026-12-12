@@ -14464,23 +14464,48 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   compile, 12.7 and 12.6 KB a thread). One direct-call graph a family sizes both its stacks, read from its
   programs for motion's PTX: the others are the same code less the timed branches, so their calls are among
   these.
-- **Motion** (moving and deforming geometry under a shutter) keeps the CUDA walk's own design: the scene's
-  tree holds every primitive where it stands at the frame's instant, and a query with a time
-  (`kOtTimed`: `dTimed`, the path's time a launch index's slot, `DOtThread::motionU`, read by `threadIdx`
-  in what the walks inline) passes the movers there by and meets them where its time has them. The movers -- every moving or deforming primitive, of any kind
-  -- are boxes over the whole interval (`Scene::moverBoxes`, which the CPU's segment trees build from too) in
-  a geometry AS of their own, whose intersection program (`__intersection__mover`) runs the CUDA walk's timed
-  tests (`dIntersectTriNow`, `dIntersectOtherNow`; a moving instance's asset by the CUDA BLAS walk), its record
-  kept in the launch index's slot (`DOtSlot`) with the solid its triangle bounds where the query reads them
-  (`kOtBounds`, closestHit<true>: a moving instance's bounds walk is its alone). What a timed query passes
-  by: a moving triangle of the scene's own by the filtered triangles' any-hit program (`__anyhit__triFilter`,
-  the camera-hidden ones' too), a moving custom primitive in its intersection program (`dOtStillHere`), a
-  moving instance by visibility mask (`optixtrace::kMaskInstant` against `kRayMaskTimed`; the movers'
-  geometry is `kMaskTimed`, so a query without a time does not visit it). A scene that holds still pays
-  nothing (it renders with the programs whose time is constant); the movers' program's frame joins the stack
-  only in the programs for motion. Whole-
-  interval boxes are looser than the CPU's per-stretch trees, which matters only for fast movers (OptiX's own
-  motion AABBs, keyed per stretch, would tighten them at the price of a motion pipeline).
+- **Motion** (moving and deforming geometry under a shutter, RT-MOTION-NATIVE). A query without a time meets
+  everything where it stands at the frame's instant; one with a time (`kOtTimed`: `dTimed`, the path's time a
+  launch index's slot, `DOtThread::motionU`, read by `threadIdx` in what the walks inline) meets what moves
+  where its time has it. The two are kept apart by visibility mask (`optixtrace::kMaskInstant` and
+  `kMaskTimed`, against `kRayMaskInstant` and `kRayMaskTimed`), so neither runs an any-hit program to pass
+  the other's geometry by. `Accel::build`:
+  * **At the instant.** The world's geometry AS holds the still triangles alone: a moving or deforming one
+    is there inactive (NaN corners, which OptiX never meets and which keep its number). Each motion set's
+    triangles get a geometry AS of their own, and the deforming triangles one of theirs, numbered as the
+    scene numbers them (`primitiveIndexOffset`) so a hit is still instance 0's `prim`. A moving instance
+    stands where it is (`kMaskInstant`).
+  * **At the path's time, on OptiX's own motion.** A motion set (`Scene::motionSets`) is one matrix motion
+    transform, over that same geometry AS or, where the set holds more, over an instance AS of its own. That
+    instance AS holds the set's triangles, its deforming triangles' motion geometry ASs (a key count each)
+    and its moving instances placed where they stand at the instant. The set's keys are not evenly spaced
+    (the loader adds keys where blending strays: ftsl.h moveChildren), and OptiX's are. So the transform
+    takes `evenSteps` + 1 keys: the set's poses at the even times j / N of the fewest steps N whose grid
+    holds every key time. Between two grid times the set moves linearly, as between two of its keys, so
+    OptiX's blend of the 3x4 entries is `dMotionAt`'s own and the pose is exact. Deforming triangles in no
+    set are motion geometry ASs alone (their vertex keys are evenly spaced already). The graph is up to
+    four deep (IAS, transform, IAS, GAS).
+  * **The movers.** Moving spheres, isosurfaces and curves stay movers, as does a set whose keys no grid of
+    `kMaxMotionSteps` (4096) holds (said once a build; `MotionCounts`). They are boxes over the whole
+    interval (`Scene::moverBoxes`) in a geometry AS of their own, whose intersection program
+    (`__intersection__mover`) runs the CUDA walk's timed tests (`dIntersectTriNow`, `dIntersectOtherNow`).
+    Its record is kept in the launch index's slot (`DOtSlot`) with the solid its triangle bounds
+    (`kOtBounds`). A moving custom primitive at the instant is passed by in the custom intersection
+    program (`dOtStillHere`).
+  * **The record.** A triangle hit by a timed query is rebuilt where that time has it (`dOtTriRecord`).
+    The scene's own triangle is posed by `dTriNowFill`, the tail of `dIntersectTriNow`, at OptiX's
+    barycentrics, which an affine map keeps. An instance's triangle is made at the instant along the ray
+    carried back there, then carried out (`dHitToMoved`), as the movers' test does.
+  * **The programs.** Timed queries pass the path's time to `optixTraverse` (`dOtRayTime`). The programs for
+    motion compile with `usesMotionBlur` and `OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY`, depth
+    `kMaxGraphDepth`. The others keep single-level instancing, so a build makes two instance ASs: `top`
+    over what a query without a time meets, and `topTimed` over that and the timed geometry
+    (`Accel::handle(timed)`). `optixrender::traversable(scene, forMotion)` hands each route the one its
+    programs may enter (`motionPrograms`).
+  * **Cost.** A scene that holds still pays nothing: it renders with the programs whose time is constant. The
+    programs for motion's compile options cost still geometry 0-3 % (`FTRACE_RTCORES_MOTION=1` on still scenes
+    against 0.468.2: rtbench_meshes mode R +1.0 %, gallery 0, rtbench_meshes mode D +2.8 %).
+  * **Measured.** See known-issues RT-MOTION-LIGHTS (DONE).
 - What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): `cavity`, GRIN;
   mode W.
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved

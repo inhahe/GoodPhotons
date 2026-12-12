@@ -5684,6 +5684,37 @@ __device__ __forceinline__ static double dLightAreaScaleAt(const DScene& sc, con
                                                            int deformTri) {
     return dLightAreaScaleAt(sc, (double)dMotionU(), em, nNow, deformTri);
 }
+// The record of a ray along `rd` meeting moving or deforming triangle `i` (a global index) at mc's time, at t
+// with barycentrics (b0, b1, b2) there: the triangle rebuilt where that time has it (host twins
+// intersectMovingTri / intersectDeformingTri). `p`: a moving one's corners there, where the caller made them
+// (null: made here; a deforming one's are always).
+__device__ static void dTriNowFill(const DScene& sc, const DVec3& rd, int i, const DVec3* p, Real t, Real b0,
+                                   Real b1, Real b2, DHit& h, DMotionNow& mc) {
+    const DTri& t0 = sc.tris[i];
+    const bool deforms = sc.mo.triVkeys && sc.mo.triVkeys[i].x >= 0;
+    const int set = sc.mo.triMotion ? sc.mo.triMotion[i] : -1;
+    DTri tt = t0;
+    if (deforms) {
+        DVec3 q[3], n[3];
+        dDeformedCorners(sc, i, mc.u, q, n, &mc);   // its corners, and their normals
+        tt.v0 = q[0]; tt.v1 = q[1]; tt.v2 = q[2];
+        tt.n0 = n[0]; tt.n1 = n[1]; tt.n2 = n[2];
+    } else {
+        if (p) {
+            tt.v0 = p[0]; tt.v1 = p[1]; tt.v2 = p[2];
+        } else {
+            const DAff& D = mc.at(sc, set);
+            tt.v0 = affPoint(D.m, D.t, t0.v0); tt.v1 = affPoint(D.m, D.t, t0.v1); tt.v2 = affPoint(D.m, D.t, t0.v2);
+        }
+        const DAff& Di = mc.inverse(sc, set);   // normals by the inverse transpose
+        tt.n0 = normalize(dAffDirT(Di, t0.n0)); tt.n1 = normalize(dAffDirT(Di, t0.n1));
+        tt.n2 = normalize(dAffDirT(Di, t0.n2));
+    }
+    dFinalizeTri(tt);
+    dTriFill(rd, tt, t, b0, b1, b2, h);
+    h.motionRef = deforms ? -2 - i : set;   // a deforming one's point at the instant: dTriFill's barycentrics
+    h.motionU = (float)mc.u;
+}
 // A moving or deforming triangle (global index `i`) at the path's time (host twins
 // intersectMovingTri / intersectDeformingTri): its corners tested first, the triangle rebuilt in
 // full only on a nearer crossing. `anyHit`: the crossing alone.
@@ -5693,10 +5724,9 @@ __device__ static bool dIntersectTriNow(const DScene& sc, const DTriShear& sh, c
     const DTri& t0 = sc.tris[i];
     const bool deforms = sc.mo.triVkeys && sc.mo.triVkeys[i].x >= 0;
     const int set = sc.mo.triMotion ? sc.mo.triMotion[i] : -1;
-    const double u = mc.u;
-    DVec3 p[3], n[3];
+    DVec3 p[3];
     if (deforms) {
-        dDeformedCorners(sc, i, u, p, nullptr, &mc);   // the normals once it crosses nearer (below)
+        dDeformedCorners(sc, i, mc.u, p, nullptr, &mc);   // the normals once it crosses nearer (dTriNowFill)
     } else {
         const DAff& D = mc.at(sc, set);
         p[0] = affPoint(D.m, D.t, t0.v0); p[1] = affPoint(D.m, D.t, t0.v1); p[2] = affPoint(D.m, D.t, t0.v2);
@@ -5704,21 +5734,7 @@ __device__ static bool dIntersectTriNow(const DScene& sc, const DTriShear& sh, c
     Real t, b0, b1, b2;
     if (!dTriCross(sh, ro, p[0], p[1], p[2], tmin, h.t, t, b0, b1, b2)) return false;
     if (anyHit) { h.t = t; h.valid = true; return true; }
-    DTri tt = t0;
-    if (deforms) {
-        dDeformedCorners(sc, i, u, p, n, &mc);     // the same corners, and their normals
-        tt.n0 = n[0]; tt.n1 = n[1]; tt.n2 = n[2];
-    }
-    tt.v0 = p[0]; tt.v1 = p[1]; tt.v2 = p[2];
-    if (!deforms) {                            // normals by the inverse transpose
-        const DAff& Di = mc.inverse(sc, set);
-        tt.n0 = normalize(dAffDirT(Di, t0.n0)); tt.n1 = normalize(dAffDirT(Di, t0.n1));
-        tt.n2 = normalize(dAffDirT(Di, t0.n2));
-    }
-    dFinalizeTri(tt);
-    dTriFill(rd, tt, t, b0, b1, b2, h);
-    h.motionRef = deforms ? -2 - i : set;   // a deforming one's point at the instant: dTriFill's barycentrics
-    h.motionU = (float)u;
+    dTriNowFill(sc, rd, i, deforms ? nullptr : p, t, b0, b1, b2, h, mc);
     return true;
 }
 // A hit met where a mover sits at the instant, carried out by its motion D (Di its inverse)
@@ -5985,10 +6001,9 @@ enum : unsigned { kOtAnyHit = 1u,      // an occlusion query: the tests' early o
                                        // 1 attenuates it rather than blocking (dOtSoftFibre)
                   kOtBounds = 16u,     // a closest query that reads the solid its hit bounds (closestHit<true>):
                                        // a moving instance's bounds walk (blasClosest<true>) is its alone
-                  kOtTimed = 8u,       // a query at the path's time (dTimed): the movers are where it has them
-                                       // (the movers' geometry), not where they stand at the instant (any-hit
-                                       // on: __anyhit__triFilter passes a moving triangle; the ray's mask a
-                                       // moving instance, optixtrace::kRayMaskTimed)
+                  kOtTimed = 8u,       // a query at the path's time (dTimed): what moves is where it has
+                                       // it (OptiX's motion at that time, and the movers' geometry), not where
+                                       // it stands at the instant (the ray's mask, optixtrace::kRayMaskTimed)
                   kOtCrossing = 32u,   // the footprint walk's (dForEachCrossing's view): curves and the faces
                                        // light passes unseen, any-hit enforced on every primitive (the gather
                                        // family's programs alone answer it)
@@ -6130,20 +6145,40 @@ __device__ static inline bool dOtSoftMover(const DScene& sc, int g, const DVec3&
 
 // The record of the ray (., rd)'s hit on triangle `prim` of instance `inst` (0: the scene's own) at `t`,
 // barycentrics (b1, b2), in `h` (closestHit's, before dFinishHit); the solid it bounds returned (closestHit<true>'s
-// boundsOut: -1 for an instance that overrides its material).
-__device__ static inline int dOtTriRecord(const DScene& sc, unsigned prim, unsigned inst, float qb1, float qb2,
-                                          float qt, const DVec3& rd, DHit& h) {
+// boundsOut: -1 for an instance that overrides its material). For a query at the path's time (`flags` kOtTimed) a
+// triangle that moves is where that time has it -- OptiX met it on a motion transform or motion geometry
+// (Accel::build), whose blend of keys is the motion's own -- so its record is made there: the scene's own rebuilt
+// (dTriNowFill: the barycentrics an affine map keeps), an instance's made where it stands at the instant, along the
+// ray carried back there, then carried out (the movers' dIntersectOtherNow). Inlined into the programs for motion,
+// as it reads the path's time (FT_OT_INLINE).
+__device__ FT_OT_INLINE static int dOtTriRecord(const DScene& sc, unsigned prim, unsigned inst, float qb1, float qb2,
+                                                float qt, const DVec3& rd, unsigned flags, DHit& h) {
     const Real b1 = (Real)qb1, b2 = (Real)qb2, b0 = (Real)1 - b1 - b2;
     const Real t = (Real)qt;
+    const bool timed = kMotionLive && (flags & kOtTimed) != 0;
     if (inst == 0) {
         const DTri& tri = sc.tris[prim];
-        dTriFill(rd, tri, t, b0, b1, b2, h);
+        if (timed && sc.mo.primMoves && sc.mo.primMoves[prim]) {
+            DMotionNow mc((double)dMotionU());
+            dTriNowFill(sc, rd, (int)prim, nullptr, t, b0, b1, b2, h, mc);
+        } else {
+            dTriFill(rd, tri, t, b0, b1, b2, h);
+        }
         return tri.bounds;
     }
     const DInstance& in = sc.instances[inst - 1];
     const DTri& tri = sc.blasTris[sc.blas[in.blasId].triOff + (int)prim];
-    dTriFill(affDir(in.Lm, rd), tri, t, b0, b1, b2, h);
-    instanceHitToWorld(sc, in, h);
+    const int set = (timed && sc.mo.instMotion) ? sc.mo.instMotion[inst - 1] : -1;
+    if (set < 0) {
+        dTriFill(affDir(in.Lm, rd), tri, t, b0, b1, b2, h);
+        instanceHitToWorld(sc, in, h);
+    } else {
+        DMotionNow mc((double)dMotionU());
+        const DAff& Di = mc.inverse(sc, set);
+        dTriFill(affDir(in.Lm, affDir(Di.m, rd)), tri, t, b0, b1, b2, h);
+        instanceHitToWorld(sc, in, h);
+        dHitToMoved(mc.D, Di, set, mc.u, h);
+    }
     return in.matOverride >= 0 ? -1 : tri.bounds;
 }
 // The nearest primitive the ray (ro, rd) meets with t in [tmin, tCap] -- a camera ray's (`flags`) without what
@@ -6168,7 +6203,7 @@ __device__ static inline void dOtClosest(const DScene& sc, const DVec3& ro, cons
         if (q.kind == kOtSphere && sc.sphEmitter) h.emitter = sc.sphEmitter[q.prim];
         return;
     }
-    const int bounds = dOtTriRecord(sc, q.prim, q.inst, q.b1, q.b2, q.t, rd, h);
+    const int bounds = dOtTriRecord(sc, q.prim, q.inst, q.b1, q.b2, q.t, rd, flags, h);
     if (boundsOut) *boundsOut = bounds;
 }
 // Whether the ray (o, dir) meets any primitive with t in [tmin, tMax] -- a camera leg's (`camLeg`) not what hides

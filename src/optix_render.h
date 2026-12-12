@@ -26,9 +26,13 @@ bool supports(const Scene& scene, std::string& why);
 
 // The traversable of `scene` as it is now (its address, Scene::generation and Scene::buildCount), built on
 // the current device on first asking and kept until another scene's is asked for, or 0 with the reason in
-// `err`. Loads the render build first. `serial`, where given: which build it is, counted over the process --
-// a handle a route kept is that build's only while the serial is the same (a rebuild may reuse its address).
-unsigned long long traversable(const Scene& scene, std::string& err, unsigned long long* serial = nullptr);
+// `err`. Loads the render build first. `forMotion`: for the programs for motion (a Prepared's variant 1,
+// motionPrograms), which may enter the motion transforms a query with a time meets -- any other program's holds
+// none (optixtrace::Accel::handle); both are the one build's. `serial`, where given: which build it is, counted
+// over the process -- a handle a route kept is that build's only while the serial is the same (a rebuild may reuse
+// its address).
+unsigned long long traversable(const Scene& scene, bool forMotion, std::string& err,
+                               unsigned long long* serial = nullptr);
 
 // The movers' global primitive numbers in device memory, as the traversable last built places them
 // (optixtrace::Accel::movers; DOtCommon::movers): null, with `n` 0, for a scene that holds still.
@@ -62,6 +66,10 @@ static_assert((kReachMotion & (FT_OT_REACH_SPLIT | FT_OT_REACH_HAIR | FT_OT_REAC
 // kReachMotion where something in it moves and its paths carry a time (`timed`: a camera that sees motion, a pass
 // at a time) -- a moving scene rendered at its instant needs nothing of the programs for motion.
 unsigned reachOf(const Scene& scene, bool split, bool timed);
+
+// Whether prepare() picks the programs for motion for a render that reaches `reach`: it holds kReachMotion, or
+// FTRACE_RTCORES_MOTION asks for them whatever it reaches.
+bool motionPrograms(unsigned reach);
 
 // A family's programs as prepare() readied them for a render: which programs (the family, and the variant:
 // those for motion or not) and what their stack holds. launch() takes it, so a render's launches run what it

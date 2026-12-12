@@ -550,7 +550,23 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
-## OPEN (2026-12-11): RT-MOTION-LIGHTS — the photon passes on the RT cores run 20-27x slower where the lights move
+## DONE (2026-12-11, 0.469.0): RT-MOTION-LIGHTS — the photon passes on the RT cores run 20-27x slower where the lights move
+
+Fixed by TODO RT-MOTION-NATIVE: a moving group's triangles and instances, and every deforming mesh, ride OptiX's
+own motion -- a set one matrix motion transform whose evenly spaced keys land on its uneven ones
+(optix_trace.cpp `evenSteps`), its deforming meshes motion geometry ASs -- so a moving triangle takes the hardware
+test at the path's time, and the movers' software test keeps moving spheres, isosurfaces and curves alone
+(design.md *Motion* under GPU-RT-CORES). The same scene and renders on an idle RTX 4090, whole-process times
+(`scraps/_native_table.py`; `FTRACE_RTCORES_MOTION_SOFTWARE=1` is the path before):
+
+| render | -rtcores off | on | on, the movers' path |
+|---|---|---|---|
+| mode M, `-spp 2 -n 8000000` | 4.8 s | 3.2 s | 128.0 s |
+| mode B, `-n 4000000` | 0.9 s | 0.8 s | 21.9 s |
+
+check_rtcores' MOTION2 (a group turning unevenly, holding a quad, an instance, a mesh deforming within it and a
+camera-hidden light) in mode R: 0.36 s on the RT cores, 19.9 s on the movers' path, 0.42 s on the CUDA walk.
+Every motion set of check_motion's scenes lands on a grid (the most keys a transform takes, 513: `sharp.ftsl`).
 
 check_motion's `lights_sharp.ftsl` (two quads, and a group of lights -- an area light, a sphere, a cylinder --
 whose keys translate, scale, rotate and shear it over the shutter) on an RTX 4090, 0.468.2:

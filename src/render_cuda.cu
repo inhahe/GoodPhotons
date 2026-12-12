@@ -5734,7 +5734,7 @@ static void otRouteDecide(OtRoute& r, const Scene& scene, bool timed) {
     r.why.clear();
     r.handle = 0;
     if (familyOnRtCores(r.family, r.paramsBytes, scene, timed, r.reachMore, r.prog, r.why))
-        r.handle = optixrender::traversable(scene, r.why, &r.accelSerial);
+        r.handle = optixrender::traversable(scene, r.prog.variant == 1, r.why, &r.accelSerial);
     r.on = r.handle != 0;
     if (!r.on && g_rtCores == 2)
         throw std::runtime_error(std::string("-rtcores on: the ") + r.what +
@@ -5801,7 +5801,7 @@ static bool otCameraStale(const Scene& scene, const OtForward* ot) {
     std::string why;
     unsigned long long serial = 0;
     // Built again where another scene's took its place, as the next launch needs it; its serial then moves.
-    return optixrender::traversable(scene, why, &serial) == 0 || serial != ot->accelSerial;
+    return optixrender::traversable(scene, ot->prog.variant == 1, why, &serial) == 0 || serial != ot->accelSerial;
 }
 // Whether a launch is to fail as a failed launch does, for check_rtcores to take the failure paths: env `env`
 // (FTRACE_RTCORES_FAIL_<...>_LAUNCH=<n>, its value `at`: otFailAt) names the n-th of the process's launches `count`
@@ -6594,8 +6594,10 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     unsigned long long otHandle = 0;
     {
         std::string why;
-        if (backwardOnRtCores(scene, whitted != nullptr, cudaCameraTimed(scene, cam), why))
-            otHandle = optixrender::traversable(scene, why);
+        const bool timed = cudaCameraTimed(scene, cam);
+        if (backwardOnRtCores(scene, whitted != nullptr, timed, why))
+            otHandle = optixrender::traversable(
+                scene, optixrender::motionPrograms(optixrender::reachOf(scene, false, timed)), why);
         if (!otHandle && g_rtCores == 2)
             throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
         static std::string told;

@@ -30,22 +30,35 @@ namespace optixtrace {
 bool supports(const Scene& scene, std::string& why, bool renderBuild = false);
 
 // The render build's hit records, as Accel::build places its geometry on them (`renderBuild`) and
-// optix_render.cpp lays them out: the triangles'; the scene's own triangles' that a query may pass by (whose
-// material hides from the camera, or which move: their any-hit program passes a camera ray by the one, a
-// query with a time by the other, which meets it where the movers' record has it); the custom primitives',
-// one a kind there may be (spheres, isosurfaces, curve segments: the custom geometry's build inputs, those the
-// scene has, in order); the movers' (every moving primitive, tested where a query's time has it). Any other
-// pipeline has the triangles' record alone.
+// optix_render.cpp lays them out: the triangles'; the scene's own triangles' that a camera ray passes by (whose
+// material hides from the camera: their any-hit program passes it); the custom primitives', one a kind there may
+// be (spheres, isosurfaces, curve segments: the custom geometry's build inputs, those the scene has, in order);
+// the movers' (a moving primitive OptiX's own motion does not carry, tested where a query's time has it). Any
+// other pipeline has the triangles' record alone.
 constexpr unsigned kHitTri = 0, kHitTriFiltered = 1, kHitCustom = 2, kHitCustomKinds = 3,
                    kHitMover = kHitCustom + kHitCustomKinds, kHitCount = kHitMover + 1;
 
 // `why` given another reason: appended, after a semicolon where it holds one already.
 void addReason(std::string& why, const char* reason);
 
+// How a render build's acceleration structures carry what moves (Accel::build): of the motion sets that hold what a
+// transform carries (triangles, a deforming mesh, an instance), those on OptiX's matrix motion transforms
+// (`native`, the most keys one has) and those whose keys no even grid holds or that FTRACE_RTCORES_MOTION_SOFTWARE
+// leaves there (`software`, their primitives movers); and the movers -- those, and every moving sphere,
+// isosurface and curve. `regridded`: the native sets whose keys are not evenly spaced, their
+// transform's keys a finer grid through them.
+struct MotionCounts {
+    int native = 0, mostKeys = 0, regridded = 0, software = 0, movers = 0;
+};
+// The most even steps a motion set's transform is given (its keys one more): a set whose keys no even grid of so
+// many holds is tested in software.
+constexpr int kMaxMotionSteps = 4096;
+
 // A scene's acceleration structures, built on the current CUDA device with context `ctx` (the one whose
 // pipelines will trace them). A hit names its triangle by its index in its set: instance id 0 for
-// Scene::tris, k + 1 for instance k's asset's (Blas::tris). The triangles are narrowed to float as the
-// device scene's are (render_cuda.cu, buildUploadScene), so OptiX and the CUDA walks test the same vertices.
+// Scene::tris, k + 1 for instance k's asset's (Blas::tris) -- wherever it is placed, at the instant or on a
+// motion transform. The triangles are narrowed to float as the device scene's are (render_cuda.cu,
+// buildUploadScene), so OptiX and the CUDA walks test the same vertices.
 class Accel {
 public:
     Accel();
@@ -57,8 +70,13 @@ public:
     // custom primitives too, and its geometry on that pipeline's hit records (kHitTri...). False, with the
     // reason in `err`, if it does not support() the scene or a build fails; the handle is then 0.
     bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild = false);
-    // What the rays enter, or 0 before a build has succeeded.
-    OptixTraversableHandle handle() const;
+    // What the rays enter, or 0 before a build has succeeded: for programs that may trace at a path's time
+    // (`timed`: those for motion, optixrender's kMoving), what a query with a time meets too -- a graph of
+    // motion transforms, up to four deep, which only programs compiled for motion blur may enter; for any other,
+    // an instance AS over geometry ASs alone.
+    OptixTraversableHandle handle(bool timed = false) const;
+    // What carries the scene's motion, as last built.
+    const MotionCounts& motion() const;
     // The movers' global primitive numbers in device memory, a mover's index in the movers' geometry its
     // place here (`renderBuild`; null, with `n` 0, for a scene that holds still).
     const int* movers(unsigned& n) const;

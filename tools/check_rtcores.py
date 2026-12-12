@@ -35,8 +35,16 @@ path went on differently: a few pixels, never the image's level.
               gel    the box with a gel and a half mirror before the tori (light-passing materials,
                      which only the forward modes' camera legs walk through)
               motion the box under a shutter, with a moving group -- a sphere, a quad, an instance, a
-                     curve, an isosurface -- and a deforming mesh (the movers' geometry and program; the
-                     render's stack holds that program's frame)
+                     curve, an isosurface -- and a deforming mesh: the group's triangles and instance on OptiX's
+                     motion transform, the mesh a motion geometry AS, the rest the movers' (their program, whose
+                     frame the render's stack holds)
+              motion2 the box under a shutter, a group turning unevenly (its keys on a finer even grid) holding a
+                     quad, an instance, a mesh deforming within it and a camera-hidden light (MOTION2)
+              motionsw the moving box with every set left to the movers' software test
+                     (FTRACE_RTCORES_MOTION_SOFTWARE=1, the path before OptiX's motion carried them)
+            Every case named for motion, in each family below too, must also say (FTRACE_RTCORES_DEBUG) that its
+            build carried its motion so: its sets on transforms and none left to software, motion2's on a finer
+            grid, motionsw's every one left to software (carried()).
               cammove the box under a shutter, its camera moving (a still scene: no movers' program)
   hair    hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
             through a coat bounces off dozens. So the walks agree in law, not sample by sample: each case
@@ -70,7 +78,7 @@ path went on differently: a few pixels, never the image's level.
                         (GEL_FOOT says where they turn a probe's parity)
               M_curve   the footprint sees no curve: a curve lying along the back wall (CURVE_FOOT)
               M_motion  the moving box in mode M under its shutter: each epoch's pass at a time (the
-                        programs for motion)
+                        programs for motion); M_motion2 MOTION2's, M_motionsw on the movers' path
               S_box     the box in mode S, 8 passes (its visible points and gathers in the gather's programs)
               S_sphere  the sphere box in mode S
               S_meshes  rtbench_meshes in mode S at 320x180: the timing
@@ -87,7 +95,8 @@ path went on differently: a few pixels, never the image's level.
               B_box1    mode B at -heroc 1 (the single-wavelength walk)
               B_meshes  rtbench_meshes in mode B at 320x180, 4 M photons: the timing
               B_curve   the curve box in mode B (a curve's splat)
-              B_motion  the moving box in mode B under its shutter: each photon at its own time
+              B_motion  the moving box in mode B under its shutter: each photon at its own time; B_motion2
+                        MOTION2's, B_motionsw on the movers' path
               B_cammove the box in mode B under a camera that moves (its posed copies a launch index's); A_cammove
                         in mode A (its lens posed too); C_cammove through a wide thin lens in mode C;
                         B_motioncam a moving camera over the moving box (the programs for motion)
@@ -129,7 +138,9 @@ path went on differently: a few pixels, never the image's level.
               D_deep, D_deep1  -max-bounce 12: the deep stacks (BDPT_DEEPDEPTH), the hero's and the single one's
               D_sphere, D_iso, D_glassiso, D_curve, D_hidden, D_gel  the custom primitives, a camera-hidden light,
                         a gel and a half mirror
-              D_motion  the moving box under its shutter: each sample at its own time (the programs for motion)
+              D_motion  the moving box under its shutter: each sample at its own time (the programs for motion);
+                        D_motion2 MOTION2's (at 64 spp: at 32 a glossy sample the RT cores' walk turns at seed 7 holds
+                        3.5 % of its block), D_motionsw on the movers' path
               D_cammove a camera that moves over the still box (each sample's camera posed at its time)
               D_lens    the box through a wide thin lens
               D_sun     sunlight through glass on an open floor: the aimed sun (its targets the launch's)
@@ -142,14 +153,16 @@ path went on differently: a few pixels, never the image's level.
               J_deep    -max-bounce 12: the deep merges (bdSampleJDeep), under -rtcores on beyond what a 24 GB card
                         holds (known-issues RT-STACK-BASE; -rtcores auto takes the CUDA kernel)
               J_nojsurf -nojsurf without media: no maps, so mode D's programs
-              J_motion  the moving box (the programs for motion, which inline the merges' weighing)
+              J_motion  the moving box (the programs for motion, which inline the merges' weighing); J_motion2
+                        MOTION2's (the footprint's crossing queries through a moving instance's triangles and a
+                        deforming mesh on OptiX's motion), J_motionsw on the movers' path
               J_meshes  rtbench_meshes at 320x180
   vcm       mode U on the RT cores (the VCM programs: its light pass a raygen's work, its camera paths a callable's),
             each case held in law over SEEDS seeds (light_over_seeds, agree_in_law), the RT cores' runs launching
             there with the stack their scene needs: each route draws its light subpaths on its own, which its camera
             paths connect and merge to, so a subpath a rounding turns moves what it lights:
               U_box, U_box1  the box at 16 spp with the hero bundle and at one wavelength (-heroc 1)
-              U_motion  the moving box (the programs for motion)
+              U_motion  the moving box (the programs for motion); U_motion2 MOTION2's
               U_meshes  rtbench_meshes at 320x180
   reserve   every -rtcores on run under FTRACE_RTCORES_DEBUG: no launch took more of the card's memory than ftrace
             weighs it at (Prepared::reserveBytes: its stack and its module's largest frame beside it), which the
@@ -298,6 +311,26 @@ MOTION = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
                       "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
           .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
           .replace("{medium}", MOVERS))
+# The box under a shutter with what OptiX's motion carries in its other shapes: a group that turns unevenly (keys
+# 8 and 70 degrees apart, which the loader cuts unevenly: its transform's even keys must land on them), holding a
+# quad, an instance, a mesh that deforms within it (motion geometry under the transform, the set's own instance
+# AS) and a light the camera does not see (the filtered record, moving).
+MOVERS2 = """group {{ translate 0.5 0.35 0.55
+  group {{
+    motion {{ key {{ rotate 0 0 0 }}  key {{ rotate 0 8 0 }}  key {{ rotate 0 70 0 }} }}
+    quad {{ origin -0.25 0.15 -0.1  u 0.16 0 0  v 0 0.12 0  material red }}
+    mesh_instance {{ of "torus"  translate 0.2 0.12 0.05  rotate 30 0 0  scale 0.12 }}
+    mesh "bend2" {{ file "{torus}"  translate -0.1 -0.15 0.1  scale 0.1  material steel
+        deform falloff {{ handle {{ at 1 0 0  radius 0.9  motion {{ key {{ to 1 0 0 }}  key {{ to 1 0.2 0 }}  key {{ to 1 0.6 0 }} }} }} }}
+    }}
+    light area {{ origin -0.3 -0.05 -0.2  u 0.12 0 0  v 0 0.12 0  normal 0 0 1  spd preset:bb6500  hide_camera on }}
+  }}
+}}
+{medium}"""
+MOTION2 = (BOX.replace("scene {{ units meters  spectral 360 830 1 }}",
+                       "scene {{ units meters  spectral 360 830 1  motion_interval -0.5 0.5 }}")
+           .replace("    mode R\n", "    mode R\n    shutter_open -0.5  shutter_close 0.5\n")
+           .replace("{medium}", MOVERS2))
 # A moving camera over the moving box (both under the shutter: the programs for motion, and each photon's camera
 # posed at its time).
 MOTIONCAM = MOTION.replace("    shutter_open -0.5  shutter_close 0.5\n",
@@ -441,6 +474,37 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
     says = "%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks and %s the merges"
     print("%-7s rendered with the stack %s, not %s" % (name, says % got if got else "(none printed)", says % want))
     return False
+
+
+# How an -rtcores on run's build carried its scene's motion (FTRACE_RTCORES_DEBUG's line, optix_render.cpp): the
+# sets on OptiX's motion transforms, those of them on a finer grid than their own uneven keys, and those left to the
+# movers' software test.
+MOTION_LINE = re.compile(r"\[rtcores\] motion: (\d+) sets on OptiX's motion transforms \(up to \d+ keys; (\d+) "
+                         r"of them on a finer grid than their own uneven keys\), (\d+) left to software")
+# A case's environment that leaves every motion set to the movers, the path before OptiX's motion carried them.
+SOFTWARE = {"FTRACE_RTCORES_MOTION_SOFTWARE": "1"}
+
+
+def carried(name, out, env):
+    """Whether an -rtcores on run of case `name` (FTRACE_RTCORES_DEBUG=1, its output `out`, its environment `env`)
+    carried its motion as the case means to -- a case named for motion: its sets on OptiX's motion transforms
+    (motion2's, a finer grid through its uneven keys among them), or under SOFTWARE every one left to the movers.
+    Says so where not."""
+    if "motion" not in name:
+        return True
+    found = MOTION_LINE.findall(out)
+    if not found:
+        print("%-7s printed no line of how its motion was carried" % name)
+        return False
+    native, regridded, software = map(int, found[-1])
+    if (env or {}).get("FTRACE_RTCORES_MOTION_SOFTWARE") == "1":
+        good = native == 0 and software > 0
+    else:
+        good = native > 0 and software == 0 and (regridded > 0 or "motion2" not in name)
+    if not good:
+        print("%-7s carried its motion %d sets on transforms (%d on a finer grid), %d left to software"
+              % (name, native, regridded, software))
+    return good
 
 
 # The hair cases: each a name, and the two runs it compares (a fur scene, -rtcores).
@@ -595,10 +659,11 @@ def main():
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
     for name, text in (("sphere", SPHERE), ("iso", ISO), ("glassiso", GLASS_ISO), ("curve", CURVE),
                        ("hidden", HIDDEN), ("gel", GEL),
-                       ("motion", MOTION), ("cammove", CAMMOVE)):
+                       ("motion", MOTION), ("motion2", MOTION2), ("cammove", CAMMOVE)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
+    scenes["motionsw"] = scenes["motion"] + (SOFTWARE,)   # its environment, on both routes
     scenes["gallery"] = (os.path.join(ROOT, "scenes", "gallery.ftsl"), ["-spp", "64", "-r", "320", "180"])
 
     # The photon passes: modes M and S, -rtcores on against off.
@@ -622,6 +687,8 @@ def main():
         "M_gel": (foot["gel"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
         "M_curve": (foot["curve"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
         "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_motion2": (scenes["motion2"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_motionsw": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"], ("",), SOFTWARE),
         "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
         "S_sphere": (scenes["sphere"][0], "S", ["-spp", "8"]),
         "S_meshes": (scenes["meshes"][0], "S", ["-spp", "8", "-r", "320", "180"]),
@@ -635,6 +702,8 @@ def main():
         "B_meshes": (scenes["meshes"][0], "B", ["-n", "4000000", "-r", "320", "180"]),
         "B_curve": (scenes["curve"][0], "B", ["-n", "2000000"]),
         "B_motion": (scenes["motion"][0], "B", ["-n", "2000000"]),
+        "B_motion2": (scenes["motion2"][0], "B", ["-n", "2000000"]),
+        "B_motionsw": (scenes["motion"][0], "B", ["-n", "2000000"], ("",), SOFTWARE),
         "B_cammove": (scenes["cammove"][0], "B", ["-n", "2000000"]),
         "A_cammove": (scenes["cammove"][0], "A", ["-n", "2000000"]),
         "C_cammove": (foot["lenscam"], "C", ["-n", "8000000"]),
@@ -670,6 +739,10 @@ def main():
         "D_hidden": (scenes["hidden"][0], d_args, False),
         "D_gel": (scenes["gel"][0], d_args, False),
         "D_motion": (scenes["motion"][0], d_args, False),
+        # 64 spp: at 32, seed 7 (the cases' own), a glossy sample off the steel torus that the RT cores' walk turns
+        # -- as much with the movers' path as with OptiX's motion -- holds 3.5 % of its block.
+        "D_motion2": (scenes["motion2"][0], ["-spp", "64", "-heroc", "4"], False),
+        "D_motionsw": (scenes["motion"][0], d_args, False, False, SOFTWARE),
         "D_cammove": (scenes["cammove"][0], d_args, False),
         "D_lens": (foot["lens"], d_args, False),
         "D_sun": (sun, d_args, False),
@@ -689,6 +762,8 @@ def main():
         "J_deep": (scenes["fog"][0], j_args + beams + ["-max-bounce", "12"], True, True, {}),
         "J_nojsurf": (scenes["box"][0], j_args + ["-nojsurf"], False, False, {}),
         "J_motion": (scenes["motion"][0], j_args, False, True, {}),
+        "J_motion2": (scenes["motion2"][0], j_args, False, True, {}),
+        "J_motionsw": (scenes["motion"][0], j_args, False, True, SOFTWARE),
         "J_meshes": (scenes["meshes"][0], j_args + ["-r", "320", "180"], False, True, {}),
     })
     # Mode U: each case its scene and its arguments (the VCM programs' raygens: its light and camera passes).
@@ -696,6 +771,7 @@ def main():
         "U_box": (scenes["box"][0], ["-spp", "16"]),
         "U_box1": (scenes["box"][0], ["-spp", "16", "-heroc", "1"]),
         "U_motion": (scenes["motion"][0], ["-spp", "16"]),
+        "U_motion2": (scenes["motion2"][0], ["-spp", "16"]),
         "U_meshes": (scenes["meshes"][0], ["-spp", "16", "-r", "320", "180"]),
     }
     unknown = (only - set(scenes) - set(photon) - set(bdpt) - set(vcm) - {h[0] for h in HAIR_CASES} -
@@ -713,13 +789,16 @@ def main():
 
     ok = True
     rows = []
-    for name, (scene, extra) in scenes.items():
+    for name, spec in scenes.items():
         if not wanted(name):
             continue
+        scene, extra = spec[:2]
+        env = spec[2] if len(spec) > 2 else {}
         imgs, times = {}, {}
         for mode in ("on", "off"):
             png = os.path.join(a.out, "%s_%s.png" % (name, mode))
-            r = run(exe, scene, png, extra + ["-rtcores", mode], {"FTRACE_RTCORES_DEBUG": "1"} if mode == "on" else None)
+            r = run(exe, scene, png, extra + ["-rtcores", mode],
+                    dict(env, FTRACE_RTCORES_DEBUG="1") if mode == "on" else (env or None))
             out = r.stdout + r.stderr
             if r.returncode != 0 or not os.path.exists(png[:-4] + ".pfm"):
                 print("%-7s -rtcores %s failed (exit %d)%s%s" % (name, mode, r.returncode, NL, out[-600:]))
@@ -729,7 +808,9 @@ def main():
                 print("%-7s -rtcores on did not trace on the RT cores:%s%s" % (name, NL, out[-600:]))
                 ok = False
             if mode == "on" and not sized_for(name, out, "with" if name == "split" else "without", "without",
-                                              "with" if name == "motion" else "without"):
+                                              "with" if "motion" in name else "without"):
+                ok = False
+            if mode == "on" and not carried(name, out, env):
                 ok = False
             imgs[mode] = read_pfm(png[:-4] + ".pfm", top_down=False).astype(np.float64)
             times[mode] = seconds(out)
@@ -810,11 +891,10 @@ def main():
                 print("  %-9s -rtcores on did not find its visible points and gather on the RT cores:%s%s"
                       % (name, NL, out[-600:]))
                 ok = False
-            if rt == "on" and not sized_for(name, out, "without", "without",
-                                            "with" if name in ("M_motion", "S_motion", "B_motion", "B_motioncam",
-                                                               "B_motiongel", "B_motiondecl", "B_specmotion")
-                                            else "without",
+            if rt == "on" and not sized_for(name, out, "without", "without", "with" if "motion" in name else "without",
                                             family="photon", cameras="with" if mode in "ABC" else "without"):
+                ok = False
+            if rt == "on" and not carried(name, out, env):
                 ok = False
             imgs[rt] = [read_pfm(png[:-4] + x + ".pfm", top_down=False).astype(np.float64) for x in sfx]
             times[rt] = elapsed   # the whole run's: the scene's load and the gathers too
@@ -885,9 +965,11 @@ def main():
                     print("  %-11s FTRACE_RTCORES_JLIGHT=0 did not keep its light passes on the CUDA kernel (%s)"
                           % (name, nl or "none"))
                     ok = False
-                if not sized_for(name, out, "without", "without", "with" if name.endswith("_motion") else "without",
+                if not sized_for(name, out, "without", "without", "with" if "motion" in name else "without",
                                  family="BDPT", deep="with" if deep else "without",
                                  merges="with" if merges else "without"):
+                    ok = False
+                if not carried(name, out, env):
                     ok = False
             m = JMAP.search(out)
             if m:
@@ -925,8 +1007,8 @@ def main():
             got = light_over_seeds(exe, a.out, name, scene, rt, "U", extra, None,
                                    "[rtcores] mode-U passes trace on the RT cores", launched="mode-U passes",
                                    sized=lambda text, n=name: sized_for(
-                                       n, text, "without", "without", "with" if n.endswith("_motion") else "without",
-                                       family="VCM"))
+                                       n, text, "without", "without", "with" if "motion" in n else "without",
+                                       family="VCM") and carried(n, text, None))
             if isinstance(got, str):
                 print("  %-11s %s" % (name, got))
                 ok = False

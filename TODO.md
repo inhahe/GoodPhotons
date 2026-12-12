@@ -1015,23 +1015,15 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
   light-passing materials (0.456.0: an any-hit program on the hidden triangles' own record), and motion
   (0.457.0: the movers in a geometry of their own, tested by the CUDA walk's timed intersectors).
-- [ ] **RT-MOTION-NATIVE** — the RT cores' movers on OptiX's own motion (known-issues RT-MOTION-LIGHTS: a
-  deforming sphere light's photon passes 20-27x slower than the CUDA kernel's, its triangles tested one by one
-  in software, each test posing its set again). A group's affine keys as matrix motion transforms over instances
-  of its rest geometry (OptiX interpolates the matrices linearly, as dMotionAt does), a deforming mesh's keyed
-  vertices as a motion GAS: moving triangles then take the hardware test. Its check: check_rtcores' motion cases
-  and check_motion, and the photon passes' speed on scraps/_mv/only_sphere.ftsl against the CUDA kernel's.
-  The design: a set's keys (Scene::motionSets, motionXf, motionT) are not evenly spaced -- the loader adds keys
-  where blending would stray (ftsl.h moveChildren) -- and OptiX's motion keys are; so a set is a 2-key matrix
-  motion transform an interval between consecutive keys ([T_i, T_i+1], OPTIX_MOTION_FLAG_START_VANISH and
-  END_VANISH so a ray sees only the interval its time is in), each over one GAS of the set's triangles where
-  the instant has them (a key's transform takes them from there), placed under the timed mask (kMaskTimed) in
-  the IAS beside the still geometry. Linear blending of the 3x4 entries is dMotionAt's (keyedAffineAt's), so the
-  pose is exact. A deforming mesh (vertexKeys) the same with 2-key motion GASes. Timed queries pass the path's
-  time to optixTraverse; the programs for motion compile with usesMotionBlur, and the traversable graph is three
-  deep (IAS, motion transform, GAS). A hit on such a triangle is rebuilt in world space once (dMotionAt at the
-  ray's time, the rest triangle carried: what dIntersectTriNow builds per candidate now). Moving custom
-  primitives (spheres, isosurfaces, curves) stay the movers' software test.
+- [x] **RT-MOTION-NATIVE** (0.469.0) — the RT cores' moving triangles, instances and deforming meshes on OptiX's
+  own motion (known-issues RT-MOTION-LIGHTS, DONE). The planned design -- a 2-key transform an interval between
+  a set's keys, each vanishing outside it -- would have had a ray through a spinning group (up to 1025 keys) visit
+  every interval's transform, as their boxes all overlap. Built instead: a set is one matrix motion transform
+  whose evenly spaced keys are its poses on the coarsest even grid holding every key time (optix_trace.cpp
+  evenSteps), exact, as the set moves linearly between grid times; over the set's instant geometry AS, or an
+  instance AS of its own holding its deforming meshes' motion GASes and its moving instances. Every set in
+  check_motion's scenes finds a grid (513 keys at most); a set that does not stays a mover, said once a build.
+  design.md *Motion* (GPU-RT-CORES) has it.
 - [ ] **RT-CURVES** (order 32) — hair through OptiX's built-in curves (`OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR`)
   instead of our intersection program. The same surface: our segment is a round cone, the convex hull of a
   sphere at each end (curve.h), which is exactly OptiX's round linear curve, a sphere swept along the
