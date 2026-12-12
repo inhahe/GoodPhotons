@@ -233,6 +233,29 @@ Each names the section its line is in.
        process too, rather than loom's scene a frame.
     Camera paths' authoring (the curve editor, the timeline, `exposure_lock`, `-review`) stays: it animates the
     camera in either design.
+    **What a frame's load costs** (2026-12-12, `FTRACE_LOADSTATS=1`): gallery_rain 34.8 s -- accel (the BVH
+    builds) 22.3 s, other (fur growth for 16 M segments, polygonisation, bakes) 9.2 s, assets 3.3 s, parse
+    35 ms; rtbench_meshes 3.7 s, nearly all assets (a textured glTF's decode and spectral fit). The CUDA and
+    OptiX contexts and the compiled programs are under a second. So a process a shot alone buys little: the win
+    is not rebuilding what did not change. **And what loom's frames change** is broad, not transforms alone
+    (tools/loom/examples: patterns and roughness, an isosurface's field, curve control points, a re-tessellated
+    mesh), which no key carries -- so step 3's keys cover part of animation, and the rest must stay a scene a
+    frame, made cheap. The stages, each measured on gallery_rain and a loom shot as it lands:
+    a. **A shot in one process**: loom.shot feeds its frames to one ftrace (`-serve` grown per-frame outputs,
+       resume and the stop channel) instead of a process each -- the frame from source text, no file needed.
+       Small on its own; every stage below lives in that process.
+    b. **Caches across frames, by content**: the parsed assets (meshes, textures, spectral fits; 3.3 s and
+       2.9 s above), fur grooms (keyed by their inputs and the skin they grow on), and each asset's BLAS.
+    c. **The still part built once**: a frame's scene split into what matches the last frame's and what does
+       not, the still part's BVH, device upload and OptiX GAS kept and the rest rebuilt (rigid movers as
+       instances: a transform and the top level a frame). The still flyby is this with nothing moving.
+    d. **The light side kept where nothing it depends on moved** (mode M's map, the A/B flight, mode J's
+       realizations -- today's flyby sharing, keyed by what moved rather than by being a flyby).
+    e. **Step 3's keys** where they serve (transforms over the shot: a key a frame, the instant each frame's).
+    Then the flyby's own paths (main.cpp's A/B and M groups, BatchCache) fold into stages c and d. Known
+    hazards from the map (2026-12-12): BatchCache::matches keys on the Scene address alone; prepareSunAim on the
+    generation without buildCount; several statics keyed by address (vcstate::builtFor, g_medBeamBlur,
+    reportedVdb, c_lenScale) -- each must key on content or be reset when a frame's scene replaces the last.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
