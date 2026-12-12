@@ -39,42 +39,44 @@
 #include <unistd.h>
 #endif
 
-// The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (tools/embed_binary.py): a
+static_assert(std::endian::native == std::endian::little, "the embedded modules' words are little-endian");
+// The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (tools/embed_binary.py, as
+// little-endian 64-bit words, which are its bytes in this machine's memory; the size in bytes): a
 // module a family (FT_OT_FAMILY: the backward walk's, the forward trace's, the gathers', BDPT's) and variant --
 // for a scene that holds still, whose path's time is the instant throughout (and every timed branch compiled
 // out), and for one that moves (FT_OT_MOTION: the path's time a launch index's).
-extern const unsigned char ftraceOptixBackwardIr[];
+extern const unsigned long long ftraceOptixBackwardIr[];
 extern const size_t ftraceOptixBackwardIrSize;
-extern const unsigned char ftraceOptixBackwardMotionIr[];
+extern const unsigned long long ftraceOptixBackwardMotionIr[];
 extern const size_t ftraceOptixBackwardMotionIrSize;
-extern const unsigned char ftraceOptixForwardIr[];
+extern const unsigned long long ftraceOptixForwardIr[];
 extern const size_t ftraceOptixForwardIrSize;
-extern const unsigned char ftraceOptixForwardMotionIr[];
+extern const unsigned long long ftraceOptixForwardMotionIr[];
 extern const size_t ftraceOptixForwardMotionIrSize;
-extern const unsigned char ftraceOptixGatherIr[];
+extern const unsigned long long ftraceOptixGatherIr[];
 extern const size_t ftraceOptixGatherIrSize;
-extern const unsigned char ftraceOptixGatherMotionIr[];
+extern const unsigned long long ftraceOptixGatherMotionIr[];
 extern const size_t ftraceOptixGatherMotionIrSize;
-extern const unsigned char ftraceOptixVcmIr[];
+extern const unsigned long long ftraceOptixVcmIr[];
 extern const size_t ftraceOptixVcmIrSize;
-extern const unsigned char ftraceOptixVcmMotionIr[];
+extern const unsigned long long ftraceOptixVcmMotionIr[];
 extern const size_t ftraceOptixVcmMotionIrSize;
-extern const unsigned char ftraceOptixBdptIr[];
+extern const unsigned long long ftraceOptixBdptIr[];
 extern const size_t ftraceOptixBdptIrSize;
-extern const unsigned char ftraceOptixBdptMotionIr[];
+extern const unsigned long long ftraceOptixBdptMotionIr[];
 extern const size_t ftraceOptixBdptMotionIrSize;
 // BDPT's modules apart from its base (FT_OT_FAMILY_SPLITS): the deep samples', the merges', the deep merges'.
-extern const unsigned char ftraceOptixBdptDeepIr[];
+extern const unsigned long long ftraceOptixBdptDeepIr[];
 extern const size_t ftraceOptixBdptDeepIrSize;
-extern const unsigned char ftraceOptixBdptMotionDeepIr[];
+extern const unsigned long long ftraceOptixBdptMotionDeepIr[];
 extern const size_t ftraceOptixBdptMotionDeepIrSize;
-extern const unsigned char ftraceOptixBdptMergeIr[];
+extern const unsigned long long ftraceOptixBdptMergeIr[];
 extern const size_t ftraceOptixBdptMergeIrSize;
-extern const unsigned char ftraceOptixBdptMotionMergeIr[];
+extern const unsigned long long ftraceOptixBdptMotionMergeIr[];
 extern const size_t ftraceOptixBdptMotionMergeIrSize;
-extern const unsigned char ftraceOptixBdptMergeDeepIr[];
+extern const unsigned long long ftraceOptixBdptMergeDeepIr[];
 extern const size_t ftraceOptixBdptMergeDeepIrSize;
-extern const unsigned char ftraceOptixBdptMotionMergeDeepIr[];
+extern const unsigned long long ftraceOptixBdptMotionMergeDeepIr[];
 extern const size_t ftraceOptixBdptMotionMergeDeepIrSize;
 
 namespace optixrender {
@@ -204,7 +206,7 @@ const Raygen kVcmRaygens[] = {{"__raygen__vcmLight", kVcmLightRaygenCalls, std::
 struct Part {
     unsigned reach;
     const char* name;
-    const unsigned char* ir[2];   // by Variant
+    const unsigned long long* ir[2];   // by Variant: the module's bytes, as words (tools/embed_binary.py)
     const size_t* irSize[2];
 };
 constexpr unsigned kMaxParts = 4;

@@ -9,8 +9,12 @@ older, current and newer than the loader, scraps/ data and sources, citations di
 name, through a cited script, an OBJ's material library, a directory, a glob and braces, from an
 ignored note and from a virtual environment, a junction, a copy with an old modification time,
 and a live render's directory -- runs the cleaner's finder over it, and compares the result
-with the list it should give. Exits 1 on any difference.
+with the list it should give; then deletes through its main() and looks at what is left. Then the
+citation cache (cache_cases): a source edited between runs is read again, a cache of another
+code's is ignored, a malformed one is survived, and a source rewritten at the size and time of
+the run that read it, within its settling time, is not trusted. Exits 1 on any difference.
 """
+import json
 import contextlib
 import io
 import os
@@ -222,6 +226,69 @@ def build(t):
     return gone, kept, chan
 
 
+def cache_cases(t):
+    """The citation cache's cases, on the tree `t` main() has cleaned (co.ROOT pointing at it): a list of
+    problems. A note cites one of two week-old scraps files of the same name length; each case rewrites it to cite
+    the other, or spoils the cache, and asks which of the two the finder would delete."""
+    problems = []
+    note = os.path.join(t, "cachenote.md")
+    for f in ("scraps/cache_a.npy", "scraps/cache_b.npy"):
+        p = os.path.join(t, f)
+        with open(p, "wb") as fh:
+            fh.write(b"x")
+        old = time.time() - 10 * DAY
+        os.utime(p, (old, old))
+        set_created(p, old)
+
+    def cite(which, mtime=None):
+        with open(note, "w", encoding="utf-8", newline="") as fh:
+            fh.write("data: scraps/cache_%s.npy" % which)
+        if mtime is not None:
+            os.utime(note, ns=(mtime, mtime))
+
+    def doomed():
+        return {co.rel(full) for _, full, _ in co.find({"scraps"}, 7.0)} & {"scraps/cache_a.npy", "scraps/cache_b.npy"}
+
+    def expect(case, which):
+        other = "b" if which == "a" else "a"
+        got = doomed()
+        if got != {"scraps/cache_%s.npy" % other}:
+            problems.append("cache, %s: would delete %s, where only scraps/cache_%s.npy should go"
+                            % (case, sorted(got) or "nothing", other))
+
+    settled = time.time_ns() - 60 * 10**9   # a minute old: past the settling time, so it is cached
+    cite("a", settled)
+    expect("first read", "a")
+    expect("from the cache", "a")
+    cite("b", settled + 10**9)                # an edit: the same size, a new time
+    expect("an edited source", "b")
+    path, _ = co.load_cite_cache()
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    entry = data["files"].get("cachenote.md")
+    if not entry:
+        problems.append("cache: holds no entry for a settled source")
+    else:
+        # The note's entry made to name cache_a again, under another code's hash: it must not be believed.
+        entry[1]["cite"] = ["scraps/cache_a.npy"]
+        data["code"] = "another script's"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        expect("another code's cache", "b")
+    for bad in ("[]", '{"code": "x"}', "not json", '{"code": "%s", "files": {"cachenote.md": 5}}' % co.code_hash()):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(bad)
+        expect("a malformed cache (%s)" % bad[:20], "b")
+    # Rewritten now, then again at the same size and time: the first read is within the settling time, so it is
+    # not kept, and the second is read afresh.
+    now = time.time_ns()
+    cite("a", now)
+    expect("a fresh source", "a")
+    cite("b", now)
+    expect("a fresh source rewritten in the same tick", "b")
+    return problems
+
+
 def main():
     if os.name != "nt" and hasattr(os.stat(__file__), "st_birthtime"):
         # macOS and the BSDs keep a birth time this check cannot back-date, so every file it
@@ -252,6 +319,7 @@ def main():
                          if not os.path.exists(os.path.join(t, f))]
             if os.path.isdir(os.path.join(t, "scraps", "sub")):
                 problems.append("--delete left the directory it emptied, scraps/sub")
+            problems += cache_cases(t)
         finally:
             co.ROOT, co.stop_channel_dir, sys.argv = real_root, real_chan, real_argv
             link = os.path.join(t, "png", "link")

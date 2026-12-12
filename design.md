@@ -14613,9 +14613,11 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   build appended to Ninja's log). The same sources built both ways render the same (`check_bitid`).
   Two steps more on a device change's path, found timing it whole (BUILD-EMBED, BUILD-CLEAN-COLD): embedding each
   OptiX module took cmake/embed_binary.cmake's string regex 40 s to 4 minutes with everything else running --
-  `tools/embed_binary.py` writes the same array in a second -- and build.bat's `clean_outputs.py` took 46 s after a
+  `tools/embed_binary.py` writes it in a second, as 64-bit words, an eighth of the tokens, whose units compile in
+  20 s with everything else at once against over a minute -- and build.bat's `clean_outputs.py` took 46 s after a
   device build, reading 3,777 sources the build had pushed out of the file cache from D:, a hard disk; it keeps
-  what each names by its size and modification time now (`scraps/_clean_cites.json`), reading only the changed
+  what each names by its size and modification time now (`clean_cites.json` in the git directory, stamped with the
+  script's hash), reading only the changed
   ones: 1.2 s. A `render_cuda_dev.cuh` change then builds in 2:19 whole (3:26 before the two).
 - **Build time (0.259.2).** Measured on the i7-8700K with ~3 cores of other load: a build
   that recompiles only `render_cuda.cu` is ~3:37 through MSBuild — CudaCompile 174 s, host

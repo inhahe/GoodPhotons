@@ -56,6 +56,7 @@ Never touched, by any rule:
 import argparse
 import bisect
 import collections
+import hashlib
 import json
 import os
 import re
@@ -78,11 +79,16 @@ SOURCE_EXT = {".md", ".py", ".ftsl", ".txt", ".bat", ".cmd", ".ps1", ".sh", ".js
 # textures, a glTF's buffers and images.
 ASSET_REF_EXT = {".obj", ".mtl", ".gltf"}
 SCAN_CAP = 4 * MB          # how much of an output file or an ignored file is read for citations
-# What each source names (cite_strings), by its size and modification time, so that a run reads only the sources
-# that changed: build.bat runs this after every build, when a device build has left the sources out of the file
-# cache, and reading all of them cold from D: (a hard disk) took 46 s where they took 1.5 warm. Rewritten every run,
-# so the scraps rule never finds it old.
-CITE_CACHE = ("scraps", "_clean_cites.json")   # under ROOT
+# What each source names (cite_strings) is cached by its size and modification time, so that a run reads only the
+# sources that changed: build.bat runs this after every build, when a device build has left the sources out of the
+# file cache, and reading all of them cold from D: (a hard disk) took 46 s where they took 1.5 warm. The cache is
+# in the repository's git directory (CITE_CACHE_NAME, per worktree: `git rev-parse --git-path`), which the cleaner
+# neither scans nor prunes, and is stamped with this script's own hash: what cite_strings extracts is this code's,
+# so any change to it reads every source again.
+CITE_CACHE_NAME = "clean_cites.json"
+# A source modified within this long of a run is read and not cached: file times move in clock ticks of up to 16 ms,
+# so a rewrite of the same size in the tick of the read would keep the size and time the cache holds.
+CITE_CACHE_SETTLE_NS = 2 * 10**9
 # Text formats tools dump into: over SCRAPS_DATA_SIZE one is data, not a note. A scene or a
 # script is source at any size (a groom scene with explicit strands runs to megabytes).
 DUMP_EXT = {".txt", ".csv", ".json", ".html"}
@@ -223,13 +229,14 @@ def expand_braces(s):
 def cite_strings(path, text):
     """What `text`, the file at `path`, names that may be an output file, before it is matched against the tree:
     {"obj": an OBJ/MTL file's references, "cite": paths into the output roots (braces expanded), "quoted": quoted
-    file names}. Of the text alone, so it is cached by the file's size and modification time (CITE_CACHE)."""
+    file names}, each once. Of the text and this code alone, so it is cached by the file's size and modification
+    time under the code's hash (protected_files)."""
     if os.path.splitext(path)[1].lower() in (".obj", ".mtl"):
-        return {"obj": [tok for m in OBJ_REF_RE.finditer(text) for tok in m.group(1).split()]}
+        return {"obj": list(dict.fromkeys(tok for m in OBJ_REF_RE.finditer(text) for tok in m.group(1).split()))}
     # A run of slashes is one separator: a string literal writes scraps\\x\\y.npy.
-    return {"cite": [c for m in CITE_RE.finditer(text)
-                     for c in expand_braces(re.sub(r"[\\/]+", "/", m.group(1)).rstrip(".,:;"))],
-            "quoted": [m.group(1).replace("\\", "/") for m in QUOTED_RE.finditer(text)]}
+    return {"cite": list(dict.fromkeys(c for m in CITE_RE.finditer(text)
+                                       for c in expand_braces(re.sub(r"[\\/]+", "/", m.group(1)).rstrip(".,:;")))),
+            "quoted": list(dict.fromkeys(m.group(1).replace("\\", "/") for m in QUOTED_RE.finditer(text)))}
 
 
 def citations(path, strings, tree):
@@ -281,23 +288,18 @@ def ignored_sources():
 def protected_files(tracked, tree):
     """Every output-root file that a source cites, closed over the cited files' own citations:
     a doc cites scraps/repro.py, which loads scraps/repro_mesh.obj, which names its .mtl."""
+    t = time.perf_counter()
     curated = set(tracked) | set(git_files("--others", "--exclude-standard"))
     todo = [(f, None) for f in curated if os.path.splitext(f)[1].lower() in SOURCE_EXT
             and not NOT_SOURCE_DIRS.intersection(f.lower().split("/")[:-1])]
     todo += [(f, SCAN_CAP) for f in ignored_sources()]
+    phase("listing the sources", t)
     seen, cited = {f for f, _ in todo}, set()
-    cache_path = os.path.join(ROOT, *CITE_CACHE)
-    try:
-        with open(cache_path, encoding="utf-8") as fh:
-            cache = json.load(fh)
-    except (OSError, ValueError):
-        cache = {}
+    cache_path, cache = load_cite_cache()
+    settled = time.time_ns() - CITE_CACHE_SETTLE_NS
     kept = {}
-    own = rel(cache_path)   # cited by this file, so kept, but not a source: what it holds is the others'
     while todo:
         f, cap = todo.pop()
-        if key(f) == key(own):
-            continue
         full = os.path.join(ROOT, f)
         try:
             st = os.stat(full)
@@ -305,7 +307,7 @@ def protected_files(tracked, tree):
             continue
         sig = [st.st_size, st.st_mtime_ns, cap or 0]
         entry = cache.get(f)
-        if entry and entry[0] == sig:
+        if isinstance(entry, list) and len(entry) == 2 and entry[0] == sig and isinstance(entry[1], dict):
             strings = entry[1]
         else:
             try:
@@ -314,21 +316,48 @@ def protected_files(tracked, tree):
             except OSError:
                 continue
             strings = cite_strings(full, text)
-        kept[f] = [sig, strings]
+        if st.st_mtime_ns < settled:
+            kept[f] = [sig, strings]
         for c in citations(full, strings, tree):
             cited.add(c)
             ext = os.path.splitext(c)[1].lower()
             if c not in seen and (ext in SOURCE_EXT or ext in ASSET_REF_EXT):
                 seen.add(c)
                 todo.append((c, SCAN_CAP))
-    try:
-        tmp = cache_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            json.dump(kept, fh, separators=(",", ":"))
-        os.replace(tmp, cache_path)
-    except OSError:
-        pass   # the next run reads the sources again
+    if cache_path:
+        try:
+            tmp = cache_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                json.dump({"code": code_hash(), "files": kept}, fh, separators=(",", ":"))
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass   # the next run reads the sources again
     return cited
+
+
+def code_hash():
+    """This script's own hash: the citation cache holds what its code extracted."""
+    with open(os.path.abspath(__file__), "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def load_cite_cache():
+    """(where the citation cache lives, {repo-relative source: [[size, mtime_ns, cap], cite_strings]}): the cache in
+    the git directory (CITE_CACHE_NAME), empty where it is missing, unreadable, of another shape or another code's.
+    The path is None where git cannot name one; nothing is cached then."""
+    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--git-path", CITE_CACHE_NAME], capture_output=True)
+    if r.returncode != 0:
+        return None, {}
+    path = r.stdout.decode("utf-8", "replace").strip()
+    path = path if os.path.isabs(path) else os.path.join(ROOT, path)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return path, {}
+    if not (isinstance(data, dict) and data.get("code") == code_hash() and isinstance(data.get("files"), dict)):
+        return path, {}
+    return path, data["files"]
 
 
 def pid_alive(pid):
@@ -457,11 +486,26 @@ def frame_sets(files):
     return {k: v for k, v in sets.items() if len(v) >= MIN_FRAMES}
 
 
+PHASES = []   # (what, seconds) of the last find(), for --timing
+
+
+def phase(what, t0):
+    """Record phase `what`, begun at perf_counter() `t0`, in PHASES; the time it ended."""
+    t = time.perf_counter()
+    PHASES.append((what, t - t0))
+    return t
+
+
 def find(rules, days):
     """[(rule, full path, size)] of everything the rules would delete."""
+    del PHASES[:]
+    t = time.perf_counter()
     tracked = {key(f) for f in git_files()}
+    t = phase("tracked files", t)
     tree = Tree()
+    t = phase("the output roots' walk", t)
     keep = protected_files(tracked, tree)
+    t = phase("citations", t)
     live = live_output_dirs()
     cutoff = time.time() - days * 86400
     out, taken = [], set()
@@ -573,11 +617,15 @@ def main():
                     help="age at which the ftbuf, pfm and scraps rules take a file (default 7)")
     ap.add_argument("--only", default=",".join(RULES), help="comma-separated rules to run")
     ap.add_argument("--list", action="store_true", help="name every file")
+    ap.add_argument("--timing", action="store_true", help="print each phase's time (build.bat's log keeps it)")
     a = ap.parse_args()
     rules = set(a.only.split(","))
     if rules - set(RULES):
         ap.error("unknown rule(s): " + ", ".join(sorted(rules - set(RULES))))
+    t0 = time.perf_counter()
     found = find(rules, a.days)
+    if a.timing:
+        print("timing: %s; %.1f s in all" % (", ".join("%s %.1f s" % p for p in PHASES), time.perf_counter() - t0))
 
     per = collections.defaultdict(lambda: [0, 0])
     for rule, full, size in found:
