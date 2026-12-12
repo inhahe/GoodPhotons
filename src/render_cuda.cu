@@ -4581,16 +4581,12 @@ Film renderBdptCuda(const Scene& scene, const Camera& cam, int resX, int resY,
     auto stopped = [&] {
         return abortable && (ft::stopRequested() || *(volatile int*)deviceStopFlag().host != 0);
     };
-    // Resume (mode D disk resume): fresh samples carry ABSOLUTE indices
-    // [sppBase, sppBase + spp), so the kernel's stride is the FINAL total (see
-    // renderBackwardCuda for why). The loaded sample count is also mixed into the seed
-    // base so the continued samples stay decorrelated from the ones already in the
-    // checkpoint film — mode D is Monte-Carlo throughout, so there is no deterministic
-    // lattice to continue exactly, only variance to keep independent.
+    // Resume (mode D disk resume): fresh samples carry ABSOLUTE indices [sppBase, sppBase + spp),
+    // each keyed pix * kSampleStride + its index, so a resumed render is the uninterrupted one
+    // (renderBackwardCuda).
     const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    const long long sppTotal = sppBase + spp;
+    const long long sppTotal = kSampleStride;
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
-        ^ (prog ? (unsigned long long)prog->sampleBase * 0x9E3779B97F4A7C15ULL : 0ULL)
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 
     std::vector<double> camH(npix * 3), splatH(npix * 3);
@@ -6685,23 +6681,13 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
         CUDA_CHECK(cudaMalloc(&d_filmSpec, npix * 3 * sizeof(double)));
         CUDA_CHECK(cudaMemset(d_filmSpec, 0, npix * 3 * sizeof(double)));
     }
-    // Resume (mode R / W disk resume). Fresh samples carry ABSOLUTE indices
-    // [sppBase, sppBase + spp), so the kernel's stride must be the FINAL total, not just
-    // this invocation's request — otherwise `pix * sppTotal + sampleBase` walks off the
-    // end of its pixel's slot and aliases into the next pixel's seed range.
+    // Fresh samples carry ABSOLUTE indices [sppBase, sppBase + spp) (a resume's, mode P's batches'),
+    // each keyed pix * kSampleStride + its index: a sample draws the same stream however the render
+    // is split, so a resumed frame is the uninterrupted one, in mode W's deterministic lattice and in
+    // the Monte-Carlo modes alike, and no key meets another pixel's or a loaded sample's.
     const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    // A caller's fixed stride (SppProgress::sampleStride: mode P's batches) indexes every sample
-    // absolutely, so its stream is the same however the render is split into calls.
-    const bool fixedStride = prog && prog->sampleStride > 0;
-    const long long sppTotal = fixedStride ? prog->sampleStride : sppBase + spp;
-    // Mode W is a deterministic quadrature: its lattice is a function of the absolute
-    // sample index alone, so a resumed frame must be BIT-IDENTICAL to an uninterrupted one
-    // and the seed base has to stay put. The Monte-Carlo modes instead mix the loaded
-    // sample count in, because there `pix * sppTotal + sampleBase` can (rarely) collide
-    // with a stream the checkpointed samples already drew, and two correlated samples are
-    // worse than a decorrelated stream -- but a fixed stride never collides, so it mixes nothing.
+    const long long sppTotal = kSampleStride;
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
-        ^ ((prog && !whitted && !fixedStride) ? (unsigned long long)prog->sampleBase * 0x9E3779B97F4A7C15ULL : 0ULL)
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 
     std::vector<double> film(npix * 3);
@@ -6856,12 +6842,10 @@ Film renderBackwardRGBCuda(const Scene& scene, const Camera& cam, int resX, int 
     double* d_hits = nullptr; CUDA_CHECK(cudaMalloc(&d_hits, npix * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_film, 0, npix * 3 * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_hits, 0, npix * sizeof(double)));
-    // Same absolute-sample-index resume contract as renderBackwardCuda; the RGB preview
-    // has no deterministic mode-W path, so it keeps the decorrelating seed mix.
+    // Same absolute-sample-index keys as renderBackwardCuda (kSampleStride).
     const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    const long long sppTotal = sppBase + spp;
+    const long long sppTotal = kSampleStride;
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
-        ^ (prog ? (unsigned long long)prog->sampleBase * 0x9E3779B97F4A7C15ULL : 0ULL)
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 
     std::vector<double> film(npix * 3);
@@ -6890,9 +6874,9 @@ Film renderBackwardRGBCuda(const Scene& scene, const Camera& cam, int resX, int 
 // See render_cuda.h for the rationale. The scene bake (buildUploadScene) is done once in
 // begin() and kept in `up`; each setCamera() re-bakes only the pinhole DCamera (bakeCamera
 // records nothing for a lensless camera, so there is no per-aim leak) and zeroes the SUM
-// film. accumulate() advances `base` so every batch draws an independent RNG stream, with
-// a fixed large `sppTotal` cap so the gidx = pix*sppTotal + base + local index stays unique
-// per pixel across the whole idle convergence.
+// film. accumulate() advances `base`, each batch's samples keyed by their absolute index
+// (pix * kSampleStride + base + local), so every batch draws streams of its own across the
+// whole idle convergence.
 struct BackwardRGBSession {
     DUpload up;                   // resident baked scene (+ current camera in up.dc)
     const Scene* scene = nullptr; // borrowed; must outlive the session (bakeCamera arg)
@@ -6902,7 +6886,6 @@ struct BackwardRGBSession {
     double* d_hits = nullptr;     // resX*resY doubles
     long long accum = 0;          // spp accumulated since the last setCamera()
     bool   haveCam = false;
-    static constexpr long long kSppCap = 1LL << 22;   // per-pixel RNG-stream capacity
 };
 
 BackwardRGBSession* backwardRGBSessionBegin(const Scene& scene, int resX, int resY,
@@ -6940,11 +6923,10 @@ long long backwardRGBSessionAccumulate(BackwardRGBSession* s, long long spp, boo
     dSetLenScale(s->up.sc);
     const long long base = s->accum;
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
-        ^ (unsigned long long)base * 0x9E3779B97F4A7C15ULL
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
     long long totalSamples = (long long)s->npix * spp;
     kBackwardRGB<<<2048, 128>>>(s->up.sc, s->up.dc, s->d_film, s->d_hits,
-                                totalSamples, spp, BackwardRGBSession::kSppCap, base,
+                                totalSamples, spp, kSampleStride, base,
                                 s->resX, diffraction ? 1 : 0, seed);
     cudaCheckKernel("backwardRGB-session");
     s->accum += spp;
@@ -8197,14 +8179,15 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
                 DeviceStopScope::clearSeen();
 #ifdef HAVE_OPTIX_RENDER
                 const bool onRt = otGatherLaunch(og, up, dpm, dpmC, dbm.on ? &dbm : nullptr, hc, s_film, s_hits, i,
-                                                 hi, cs2, spp, base, resX[c], diffraction ? 1 : 0, fgRays, seed,
+                                                 hi, cs2, kSampleStride, base, resX[c], diffraction ? 1 : 0, fgRays,
+                                                 seed,
                                                  deviceStopFlag().dev, d_gatherDone);
 #else
                 const bool onRt = false;
 #endif
                 if (!onRt) {
                     kGather<<<kGatherGrid, kGatherBlock>>>(
-                                           up.sc, dpm, dpmC, dbm, hc, s_film, s_hits, i, hi, cs2, spp,
+                                           up.sc, dpm, dpmC, dbm, hc, s_film, s_hits, i, hi, cs2, kSampleStride,
                                            base, resX[c], diffraction ? 1 : 0, fgRays, seed);
                     cudaCheckKernel("photon-gather");
                 }

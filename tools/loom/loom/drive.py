@@ -332,8 +332,8 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
                 # Note `-spp` is ADDITIONAL samples under `-resume`, not a total: resuming a
                 # 3-spp frame with `-spp 8` renders it to 11.  So ask for exactly the
                 # shortfall, which lands every frame on the same spp -- the same image as one
-                # render of it on the CPU (the sample lattice is indexed by absolute sample
-                # index); on the GPU not yet (known-issues.md GPU-R-RESUME).
+                # render of it (every sample's random stream is keyed by its absolute index;
+                # tools/check_resume.py).
                 have_now = checkpoint_spp(png) or 0
                 own = list(own0)   # after the common flags, so its -spp is the one taken
                 if have_now > 0 and want is not None and have_now < want:

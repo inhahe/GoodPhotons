@@ -85,20 +85,41 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-12): GPU-R-RESUME — on the GPU, mode R stopped and resumed is not the uninterrupted render
+## DONE (2026-12-12, 0.473.2): GPU-R-RESUME — on the GPU, modes R and D stopped and resumed were not the uninterrupted render
 
 Found by `tools/check_serve_shot.py` (ANIM-UNIFY stage a), whose first version compared a frame rendered in
-two halves (`-spp 8`, then `-resume -spp 8`) with one render of it at `-spp 16`. On the CPU the two are
-byte-identical; on the GPU -- the CUDA walk and the RT cores alike, in a process of its own as in a `-serve`
-one -- every pixel differs, the image's light by -0.05 % at `-seed 5` and +0.43 % with no seed (96x72, the
-box with two spheres the check writes as `frame2.ftsl`). Statistically the same render, then, but not the
-same samples: loom's `render_range` resumes a stopped frame with exactly its shortfall on the strength of
-"3 + 5 is bit-identical to a fresh 8", which drive.py says was measured on both devices at 0.117.1
-(scraps/resume_check.py, since gone). So something since made a GPU sample's identity depend on how a render
-is split. First suspect: the device's sample lattice reading the call's own spp (`bkSamples`' `sppTotal`,
-`chunkSpp`) where the host's reads the absolute sample index alone. Fix it so a sample is the same whatever
-the calls, then a check (`tools/check_resume.py`: whole against halves, every mode that resumes, CPU and GPU)
-that fails before the fix.
+two halves (`-spp 8`, then `-resume -spp 8`) with one render of it at `-spp 16`. On the CPU the two were
+byte-identical; on the GPU -- the CUDA walk and the RT cores alike -- every pixel differed: statistically the
+same render, but not the same samples. loom's `render_range` resumes a stopped frame with exactly its shortfall
+on the promise that the halves are the whole.
+
+**Cause.** The device keyed a pixel's camera sample by `gidx = pix * sppTotal + sampleBase + local`, with
+`sppTotal` the CALL's own total (`sampleBase + spp`), and mixed `sampleBase` into the seed as well. A resume to
+16 from 8 keyed its samples with a stride of 16 and a different seed; the uninterrupted render, with a stride
+of 16 and seed unmixed, drew other streams for the same samples. (The seed mixing went in at 0.117 as
+insurance against key collisions while the stride still changed between calls; the DONE entry below on
+`sampleBase` being ignored called the remaining difference "a different realization, not a wrong one", and
+left the fix for todo N4a. Mode P's batches had already been given a fixed stride, `SppProgress::sampleStride`,
+for the same reason.)
+
+**Fix.** One key for every call: `pix * kSampleStride + the sample's absolute index`, `kSampleStride = 10^9`
+(render_progress.h), and no seed mixing -- in `renderBackwardCuda` (modes R and W, the CUDA walk and the RT
+cores), `renderBdptCuda` (mode D), `renderBackwardRGBCuda` and its session, and mode M's final gather.
+`SppProgress::sampleStride` went with it: every call is now what mode P's batches were. A pixel's samples must
+stay below 10^9, the unbounded budgets' cap (`kUnboundedSpp`).
+
+**Checked.** `tools/check_resume.py`: modes R, W and D on the CPU and the GPU (R and D through the CUDA walk
+and the RT cores), each rendered whole twice (the control: it must be deterministic) and in two halves, the
+second a `-resume`, the HDR outputs compared byte for byte. Before the fix R_gpu, R_rt, D_gpu and D_rt failed
+and the rest passed; after it every case passes. `tools/check_bitid.py` against the binary before: the CPU
+identical in every mode; on the GPU modes R, D, J and M draw other streams (another realization of the same
+image, as a change of seed gives), B and U identical, S within its own run-to-run scatter.
+
+**What else read the key.** `-checkjsurfw`'s tap recorded "samples gidx < n", the first n of a dense
+pixel-major order while the stride was the call's spp; with the fixed stride that is pixel 0's alone, and
+`tools/check_jsurfw.py` failed with one camera path recorded. It now records the first sample of each of the
+first n pixels by pixel (at the check's one sample a pixel, the same paths as before): 4096 paths again.
+Nothing else on the device reads the stride: mode M's stratified wavelength reads the sample's absolute index.
 
 ## DONE (2026-12-12): BUILD-EMBED, BUILD-CLEAN-COLD — a device change's build spent 1:40 outside its compiles
 
@@ -38384,7 +38405,9 @@ all that is required, so this only means "a twice-resumed mode R/D image is a di
 realization", not a wrong one. Removing it entirely would mean switching the device to the
 CPU's sample-major index `(sampleBase + local) * npix + pix`, which is total-independent
 *and* would move mode R/D closer to host/device bit-exactness (todo N4a) — but it changes
-the noise realization of every existing GPU render, so it belongs with N4a, not here.
+the noise realization of every existing GPU render, so it belongs with N4a, not here. **Gone since 0.473.2**
+(GPU-R-RESUME): the device keys every sample `pix * 10^9 +` its absolute index, whatever the call, with
+no seed mixed in.
 
 ## DONE (2026-07-28, 0.92.0): the DAG panel crashed in `PrimReserve` — imgui #7543 vs. imnodes node rects
 

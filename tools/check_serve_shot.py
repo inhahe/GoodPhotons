@@ -13,8 +13,7 @@ reuses -- shows as a frame that differs from its own process's. So:
             mode R on the GPU through the CUDA walk and the RT cores, mode W on the GPU), the HDR outputs required
             identical byte for byte. The third frame is rendered in two halves in both, the second a -resume for
             the rest (a stopped frame's resume, as loom's). The -serve-status file must hold one line a request,
-            each `0<TAB>0<TAB><its -in>`. (That a resumed frame is the uninterrupted one is not this check's: on the
-            GPU it is not, known-issues.md GPU-R-RESUME.)
+            each `0<TAB>0<TAB><its -in>`. (That a resumed frame is the uninterrupted one is tools/check_resume.py's.)
   loom      mode R's frames through loom's own _ShotServer, identical to their own processes'.
   stop      a long frame through _ShotServer stopped by its stop file: it ends within STOP_LIMIT s, says it was
             stopped, and the process is gone; and an idle `-serve` (waiting for a request) answers `ftrace -stop`

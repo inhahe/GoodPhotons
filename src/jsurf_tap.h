@@ -7,10 +7,10 @@
 // along the camera subpath by DChromaRun and cameraSideSumsChroma. No frame-level check can hold
 // them: where they matter, beams and point merges competing for one path, the point merges carry
 // well under a seed's scatter of the image. So the probe holds them directly. kBdptT records the
-// camera subpaths of a render's first samples and the camera half it built at each point-merge
-// site, bins included; the host rebuilds the same halves from the same vertices with its own
-// code, and both evaluate the weight at chosen photon states and wavelengths (main.cpp
-// checkJSurfTap).
+// camera subpaths of the first sample of a render's first pixels and the camera half it built at
+// each point-merge site, bins included; the host rebuilds the same halves from the same vertices
+// with its own code, and both evaluate the weight at chosen photon states and wavelengths
+// (main.cpp checkJSurfTap).
 //
 // Dependency-free so the two sides share one definition (lattice_probe.h's reasoning).
 #pragma once

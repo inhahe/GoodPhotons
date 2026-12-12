@@ -44,6 +44,13 @@ private:
     bool stopped_ = false;
 };
 
+// The device's key for a pixel's camera sample: pixel * kSampleStride + the sample's ABSOLUTE index
+// (the count of the pixel's samples before it, in this render and any it resumes), so a sample draws
+// the same stream however the render is split into calls, resumes and chunks -- a resumed render is
+// the uninterrupted one, as the host's always was -- and no two keys meet. A pixel's samples must
+// stay below it (the unbounded budgets' cap, main.cpp kUnboundedSpp, is the same 10^9).
+constexpr long long kSampleStride = 1'000'000'000LL;
+
 struct SppProgress {
     // report(sumFilm, sppDone, final) -> stop?
     //   sumFilm : accumulated SUM over sppDone samples (display divides by sppDone)
@@ -52,19 +59,10 @@ struct SppProgress {
     // Return true to stop after the current chunk (host requested an early stop).
     std::function<bool(const Film& sumFilm, long long sppDone, bool final)> report;
 
-    // Resume seed bias (mode R / D disk resume). When a render continues from a saved
-    // checkpoint that already holds `sampleBase` samples-per-pixel, the freshly-traced
-    // samples must draw an INDEPENDENT noise realization, or averaging them into the
-    // loaded film wouldn't reduce variance. The chunked renderers fold this into their
-    // RNG seed (CPU: added to the per-chunk seed offset; GPU: mixed into the seed base)
-    // so the continued samples are decorrelated from the loaded ones. 0 = fresh render.
+    // The absolute index of the call's first sample (mode R / D / W / P disk resume, mode P's
+    // batches): the count of samples a pixel already holds, so the call draws the samples after
+    // them -- the CPU's per-chunk seed offset, the device's key (kSampleStride). 0 = fresh render.
     long long sampleBase = 0;
-
-    // A render split into calls wherever the caller likes, which must draw the same samples
-    // however it is split (mode P's batches): > 0 gives the device's samples this fixed stride
-    // between pixels, each sample its absolute index, and no seed mixed from `sampleBase`, so a
-    // sample's stream depends on its pixel and its index alone. 0: the call's own total.
-    long long sampleStride = 0;
 
     // Where a mode-J render under the wall-clock refresh keeps the count of light-side
     // realizations its film holds, the loaded ones included, so the checkpoint the reporter

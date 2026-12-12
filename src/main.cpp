@@ -16336,11 +16336,11 @@ static long long g_jSurfCount = 4000000;
 static bool g_misAudit = false;
 
 // `-checkjsurfw` (jsurf_tap.h, known-issues JCHROMA-JSURF-WEAK): mode J's first device call
-// records its first samples' point-merge weights (cudaJSurfTapArm), checkJSurfTap holds them
+// records its first pixels' first samples' point-merge weights (cudaJSurfTapArm), checkJSurfTap holds them
 // against the host's, and the verdict is printed at the end like -misaudit's. -2: not asked;
 // -1: asked, not run (no mode-J device call, or nothing recorded); else the number of failures.
 static int g_checkJSurfWRc = -2;
-static constexpr int kCheckJSurfWSamples = 4096;   // samples recorded: absolute indices below
+static constexpr int kCheckJSurfWSamples = 4096;   // samples recorded: the first of each of these first pixels
 
 #ifdef HAVE_CUDA
 // The device's halves against the host's, rebuilt from the device's own vertices: the scalar
@@ -20587,7 +20587,6 @@ static int runCompositeProgressive(
                 // continues the sequence (and, in mode W, the deterministic lattice)
                 // rather than replaying [0, dSpp) on top of what acc already holds.
                 SppProgress bp; bp.sampleBase = acc.spp;
-                bp.sampleStride = kUnboundedSpp;   // each sample by its absolute index (see batchSpp)
                 bp.report = [](const Film&, long long, bool) { return false; };
                 Film sp;
                 r = renderBackwardCuda(scene, cam, res, resY, dSpp, diffraction, &bp,
@@ -20612,7 +20611,7 @@ static int runCompositeProgressive(
         }
         // The next batch, adapted toward ~0.5 s so early frames appear fast, a stop or a save
         // lands soon, and overhead stays low. Both layers draw each photon and each sample by its
-        // absolute index (stableSeed, sampleStride; the host always does), so where the clock ends a
+        // absolute index (stableSeed, kSampleStride; the host always does), so where the clock ends a
         // batch changes nothing in the image: one seed, one image.
         {   // toward ~0.5 s, from the batch it ran (a cut one included)
             double dt = std::chrono::duration<double>(clk::now() - tb).count();

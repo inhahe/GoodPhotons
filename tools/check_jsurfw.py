@@ -8,8 +8,8 @@ carries two rows of JSpec's bins, read at the photon's wavelength (UPBP-W-CHROMA
 the camera subpath by DChromaRun on the device and cameraSideSumsChroma on the host. No image
 check can hold them (known-issues JCHROMA-JSURF-WEAK): where they matter, beams and point merges
 competing for one path, the point merges carry well under a seed's scatter of the frame. So
-`ftrace -checkjsurfw` holds them directly (jsurf_tap.h): kBdptT records its first samples' camera
-subpaths and the halves it built on them; the host rebuilds the same halves from the same
+`ftrace -checkjsurfw` holds them directly (jsurf_tap.h): kBdptT records the camera subpaths of
+its first pixels' first samples and the halves it built on them; the host rebuilds the same halves from the same
 vertices with its own code and requires the scalar fields, the bins, which vertices are merge
 sites, and the weight itself at photon states and wavelengths it draws, all to agree; and, as a
 negative control where the bins are on, that the host's weight read one bin off moves

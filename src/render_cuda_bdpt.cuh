@@ -440,9 +440,12 @@ __device__ __forceinline__ static void FT_OT_DC(bdSample)(const DScene& sc, cons
         if (kappaSurf > 0.0 && sm.nPts > 0 && (!routeOn || routeR == 1)) {
             const double vmNorm = 1.0 / kappaSurf;
             const int kEnd = (nE < maxDepth + 1) ? nE : maxDepth + 1;   // past it every merge is capped
-            // -checkjsurfw: this sample's subpath and each half below, as built here.
-            const bool tapped = MERGE && c_surfTap.n > 0 && sub == 0 && gidx < c_surfTap.n;
-            if (tapped) dSurfTapPath(gidx, eye, nE, (double)lambda);
+            // -checkjsurfw: this sample's subpath and each half below, as built here, where it is its
+            // pixel's first and the pixel one of the tap's.
+            const long long tapPix = (long long)py * resX + px;
+            const bool tapped = MERGE && c_surfTap.n > 0 && sub == 0 && tapPix < c_surfTap.n &&
+                                gidx == tapPix * kSampleStride;
+            if (tapped) dSurfTapPath(tapPix, eye, nE, (double)lambda);
             if (chromaOn) crun.reset();
             for (int k = 1; k < kEnd; ++k) {
                 if (chromaOn) crun.advanceTo(k, sc, eye, mergeKappa, kappaSurf, envC);
@@ -476,7 +479,7 @@ __device__ __forceinline__ static void FT_OT_DC(bdSample)(const DScene& sc, cons
                 if (chromaOn) { sw.chromaM = crun.mPrev; sw.chromaKm1 = crun.e1; }
                 sw.camVert      = k;
                 sw.maxDepth     = maxDepth;
-                if (tapped) dSurfTapHalf(gidx, k, sw);
+                if (tapped) dSurfTapHalf(tapPix, k, sw);
                 // JSPEC: the carrier arriving at eye[k] (the walk's snapshot), coin included;
                 // eye[k]'s own BSDF is evaluated at the photon's wavelength by the merge.
                 const DJSpec* vks = (jSpecOn && vspec[k].on()) ? &vspec[k] : nullptr;

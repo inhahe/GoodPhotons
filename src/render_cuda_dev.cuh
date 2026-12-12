@@ -20935,9 +20935,9 @@ struct DSppmState {
 // holds the SUM over spp (writeFilm divides by spp), matching renderForwardCuda.
 // Renders `chunkSpp` samples-per-pixel for the chunk starting at sample `sampleBase`,
 // accumulating (atomicAdd) into `film`/`hits`. The RNG is seeded on the GLOBAL sample
-// index (pixel * sppTotal + sampleBase + localSample) so a render split into any number
-// of chunks draws exactly the same union of streams as one single-shot pass of sppTotal
-// samples — chunked progress is therefore bit-identical to the monolithic render.
+// key (pixel * sppTotal + sampleBase + localSample, sppTotal the host's kSampleStride, the
+// sample's index absolute) so a render split into any number of chunks, calls or resumes
+// draws exactly the streams one single-shot pass draws -- bit-identical to it.
 // `heroC` > 1 selects the hero-wavelength bundle (bkRadianceHero): one stratified base
 // draw yields C wavelengths that share a single BVH walk, each splatting L/C. heroC == 1
 // runs the classic single-λ estimator bit-for-bit (the host gates heroC to 1 whenever the
@@ -23348,8 +23348,9 @@ struct DSurfMergeW {
 };
 
 // -checkjsurfw (jsurf_tap.h, known-issues JCHROMA-JSURF-WEAK): where `n` > 0 (cudaJSurfTapArm),
-// kBdptT records the camera subpaths of samples gidx < n and the camera half of every point
-// merge's weight it builds on them, for the host to rebuild from the same vertices.
+// kBdptT records the camera subpath of the first sample of each of the first n pixels, in the
+// pixel's slot, and the camera half of every point merge's weight it builds on it, for the host to
+// rebuild from the same vertices.
 struct DSurfTap {
     int n;
     int stride;              // vertices kept a sample (<= kJSurfTapMaxV)
@@ -23366,9 +23367,9 @@ FT_OT_DEFAULTED(__constant__ DSurfTap c_surfTap, = {0, 0, nullptr, nullptr, null
 static_assert(kJSurfTapK == DCHROMA_K, "the tap's bins are the chromatic MIS tables'");
 static_assert(kJSurfTapMaxV == BDPT_MAXV_OF(BDPT_DEEPDEPTH), "the tap keeps a deep walk whole");
 
-__device__ static void dSurfTapPath(long long gidx, const DVertex* eye, int nE, double lam) {
+__device__ static void dSurfTapPath(long long slot, const DVertex* eye, int nE, double lam) {
     const int n = nE < c_surfTap.stride ? nE : c_surfTap.stride;
-    JSurfTapVertex* o = c_surfTap.eye + gidx * c_surfTap.stride;
+    JSurfTapVertex* o = c_surfTap.eye + slot * c_surfTap.stride;
     for (int i = 0; i < n; ++i) {
         const DVertex& v = eye[i];
         JSurfTapVertex& t = o[i];
@@ -23378,16 +23379,16 @@ __device__ static void dSurfTapPath(long long gidx, const DVertex* eye, int nE, 
         t.pdfFwd = v.pdfFwd; t.pdfRev = v.pdfRev; t.beta = v.beta; t.fiberR = v.fiberR;
         t.type = v.type; t.delta = v.delta; t.matId = v.matId; t.mediumId = v.mediumId;
     }
-    c_surfTap.nE[gidx] = n;
-    c_surfTap.lam[gidx] = lam;
+    c_surfTap.nE[slot] = n;
+    c_surfTap.lam[slot] = lam;
 }
 // The bins are read through the half's own pointers, as its weight reads them, so a row wired
 // to the wrong one shows.
-__device__ static void dSurfTapHalf(long long gidx, int k, const DSurfMergeW& sw) {
+__device__ static void dSurfTapHalf(long long slot, int k, const DSurfMergeW& sw) {
     if (k >= c_surfTap.stride) return;
     const double* mPrev = sw.chromaM;
     const double* e1 = sw.chromaKm1;
-    JSurfTapHalf& h = c_surfTap.halves[gidx * c_surfTap.stride + k];
+    JSurfTapHalf& h = c_surfTap.halves[slot * c_surfTap.stride + k];
     h.kappaB = sw.kappaB; h.kappaS = sw.kappaS;
     h.invPdfFwdK = sw.invPdfFwdK; h.gateD1 = sw.gateD1; h.cosPrev = sw.cosPrev;
     h.invDistPrev2 = sw.invDistPrev2; h.invPdfFwdKm1 = sw.invPdfFwdKm1;
