@@ -85,6 +85,21 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-12): GPU-R-RESUME — on the GPU, mode R stopped and resumed is not the uninterrupted render
+
+Found by `tools/check_serve_shot.py` (ANIM-UNIFY stage a), whose first version compared a frame rendered in
+two halves (`-spp 8`, then `-resume -spp 8`) with one render of it at `-spp 16`. On the CPU the two are
+byte-identical; on the GPU -- the CUDA walk and the RT cores alike, in a process of its own as in a `-serve`
+one -- every pixel differs, the image's light by -0.05 % at `-seed 5` and +0.43 % with no seed (96x72, the
+box with two spheres the check writes as `frame2.ftsl`). Statistically the same render, then, but not the
+same samples: loom's `render_range` resumes a stopped frame with exactly its shortfall on the strength of
+"3 + 5 is bit-identical to a fresh 8", which drive.py says was measured on both devices at 0.117.1
+(scraps/resume_check.py, since gone). So something since made a GPU sample's identity depend on how a render
+is split. First suspect: the device's sample lattice reading the call's own spp (`bkSamples`' `sppTotal`,
+`chunkSpp`) where the host's reads the absolute sample index alone. Fix it so a sample is the same whatever
+the calls, then a check (`tools/check_resume.py`: whole against halves, every mode that resumes, CPU and GPU)
+that fails before the fix.
+
 ## DONE (2026-12-12): BUILD-EMBED, BUILD-CLEAN-COLD — a device change's build spent 1:40 outside its compiles
 
 Timing a `render_cuda_dev.cuh` change line by line (BUILD-PARALLEL's follow-ups) found two steps no compile:
