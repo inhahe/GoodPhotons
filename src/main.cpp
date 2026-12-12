@@ -20015,10 +20015,15 @@ static char sceneCameraMode(const ftsl::Loaded& L, char camMode, bool lens, char
 // override that forces the mode for all cameras.
 static const char* sceneModeUnsupported(const ftsl::Loaded& L, char cliMode) {
     if (!L.cameras.empty()) {
+        // A verdict a (mode, projection), not a camera: a flyby's hundreds of cameras share a few, and
+        // a verdict can scan every triangle (bdptUnsupportedFeature).
+        std::set<std::pair<char, int>> passed;
         for (const auto& cs : L.cameras) {
             const char e = sceneCameraMode(L, cs.mode, cs.lens != nullptr, cliMode);
             const char m = cs.lens ? lensRoutedMode(L.scene, e) : e;
+            if (passed.count({m, cs.projection})) continue;
             if (const char* r = modeFeatureUnsupported(L.scene, m, cs.projection)) return r;
+            passed.insert({m, cs.projection});
         }
     } else {
         if (const char* r = modeFeatureUnsupported(L.scene, sceneCameraMode(L, 0, false, cliMode),
@@ -20106,20 +20111,38 @@ static bool resolveCameraModes(Scene& scene, const std::vector<CamRequest>& cams
                                std::vector<char>& out) {
     const size_t n = cams.size();
     out.assign(n, 0);
+    // Each check once per distinct (mode, projection) -- a flyby's hundreds of cameras share a few, and a
+    // check can scan every triangle (bdptUnsupportedFeature) -- held while the scene is the one checked.
+    std::map<std::pair<char, int>, const char*> verdicts;
     std::vector<const char*> why(n);
-    for (size_t i = 0; i < n; ++i)
-        why[i] = modeFeatureUnsupported(scene, cams[i].mode, cams[i].projection);
+    for (size_t i = 0; i < n; ++i) {
+        const auto [it, fresh] = verdicts.try_emplace({cams[i].mode, cams[i].projection}, nullptr);
+        if (fresh) it->second = modeFeatureUnsupported(scene, cams[i].mode, cams[i].projection);
+        why[i] = it->second;
+    }
     std::vector<char> strip(n, 0);
     int removed = 0;
     if (g_onUnsupported == OnUnsupported::Strip) {
         bool keepFire = false, keepGrin = false;
         for (;;) {
             bool kf = false, kg = false;
+            std::map<std::pair<char, int>, bool> fixes;   // stripFixes, this pass's keeps
+            std::map<int, char> fallbacks;                // fallbackModeFor
             for (size_t i = 0; i < n; ++i) {
                 const CamRequest& c = cams[i];
                 char m = c.mode;
-                strip[i] = why[i] && stripFixes(scene, m, c.projection, keepFire, keepGrin);
-                if (why[i] && !strip[i]) m = fallbackModeFor(scene, c.projection);
+                if (why[i]) {
+                    const auto [fx, fxNew] = fixes.try_emplace({m, c.projection}, false);
+                    if (fxNew) fx->second = stripFixes(scene, m, c.projection, keepFire, keepGrin);
+                    strip[i] = fx->second;
+                } else {
+                    strip[i] = 0;
+                }
+                if (why[i] && !strip[i]) {
+                    const auto [fb, fbNew] = fallbacks.try_emplace(c.projection, 0);
+                    if (fbNew) fb->second = fallbackModeFor(scene, c.projection);
+                    m = fb->second;
+                }
                 kf |= modeRendersVolumeEmission(m);
                 kg |= modeRendersGrin(m);
             }
@@ -25248,6 +25271,12 @@ static int run(int argc, char** argv) {
                 "decode %.0f) + accel %.0f + other %.0f | total %.0f ms\n",
                 ltim.msParse, ltim.msBuild, ltim.msAssets, ltim.msTexture, ltim.msAccel, other,
                 ltim.msParse + ltim.msBuild);
+            std::fprintf(stderr,
+                "[loadstats]   accel: scene build blas %.0f + bvh %.0f + near data %.0f + the rest %.0f ms; "
+                "other: fur %.0f, texture blocks %.0f, bakes (sdf, media) %.0f, settle %.0f, the rest %.0f ms\n",
+                ltim.msBlas, ltim.msBvh, ltim.msPrimNear, ltim.msBuildRest, ltim.msFur, ltim.msTexBlocks,
+                ltim.msBakes, ltim.msSettle,
+                other - ltim.msFur - ltim.msTexBlocks - ltim.msBakes - ltim.msSettle);
         }
         fromFtsl = true;
         std::printf("[ftsl] loaded scene from %s\n", inFile);

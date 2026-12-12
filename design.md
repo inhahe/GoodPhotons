@@ -12640,9 +12640,11 @@ Nothing in the chain is ever killed: on Ctrl-C (which the console delivers to th
 waits for the frame to finish, then ends the process by closing its stdin.
 
 **What a process a shot buys, and what it does not yet:** the contexts and compiled programs, under
-a second a frame, and one live window. A frame's load is the rest (gallery_rain: 34.8 s of a frame,
-22.3 s of it the BVH builds, `FTRACE_LOADSTATS=1`), which the later stages of ANIM-UNIFY (TODO.md)
-take on in this process: caches across frames by content, the still part of the scene built once.
+a second a frame, and one live window. A frame's load is the rest (gallery_rain, 0.473.7, warm: some
+34 s, of which the primitives' near data 9.8 s, the world BVH 2.9 s, parsing an included 8 MB file of
+hair guides 6.2 s, the mesh files 3.6 s; `FTRACE_LOADSTATS=1`, `=2` for every pass), which the later stages
+of ANIM-UNIFY (TODO.md) take on in this process: caches across frames by content, the still part of the
+scene built once.
 
 ## A dispersive film index, and titania (0.402.0)
 

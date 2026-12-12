@@ -85,6 +85,36 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-12): PARSE-SLOW — the .ftsl parser reads numeric data at about 1.4 MB/s
+
+gallery_rain includes `meshes/alice2_gallery_guides.ftsl`, 8.25 MB of generated hair guides (8,125 `curve`
+blocks of `point x y z` lines inside one `group`): 6.2 s of the scene's load, against 35 ms for the 233 KB scene
+file itself. Timed by stage: lex 0.45 s, the GPDA parse 5.1 s (2.1 M tokens: 2.4 us a token), the reduction to
+Blocks 0.26 s, freeing the tree 0.24 s. Linear in the file's size, inside a group or not (2, 4 and 8 thousand
+generated curves: 1.25, 2.5 and 5.8 s), so it is the per-token cost: each token runs the GPDA's epsilon closure
+over refcounted persistent cursor stacks and compares token types and values as strings
+(src/gpda/tokenized.hpp, `token_matches`). Fix: profile the parse loop and take the per-token cost down (token
+types and literal values interned to small integers at lex time and in the graph; whatever the profile shows
+next). A -serve shot can also keep an include's parsed Blocks by its content (ANIM-UNIFY stage b).
+
+## DONE (2026-12-12, 0.473.7): LOAD-TIME — gallery_rain's load, broken down and cut by 15 s
+
+`FTRACE_LOADSTATS=1` now breaks `accel` into the world BVH, the primitives' near data, the BLASes and the
+rest of Scene::build, and `other` into fur, texture blocks, bakes and the settle; `FTRACE_LOADSTATS=2` times
+every pass of the build. On gallery_rain (49.7 s) that found:
+- **The near data** (`Scene::buildPrimNear`): 21.6 s. Each of the 16.1 M hair segments, a small feature,
+  asked the BVH for the primitives near it with its box's bounding BALL -- for a 2 mm x 0.1 mm segment some
+  200 times the box's volume -- and then tested each candidate's box exactly. It asks with the box now
+  (`Bvh::traverseBox`, a superset of the overlapping boxes as the ball's was): 9.8 s, the near data identical
+  (an FNV digest of all 17.6 M entries, the same with either query).
+- **The `prefer` support check** (main.cpp `sceneModeUnsupported`): 7.9 s. The flyby's 1,208 cameras each
+  asked every mode check again, and mode D's scans every triangle. One verdict per distinct (mode,
+  projection) now: 9 ms. `resolveCameraModes` asked per camera too, at render time, and now does the same.
+- Fur growth is 0.6 s, not the 19 s the "other" remainder suggested; the parse of an included file is 6.2 s
+  (PARSE-SLOW, above).
+Now 30-34 s: near data 9.3, world BVH 2.9, parse of the guides 6.2, assets 3.6-6 (as the disk's cache allows).
+The near data is still the largest part: a still scene's is a candidate for ANIM-UNIFY stage c's reuse.
+
 ## DONE (2026-12-12): BUILD-CLEAN-WALK — after a device build the cleaner's walk of the output roots took 2.5-3.5 min
 
 build.bat's `clean_outputs.py --timing` logged "the output roots' walk 198.0 s" and "146.6 s" after the two

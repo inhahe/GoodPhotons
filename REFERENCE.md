@@ -1902,10 +1902,14 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   pattern/SDF bakes. `assets` and `accel` are timed where the work happens rather than by
   subtraction, so only `other` carries the error of the rest. Useful when a scene takes longer
   to open than to render. With it enabled each glTF asset also reports its own line, split into
-  image decode and spectral fit, which is what localises a slow load to one file: `gallery_rain`
-  reports `assets 8025 (of which texture decode 1307)
-  + accel 2721 + other 4091` of a 15.1 s load, i.e. **over half of it is reading mesh files**,
-  which is not what its conspicuous fur and volumetrics suggest.
+  image decode and spectral fit, which is what localises a slow load to one file. A second
+  line breaks those down further: **accel** into the scene build's instanced-asset BLASes, its
+  world BVH, its primitives' **near data** (each small feature's neighbours, for the ray offset)
+  and the rest of the build; **other** into fur growth, `texture` blocks, the deferred bakes (sdf
+  fields, media) and the settle, with what is left. `FTRACE_LOADSTATS=2` also prints the time of
+  every pass of the build. On `gallery_rain` (0.473.7, warm) the near data of its 16 M hair
+  segments is the largest single part, and parsing an 8 MB included file of hair guides the next
+  (known-issues PARSE-SLOW).
 - **`FTRACE_MSTATS=1` (diagnostic, mode `M`).** Prints one `[mstats]` line at the end of the render
   splitting the camera gather into the **surface density estimate** and the **beam gather**, with the
   call counts and the beam share. Thread-seconds, so on N threads the two sum to more than the wall

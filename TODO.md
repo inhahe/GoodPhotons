@@ -248,6 +248,24 @@ Each names the section its line is in.
        no file (loomlink), when a stage needs it.
     b. **Caches across frames, by content**: the parsed assets (meshes, textures, spectral fits; 3.3 s and
        2.9 s above), fur grooms (keyed by their inputs and the skin they grow on), and each asset's BLAS.
+       The plan (2026-12-12): gallery_rain's load measured 49.7 s = assets 5.9 + accel 24.6 + other 19.2 (fur:
+       24 grooms, 16.1 M segments). A `framecache::FrameCache` owned by `runServe` (none outside -serve), threaded
+       `run` -> `ftsl::load` -> `Builder` as `assets` is; each product a pure function of a content key (a
+       128-bit hash; a file's identity the hash of its bytes, which the assetbytes Warmer can compute as it
+       reads, secondary files recorded as a producer reads them), captured right after its producer returns
+       and, on a hit, COPIED into the new scene with its indices rebased (curves' firstSeg/curveId, tris'
+       matId and vcol, materials' texture/material ids through a visitor) -- copy, not share, as later passes
+       write these in place. Eviction: a slot's old entry dropped when it misses, everything a successful load
+       did not use dropped after it, so at most one frame's products are held (gallery_rain: some 2 GB, to be
+       reported per load). `FTRACE_CACHE_VERIFY=1` runs the producer on every hit and compares. Order: 0
+       measure (timers for fur, texture blocks, bakes; Scene::build split into BVH / primNear / the rest; each
+       mesh_asset BLAS is built twice today, in addMeshAsset and again in Scene::build); 1 fur; 2 file identity
+       and FTSL texture blocks; 3 mesh files (one loader dispatch, not addMesh's and addMeshAsset's two) and the
+       mesh_asset BLAS; 4 glTF images; 5 bakes if step 0 shows them. gallery_rain's accel is mostly the world
+       BVH: stage c's. Test: a `cache` part in check_serve_shot -- frames that hit, rebase (a material, texture
+       and mesh inserted before the cached ones), miss (the skin moved), and a same-size rewrite of an asset
+       with its mtime restored -- each byte-identical to its own process, with the hits asserted from
+       `[loadstats] cache` lines.
     c. **The still part built once**: a frame's scene split into what matches the last frame's and what does
        not, the still part's BVH, device upload and OptiX GAS kept and the rest rebuilt (rigid movers as
        instances: a transform and the top level a frame). The still flyby is this with nothing moving.

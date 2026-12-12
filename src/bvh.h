@@ -551,6 +551,28 @@ struct Bvh {
         }
         return false;
     }
+    // Every primitive in a leaf whose box meets the box `q` (faces touching count): a superset of the
+    // primitives whose own boxes meet it, which the caller must still test, as traverseSphere's. For a
+    // long thin query -- a hair segment's box -- far tighter than its bounding ball, whose volume is
+    // hundreds of times the box's. The same stack budget and drop as traverseSphereAny.
+    template <class LeafFn>
+    void traverseBox(const Aabb& q, LeafFn&& leafFn) const {
+        const auto meets = [&q](const Aabb& b) {
+            return !(b.lo.x > q.hi.x || q.lo.x > b.hi.x || b.lo.y > q.hi.y || q.lo.y > b.hi.y ||
+                     b.lo.z > q.hi.z || q.lo.z > b.hi.z);
+        };
+        if (nodes.empty() || !meets(nodes[0].box)) return;
+        int stack[64]; int sp = 0; stack[sp++] = 0;
+        while (sp) {
+            const BvhNode& n = nodes[stack[--sp]];
+            if (n.isLeaf()) {
+                for (int i = 0; i < n.count; ++i) leafFn(primIdx[n.first + i]);
+            } else if (sp + 2 <= 64) {
+                if (meets(nodes[n.left].box))  stack[sp++] = n.left;
+                if (meets(nodes[n.right].box)) stack[sp++] = n.right;
+            }
+        }
+    }
 };
 
 // `-checkspherequery`: brute-force self-test for traverseSphere. Deterministic, needs no

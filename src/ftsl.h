@@ -886,6 +886,14 @@ struct LoadTiming {
     double msAssets = 0.0;  // of msBuild: mesh files read+parsed from disk (obj/gltf/fbx)
     double msAccel  = 0.0;  // of msBuild: BVH construction (per-asset Blas + Scene::build)
     double msTexture = 0.0; // of msAssets: decoding images referenced by imported materials
+    // msAccel's parts, from Scene::buildTimes summed over the load's builds: the instanced assets' BLASes
+    // (their builds in Scene::build; mesh_asset's first build of each is msAccel's remainder), the world
+    // BVH, the primitives' near data, and the rest of Scene::build (emitters, enclosures, ...).
+    double msBlas = 0.0, msBvh = 0.0, msPrimNear = 0.0, msBuildRest = 0.0;
+    // Parts of the build outside msAssets and msAccel: fur grown (the deferred fur sweep), `texture`
+    // blocks (file decode, spectral fit, stochastic planes), the deferred bakes (sdf fields, media),
+    // and the settle.
+    double msFur = 0.0, msTexBlocks = 0.0, msBakes = 0.0, msSettle = 0.0;
 };
 
 namespace detail {
@@ -893,6 +901,8 @@ namespace detail {
 // parallel loader cannot cross-contaminate; both reset at the top of each loadSource.
 inline thread_local double g_assetMs = 0.0;
 inline thread_local double g_accelMs = 0.0;
+inline thread_local double g_furMs = 0.0, g_texBlockMs = 0.0, g_bakeMs = 0.0, g_settleMs = 0.0;
+inline thread_local Scene::BuildTimes g_buildMs;   // Scene::buildTimes summed over the load's builds
 
 // Adds its lifetime to a chosen accumulator. Wraps the mesh-file loader calls and the
 // BVH builds, so each phase is measured where the work actually happens rather than
@@ -1086,6 +1096,23 @@ public:
     }
 
     bool build(std::vector<Block>& blocks, Loaded& L) {
+        // FTRACE_LOADSTATS=2: each pass's time, printed as the build ends (however it ends).
+        struct PassLaps {
+            bool on = false;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            std::string said;
+            PassLaps() { const char* e = std::getenv("FTRACE_LOADSTATS"); on = e && std::atoi(e) >= 2; }
+            void mark(const char* what) {
+                if (!on) return;
+                const auto now = std::chrono::steady_clock::now();
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "%s%s %.0f", said.empty() ? "" : ", ", what,
+                              std::chrono::duration<double, std::milli>(now - t0).count());
+                said += buf;
+                t0 = now;
+            }
+            ~PassLaps() { if (on) std::fprintf(stderr, "[loadstats] passes (ms): %s\n", said.c_str()); }
+        } laps;
         records_ = &L.scene.records;   // stable handle for record refs at value sites (records added in Pass 1d)
         loadedRef_ = &L;               // ditto for §3.2 material-property refs (which may apply a material)
         gridsRef_    = &L.scene.grids;      // ditto for N-D table arity lookups
@@ -1145,10 +1172,12 @@ public:
             if (cs >= 1.0) L.scene.cavitySamples = (int)(cs + 0.5);
         }
 
+        laps.mark("settings");
         // Pass 1-arr: desugar inline `[ … ](coords)` array literals into anonymous
         // `grid` + `pattern` block pairs, APPENDED to `blocks`. Running it before Pass 1a
         // is what makes an inline literal work at every slot that already accepts a
         // `pattern:` — the rest of the loader never learns the syntax exists. And before
+        laps.mark("array literals");
         // Pass 1, whose maps keep pointers into `blocks`: nothing appends to it after this.
         if (!desugarArrays(blocks)) return false;
 
@@ -1175,6 +1204,7 @@ public:
             }
 
 
+        laps.mark("spectra, materials, camera collected");
         // Pass 1a: N-D data tables (regular `grid`s and ragged `scatter`s). FIRST of the
         // table passes, because a procedural `texture { rgb "…" }` bakes during Pass 1b
         // and may sample `grid:<name>(…)` / `scatter:<name>(…)`.
@@ -1188,6 +1218,7 @@ public:
             const BlockDirScope dir(b);
             if (!addScatter(b, L)) return false;
         }
+        laps.mark("grids");
         // Pass 1a': `sdf` blocks RESERVE their grid slot here and are BAKED after the
         // geometry pass (fillSdfs). An sdf is a grid whose samples are measured off the
         // scene rather than typed out, so its name and arity have to exist before patterns
@@ -1201,14 +1232,17 @@ public:
             if (!reserveSdf(b, L)) return false;
         }
 
+        laps.mark("sdf slots");
         // Pass 1b: image textures (must exist before materials that bind them).
         for (const auto& b : blocks) {
             if (b.type != "texture") continue;
             if (stopped()) return false;
             const BlockDirScope dir(b);
+            detail::PhaseTimer _tt(&detail::g_texBlockMs);
             if (!addTexture(b, L)) return false;
         }
 
+        laps.mark("textures");
         // Pass 1c: procedural patterns (must exist before materials that bind them).
         for (const auto& b : blocks) {
             if (b.type != "pattern") continue;
@@ -1217,6 +1251,7 @@ public:
             if (!addPattern(b, L)) return false;
         }
 
+        laps.mark("patterns");
         // Pass 1d: parametric records (must exist before materials that reference them).
         for (const auto& b : blocks) {
             if (b.type != "record") continue;
@@ -1225,6 +1260,7 @@ public:
         }
         refsBuilt_ = true;   // a field read from here on can name a record (and, as they come, a material)
 
+        laps.mark("records");
         // Pass 2: materials (must exist before geometry references them).
         for (const auto& b : blocks) {
             if (b.type != "material") continue;
@@ -1239,6 +1275,7 @@ public:
             if (find(b, "albedo_default")) albedoDefault_[id] = dblOf(b, "albedo_default", 1.0);
         }
 
+        laps.mark("materials");
         // Pass 2b: resolve Mix / Layered body child references (now that every name
         // is known). A Layered material's `layer "name" weight` list is its body,
         // resolved by the same second pass as a mix.
@@ -1251,6 +1288,7 @@ public:
             if (!resolveMixChildren(b, id, L)) return false;
         }
 
+        laps.mark("material children");
         // Pass 2.5: mesh assets (shared instanced geometry). Loaded before the
         // geometry pass so a `mesh_instance { of "name" }` (top-level or inside a
         // group) can reference any asset regardless of authoring order.
@@ -1261,6 +1299,7 @@ public:
             if (!addMeshAsset(b, L)) return false;
         }
 
+        laps.mark("mesh assets");
         // Pass 3: geometry, lights, medium, camera, render.
         // `medium` blocks are DEFERRED to a second sweep so `bounds { object "name" }`
         // can reference any named sphere / isosurface / mesh regardless of authoring
@@ -1298,25 +1337,34 @@ public:
                      b.type == "mesh_asset") { /* handled */ }
             else { fail("unknown top-level block '" + b.type + "'"); return false; }
         }
+        laps.mark("geometry");
         // Bake every reserved `sdf` now that world geometry exists. FIRST of the deferred
         // sweeps, so a groom's driver, a fog density and a medium bound can all read the
         // field — and before `stripShapeOnlyMeshes`, so a proxy mesh can define a field and
         // then be removed from the render.
-        if (!fillSdfs(L)) return false;
+        {
+            detail::PhaseTimer _bt(&detail::g_bakeMs);
+            if (!fillSdfs(L)) return false;
+        }
 
+        laps.mark("sdf bakes");
         // Deferred fur sweep. Before the medium sweep and before stripShapeOnlyMeshes, so
         // a groom can be grown on a `shape_only` scalp that is then removed from the scene.
         for (const Block* fb : furBlocks) {
             if (stopped()) return false;
             const BlockDirScope dir(*fb);
+            detail::PhaseTimer _ft(&detail::g_furMs);
             if (!routed(*fb, L, [&] { return addFur(*fb, L); })) return false;
         }
+        laps.mark("fur");
         // Deferred medium sweep (object-name bounds resolve against the registries).
         for (const Block* mb : mediaBlocks) {
             if (stopped()) return false;
             const BlockDirScope dir(*mb);
+            detail::PhaseTimer _mt(&detail::g_bakeMs);
             if (!addMedium(*mb, L)) return false;
         }
+        laps.mark("media");
         // Every consumer of a shape-only mesh's triangles has now run, so drop them
         // before the BVH is built (see stripShapeOnlyMeshes).
         stripShapeOnlyMeshes(L);
@@ -1434,11 +1482,13 @@ public:
         // has been built over the geometry yet — the one moment at which a client can swap
         // a summary in for the thing it summarises and not pay to accelerate both. See
         // Loaded::beforeBvh.
+        laps.mark("shape-only strip and checks");
         // The settle itself, LAST before the BVH: every curve, curve-of-curves and deferred
         // `fur` block has been flattened into Scene::curveSegs by now (its parameters were
         // read above, before the unknown-key sweep, so `find()` could mark them).
         if (sp.on) {
             std::string rep;
+            detail::PhaseTimer _st(&detail::g_settleMs);
             if (!settle::run(L.scene, sp, rep)) {
                 fail("settle: stopped before it finished (nothing was settled)");
                 return false;
@@ -1458,16 +1508,26 @@ public:
             if (c.motion)
                 for (const CameraPose& k : c.motion->keys) L.scene.farCover.push_back(k.eye);
         }
+        laps.mark("settle and its preliminaries");
         if (L.beforeBvh) L.beforeBvh(L);
+        const auto addBuildTimes = [&] {
+            const Scene::BuildTimes& b = L.scene.buildTimes;
+            detail::g_buildMs.blas += b.blas;
+            detail::g_buildMs.bvh += b.bvh;
+            detail::g_buildMs.primNear += b.primNear;
+            detail::g_buildMs.total += b.total;
+        };
         { detail::AccelTimer _ct; L.scene.build(); }
+        addBuildTimes();
+        laps.mark("scene build");
         // build() demotes a fire that emits nothing to the smoke it is made of
         // (finalizeEmissiveVolumes), so the test above -- which runs before build(), where the
         // studio can still be added cheaply -- counted a light that is not one if that was the
         // scene's only one. Ask again with the fires build() kept; a preview built again lit.
         if (!haveLight && L.scene.emitters.empty() && L.scene.emissiveVolumes.empty()) {
             if (!unlit()) return false;
-            detail::AccelTimer _ct;
-            L.scene.build();
+            { detail::AccelTimer _ct; L.scene.build(); }
+            addBuildTimes();
         }
         // build() -> finalizeEmitters() has now adopted each emitter's emitPat from the
         // material on its geometry, so this is the first moment the SHAPE of every
@@ -1496,8 +1556,10 @@ public:
                 "[ftsl] cavity: probe radius %.4g m derived from the scene bounds "
                 "(2%% of the AABB diagonal); set `scene { cavity_radius <len> }` to "
                 "choose it explicitly.\n", L.scene.cavityRadius);
+        laps.mark("after the scene build");
         // LAST: collapse repeated subexpressions in every shading-hot program.
         optimizePatterns(L);
+        laps.mark("pattern optimization");
         // A refusal recorded since the check above -- the settle block's fields are read after it -- fails
         // the load as well.
         return err.empty();
@@ -11618,6 +11680,8 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
     using PhaseClock = std::chrono::steady_clock;
     detail::g_assetMs = 0.0;
     detail::g_accelMs = 0.0;
+    detail::g_furMs = detail::g_texBlockMs = detail::g_bakeMs = detail::g_settleMs = 0.0;
+    detail::g_buildMs = Scene::BuildTimes{};
     gltfimpl::g_texDecodeMs = 0.0;
     gltfimpl::g_texFitMs = 0.0;
     auto phaseT0 = PhaseClock::now();
@@ -11638,6 +11702,15 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
             if (!t) return;
             t->msAssets = detail::g_assetMs;
             t->msAccel  = detail::g_accelMs;
+            t->msBlas = detail::g_buildMs.blas;
+            t->msBvh = detail::g_buildMs.bvh;
+            t->msPrimNear = detail::g_buildMs.primNear;
+            t->msBuildRest = detail::g_buildMs.total - detail::g_buildMs.blas - detail::g_buildMs.bvh -
+                             detail::g_buildMs.primNear;
+            t->msFur = detail::g_furMs;
+            t->msTexBlocks = detail::g_texBlockMs;
+            t->msBakes = detail::g_bakeMs;
+            t->msSettle = detail::g_settleMs;
             t->msTexture = gltfimpl::g_texDecodeMs;
             t->msBuild  = std::chrono::duration<double, std::milli>(
                               PhaseClock::now() - *from).count();

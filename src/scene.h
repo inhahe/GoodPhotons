@@ -1922,6 +1922,9 @@ struct Scene {
     // cudaHoldScene) is keyed on it as well as on `generation`, so geometry rebuilt in place is
     // not rendered from a copy of the old.
     uint64_t buildCount = 0;
+    // Where the last build() spent its time, in ms: the instanced assets' BLASes, the world BVH, the
+    // primitives' near data (buildPrimNear), and the whole (FTRACE_LOADSTATS's breakdown of `accel`).
+    struct BuildTimes { double blas = 0.0, bvh = 0.0, primNear = 0.0, total = 0.0; } buildTimes;
     std::vector<Tri> tris;
     std::vector<Sphere> spheres;
     std::vector<Implicit> implicits;   // isosurfaces / metaballs / (smooth) CSG
@@ -5474,12 +5477,21 @@ struct Scene {
     }
 
     void build() {
+        using BuildClock = std::chrono::steady_clock;
+        const auto msSince = [](BuildClock::time_point a) {
+            return std::chrono::duration<double, std::milli>(BuildClock::now() - a).count();
+        };
+        const auto tBuild = BuildClock::now();
         ++buildCount;
         solidBoundsKnown = false;   // the solids' boxes and faces are the last marking's: until the next
         for (auto& t : tris) t.finalize();
         bakeMeshSizes();
+        auto tPhase = BuildClock::now();
         for (auto& bl : blasList) bl.build();   // shared instanced assets (local space)
+        buildTimes.blas = msSince(tPhase);
+        tPhase = BuildClock::now();
         buildBvh();
+        buildTimes.bvh = msSince(tPhase);
         buildMirrorPlanes();   // needs the finalized geometric normals
         // Scene bounding sphere from the BVH root AABB: center = box center, radius
         // = half the box diagonal (the box circumradius, guaranteed to enclose all
@@ -5549,7 +5561,9 @@ struct Scene {
             bendsAny = false;
             for (const Medium& md : media) bendsAny = bendsAny || (md.enabled && md.bends());
         }
+        tPhase = BuildClock::now();
         buildPrimNear();   // reads eps
+        buildTimes.primNear = msSince(tPhase);
         {
             double k = kJBeamDomainScale;
             if (const char* e = std::getenv("FTRACE_JBEAMDOMAIN")) {
@@ -5641,6 +5655,7 @@ struct Scene {
         // a glass that absorbs only between the carriers' bin centres still absorbs.
         const int nm = (int)(LAMBDA_MAX - LAMBDA_MIN);
         for (auto& m : mats) m.absorbChroma = variesOverBand([&](double L) { return m.absorb(L); }, nm);
+        buildTimes.total = msSince(tBuild);
     }
     void finalizeTris() { build(); }   // kept for existing call sites
 
@@ -5874,8 +5889,7 @@ struct Scene {
             bj.lo = bj.lo - Vec3{eps, eps, eps}; bj.hi = bj.hi + Vec3{eps, eps, eps};
             const double szj = sizeOf(j);
             const uint32_t sj = bitsOf((float)szj);
-            const Vec3 c = (bj.lo + bj.hi) * 0.5;
-            bvh.traverseSphere(c, 0.5 * length(bj.hi - bj.lo), [&](int g) {
+            bvh.traverseBox(bj, [&](int g) {
                 const double szg = sizeOf((size_t)g);
                 if (szg > 0.0 && szg <= szj) return;   // no smaller than this feature: nothing to lower
                 const Aabb bg = primBox((size_t)g);
