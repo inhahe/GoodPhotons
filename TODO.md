@@ -590,7 +590,7 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   *Every step at once*). What is left: the steps slow each other (some 25 nvcc runs at once on 16 cores), so
   the longest -- render_cuda.cu 2:05, a call graph 1:54, render_cuda_bdpt.cu 1:54 -- are close; the call graphs'
   5 `nvcc -ptx` runs compile the motion modules a second time, to PTX, for their calls -- reading those from the
-  OptiX-IR, or building the modules from PTX, would save that work; neither tried.
+  OptiX-IR, or building the modules from PTX, would save that work; neither will do (BUILD-GRAPH-PTX).
 - [x] **REVIEW-0451** (0.451.1) — the Opus (max) and Fable (xhigh) reviews of 0.451.0; known-issues REVIEW-0451.
 - [x] **MODEB-PASSTHROUGH**, the direct legs (0.451.3) — modes A and B's camera legs cross gels and half
   mirrors (camLegThrough / dCamLegThrough); check_passthrough.
@@ -855,9 +855,10 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [x] **RASTER-GPU-ISO-FLAT** (0.449.9) — `-raster-gpu` resolves pattern-driven mixes and reflect patterns.
 - [ ] **"loom preview server (`-serve`) is resident-process only"**.
 - [ ] **"HIP alias block deliberately omits `__shfl_sync`"** (HIP is untested anyway).
-- [ ] **BUILD-GRAPH-PTX** (known-issues) — the OptiX call graphs compile each family's programs for motion a
-  second time, to PTX: about a fifth of the device build's nvcc work. Next: the modules built from PTX, one compile
-  for both, measured against the OptiX-IR build (check_rtcores, check_bitid's GPU cases, the RT cores' timings).
+- [x] ~~**BUILD-GRAPH-PTX**~~ (known-issues, declined) — the OptiX call graphs compile each family's programs for
+  motion a second time, to PTX. Modules built from PTX would make one compile of the two, but OptiX renders them
+  wrong (the single-wavelength photon walk 40 % dark); the call graph from the OptiX-IR needs an undocumented
+  format read.
 
 ### 4.5 Performance
 

@@ -85,7 +85,7 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-12): BUILD-GRAPH-PTX — the OptiX call graphs compile the motion programs a second time
+## DECLINED (2026-12-12): BUILD-GRAPH-PTX — the OptiX call graphs compile the motion programs a second time
 
 Each family's direct-call graph (CMakeLists.txt, `optix_render_<family>_graph.h`, which sizes its stacks) is read by
 `tools/optix_dc_graph.py` from PTX: a `nvcc -ptx` of the family's programs for motion, the same unit with the same
@@ -94,12 +94,30 @@ optimizer, among the build's longest steps (a graph 1:54-2:33 with everything ru
 a fifth of the device build's nvcc work, on its critical path when a device header changes. Found by the Opus review
 of BUILD-PARALLEL.
 
-**The fixes, in order of preference:** (1) build the modules from PTX rather than OptiX-IR (OptiX takes either),
-so the programs for motion's PTX is both the module and the graph's input: one compile, not two. OptiX-IR is NVIDIA's
-preferred input -- the driver's compile may optimize it differently -- so it wants `check_rtcores`, `check_bitid`'s
-GPU cases and the RT cores' timings (rtbench_meshes, the glass box) against the OptiX-IR build before it goes in.
-(2) Read the call graph from the OptiX-IR itself (NVVM IR bitcode), which needs an LLVM bitcode reader the build
-does not have. To be tried next (TODO 4.4).
+**The fixes:** (1) build the modules from PTX rather than OptiX-IR (OptiX takes either), so the programs for
+motion's PTX is both the module and the graph's input, one compile where there were two (BDPT's, split by reach so
+that no module holds every callable, keeping a compile of its own). (2) Read the call graph from the OptiX-IR itself,
+an undocumented container (it starts `ED 43 4E 7F`) around what is presumably NVVM IR, which the build has nothing to
+read.
+
+**(1), tried and declined: OptiX renders the PTX modules wrong.** Built so -- the PTX embedded zlib-compressed, as
+it is 2.5 times OptiX-IR's size (9.3-13.9 MB a module against 3.6-5.8; uncompressed the executable was 166 MB and
+each embedding unit compiled for two minutes) -- a device-header change built in 2:10 against about 3:00, the
+executable was 50 MB against 84, and rtbench_meshes rendered as fast or faster on the RT cores (mode S's own time
+1.17 s against 1.40 over 7 runs; D and U 3 % faster; R, J, M, B alike). But `check_rtcores` failed eleven cases:
+the forward family's single-wavelength photon walk lost some 40 % of the light (M_box1, B_box1, M_fog, B_beams2 and
+the GRIN cases, whose media force a single wavelength: light -34 to -46 %), and C_lens and C_cammove a few blocks
+past 4 %. The same cases pass with OptiX-IR modules, and the CUDA kernels compiled by nvcc and ptxas agree with
+them, so OptiX's compile of this PTX differs from its compile of the same unit's OptiX-IR -- an OptiX fault, or
+behaviour of ours left undefined that only its PTX path exposes; not traced further, as the build does not use
+PTX. Mode S's speed is suspect with it. `check_bitid` against the OptiX-IR build: the CPU cases identical, the RT
+cores' noise moved (paths a rounding apart, the mean within 0.04 %), which its scenes, all at the hero bundle,
+could not tell from the fault. **A change to how OptiX gets its programs wants `check_rtcores` whole, not
+`check_bitid`.**
+
+What it showed besides: embedding the modules is slow -- cmake/embed_binary.cmake's string regex over 3.6-5.8 MB
+runs 40 s to 4 minutes a module with everything else at once, and the 18-29 MB arrays it writes compile for over a
+minute each -- which BUILD-EMBED takes up.
 
 ## DONE (2026-11-16, 0.448.2): GPU-TIR-DRIFT — on the GPU a ray held inside a glass ball by total internal reflection drifts out
 
