@@ -262,7 +262,16 @@ Each names the section its line is in.
        mesh_asset BLAS is built twice today, in addMeshAsset and again in Scene::build); 1 fur; 2 file identity
        and FTSL texture blocks; 3 mesh files (one loader dispatch, not addMesh's and addMeshAsset's two) and the
        mesh_asset BLAS; 4 glTF images; 5 bakes if step 0 shows them. gallery_rain's accel is mostly the world
-       BVH: stage c's. Test: a `cache` part in check_serve_shot -- frames that hit, rebase (a material, texture
+       BVH: stage c's.
+       **Step 0 done (0.473.8-0.473.10)**, and it reorders the rest. Its measurement found and fixed 28 s of
+       gallery_rain's 49.7 s outright (known-issues LOAD-TIME, PARSE-SLOW): the near data by box (21.6 -> 9 s),
+       the prefer check off build()'s record (7.9 s -> ms), the parser 2.2x (6.1 -> 3.1 s for the guides), each
+       BLAS built once. Warm, a frame's load is now some 22 s: the near data 9-10, the mesh files 3.3-3.8, the
+       included 8 MB of hair guides' parse 3.1, the world BVH 2.9, fur 0.7 (not the 19 s the remainder
+       suggested), texture blocks 0.4-0.8, bakes 0.45, the rest about 4. So: **1 the cache itself and an
+       include's parsed Blocks** (keyed by the file's content), **2 mesh files and their textures**, then fur
+       and texture blocks; and stage c (the near data and the BVH kept for the still part, some 12 s) is
+       worth more than all of stage b together. Test: a `cache` part in check_serve_shot -- frames that hit, rebase (a material, texture
        and mesh inserted before the cached ones), miss (the skin moved), and a same-size rewrite of an asset
        with its mtime restored -- each byte-identical to its own process, with the hits asserted from
        `[loadstats] cache` lines.
