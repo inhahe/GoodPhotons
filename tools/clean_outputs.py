@@ -489,7 +489,7 @@ def live_output_dirs():
             continue
         try:
             with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
-                out = fh.readline().strip().rsplit(" -> ", 1)[-1].strip()
+                what = fh.readline().strip()
                 start = fh.readline().strip()
         except OSError:
             continue
@@ -498,7 +498,10 @@ def live_output_dirs():
             now = pid_start_ticks(int(f[:-4]))
             if now and now != recorded:
                 continue
-        if not out or out.startswith("("):     # "(default output)", "(loom viewer)"
+        if " -> " not in what:                # not "<scene> -> <output>": no output it names
+            continue
+        out = what.rsplit(" -> ", 1)[-1].strip()
+        if not out or out.startswith("("):     # "(default output)", "(loom viewer)", "(waiting for a request)"
             continue
         full = out if os.path.isabs(out) else os.path.join(ROOT, out)
         dirs.append(os.path.normcase(os.path.dirname(os.path.abspath(full))))

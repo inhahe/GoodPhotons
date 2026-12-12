@@ -22,6 +22,7 @@ Protocol (line-oriented; matches ``runServe`` in ``src/main.cpp``):
     <- "[serve] ready"            once, before the first frame
     -> "<path/to/frame.ftsl>\\n"   request a render
     <- "[serve] done <path>"      after each frame
+    <- "[serve] skipped <path>: stopped"   a request taken after a stop, not rendered
     -> "quit" / EOF               end the loop
     <- "[serve] shutdown"
 
@@ -111,8 +112,8 @@ class PreviewServer:
         self._wait_for("[serve] done")
         return self
 
-    def _wait_for(self, marker: str) -> str:
-        """Read ftrace stdout until a line starts with ``marker``; echo the rest."""
+    def _wait_for(self, marker) -> str:
+        """Read ftrace stdout until a line starts with ``marker`` (a string, or a tuple of them); echo the rest."""
         assert self.proc is not None and self.proc.stdout is not None
         while True:
             line = self.proc.stdout.readline()
@@ -132,7 +133,8 @@ class PreviewServer:
             raise RuntimeError("PreviewServer not started")
         self.proc.stdin.write(f"{ftsl_path}\n")
         self.proc.stdin.flush()
-        self._wait_for("[serve] done")
+        if self._wait_for(("[serve] done", "[serve] skipped")).startswith("[serve] skipped"):
+            raise RuntimeError(f"ftrace -serve was stopped: {ftsl_path} was not rendered")
 
     def render_frame(self, scene: Scene, k: int, frames: int, *,
                      fps: float = 30.0, loop: bool = True) -> Path:

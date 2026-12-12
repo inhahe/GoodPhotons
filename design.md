@@ -12604,13 +12604,19 @@ resets the one global a frame's own flag sets (`g_frameLabelCli`) beside those a
 server's stdin is read by a thread of its own (`serveInput`, through the OS, not the CRT's buffered
 stdin, whose buffer would hide queued lines from a test for pending input), and `serveNextLine` waits
 on what it has read beside the stop flags, so an idle server answers `ftrace -stop`, or a Ctrl-C, at
-once rather than after its driver's next line. A line already received is handed out before a stop is
-heeded, and a request taken while a stop is pending is answered stopped rather than rendered, so every
-request the server has received is answered; the stop is tested before a frame renders rather than
-cleared there, and cleared after it (a Ctrl-C is the frame's; an external stop stays in
-`g_extStopRequested` and ends the server). `runServe` traps Ctrl-C for its whole life (`SigintGuard`)
-and re-arms it after each frame. It names its frame, or that it waits, in the stop channel
-(`stopChannelDescribe`, which also writes the process's first line); an out-of-memory frame says what
+once rather than after its driver's next line. The reader starts with the server, so what arrives during
+its initial frame is held too. A line already received is handed out before a stop is heeded, and a
+request taken while a stop is pending (`serveStopPending`: an external stop, a Ctrl-C or Ctrl-Break, a
+closed live window) is answered stopped rather than rendered -- a `frame` request in the status file, a
+path with `[serve] skipped` -- so every request the server has received is answered; the stop is tested
+before a frame renders rather than cleared there, and cleared after it (a Ctrl-C is the frame's; an
+external stop stays in `g_extStopRequested` and ends the server). A read of nothing is the input's end
+except a console's interrupted by Ctrl-C (`ERROR_OPERATION_ABORTED` on a handle `GetConsoleMode` takes),
+so stdin at NUL ends the server after its initial frame. `runServe` traps Ctrl-C and Ctrl-Break for its
+whole life (`StopSignalGuard`) and re-arms them after each frame. It names its frame, or `-serve ->
+(waiting for a request)`, in the stop channel (`stopChannelDescribe`, which also writes the process's
+first line, keeps the `<scene> -> <output>` shape `clean_outputs.py` reads, writes only a changed line,
+and replaces the file whole, so a reader never finds it half written); an out-of-memory frame says what
 `main()`'s would (`reportHostOutOfMemory`). loom's frame runners share one interface (`_ShotServer`,
 `_FrameProcesses`, context managers): a failed frame's retry is a fresh process, a server stopped
 between frames answers the next frame as stopped (the shot is over) rather than start another, and
@@ -13659,7 +13665,8 @@ build's compile, whose eviction of the file cache would otherwise make its walk 
 
 Four exclusions bind every rule: git tracks it; something cites it; a live render writes under
 it (the stop channel's `<pid>.run` registrations, found where ftrace's GetTempPath puts them,
-each pid checked alive); it is reached through a junction or symlink. Paths are compared
+each pid checked alive, and whose line names an output: `<scene> -> <output>`, the output not in
+parentheses); it is reached through a junction or symlink. Paths are compared
 case-insensitively on Windows. Citation is a closure. The seeds are every source outside the
 output roots — tracked, untracked, and ignored local notes and scripts, but not environments,
 caches, build directories or vendored code. A citation is a path into an output root (a file;
