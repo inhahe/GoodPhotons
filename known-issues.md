@@ -97,8 +97,10 @@ Timing a `render_cuda_dev.cuh` change line by line (BUILD-PARALLEL's follow-ups)
   OptiX-IR does not compress (zlib: 1.0).
 - **BUILD-CLEAN-COLD.** build.bat's `clean_outputs.py` read all 3,777 text sources for what they cite: 4 s warm, 46 s
   after a device build, which leaves them out of the file cache, read from D:, a hard disk. It keeps what each names
-  by its size and modification time (`clean_cites.json` in the git directory, under the script's hash) and reads only the changed: 1.2 s after a device
-  build. The protected set is the same, checked against the version before it (and `check_clean_outputs` passes).
+  by its size, modification time and file identity (`clean_cites.json` in the git directory, under the script's
+  hash) and reads only the changed: 1-5 s after a device build, nearly all of it the cold walk of the output roots
+  (`--timing`, which build.bat asks for, logs each phase). The protected set is the same, checked against the version
+  before it (and `check_clean_outputs` passes).
 
 A `render_cuda_dev.cuh` change: 2:19 whole, 3:26 before the two (15.3 min before BUILD-PARALLEL).
 

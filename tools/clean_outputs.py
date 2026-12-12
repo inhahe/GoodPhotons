@@ -6,6 +6,7 @@
                           (default 7); the frames and pmap rules do not look at age
         [--only R[,R..]]  run only these rules: ftbuf, pfm, frames, pmap, scraps
         [--list]          name every file, not only each directory's total
+        [--timing]        print each phase's time
 
 Renders and checks leave files whose use ends soon after they are written, and nothing else
 removes them. The rules, each reported on its own ("age" is the time since the file was last
@@ -89,6 +90,13 @@ CITE_CACHE_NAME = "clean_cites.json"
 # A source modified within this long of a run is read and not cached: file times move in clock ticks of up to 16 ms,
 # so a rewrite of the same size in the tick of the read would keep the size and time the cache holds.
 CITE_CACHE_SETTLE_NS = 2 * 10**9
+# This script's own hash, read once as it is loaded: the code that extracts a run's strings is the code loaded then,
+# whatever the file holds by the time the cache is checked or stamped.
+with open(os.path.abspath(__file__), "rb") as _fh:
+    CODE_HASH = hashlib.sha256(_fh.read()).hexdigest()
+CITE_KINDS = ("obj", "cite", "quoted")   # cite_strings' keys
+# The sources protected_files could not read this run: citations it cannot know, so main deletes nothing.
+UNREADABLE = []
 # Text formats tools dump into: over SCRAPS_DATA_SIZE one is data, not a note. A scene or a
 # script is source at any size (a groom scene with explicit strands runs to megabytes).
 DUMP_EXT = {".txt", ".csv", ".json", ".html"}
@@ -293,30 +301,32 @@ def protected_files(tracked, tree):
     todo = [(f, None) for f in curated if os.path.splitext(f)[1].lower() in SOURCE_EXT
             and not NOT_SOURCE_DIRS.intersection(f.lower().split("/")[:-1])]
     todo += [(f, SCAN_CAP) for f in ignored_sources()]
-    phase("listing the sources", t)
+    t = phase("listing the sources", t)
     seen, cited = {f for f, _ in todo}, set()
     cache_path, cache = load_cite_cache()
     settled = time.time_ns() - CITE_CACHE_SETTLE_NS
     kept = {}
+    del UNREADABLE[:]
     while todo:
         f, cap = todo.pop()
         full = os.path.join(ROOT, f)
-        try:
-            st = os.stat(full)
-        except OSError:
-            continue
-        sig = [st.st_size, st.st_mtime_ns, cap or 0]
+        sig = source_sig(full, cap)
+        if sig is None:
+            continue   # gone since it was listed: it cites nothing
         entry = cache.get(f)
-        if isinstance(entry, list) and len(entry) == 2 and entry[0] == sig and isinstance(entry[1], dict):
+        if isinstance(entry, list) and len(entry) == 2 and entry[0] == sig and valid_strings(entry[1]):
             strings = entry[1]
         else:
-            try:
-                with open(full, "rb") as fh:
-                    text = (fh.read(cap) if cap else fh.read()).decode("utf-8", "replace")
-            except OSError:
+            text = read_source(full, cap)
+            if text is None:
+                UNREADABLE.append(f)
                 continue
             strings = cite_strings(full, text)
-        if st.st_mtime_ns < settled:
+            # Kept where settled and unchanged by the read: content written between the stat and the read would
+            # otherwise be cached under the signature before it.
+            if sig[1] >= settled or source_sig(full, cap) != sig:
+                sig = None
+        if sig is not None:   # settled: a fresh read's was cleared above
             kept[f] = [sig, strings]
         for c in citations(full, strings, tree):
             cited.add(c)
@@ -324,25 +334,56 @@ def protected_files(tracked, tree):
             if c not in seen and (ext in SOURCE_EXT or ext in ASSET_REF_EXT):
                 seen.add(c)
                 todo.append((c, SCAN_CAP))
-    if cache_path:
+    if cache_path and kept != cache:
+        tmp = "%s.%d.tmp" % (cache_path, os.getpid())   # a cleaner's own: two at once write two
         try:
-            tmp = cache_path + ".tmp"
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
-                json.dump({"code": code_hash(), "files": kept}, fh, separators=(",", ":"))
+                json.dump({"code": CODE_HASH, "files": kept}, fh, separators=(",", ":"))
             os.replace(tmp, cache_path)
         except OSError:
             pass   # the next run reads the sources again
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    phase("reading them", t)
     return cited
 
 
-def code_hash():
-    """This script's own hash: the citation cache holds what its code extracted."""
-    with open(os.path.abspath(__file__), "rb") as fh:
-        return hashlib.sha256(fh.read()).hexdigest()
+def source_sig(full, cap):
+    """What the citation cache knows a source's text by: [size, modification time, file identity, cap] -- identity, as
+    a file renamed into a path may hold the size and time of the one before it. None where it cannot be stat'ed."""
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns, st.st_ino, cap or 0]
+
+
+def valid_strings(v):
+    """Whether `v` has cite_strings' shape: lists of strings under its keys alone."""
+    return (isinstance(v, dict) and set(v) <= set(CITE_KINDS) and
+            all(isinstance(x, list) and all(isinstance(y, str) for y in x) for x in v.values()))
+
+
+def read_source(full, cap):
+    """The text of the source at `full` (its first `cap` bytes where given), or None where it cannot be read: UTF-16
+    where it says so -- a byte-order mark, or the NULs between the characters of UTF-16LE text written without one, as
+    Windows PowerShell 5.1's redirection writes -- else UTF-8."""
+    try:
+        with open(full, "rb") as fh:
+            raw = fh.read(cap) if cap else fh.read()
+    except OSError:
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace")
+    head = raw[:4096]
+    if len(head) >= 8 and head[1::2].count(0) > len(head) // 4 and head[0::2].count(0) < len(head) // 16:
+        return raw.decode("utf-16-le", "replace")
+    return raw.decode("utf-8", "replace")
 
 
 def load_cite_cache():
-    """(where the citation cache lives, {repo-relative source: [[size, mtime_ns, cap], cite_strings]}): the cache in
+    """(where the citation cache lives, {repo-relative source: [source_sig, cite_strings]}): the cache in
     the git directory (CITE_CACHE_NAME), empty where it is missing, unreadable, of another shape or another code's.
     The path is None where git cannot name one; nothing is cached then."""
     r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--git-path", CITE_CACHE_NAME], capture_output=True)
@@ -355,7 +396,7 @@ def load_cite_cache():
             data = json.load(fh)
     except (OSError, ValueError):
         return path, {}
-    if not (isinstance(data, dict) and data.get("code") == code_hash() and isinstance(data.get("files"), dict)):
+    if not (isinstance(data, dict) and data.get("code") == CODE_HASH and isinstance(data.get("files"), dict)):
         return path, {}
     return path, data["files"]
 
@@ -504,9 +545,10 @@ def find(rules, days):
     t = phase("tracked files", t)
     tree = Tree()
     t = phase("the output roots' walk", t)
-    keep = protected_files(tracked, tree)
-    t = phase("citations", t)
+    keep = protected_files(tracked, tree)   # its own phases: listing the sources, reading them
+    t = time.perf_counter()
     live = live_output_dirs()
+    t = phase("live renders", t)
     cutoff = time.time() - days * 86400
     out, taken = [], set()
 
@@ -607,6 +649,7 @@ def find(rules, days):
                 full = os.path.join(d, f)
                 if old(full) and not is_source(f, tree.of(full).st_size):
                     take("scraps", full)
+    phase("the rules", t)
     return out
 
 
@@ -648,6 +691,12 @@ def main():
         if len(rows) > 12:
             print("         ... and %d more directories" % (len(rows) - 12))
     total = sum(s for _, _, s in found)
+    if UNREADABLE:
+        # What such a source cites is unknown, and the cleaner deletes nothing it cannot rule out being cited.
+        print("could not read %d source(s), so nothing is deleted this run: %s" % (
+            len(UNREADABLE), ", ".join(sorted(UNREADABLE)[:10]) + (" ..." if len(UNREADABLE) > 10 else "")))
+        if a.delete:
+            return 1
     if not a.delete:
         print("would free %.2f GB in %d files (dry run: pass --delete)" % (total / (1 << 30), len(found)))
         return 0

@@ -13621,7 +13621,14 @@ runs of slashes collapsed, as a string literal doubles them) or a quoted file na
 resolved beside the citer, from the root, or from the top of each output root. Cited sources,
 OBJ/MTL files (their `mtllib` and map lines) and glTF files are read in turn, so a known-issues
 repro keeps its script, the mesh the script loads and the mesh's textures. Everything runs off
-one walk of the output roots, so a citation costs a set lookup rather than a stat.
+one walk of the output roots, so a citation costs a set lookup rather than a stat. What each source names
+(`cite_strings`) is cached by its size, modification time and file identity in the git directory
+(`clean_cites.json`, by `git rev-parse --git-path`: per worktree, and nothing the cleaner scans or prunes),
+stamped with the script's own hash, read once as it loads, so any change to the extraction reads every
+source again; a source written within the last 2 s, or changed while it was read, is read and not cached
+(a same-size rewrite in one clock tick keeps the size and time); a cache of another shape or another
+code's is an empty one. A source that cannot be read (held open, denied) leaves what it cites unknown,
+so that run deletes nothing and says which. `--timing` logs each phase's time.
 User-facing rules: REFERENCE.md → *How long output is kept*. Regression check:
 `tools/check_clean_outputs.py`. The settle cache is pruned by `settle_scene.py` itself
 (below), not here.
@@ -14624,7 +14631,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   device build, reading 3,777 sources the build had pushed out of the file cache from D:, a hard disk; it keeps
   what each names by its size and modification time now (`clean_cites.json` in the git directory, stamped with the
   script's hash), reading only the changed
-  ones: 1.2 s. A `render_cuda_dev.cuh` change then builds in 2:19 whole (3:26 before the two).
+  ones: 1-5 s, the cold walk of the output roots most of it. A `render_cuda_dev.cuh` change then builds in
+  2:19-2:25 whole (3:26 before the two).
 - **Build time (0.259.2).** Measured on the i7-8700K with ~3 cores of other load: a build
   that recompiles only `render_cuda.cu` is ~3:37 through MSBuild — CudaCompile 174 s, host
   link 30 s, device link 6 s — so the build system adds ~40 s and the rest is nvcc on one

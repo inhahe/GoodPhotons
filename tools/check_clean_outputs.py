@@ -11,8 +11,9 @@ ignored note and from a virtual environment, a junction, a copy with an old modi
 and a live render's directory -- runs the cleaner's finder over it, and compares the result
 with the list it should give; then deletes through its main() and looks at what is left. Then the
 citation cache (cache_cases): a source edited between runs is read again, a cache of another
-code's is ignored, a malformed one is survived, and a source rewritten at the size and time of
-the run that read it, within its settling time, is not trusted. Exits 1 on any difference.
+code's is ignored, a malformed one is survived, a source rewritten at the size and time of the
+run that read it, within its settling time, is not trusted, a second run reads no settled source
+again, and a source that cannot be read stops --delete. Exits 1 on any difference.
 """
 import json
 import contextlib
@@ -256,9 +257,27 @@ def cache_cases(t):
             problems.append("cache, %s: would delete %s, where only scraps/cache_%s.npy should go"
                             % (case, sorted(got) or "nothing", other))
 
-    settled = time.time_ns() - 60 * 10**9   # a minute old: past the settling time, so it is cached
+    # Every source in the tree settled (a minute old: past the settling time, so cached), then two runs: the second
+    # must read none of them again, and find what the first found.
+    settled = time.time_ns() - 60 * 10**9
+    for d, subs, files in os.walk(t):
+        subs[:] = [x for x in subs if x not in (".git", "png", "scraps", "gallery", "_channel")]
+        for f in files:
+            os.utime(os.path.join(d, f), ns=(settled, settled))
     cite("a", settled)
     expect("first read", "a")
+    first = {co.rel(full) for _, full, _ in co.find(set(co.RULES), 7.0)}
+    reads = []
+    real = co.cite_strings
+    co.cite_strings = lambda path, text: reads.append(path) or real(path, text)
+    try:
+        second = {co.rel(full) for _, full, _ in co.find(set(co.RULES), 7.0)}
+    finally:
+        co.cite_strings = real
+    if reads:
+        problems.append("cache: a second run read %d settled source(s) again, e.g. %s" % (len(reads), co.rel(reads[0])))
+    if second != first:
+        problems.append("cache: a second run found %s, where the first found %s" % (sorted(second ^ first)[:4], "the rest"))
     expect("from the cache", "a")
     cite("b", settled + 10**9)                # an edit: the same size, a new time
     expect("an edited source", "b")
@@ -275,17 +294,75 @@ def cache_cases(t):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         expect("another code's cache", "b")
-    for bad in ("[]", '{"code": "x"}', "not json", '{"code": "%s", "files": {"cachenote.md": 5}}' % co.code_hash()):
+    sig = co.source_sig(note, None)
+    inner = [{"cite": 5}, {"cite": "scraps/cache_a.npy"}, {"cite": [5]}, {"other": []}]
+    for bad in ["[]", '{"code": "x"}', "not json", json.dumps({"code": co.CODE_HASH, "files": {"cachenote.md": 5}})] + \
+               [json.dumps({"code": co.CODE_HASH, "files": {"cachenote.md": [sig, v]}}) for v in inner]:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(bad)
-        expect("a malformed cache (%s)" % bad[:20], "b")
-    # Rewritten now, then again at the same size and time: the first read is within the settling time, so it is
-    # not kept, and the second is read afresh.
-    now = time.time_ns()
-    cite("a", now)
+        expect("a malformed cache (%s)" % bad[:60], "b")
+    # Rewritten within the settling time (its time ahead of the run's, whatever the machine's load), then again at the
+    # same size and time: the first read is not kept, and the second is read afresh.
+    soon = time.time_ns() + 60 * 10**9
+    cite("a", soon)
     expect("a fresh source", "a")
-    cite("b", now)
+    cite("b", soon)
     expect("a fresh source rewritten in the same tick", "b")
+    # UTF-16 sources, as Windows PowerShell 5.1 writes them -- with a byte-order mark, and without -- cite as UTF-8 do.
+    for which, data in (("e", "\ufeffdata: scraps/cache_e.npy".encode("utf-16-le")),
+                        ("f", "data: scraps/cache_f.npy".encode("utf-16-le"))):
+        p = os.path.join(t, "scraps", "cache_%s.npy" % which)
+        with open(p, "wb") as fh:
+            fh.write(b"x")
+        old = time.time() - 10 * DAY
+        os.utime(p, (old, old))
+        set_created(p, old)
+        with open(os.path.join(t, "u16note_%s.txt" % which), "wb") as fh:
+            fh.write(data)
+    got = {co.rel(full) for _, full, _ in co.find({"scraps"}, 7.0)} & {"scraps/cache_e.npy", "scraps/cache_f.npy"}
+    if got:
+        problems.append("a UTF-16 source's citation: would delete %s" % sorted(got))
+    # A file renamed onto a cached path, with the size and time of the one before it: its own text, not the cache's.
+    for f in ("scraps/cache_c.npy", "scraps/cache_d.npy"):
+        p = os.path.join(t, f)
+        with open(p, "wb") as fh:
+            fh.write(b"x")
+        old = time.time() - 10 * DAY
+        os.utime(p, (old, old))
+        set_created(p, old)
+    x1, x2 = os.path.join(t, "renote1.md"), os.path.join(t, "renote2.md")
+    for p, which in ((x1, "c"), (x2, "d")):
+        with open(p, "w", encoding="utf-8", newline="") as fh:
+            fh.write("data: scraps/cache_%s.npy" % which)
+        os.utime(p, ns=(settled, settled))
+    co.find({"scraps"}, 7.0)                  # both cached
+    os.remove(x2)
+    os.rename(x1, x2)                         # renote2.md now holds renote1's text, at renote2's size and time
+    got = {co.rel(full) for _, full, _ in co.find({"scraps"}, 7.0)} & {"scraps/cache_c.npy", "scraps/cache_d.npy"}
+    if got != {"scraps/cache_d.npy"}:
+        problems.append("cache, a file renamed onto a cached path: would delete %s, where only scraps/cache_d.npy "
+                        "should go" % (sorted(got) or "nothing"))
+    os.remove(x2)
+    if os.name == "nt":
+        # A source held open exclusively cannot be read: what it cites is unknown, so --delete deletes nothing.
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        cite("a", settled - 10**9)
+        h = k.CreateFileW(note, 0x80000000, 0, None, 3, 0, None)   # GENERIC_READ, no sharing, OPEN_EXISTING
+        try:
+            sys.argv = ["clean_outputs.py", "--delete"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = co.main()
+            if rc == 0:
+                problems.append("cache: --delete ran with a source it could not read")
+            if not all(os.path.exists(os.path.join(t, f)) for f in ("scraps/cache_a.npy", "scraps/cache_b.npy")):
+                problems.append("cache: --delete deleted with a source it could not read")
+        finally:
+            k.CloseHandle(h)
     return problems
 
 

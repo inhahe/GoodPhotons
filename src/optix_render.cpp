@@ -39,12 +39,11 @@
 #include <unistd.h>
 #endif
 
-static_assert(std::endian::native == std::endian::little, "the embedded modules' words are little-endian");
 // The device programs (optix_render_dev.cu) as OptiX-IR, embedded by the build (tools/embed_binary.py, as
-// little-endian 64-bit words, which are its bytes in this machine's memory; the size in bytes): a
-// module a family (FT_OT_FAMILY: the backward walk's, the forward trace's, the gathers', BDPT's) and variant --
-// for a scene that holds still, whose path's time is the instant throughout (and every timed branch compiled
-// out), and for one that moves (FT_OT_MOTION: the path's time a launch index's).
+// little-endian 64-bit words, which are its bytes in this machine's memory, as each unit asserts; the size in
+// bytes): a module a family (FT_OT_FAMILY: the backward walk's, the forward trace's, the gathers', BDPT's, VCM's)
+// and variant -- for a scene that holds still, whose path's time is the instant throughout (and every timed branch
+// compiled out), and for one that moves (FT_OT_MOTION: the path's time a launch index's).
 extern const unsigned long long ftraceOptixBackwardIr[];
 extern const size_t ftraceOptixBackwardIrSize;
 extern const unsigned long long ftraceOptixBackwardMotionIr[];
