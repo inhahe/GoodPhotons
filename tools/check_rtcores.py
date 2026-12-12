@@ -41,7 +41,9 @@ path went on differently: a few pixels, never the image's level.
               motion2 the box under a shutter, a group turning unevenly (its keys on a finer even grid) holding a
                      quad, an instance, a mesh deforming within it and a camera-hidden light (MOTION2)
               motionsw the moving box with every set left to the movers' software test
-                     (FTRACE_RTCORES_MOTION_SOFTWARE=1, the path before OptiX's motion carried them)
+                     (FTRACE_RTCORES_MOTION_SOFTWARE=1)
+              motionfail MOTION2 with OptiX's motion failing half built (FTRACE_RTCORES_FAIL_MOTION=1): the build
+                     warns and leaves everything that moves to the movers, the image the CUDA walk's
             Every case named for motion, in each family below too, must also say (FTRACE_RTCORES_DEBUG) that its
             build carried its motion so: its sets on transforms and none left to software, motion2's on a finer
             grid, motionsw's every one left to software (carried()).
@@ -106,8 +108,9 @@ path went on differently: a few pixels, never the image's level.
                         camera legs through what light passes straight on (an any-hit query that passes it
                         and notes it, kOtPassStraight)
               B_gelshapes  a gel isosurface, sphere and instance (the custom primitives' and the instances')
-              B_motiongel  a gel before the moving box, and its moving instance in gel (the movers' program:
-                        a moving instance's crossings each its own)
+              B_motiongel  a gel before the moving box, and its moving instance in gel (on OptiX's motion: a
+                        camera leg's any-hit query through the instance's triangles); B_motiongelsw the same on the
+                        movers' path (their program: a moving instance's crossings each its own)
               B_motiondecl the moving box declaring a gel it places nowhere (no query to pass it)
               B_sphere, B_mirrors, B_half  mode B's specular splat through glass spheres (SPHERE), off a mirror
                         sphere and a mirror plane (MIRRORS), off a half mirror beside a gel (GEL): each connection
@@ -476,34 +479,47 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
     return False
 
 
-# How an -rtcores on run's build carried its scene's motion (FTRACE_RTCORES_DEBUG's line, optix_render.cpp): the
-# sets on OptiX's motion transforms, those of them on a finer grid than their own uneven keys, and those left to the
-# movers' software test.
-MOTION_LINE = re.compile(r"\[rtcores\] motion: (\d+) sets on OptiX's motion transforms \(up to \d+ keys; (\d+) "
-                         r"of them on a finer grid than their own uneven keys\), (\d+) left to software")
-# A case's environment that leaves every motion set to the movers, the path before OptiX's motion carried them.
+# How an -rtcores on run's timed build carried its scene's motion (FTRACE_RTCORES_DEBUG's line, optix_render.cpp):
+# the sets on OptiX's motion transforms, those of them on a finer grid than their own uneven keys, those left to the
+# movers' software test, the deforming triangles on motion geometry, and the movers by kind -- triangles, instances,
+# the rest (spheres, isosurfaces and curve segments, movers always).
+MOTION_LINE = re.compile(r"\[rtcores\] motion built in \d+ ms: (\d+) sets on OptiX's motion transforms \(up to \d+ "
+                         r"keys; (\d+) of them on a finer grid than their own uneven keys\), (\d+) left to software "
+                         r"\(\d+ for the key budget\), (\d+) deforming triangles on motion geometry; movers tested in "
+                         r"software: (\d+) triangles, (\d+) instances, (\d+) spheres")
+# A case's environment that leaves everything that moves to the movers' software test; and one where OptiX's
+# motion fails half built (FTRACE_RTCORES_FAIL_MOTION), which the build must leave to the movers, warning why.
 SOFTWARE = {"FTRACE_RTCORES_MOTION_SOFTWARE": "1"}
+FAIL_MOTION = {"FTRACE_RTCORES_FAIL_MOTION": "1"}
 
 
 def carried(name, out, env):
     """Whether an -rtcores on run of case `name` (FTRACE_RTCORES_DEBUG=1, its output `out`, its environment `env`)
-    carried its motion as the case means to -- a case named for motion: its sets on OptiX's motion transforms
-    (motion2's, a finer grid through its uneven keys among them), or under SOFTWARE every one left to the movers.
-    Says so where not."""
+    carried its motion as the case means to -- a case named for motion, its scene MOTION's or MOTION2's, each with a
+    deforming mesh: its sets on OptiX's motion transforms (motion2's, a finer grid through its uneven keys among
+    them), its deforming mesh on motion geometry, and no triangle or instance among the movers; or under SOFTWARE
+    everything that moves a mover, and under FAIL_MOTION too, the build saying OptiX's motion failed. Says so where
+    not."""
     if "motion" not in name:
         return True
     found = MOTION_LINE.findall(out)
     if not found:
         print("%-7s printed no line of how its motion was carried" % name)
         return False
-    native, regridded, software = map(int, found[-1])
-    if (env or {}).get("FTRACE_RTCORES_MOTION_SOFTWARE") == "1":
-        good = native == 0 and software > 0
+    native, regridded, software, deform, tris, insts, _ = map(int, found[-1])
+    failed = (env or {}).get("FTRACE_RTCORES_FAIL_MOTION") == "1"
+    if failed and "[rtcores] warning: OptiX's motion could not be built (a failure asked for" not in out:
+        print("%-7s did not warn that OptiX's motion could not be built" % name)
+        return False
+    if failed or (env or {}).get("FTRACE_RTCORES_MOTION_SOFTWARE") == "1":
+        good = native == 0 and software > 0 and deform == 0 and tris > 0
     else:
-        good = native > 0 and software == 0 and (regridded > 0 or "motion2" not in name)
+        good = (native > 0 and software == 0 and deform > 0 and tris == 0 and insts == 0 and
+                (regridded > 0 or "motion2" not in name))
     if not good:
-        print("%-7s carried its motion %d sets on transforms (%d on a finer grid), %d left to software"
-              % (name, native, regridded, software))
+        print("%-7s carried its motion %d sets on transforms (%d on a finer grid), %d left to software, %d deforming "
+              "triangles on motion geometry; movers %d triangles, %d instances"
+              % (name, native, regridded, software, deform, tris, insts))
     return good
 
 
@@ -664,6 +680,7 @@ def main():
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
     scenes["motionsw"] = scenes["motion"] + (SOFTWARE,)   # its environment, on both routes
+    scenes["motionfail"] = scenes["motion2"] + (FAIL_MOTION,)
     scenes["gallery"] = (os.path.join(ROOT, "scenes", "gallery.ftsl"), ["-spp", "64", "-r", "320", "180"])
 
     # The photon passes: modes M and S, -rtcores on against off.
@@ -713,6 +730,7 @@ def main():
         "A_gel": (scenes["gel"][0], "A", ["-n", "2000000"]),
         "B_gelshapes": (foot["gelshapes"], "B", ["-n", "2000000"]),
         "B_motiongel": (foot["motiongel"], "B", ["-n", "2000000"]),
+        "B_motiongelsw": (foot["motiongel"], "B", ["-n", "2000000"], ("",), SOFTWARE),
         "B_motiondecl": (foot["motiondecl"], "B", ["-n", "2000000"]),
         "B_sphere": (scenes["sphere"][0], "B", ["-n", "2000000"]),
         "B_mirrors": (foot["mirrors"], "B", ["-n", "2000000"]),

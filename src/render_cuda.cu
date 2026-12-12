@@ -5398,8 +5398,10 @@ bool cudaMemInfo(size_t* freeB, size_t* totalB) {
 // that build), a scene it renders, and its programs prepared -- the driver's compile, before any chunk is timed,
 // and a failure the CUDA kernel takes over from -- those for motion where its paths carry a time (`timed`,
 // cudaCameraTimed). False with why. renderBackwardCuda and the
-// VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part.
-static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std::string& why) {
+// VRAM preflight's route (cudaBackwardRoute) both ask, so they cannot part. The programs in `prog`, where given
+// (the traversable they may enter is their variant's).
+static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std::string& why,
+                              optixrender::Prepared* prog = nullptr) {
     if (const char* no = rtCoresBarred()) {
         why = no;
         return false;
@@ -5411,10 +5413,10 @@ static bool backwardOnRtCores(const Scene& scene, bool whitted, bool timed, std:
     // Its stack sized for the split loops if the render may split at dispersion (-herosplit: outside mode W,
     // DScene::bkHeroSplit), and for the hair code if the scene has hair: the most it can need, which the VRAM
     // preflight weighs. renderBackwardCuda sizes it for what the render can reach once its hero bundle is known.
-    optixrender::Prepared prog;   // the most a render of the scene can need; the render readies its own
+    optixrender::Prepared own;   // the most a render of the scene can need; the render readies its own
     return optixrender::supports(scene, why) &&
            optixrender::prepare(optixrender::kBackward, sizeof(gpu::DOtLaunch),
-                                optixrender::reachOf(scene, hero::gSplit, timed), prog, why);
+                                optixrender::reachOf(scene, hero::gSplit, timed), prog ? *prog : own, why);
 }
 // Whether launches of OptiX family `family` -- the photon passes' (forward) or the gathers' -- trace on the RT
 // cores (-rtcores; RT-MODES): not barred (rtCoresBarred), a scene the build renders, and the family's programs
@@ -6592,12 +6594,11 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
     // Mode R on the RT cores (-rtcores; GPU-RT-CORES), decided before anything is allocated: a refusal under
     // -rtcores on leaves nothing behind. Said whenever the decision differs from the last said.
     unsigned long long otHandle = 0;
+    optixrender::Prepared otDecided;   // the programs it was decided with, whose traversable it takes
     {
         std::string why;
-        const bool timed = cudaCameraTimed(scene, cam);
-        if (backwardOnRtCores(scene, whitted != nullptr, timed, why))
-            otHandle = optixrender::traversable(
-                scene, optixrender::motionPrograms(optixrender::reachOf(scene, false, timed)), why);
+        if (backwardOnRtCores(scene, whitted != nullptr, cudaCameraTimed(scene, cam), why, &otDecided))
+            otHandle = optixrender::traversable(scene, otDecided.variant == 1, why);
         if (!otHandle && g_rtCores == 2)
             throw std::runtime_error("-rtcores on: mode R cannot trace this scene on the RT cores: " + why);
         static std::string told;
@@ -6709,6 +6710,8 @@ Film renderBackwardCuda(const Scene& scene, const Camera& cam, int resX, int res
                                                        cudaCameraTimed(scene, cam)),
                                   otProg, why))
             rtFallBack("its stack: " + why);
+        else if (otProg.variant != otDecided.variant)   // its traversable is the decided programs' variant's
+            rtFallBack("its programs are not those its traversable was built for");
     }
     if (otHandle) {
         std::string why;

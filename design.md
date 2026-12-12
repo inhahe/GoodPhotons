@@ -14374,7 +14374,9 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>`, `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>`,
   `FTRACE_RTCORES_FAIL_BDPT_LAUNCH=<n>` and `FTRACE_RTCORES_FAIL_VCM_LAUNCH=<n>` fail the process's n-th photon,
   gather, BDPT or VCM launch as a failed launch
-  does (`otFailAsked`; the failure paths, `otRouteFailed`, which check_rtcores takes). The VRAM preflight weighs
+  does (`otFailAsked`; the failure paths, `otRouteFailed`, which check_rtcores takes). `FTRACE_RTCORES_MOTION_SOFTWARE=1`
+  leaves everything that moves to the movers, and `FTRACE_RTCORES_FAIL_MOTION=1` fails OptiX's motion half built,
+  so the timed build takes its way back to them (*Motion* above). The VRAM preflight weighs
   what a launch reserves -- that stack and its module's base (*What a launch reserves*) -- for every thread the card
   holds (`mostLocalOf` reads `optixrender::reserveBytesPerThread` for the route's OptiX entry), as it weighs a CUDA kernel's local memory -- the route's alone: a launch that fails
   after the render's buffers are sized falls back to a CUDA kernel whose local memory may be more (kBackward 23
@@ -14469,39 +14471,50 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   launch index's slot, `DOtThread::motionU`, read by `threadIdx` in what the walks inline) meets what moves
   where its time has it. The two are kept apart by visibility mask (`optixtrace::kMaskInstant` and
   `kMaskTimed`, against `kRayMaskInstant` and `kRayMaskTimed`), so neither runs an any-hit program to pass
-  the other's geometry by. `Accel::build`:
-  * **At the instant.** The world's geometry AS holds the still triangles alone: a moving or deforming one
-    is there inactive (NaN corners, which OptiX never meets and which keep its number). Each motion set's
-    triangles get a geometry AS of their own, and the deforming triangles one of theirs, numbered as the
-    scene numbers them (`primitiveIndexOffset`) so a hit is still instance 0's `prim`. A moving instance
-    stands where it is (`kMaskInstant`).
-  * **At the path's time, on OptiX's own motion.** A motion set (`Scene::motionSets`) is one matrix motion
-    transform, over that same geometry AS or, where the set holds more, over an instance AS of its own. That
-    instance AS holds the set's triangles, its deforming triangles' motion geometry ASs (a key count each)
-    and its moving instances placed where they stand at the instant. The set's keys are not evenly spaced
-    (the loader adds keys where blending strays: ftsl.h moveChildren), and OptiX's are. So the transform
-    takes `evenSteps` + 1 keys: the set's poses at the even times j / N of the fewest steps N whose grid
-    holds every key time. Between two grid times the set moves linearly, as between two of its keys, so
-    OptiX's blend of the 3x4 entries is `dMotionAt`'s own and the pose is exact. Deforming triangles in no
-    set are motion geometry ASs alone (their vertex keys are evenly spaced already). The graph is up to
-    four deep (IAS, transform, IAS, GAS).
-  * **The movers.** Moving spheres, isosurfaces and curves stay movers, as does a set whose keys no grid of
-    `kMaxMotionSteps` (4096) holds (said once a build; `MotionCounts`). They are boxes over the whole
-    interval (`Scene::moverBoxes`) in a geometry AS of their own, whose intersection program
-    (`__intersection__mover`) runs the CUDA walk's timed tests (`dIntersectTriNow`, `dIntersectOtherNow`).
-    Its record is kept in the launch index's slot (`DOtSlot`) with the solid its triangle bounds
-    (`kOtBounds`). A moving custom primitive at the instant is passed by in the custom intersection
-    program (`dOtStillHere`).
+  the other's geometry by. The acceleration structures come in two parts:
+  * **At the instant (`Accel::build`, `top`).** The world's geometry AS holds the still triangles alone: a
+    moving or deforming one is there inactive (NaN corners, which OptiX never meets and which keep its
+    number). The moving and deforming triangles get geometry ASs of their own, every set's together (a build
+    for each set would cost a moving scene rendered at its instant a build a group), numbered as the scene
+    numbers them (`primitiveIndexOffset`) so a hit is still instance 0's `prim`. A moving instance stands
+    where it is. All under `kMaskInstant`; `top` holds no transform, so the programs that hold the time
+    still enter it.
+  * **Chunks.** A group of triangles is split into as few geometry ASs as keep the inactive ones between them
+    from outnumbering them (`Builder::parts`): a group whose triangles lie apart in the scene's order, around
+    another group or a large mesh, costs its own triangles' room, which a motion GAS pays once a key.
+  * **At the path's time (`Accel::buildTimed`, `topTimed`).** Built on the first route that asks for the
+    programs for motion (`optixrender::traversable(scene, forMotion)`), so a moving scene rendered at its
+    instant -- an animation without a shutter -- builds none of it; `top` and the build's serial stand.
+    A motion set (`Scene::motionSets`) is one matrix motion transform. Its keys are not evenly spaced (the
+    loader adds keys where blending strays: ftsl.h moveChildren), and OptiX's are, so the transform takes
+    `evenSteps` + 1 keys: the set's poses at the even times j / N of the fewest steps N whose grid holds
+    every key time. Between two grid times the set moves linearly, as between two of its keys, so OptiX's
+    blend of the 3x4 entries is `dMotionAt`'s own and the pose is exact. Its children are built then: its
+    triangles' geometry ASs, its deforming meshes' motion geometry ASs. Where the set holds one part -- a
+    geometry AS of its triangles, a deforming mesh's motion geometry AS, one instance -- the transform is
+    over that part, the part's placement taken into its keys (an instance's `toWorld`) and its instance id
+    the transform's. Otherwise it is over an instance AS of the set's own, holding them all. Deforming
+    triangles in no set are motion geometry ASs alone (their vertex keys are evenly spaced already). The
+    graph is up to `optixtrace::kMaxMotionGraphDepth` (4) deep: IAS, transform, IAS, GAS.
+  * **The movers.** Moving spheres, isosurfaces and curves stay movers, as do a set whose keys no grid of
+    `kMaxMotionSteps` (4096) holds and a set past the scene's budget of keys (each said once a build;
+    `MotionCounts`). Each primitive is marked as it is placed on OptiX's motion, and a moving primitive
+    unmarked is a mover. Movers are boxes over the whole interval (`Scene::moverBoxes`) in a geometry AS of
+    their own, whose intersection program (`__intersection__mover`) runs the CUDA walk's timed tests
+    (`dIntersectTriNow`, `dIntersectOtherNow`). Its record is kept in the launch index's slot (`DOtSlot`)
+    with the solid its triangle bounds (`kOtBounds`). A moving custom primitive at the instant is passed by
+    in the custom intersection program (`dOtStillHere`). Where OptiX's motion cannot be built (device
+    memory, say), the timed part is built again with everything that moves a mover, and a warning names
+    why (`MotionCounts::fellBack`). `FTRACE_RTCORES_MOTION_SOFTWARE=1` asks for that path.
   * **The record.** A triangle hit by a timed query is rebuilt where that time has it (`dOtTriRecord`).
     The scene's own triangle is posed by `dTriNowFill`, the tail of `dIntersectTriNow`, at OptiX's
     barycentrics, which an affine map keeps. An instance's triangle is made at the instant along the ray
     carried back there, then carried out (`dHitToMoved`), as the movers' test does.
   * **The programs.** Timed queries pass the path's time to `optixTraverse` (`dOtRayTime`). The programs for
-    motion compile with `usesMotionBlur` and `OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY`, depth
-    `kMaxGraphDepth`. The others keep single-level instancing, so a build makes two instance ASs: `top`
-    over what a query without a time meets, and `topTimed` over that and the timed geometry
-    (`Accel::handle(timed)`). `optixrender::traversable(scene, forMotion)` hands each route the one its
-    programs may enter (`motionPrograms`).
+    motion compile with `usesMotionBlur` and `OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY`, their stack sized for
+    the graph's depth. The others keep single-level instancing and enter `top` (`Accel::handle(timed)`).
+    Each route takes the handle of the programs it prepared (`Prepared::variant`; mode R checks the two
+    agree, `otDecided`).
   * **Cost.** A scene that holds still pays nothing: it renders with the programs whose time is constant. The
     programs for motion's compile options cost still geometry 0-3 % (`FTRACE_RTCORES_MOTION=1` on still scenes
     against 0.468.2: rtbench_meshes mode R +1.0 %, gallery 0, rtbench_meshes mode D +2.8 %).

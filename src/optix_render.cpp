@@ -135,9 +135,6 @@ const int kVcmCameraRaygenCalls[] = FT_OT_RG_CALLS_vcmCamera;
 // The deepest chain of direct calls a pipeline is linked for, with room to spare (tools/optix_dc_graph.py
 // prints each family's). Its stack is sized from the frames along the heaviest chain (linkPipeline).
 constexpr unsigned kMaxDcDepth = 16;
-// The deepest traversable the programs for motion enter (optixtrace::Accel::build): the instance AS, a set's motion
-// transform, its own instance AS, a geometry AS.
-constexpr unsigned kMaxGraphDepth = 4;
 static_assert(kMaxDcDepth >= FT_OT_RG_DEPTH_backward && kMaxDcDepth >= FT_OT_RG_DEPTH_forward &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_gather && kMaxDcDepth >= FT_OT_RG_DEPTH_sppmVisible &&
                   kMaxDcDepth >= FT_OT_RG_DEPTH_sppmGather && kMaxDcDepth >= FT_OT_RG_DEPTH_bdpt &&
@@ -420,7 +417,7 @@ unsigned envUInt(const char* name, unsigned fallback, unsigned lo, unsigned hi) 
 }
 // The threads to compile on: every core, as far as the free memory allows -- a compile holds a few hundred MB
 // a thread at once (9 GB at the peak over 32) -- or one under FTRACE_RTCORES_ONETHREAD.
-bool envSet(const char* name);
+using optixcore::envSet;
 unsigned compileThreads() {
     if (envSet("FTRACE_RTCORES_ONETHREAD")) return 1;
     unsigned n = std::max(1u, std::thread::hardware_concurrency());
@@ -436,11 +433,6 @@ unsigned compileThreads() {
 #endif
     return n;
 }
-bool envSet(const char* name) {
-    const char* v = std::getenv(name);
-    return v && *v && *v != '0';
-}
-
 void logToStderr(unsigned level, const char* tag, const char* msg, void*) {
     std::fprintf(stderr, "[optix %u %s] %s\n", level, tag, msg);
 }
@@ -565,7 +557,7 @@ bool loadPart(OptixDeviceContext ctx, Programs& s, Family family, Variant v, uns
         OptixPipelineCompileOptions& pco = s.pco;
         pco = OptixPipelineCompileOptions{};
         // The programs for motion trace a time through OptiX's motion transforms and motion geometry (the timed
-        // traversable, optixtrace::Accel::handle), a graph up to kMaxGraphDepth deep; the others an instance AS
+        // traversable, optixtrace::Accel::handle), a graph up to kMaxMotionGraphDepth deep; the others an instance AS
         // over geometry ASs alone, which OptiX traverses the faster for knowing it.
         pco.usesMotionBlur = v == kMoving ? 1 : 0;
         pco.traversableGraphFlags = v == kMoving ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY
@@ -840,20 +832,38 @@ unsigned long long traversable(const Scene& scene, bool forMotion, std::string& 
         if (debugging())
             std::printf("[rtcores] acceleration structures built in %.0f ms\n",
                         1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        s.scene = &scene;
+        s.sceneGen = scene.generation;
+        s.sceneBuild = scene.buildCount;
+    }
+    // What a query with a time meets, built on the first asking for it (the same build: the serial stands, and so
+    // does every handle given out).
+    if (forMotion && !s.accel.handle(true)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!s.accel.buildTimed(err)) return 0;
         const optixtrace::MotionCounts& mc = s.accel.motion();
-        // Said once a build, unless asked for (FTRACE_RTCORES_MOTION_SOFTWARE): a cost the render's speed may show.
+        // Said once a build, where they cost the render's speed and were not asked for.
+        if (!mc.fellBack.empty())
+            std::fprintf(stderr, "[rtcores] warning: OptiX's motion could not be built (%s): the RT cores test "
+                                 "everything that moves one by one where a path's time has it\n",
+                         mc.fellBack.c_str());
         if (mc.software > 0 && !envSet("FTRACE_RTCORES_MOTION_SOFTWARE"))
             std::printf("[rtcores] %d of the scene's %d moving groups of triangles or instances have keys at times "
                         "no even grid of up to %d steps holds: the RT cores test their triangles one by one where a "
                         "path's time has them\n",
-                        mc.software, mc.native + mc.software, optixtrace::kMaxMotionSteps);
-        if (debugging() && mc.native + mc.software > 0)
-            std::printf("[rtcores] motion: %d sets on OptiX's motion transforms (up to %d keys; %d of them on a "
-                        "finer grid than their own uneven keys), %d left to software, %d movers tested in software\n",
-                        mc.native, mc.mostKeys, mc.regridded, mc.software, mc.movers);
-        s.scene = &scene;
-        s.sceneGen = scene.generation;
-        s.sceneBuild = scene.buildCount;
+                        mc.software, mc.native + mc.software + mc.budget, optixtrace::kMaxMotionSteps);
+        if (mc.budget > 0)
+            std::printf("[rtcores] %d of the scene's moving groups of triangles or instances are past the keys "
+                        "OptiX's motion is given a scene: the RT cores test their triangles one by one where a "
+                        "path's time has them\n", mc.budget);
+        if (debugging())
+            std::printf("[rtcores] motion built in %.0f ms: %d sets on OptiX's motion transforms (up to %d keys; %d "
+                        "of them on a finer grid than their own uneven keys), %d left to software (%d for the key "
+                        "budget), %d deforming triangles on motion geometry; movers tested in software: %d "
+                        "triangles, %d instances, %d spheres, isosurfaces and curve segments\n",
+                        1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                        mc.native, mc.mostKeys, mc.regridded, mc.software + mc.budget, mc.budget, mc.deformTris,
+                        mc.moverTris, mc.moverInstances, mc.moverOthers);
     }
     if (serial) *serial = s.accelSerial;
     return s.accel.handle(forMotion);
@@ -882,12 +892,12 @@ const int* movers(unsigned& n) {
 namespace {
 // Pipeline `pl` (family `family`, variant `v`) with its stack set for `reach`: a no-op where it already is.
 // Its traversable's depth: the instance AS, then a geometry AS; for the programs for motion up to
-// kMaxGraphDepth. Set before a render's launches, which take it as they are queued.
+// optixtrace::kMaxMotionGraphDepth. Set before a render's launches, which take it as they are queued.
 bool sizeStack(Pipeline& pl, Family family, Variant v, unsigned reach, std::string& err) {
     if (pl.reach == (int)reach) return true;
     const unsigned chain = reach & kChainReaches;
     if (!check(optixPipelineSetStackSize(pl.pipe, pl.dcTrav, pl.dcState[chain], pl.cont,
-                                         v == kMoving ? kMaxGraphDepth : 2),
+                                         v == kMoving ? optixtrace::kMaxMotionGraphDepth : 2),
                "optixPipelineSetStackSize", err)) {
         pl.reach = -1;
         pl.stackBytes = pl.reserveBytes = 0;

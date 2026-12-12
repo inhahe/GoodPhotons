@@ -4,6 +4,8 @@
 #endif
 #include "optix_core.h"
 
+#include <cstdlib>
+
 #include <cuda_runtime.h>
 #include <optix.h>
 #include <optix_function_table_definition.h>
@@ -37,5 +39,10 @@ bool init(std::string& err) {
 }
 
 bool usedCuda() { return g_usedCuda; }
+
+bool envSet(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && *v != '0';
+}
 
 }  // namespace optixcore

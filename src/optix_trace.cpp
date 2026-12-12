@@ -129,63 +129,48 @@ bool supports(const Scene& scene, std::string& why, bool renderBuild) {
 
 // ---- Accel -------------------------------------------------------------------------------------------
 
-struct Accel::Impl {
-    // What traversal reads: the geometry ASs (the scene's own triangles, each Blas's, the custom primitives', the
-    // movers', and the moving sets' and deforming triangles'), the sets' own instance ASs, the instances and the
-    // motion transforms. The instance ASs the rays enter: `top` over what a query without a time may meet,
-    // `topTimed` over that and what only a query with a time meets (0 until a build has succeeded; `top` where
-    // nothing does).
-    std::vector<DevBuf> held;
-    DevBuf ias, iasTimed;
-    OptixTraversableHandle top = 0, topTimed = 0;
-    DevBuf movers;          // the movers' global primitive numbers (Accel::movers)
-    unsigned nMovers = 0;
-    MotionCounts motion;
+namespace {
+
+// A box as OptiX takes it: in float, padded by a rounding of its coordinates' size so it still holds its primitive.
+OptixAabb toOptix(const Aabb& b) {
+    const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) + std::fabs(b.hi.x) +
+                               std::fabs(b.hi.y) + std::fabs(b.hi.z)) + 1e-7;
+    return OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
+                     (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)};
+}
+
+// Some of the scene's own triangles in a geometry AS: its handle (0 for none), whether a triangle in it takes the
+// filtered record (whose any-hit program runs), and the triangles it holds, by the scene's number.
+struct TriPart {
+    OptixTraversableHandle h = 0;
+    bool filters = false;
+    std::vector<int> tris;
 };
 
-Accel::Accel() : impl_(new Impl) {}
-Accel::~Accel() { delete impl_; }
-OptixTraversableHandle Accel::handle(bool timed) const { return timed ? impl_->topTimed : impl_->top; }
-const MotionCounts& Accel::motion() const { return impl_->motion; }
+// An instance of an acceleration structure and the transform that places it, in double: a set's transform
+// takes it into its keys where the instance is all the set holds.
+struct Placed {
+    OptixInstance oi;
+    Affine toWorld;
+};
 
-const int* Accel::movers(unsigned& n) const {
-    n = impl_->nMovers;
-    return n ? (const int*)impl_->movers.p : nullptr;
-}
-
-size_t Accel::bytes() const {
-    size_t b = impl_->ias.bytes + impl_->iasTimed.bytes;
-    for (const DevBuf& g : impl_->held) b += g.bytes;
-    return b;
-}
-
-void Accel::release() {
-    impl_->top = impl_->topTimed = 0;
-    impl_->held.clear();
-    impl_->ias.release();
-    impl_->iasTimed.release();
-    impl_->movers.release();
-    impl_->nMovers = 0;
-    impl_->motion = MotionCounts{};
-}
-
-bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild) {
-    release();
-    Impl& m = *impl_;
-    std::string why;
-    if (!supports(scene, why, renderBuild)) {
-        err = "OptiX does not trace this scene: " + why;
-        return false;
-    }
+// What an acceleration structure's builds share: the context, the scene, whether it is the render build's (its
+// pipeline's hit records and visibility masks), where the device memory traversal reads goes, and the error.
+struct Builder {
+    OptixDeviceContext ctx;
+    const Scene& scene;
+    bool renderBuild;
+    std::vector<DevBuf>& held;
+    std::string& err;
 
     // A geometry AS of triangles: their corners at each of `verts.size()` keys spread evenly over the interval
-    // (one: holding still; more: a motion GAS, OptiX blending the corners between keys as Scene::deformedCorners
-    // does), the first numbered `primOffset` (optixGetPrimitiveIndex). A triangle whose corners are NaN is
-    // inactive: OptiX never meets it, and it keeps its number. `filtered`, where given, a byte a triangle, says
-    // which take the record of those a query may pass by (kHitTriFiltered, after kHitTri) -- whose any-hit
-    // program runs, where the rest keep it off. Its handle, 0 where it holds no triangle.
-    auto buildGas = [&](const std::vector<std::vector<float3>>& verts, const std::vector<unsigned char>* filtered,
-                        unsigned primOffset, OptixTraversableHandle& handle) -> bool {
+    // (one: holding still; more: a motion GAS, OptiX blending the corners between keys as
+    // Scene::deformedCorners does), the first numbered `primOffset` (optixGetPrimitiveIndex). A triangle whose
+    // corners are NaN is inactive: OptiX never meets it, and it keeps its number. `filtered`, where given, a byte a
+    // triangle, says which take the record of those a query may pass by (kHitTriFiltered, after kHitTri) -- whose
+    // any-hit program runs, where the rest keep it off.
+    bool gas(const std::vector<std::vector<float3>>& verts, const std::vector<unsigned char>* filtered,
+             unsigned primOffset, OptixTraversableHandle& handle) {
         handle = 0;
         const size_t nv = verts.empty() ? 0 : verts[0].size();
         if (nv == 0) return true;
@@ -224,38 +209,38 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         mo.timeEnd = 1.0f;
         DevBuf out;
         if (!buildAccel(ctx, &in, 1, out, handle, err, verts.size() > 1 ? &mo : nullptr)) return false;
-        m.held.push_back(std::move(out));
+        held.push_back(std::move(out));
         return true;
-    };
+    }
     // An asset's triangles (Blas::tris), every one, holding still.
-    auto buildBlas = [&](const std::vector<Tri>& tris, OptixTraversableHandle& handle) -> bool {
+    bool blasGas(const std::vector<Tri>& tris, OptixTraversableHandle& handle) {
         std::vector<std::vector<float3>> v(1);
         v[0].reserve(tris.size() * 3);
         for (const Tri& t : tris) pushTri(v[0], t);
-        return buildGas(v, nullptr, 0, handle);
-    };
-    // The scene's own triangles [lo, hi) that `keep` keeps, numbered as the scene numbers them, the rest
-    // inactive (buildGas): where they stand at the instant (their own corners), or with `keys` > 1 at their
-    // vertex keys (Tri::vkeys: deforming, each kept one with that many). The render build gives those whose
-    // material hides from the camera the filtered record; `filters` says whether any does.
-    const float nan = std::numeric_limits<float>::quiet_NaN();
-    const float3 none = make_float3(nan, nan, nan);
-    auto hidden = [&](const Tri& t) {
+        return gas(v, nullptr, 0, handle);
+    }
+    bool hidden(const Tri& t) const {
         return renderBuild && t.matId >= 0 && (size_t)t.matId < scene.mats.size() &&
                scene.mats[(size_t)t.matId].hideCamera;
-    };
-    auto buildSceneTris = [&](size_t lo, size_t hi, const auto& keep, int keys, OptixTraversableHandle& handle,
-                              bool& filters) -> bool {
-        handle = 0;
-        filters = false;
+    }
+    // The scene's triangles `kept[0 .. n)` (ascending) in one geometry AS, numbered as the scene numbers them --
+    // the span between the first and the last, the rest of it inactive (gas) -- where they stand at the instant
+    // (their own corners), or with `keys` > 1 at their vertex keys (Tri::vkeys: deforming, each with that many).
+    // Those whose material hides from the camera take the filtered record.
+    bool chunk(const int* kept, size_t n, int keys, TriPart& out) {
+        out = TriPart{};
+        if (n == 0) return true;
+        const size_t lo = (size_t)kept[0], hi = (size_t)kept[n - 1] + 1;
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float3 none = make_float3(nan, nan, nan);
         std::vector<std::vector<float3>> v((size_t)std::max(keys, 1));
         for (std::vector<float3>& k : v) k.reserve((hi - lo) * 3);
         std::vector<unsigned char> filtered(scene.camHiddenAny && renderBuild ? hi - lo : 0, 0);
-        bool any = false;
+        size_t next = 0;
         for (size_t i = lo; i < hi; ++i) {
             const Tri& t = scene.tris[i];
-            const bool in = keep(i);
-            any = any || in;
+            const bool in = next < n && (size_t)kept[next] == i;
+            if (in) ++next;
             for (size_t k = 0; k < v.size(); ++k) {
                 if (!in) {
                     for (int c = 0; c < 3; ++c) v[k].push_back(none);
@@ -270,18 +255,40 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
             }
             if (in && !filtered.empty() && hidden(t)) {
                 filtered[i - lo] = 1;
-                filters = true;
+                out.filters = true;
             }
         }
-        if (!any) return true;
-        return buildGas(v, filters ? &filtered : nullptr, (unsigned)lo, handle);
-    };
-
+        out.tris.assign(kept, kept + n);
+        return gas(v, out.filters ? &filtered : nullptr, (unsigned)lo, out.h);
+    }
+    // The scene's triangles `kept` (ascending) in as few geometry ASs as keep the inactive triangles between them
+    // (chunk) from outnumbering them: a gap joins the run before it while the run's inactive ones stay within its
+    // kept ones and a little more, so a group whose triangles lie apart in the scene's order -- around another
+    // group, a large mesh between two of its pieces -- costs its own triangles' room, whatever the span (a motion
+    // GAS pays that room once a key).
+    bool parts(const std::vector<int>& kept, int keys, std::vector<TriPart>& out) {
+        out.clear();
+        constexpr size_t kSlack = 256;   // the inactive triangles a run takes whatever its size
+        size_t a = 0;
+        while (a < kept.size()) {
+            size_t b = a + 1, pad = 0;
+            while (b < kept.size()) {
+                const size_t gap = (size_t)(kept[b] - kept[b - 1] - 1);
+                if (pad + gap > (b - a) + kSlack) break;
+                pad += gap;
+                ++b;
+            }
+            out.emplace_back();
+            if (!chunk(kept.data() + a, b - a, keys, out.back())) return false;
+            a = b;
+        }
+        return true;
+    }
     // An instance of `h` placed by `toWorld`: `id` its OptixInstance::instanceId (optix_trace_shared.h's Hit::inst;
     // the scene's own triangles' 0 wherever they are placed), `mask` the queries that see it (kMaskStill unless it
     // moves; the render build's), any-hit off unless `anyHit` (its geometry's flags deciding).
-    auto instance = [&](OptixTraversableHandle h, const Affine& toWorld, unsigned id, unsigned sbtOffset,
-                        unsigned mask, bool anyHit) {
+    Placed instance(OptixTraversableHandle h, const Affine& toWorld, unsigned id, unsigned sbtOffset, unsigned mask,
+                    bool anyHit) const {
         OptixInstance oi{};
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) oi.transform[4 * r + c] = (float)toWorld.m[3 * r + c];
@@ -294,47 +301,127 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
         oi.visibilityMask = renderBuild ? mask : 255u;
         oi.flags = anyHit ? OPTIX_INSTANCE_FLAG_NONE : OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
         oi.traversableHandle = h;
-        return oi;
-    };
-    // What a query without a time may meet (both instance ASs), and what only one with a time meets (`timed`:
-    // the movers' geometry, and the moving sets' and deforming triangles' on OptiX's motion).
-    std::vector<OptixInstance> inst, timed;
+        return Placed{oi, toWorld};
+    }
+    // An instance AS over `in` (OptiX copies the instances in: their buffer goes with the build).
+    bool ias(const std::vector<Placed>& in, DevBuf& out, OptixTraversableHandle& h) {
+        std::vector<OptixInstance> oi;
+        oi.reserve(in.size());
+        for (const Placed& p : in) oi.push_back(p.oi);
+        DevBuf buf;
+        if (!buf.upload(oi.data(), oi.size() * sizeof(OptixInstance), err)) return false;
+        OptixBuildInput bi{};
+        bi.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+        bi.instanceArray.instances = buf.p;
+        bi.instanceArray.numInstances = (unsigned)oi.size();
+        return buildAccel(ctx, &bi, 1, out, h, err);
+    }
+};
 
-    // The scene's own triangles that hold still (`renderBuild`: a moving or deforming one is the moving sets'
-    // geometry's, below, and inactive here).
+}  // namespace
+
+struct Accel::Impl {
+    // What traversal reads, held for the build's life: the geometry ASs, the sets' own instance ASs and the motion
+    // transforms -- the still part's (build) apart from the timed part's (buildTimed), which a failure lets go
+    // alone. The instance ASs the rays enter: `top` over what a query without a time may meet, `topTimed` over
+    // that and what only a query with a time meets (each 0 until built; `top` where nothing moves).
+    std::vector<DevBuf> held, heldTimed;
+    DevBuf ias, iasTimed;
+    OptixTraversableHandle top = 0, topTimed = 0;
+    DevBuf movers;          // the movers' global primitive numbers (Accel::movers)
+    unsigned nMovers = 0;
+    MotionCounts motion;
+    // What the timed part is built from: the build's context and scene, whether it is the render build's, what
+    // `top` holds, the assets' geometry ASs, and each motion set's triangles that move rigidly, by the scene's
+    // number.
+    OptixDeviceContext ctx = nullptr;
+    const Scene* built = nullptr;
+    bool renderBuild = false;
+    std::vector<Placed> inst;
+    std::vector<OptixTraversableHandle> blas;
+    std::vector<std::vector<int>> rigid;
+    std::string timedError;   // why the timed part could not be built, once it could not
+
+    void releaseTimed() {
+        topTimed = 0;
+        heldTimed.clear();
+        iasTimed.release();
+        movers.release();
+        nMovers = 0;
+        motion = MotionCounts{};
+    }
+    bool buildTimed(bool software, std::string& err);
+};
+
+Accel::Accel() : impl_(new Impl) {}
+Accel::~Accel() { delete impl_; }
+OptixTraversableHandle Accel::handle(bool timed) const { return timed ? impl_->topTimed : impl_->top; }
+const MotionCounts& Accel::motion() const { return impl_->motion; }
+
+const int* Accel::movers(unsigned& n) const {
+    n = impl_->nMovers;
+    return n ? (const int*)impl_->movers.p : nullptr;
+}
+
+size_t Accel::bytes() const {
+    size_t b = impl_->ias.bytes + impl_->iasTimed.bytes + impl_->movers.bytes;
+    for (const DevBuf& g : impl_->held) b += g.bytes;
+    for (const DevBuf& g : impl_->heldTimed) b += g.bytes;
+    return b;
+}
+
+void Accel::release() {
+    Impl& m = *impl_;
+    m.releaseTimed();
+    m.top = 0;
+    m.held.clear();
+    m.ias.release();
+    m.ctx = nullptr;
+    m.built = nullptr;
+    m.timedError.clear();
+    m.inst.clear();
+    m.blas.clear();
+    m.rigid.clear();
+}
+
+bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild) {
+    release();
+    Impl& m = *impl_;
+    std::string why;
+    if (!supports(scene, why, renderBuild)) {
+        err = "OptiX does not trace this scene: " + why;
+        return false;
+    }
+    Builder b{ctx, scene, renderBuild, m.held, err};
+    std::vector<Placed>& inst = m.inst;
+
+    // The scene's own triangles that hold still (a moving or deforming one, in the render build, is the moving
+    // sets' geometry's, below).
     const size_t nT = scene.tris.size();
     const bool moves = renderBuild && scene.hasMotion();
-    auto triMoves = [&](size_t i) { return moves && (scene.tris[i].motion >= 0 || scene.tris[i].vkeys >= 0); };
     {
-        OptixTraversableHandle world = 0;
-        bool filters = false;
-        if (!buildSceneTris(0, nT, [&](size_t i) { return !triMoves(i); }, 0, world, filters)) return false;
-        if (world) inst.push_back(instance(world, Affine::identity(), 0, kHitTri, kMaskStill, filters));
+        std::vector<int> still;
+        still.reserve(nT);
+        for (size_t i = 0; i < nT; ++i)
+            if (!moves || (scene.tris[i].motion < 0 && scene.tris[i].vkeys < 0)) still.push_back((int)i);
+        std::vector<TriPart> world;
+        if (!b.parts(still, 0, world)) return false;
+        for (const TriPart& p : world) inst.push_back(b.instance(p.h, Affine::identity(), 0, kHitTri, kMaskStill,
+                                                                 p.filters));
     }
-    std::vector<OptixTraversableHandle> blas(scene.blasList.size(), 0);
-    for (size_t b = 0; b < scene.blasList.size(); ++b)
-        if (!buildBlas(scene.blasList[b].tris, blas[b])) return false;
-    auto blasOf = [&](const MeshInstance& mi) -> OptixTraversableHandle {
-        return mi.blasId >= 0 && mi.blasId < (int)blas.size() ? blas[(size_t)mi.blasId] : 0;
-    };
+    m.blas.assign(scene.blasList.size(), 0);
+    for (size_t k = 0; k < scene.blasList.size(); ++k)
+        if (!b.blasGas(scene.blasList[k].tris, m.blas[k])) return false;
     for (size_t k = 0; k < scene.instances.size(); ++k) {
         const MeshInstance& mi = scene.instances[k];
-        if (!blasOf(mi)) continue;
-        inst.push_back(instance(blasOf(mi), mi.toWorld, (unsigned)k + 1, kHitTri,
-                                mi.motion >= 0 ? kMaskInstant : kMaskStill, false));
+        if (mi.blasId < 0 || mi.blasId >= (int)m.blas.size() || !m.blas[(size_t)mi.blasId]) continue;
+        inst.push_back(b.instance(m.blas[(size_t)mi.blasId], mi.toWorld, (unsigned)k + 1, kHitTri,
+                                  mi.motion >= 0 ? kMaskInstant : kMaskStill, false));
     }
     // The custom primitives (`renderBuild`: the render build tests them in its intersection program): spheres,
     // isosurfaces, curve segments, a build input each in one geometry AS, in that order (the device's
     // dOtKindOfInput), each box the scene's tree boxes the primitive in (Scene::primBox), padded for the float
     // it is stored in. Placed on the custom records (kHitCustom, a build input each).
-    // A box as OptiX takes it: in float, padded by a rounding of its coordinates' size so it still holds its
-    // primitive.
-    auto toOptix = [](const Aabb& b) {
-        const double pad = 1e-6 * (std::fabs(b.lo.x) + std::fabs(b.lo.y) + std::fabs(b.lo.z) + std::fabs(b.hi.x) +
-                                   std::fabs(b.hi.y) + std::fabs(b.hi.z)) + 1e-7;
-        return OptixAabb{(float)(b.lo.x - pad), (float)(b.lo.y - pad), (float)(b.lo.z - pad),
-                         (float)(b.hi.x + pad), (float)(b.hi.y + pad), (float)(b.hi.z + pad)};
-    };
     if (renderBuild) {
         const size_t nS = scene.spheres.size(), nI = scene.implicits.size(), nC = scene.curveSegs.size();
         auto aabb = [&](size_t g) { return toOptix(scene.primBox(g)); };
@@ -380,252 +467,269 @@ bool Accel::build(OptixDeviceContext ctx, const Scene& scene, std::string& err, 
             m.held.push_back(std::move(out));
             static_assert(kHitCustomKinds == 3, "a record for each kind of custom primitive there may be");
             // Any-hit as the geometry flags above decide.
-            inst.push_back(instance(h, Affine::identity(), (unsigned)scene.instances.size() + 1, kHitCustom,
-                                    kMaskStill, true));
+            inst.push_back(b.instance(h, Affine::identity(), (unsigned)scene.instances.size() + 1, kHitCustom,
+                                      kMaskStill, true));
         }
     }
-
-    // What moves (`renderBuild`). A query without a time meets it where it stands at the instant: a moving set's
-    // triangles in a geometry AS of the set's own, the deforming triangles in one of theirs, a moving instance
-    // where it stands (above), each under kMaskInstant. A query with a time meets it where the path's time has
-    // it, under kMaskTimed: a moving set (Scene::motionSets) by a matrix motion transform of evenSteps + 1 keys
-    // -- its poses at even times, which the keys' blend passes through exactly -- over the set's triangles'
-    // geometry AS (that same one), or where the set holds more, over an instance AS of its own of them all: its
-    // deforming triangles' motion geometry ASs (a key count each), its moving instances placed where they stand
-    // at the instant. Deforming triangles in no set: their motion geometry ASs alone. A hit on any is the
-    // scene's triangle (instance 0, primitive numbers the scene's) or the instance's, and the record is made
-    // where the path's time has it (render_cuda_dev.cuh, dOtTriRecord). What is left -- a moving sphere,
-    // isosurface or curve, and a set whose keys no even grid of kMaxMotionSteps holds -- is a mover, below.
-    // FTRACE_RTCORES_MOTION_SOFTWARE=1: everything that moves is a mover, as before OptiX's motion carried it --
-    // to measure what that gains, and for check_rtcores to take the movers' path.
-    const char* swEnv = std::getenv("FTRACE_RTCORES_MOTION_SOFTWARE");
-    const bool software = swEnv && *swEnv && *swEnv != '0';
-    std::vector<int> stepsOf(scene.motionSets.size(), 0);
-    // Whether OptiX's motion carries motion set `set`'s primitives (-1: a deforming triangle's in no set).
-    auto onMotion = [&](int set) { return set < 0 ? !software : stepsOf[(size_t)set] > 0; };
+    // What moves, where it stands at the instant (kMaskInstant): the moving and deforming triangles in geometry
+    // ASs of their own, every set's together -- a set's transform carries a set's alone (buildTimed), built where
+    // a query with a time is asked for. (A moving instance stands where it is, above; a moving custom primitive in
+    // the custom geometry.)
     if (moves) {
-        const size_t nSets = scene.motionSets.size();
-        // The span of the scene's triangles each part holds: a set's rigid ones, a (set, key count)'s deforming
-        // ones (set -1: in none), and every deforming one's (their instant geometry).
-        struct Span {
-            size_t lo = SIZE_MAX, hi = 0;
-            void add(size_t i) { lo = std::min(lo, i); hi = std::max(hi, i + 1); }
-        };
-        std::vector<Span> rigid(nSets);
-        std::map<std::pair<int, int>, Span> deform;
-        Span deformAll;
-        // Whether a set holds what a transform would carry: triangles, rigid or deforming, or an instance.
-        std::vector<bool> carries(nSets, false);
+        m.rigid.assign(scene.motionSets.size(), {});
+        std::vector<int> moving;
         for (size_t i = 0; i < nT; ++i) {
             const Tri& t = scene.tris[i];
-            if (t.vkeys >= 0) {
-                deform[{t.motion, t.vkeyCount}].add(i);
-                deformAll.add(i);
-                if (t.motion >= 0 && t.vkeyCount >= 2) carries[(size_t)t.motion] = true;
-            } else if (t.motion >= 0) {
-                rigid[(size_t)t.motion].add(i);
-                carries[(size_t)t.motion] = true;
-            }
+            if (t.motion < 0 && t.vkeys < 0) continue;
+            moving.push_back((int)i);
+            if (t.vkeys < 0) m.rigid[(size_t)t.motion].push_back((int)i);
         }
-        for (const MeshInstance& mi : scene.instances)
-            if (mi.motion >= 0 && blasOf(mi)) carries[(size_t)mi.motion] = true;
-        long long allSteps = 0;
-        for (size_t s = 0; s < nSets; ++s) {
-            if (!carries[s]) continue;   // its spheres, isosurfaces and curves are movers whatever its keys
-            const MotionKeys& mk = scene.motionSets[s];
-            const int steps =
-                software ? 0 : evenSteps(&scene.motionT[(size_t)mk.first], mk.keys, kMaxMotionSteps);
-            if (steps > 0 && allSteps + steps <= kMaxAllSteps) {
-                stepsOf[s] = steps;
-                allSteps += steps;
-                ++m.motion.native;
-                m.motion.mostKeys = std::max(m.motion.mostKeys, steps + 1);
-                if (steps + 1 != mk.keys) ++m.motion.regridded;
-            } else {
-                ++m.motion.software;
-            }
-        }
-        // At the instant.
-        std::vector<OptixTraversableHandle> rigidGas(nSets, 0);
-        std::vector<bool> rigidFilters(nSets, false);
-        for (size_t s = 0; s < nSets; ++s) {
-            if (rigid[s].lo >= rigid[s].hi) continue;
-            bool f = false;
-            if (!buildSceneTris(rigid[s].lo, rigid[s].hi,
-                                [&](size_t i) { return scene.tris[i].motion == (int)s && scene.tris[i].vkeys < 0; },
-                                0, rigidGas[s], f))
-                return false;
-            rigidFilters[s] = f;
-            if (rigidGas[s]) inst.push_back(instance(rigidGas[s], Affine::identity(), 0, kHitTri, kMaskInstant, f));
-        }
-        if (deformAll.lo < deformAll.hi) {
-            OptixTraversableHandle h = 0;
-            bool f = false;
-            if (!buildSceneTris(deformAll.lo, deformAll.hi, [&](size_t i) { return scene.tris[i].vkeys >= 0; }, 0,
-                                h, f))
-                return false;
-            if (h) inst.push_back(instance(h, Affine::identity(), 0, kHitTri, kMaskInstant, f));
-        }
-        // At the path's time: each (set, key count)'s deforming triangles on their keys, those of a set past
-        // kMaxMotionSteps left to the movers.
-        std::vector<std::vector<OptixInstance>> setParts(nSets);
-        for (const auto& [key, span] : deform) {
-            const int set = key.first, keys = key.second;
-            if (keys < 2 || !onMotion(set)) continue;
-            OptixTraversableHandle h = 0;
-            bool f = false;
-            if (!buildSceneTris(span.lo, span.hi,
-                                [&](size_t i) {
-                                    const Tri& t = scene.tris[i];
-                                    return t.vkeys >= 0 && t.motion == set && t.vkeyCount == keys;
-                                },
-                                keys, h, f))
-                return false;
-            if (!h) continue;
-            if (set < 0) timed.push_back(instance(h, Affine::identity(), 0, kHitTri, kMaskTimed, f));
-            else setParts[(size_t)set].push_back(instance(h, Affine::identity(), 0, kHitTri, 255u, f));
-        }
-        for (size_t k = 0; k < scene.instances.size(); ++k) {
-            const MeshInstance& mi = scene.instances[k];
-            if (mi.motion >= 0 && blasOf(mi) && onMotion(mi.motion))
-                setParts[(size_t)mi.motion].push_back(
-                    instance(blasOf(mi), mi.toWorld, (unsigned)k + 1, kHitTri, 255u, false));
-        }
-        // Each set's transform, over its triangles' geometry AS where that is all it holds, else over an instance
-        // AS of its parts; the transforms in one buffer, each at OptiX's alignment.
-        struct Placed { size_t at; bool anyHit; };
-        std::vector<Placed> placed;
-        std::vector<unsigned char> xf;
-        for (size_t s = 0; s < nSets; ++s) {
-            const int steps = stepsOf[s];
-            if (steps == 0) continue;
-            OptixTraversableHandle child = 0;
-            bool anyHit = true;   // an instance AS's own instances decide
-            if (setParts[s].empty()) {
-                child = rigidGas[s];
-                anyHit = rigidFilters[s];
-            } else {
-                if (rigidGas[s])
-                    setParts[s].push_back(instance(rigidGas[s], Affine::identity(), 0, kHitTri, 255u, rigidFilters[s]));
-                DevBuf ib;
-                if (!ib.upload(setParts[s].data(), setParts[s].size() * sizeof(OptixInstance), err)) return false;
-                OptixBuildInput in{};
-                in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
-                in.instanceArray.instances = ib.p;
-                in.instanceArray.numInstances = (unsigned)setParts[s].size();
-                DevBuf out;
-                if (!buildAccel(ctx, &in, 1, out, child, err)) return false;
-                m.held.push_back(std::move(ib));
-                m.held.push_back(std::move(out));
-            }
-            if (!child) continue;
-            const size_t bytes = sizeof(OptixMatrixMotionTransform) + (size_t)(steps - 1) * 12 * sizeof(float);
-            const size_t at = (xf.size() + OPTIX_TRANSFORM_BYTE_ALIGNMENT - 1) & ~(OPTIX_TRANSFORM_BYTE_ALIGNMENT - 1);
-            xf.resize(at + bytes, 0);
-            OptixMatrixMotionTransform* t = reinterpret_cast<OptixMatrixMotionTransform*>(xf.data() + at);
-            t->child = child;
-            t->motionOptions.numKeys = (unsigned short)(steps + 1);
-            t->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;   // held at its first and last pose outside [0, 1]
-            t->motionOptions.timeBegin = 0.0f;
-            t->motionOptions.timeEnd = 1.0f;
-            // The keys run on past the struct's two (optix_types.h).
-            float* key = reinterpret_cast<float*>(xf.data() + at + offsetof(OptixMatrixMotionTransform, transform));
-            for (int j = 0; j <= steps; ++j) {
-                const Affine D = scene.motionAt((int)s, (double)j / (double)steps);
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 3; ++c) key[12 * j + 4 * r + c] = (float)D.m[3 * r + c];
-                }
-                key[12 * j + 3] = (float)D.t.x;
-                key[12 * j + 7] = (float)D.t.y;
-                key[12 * j + 11] = (float)D.t.z;
-            }
-            placed.push_back(Placed{at, anyHit});
-        }
-        if (!placed.empty()) {
-            DevBuf xb;
-            if (!xb.upload(xf.data(), xf.size(), err)) return false;
-            for (const Placed& p : placed) {
-                OptixTraversableHandle h = 0;
-                if (!check(optixConvertPointerToTraversableHandle(ctx, xb.p + p.at,
-                                                                  OPTIX_TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM, &h),
-                           "optixConvertPointerToTraversableHandle", err))
-                    return false;
-                timed.push_back(instance(h, Affine::identity(), 0, kHitTri, kMaskTimed, p.anyHit));
-            }
-            m.held.push_back(std::move(xb));
-        }
+        std::vector<TriPart> instant;
+        if (!b.parts(moving, 0, instant)) return false;
+        for (const TriPart& p : instant)
+            inst.push_back(b.instance(p.h, Affine::identity(), 0, kHitTri, kMaskInstant, p.filters));
     }
-    auto native = [&](int g) {
-        if (g < (int)nT) {
-            const Tri& t = scene.tris[(size_t)g];
-            if (t.vkeys >= 0 && t.vkeyCount < 2) return false;
-            return (t.motion >= 0 || t.vkeys >= 0) && onMotion(t.motion);
-        }
-        const int k = g - (int)(nT + scene.spheres.size() + scene.implicits.size() + scene.curveSegs.size());
-        if (k < 0) return false;
-        const MeshInstance& mi = scene.instances[(size_t)k];
-        return mi.motion >= 0 && onMotion(mi.motion) && blasOf(mi) != 0;
-    };
-
-    // The movers -- every primitive that moves or deforms, of any kind, but those above -- each boxed over the
-    // whole interval (Scene::moverBoxes), in a geometry AS of their own that only a query with a time sees
-    // (kMaskTimed), tested where its time has them by the movers' intersection program (the CUDA walk's
-    // dIntersectTriNow and dIntersectOtherNow). Any-hit on, as for the curves: a moving soft fibre too.
-    if (moves) {
-        std::vector<int> others, prims, keep;
-        std::vector<Aabb> otherBox, sweep;
-        scene.movingOthers(others, otherBox);
-        scene.moverBoxes(0.0, 1.0, others, otherBox, sweep, prims);
-        std::vector<OptixAabb> moverBoxes;
-        for (size_t j = 0; j < prims.size(); ++j) {
-            if (native(prims[j])) continue;
-            keep.push_back(prims[j]);
-            moverBoxes.push_back(toOptix(sweep[j]));
-        }
-        m.motion.movers = (int)keep.size();
-        if (!keep.empty()) {
-            DevBuf buf;
-            if (!buf.upload(moverBoxes.data(), moverBoxes.size() * sizeof(OptixAabb), err)) return false;
-            if (!m.movers.upload(keep.data(), keep.size() * sizeof(int), err)) return false;
-            m.nMovers = (unsigned)keep.size();
-            const unsigned moverFlags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
-            OptixBuildInput in{};
-            in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
-            in.customPrimitiveArray.aabbBuffers = &buf.p;
-            in.customPrimitiveArray.numPrimitives = (unsigned)moverBoxes.size();
-            in.customPrimitiveArray.flags = &moverFlags;
-            in.customPrimitiveArray.numSbtRecords = 1;
-            OptixTraversableHandle h = 0;
-            DevBuf out;
-            if (!buildAccel(ctx, &in, 1, out, h, err)) return false;
-            m.held.push_back(std::move(out));
-            timed.push_back(instance(h, Affine::identity(), (unsigned)scene.instances.size() + 2, kHitMover,
-                                     kMaskTimed, true));
-        }
-    }
-    if (inst.empty()) {   // a query without a time meets everything there is somewhere
+    if (inst.empty()) {
         err = "the scene has nothing to trace";
         return false;
     }
-    // One buffer of instances: those both instance ASs hold, then the timed one's own.
-    std::vector<OptixInstance> all(inst);
-    all.insert(all.end(), timed.begin(), timed.end());
-    DevBuf instances;
-    if (!instances.upload(all.data(), all.size() * sizeof(OptixInstance), err)) return false;
-    auto buildIas = [&](size_t n, DevBuf& out, OptixTraversableHandle& h) {
-        OptixBuildInput in{};
-        in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
-        in.instanceArray.instances = instances.p;
-        in.instanceArray.numInstances = (unsigned)n;
-        return buildAccel(ctx, &in, 1, out, h, err);
-    };
-    OptixTraversableHandle top = 0, topTimed = 0;
-    if (!buildIas(inst.size(), m.ias, top)) return false;
-    if (timed.empty()) topTimed = top;
-    else if (!buildIas(all.size(), m.iasTimed, topTimed)) return false;
-    m.held.push_back(std::move(instances));
+    OptixTraversableHandle top = 0;
+    if (!b.ias(inst, m.ias, top)) return false;
     m.top = top;
-    m.topTimed = topTimed;
+    m.topTimed = moves ? 0 : top;   // a scene that moves: buildTimed's
+    m.ctx = ctx;
+    m.built = &scene;
+    m.renderBuild = renderBuild;
+    return true;
+}
+
+bool Accel::buildTimed(std::string& err) {
+    Impl& m = *impl_;
+    if (m.topTimed) return true;
+    if (!m.top || !m.built) {
+        err = "no acceleration structure built";
+        return false;
+    }
+    if (!m.timedError.empty()) {
+        err = m.timedError;
+        return false;
+    }
+    const bool software = optixcore::envSet("FTRACE_RTCORES_MOTION_SOFTWARE");
+    if (m.buildTimed(software, err)) return true;
+    // What failed (device memory, say) is OptiX's motion's: everything that moves left to the movers' program,
+    // which needs little beside the movers' boxes.
+    const std::string first = err;
+    m.releaseTimed();
+    if (software || !m.buildTimed(true, err)) {
+        m.releaseTimed();
+        err = m.timedError = first;
+        return false;
+    }
+    m.motion.fellBack = first;
+    return true;
+}
+
+// The timed part (Accel::buildTimed): `software`, everything that moves a mover.
+bool Accel::Impl::buildTimed(bool software, std::string& err) {
+    const Scene& scene = *built;
+    Builder b{ctx, scene, renderBuild, heldTimed, err};
+    MotionCounts& mc = motion;
+    mc = MotionCounts{};
+    const size_t nT = scene.tris.size(), nSets = scene.motionSets.size();
+    const size_t iBase = nT + scene.spheres.size() + scene.implicits.size() + scene.curveSegs.size();
+    auto blasOf = [&](const MeshInstance& mi) -> OptixTraversableHandle {
+        return mi.blasId >= 0 && mi.blasId < (int)blas.size() ? blas[(size_t)mi.blasId] : 0;
+    };
+    // By global primitive number, whether OptiX's motion carries it -- set as each is placed, so a moving
+    // primitive is a mover exactly where it is not.
+    std::vector<char> carried(iBase + scene.instances.size(), 0);
+    auto mark = [&](const std::vector<int>& g) {
+        for (int k : g) carried[(size_t)k] = 1;
+    };
+    // The deforming triangles by (set, key count), set -1 their own in no set.
+    std::map<std::pair<int, int>, std::vector<int>> deform;
+    for (size_t i = 0; i < nT; ++i) {
+        const Tri& t = scene.tris[i];
+        if (t.vkeys >= 0 && t.vkeyCount >= 2) deform[{t.motion, t.vkeyCount}].push_back((int)i);
+    }
+    // Each set that holds what a transform carries -- triangles, a deforming mesh, an instance -- its even steps
+    // (evenSteps), 0 where it is left to the movers.
+    std::vector<bool> holds(nSets, false);
+    for (size_t s = 0; s < nSets; ++s) holds[s] = !rigid[s].empty();
+    for (const auto& kv : deform)
+        if (kv.first.first >= 0) holds[(size_t)kv.first.first] = true;
+    for (const MeshInstance& mi : scene.instances)
+        if (mi.motion >= 0 && blasOf(mi)) holds[(size_t)mi.motion] = true;
+    std::vector<int> steps(nSets, 0);
+    long long allSteps = 0;
+    for (size_t s = 0; s < nSets; ++s) {
+        if (!holds[s]) continue;   // its spheres, isosurfaces and curves are movers whatever its keys
+        const MotionKeys& mk = scene.motionSets[s];
+        const int n = software ? 0 : evenSteps(&scene.motionT[(size_t)mk.first], mk.keys, kMaxMotionSteps);
+        if (n == 0) {
+            ++mc.software;
+        } else if (allSteps + n > kMaxAllSteps) {
+            ++mc.budget;
+        } else {
+            steps[s] = n;
+            allSteps += n;
+            ++mc.native;
+            mc.mostKeys = std::max(mc.mostKeys, n + 1);
+            if (n + 1 != mk.keys) ++mc.regridded;
+        }
+    }
+
+    // What only a query with a time meets (kMaskTimed), and each set's parts under its transform, with the
+    // primitives they carry.
+    std::vector<Placed> timed;
+    std::vector<std::vector<Placed>> parts(nSets);
+    std::vector<std::vector<int>> holding(nSets);
+    for (const auto& [key, kept] : deform) {
+        const int set = key.first, keys = key.second;
+        if (set >= 0 ? steps[(size_t)set] == 0 : software) continue;
+        std::vector<TriPart> ps;
+        if (!b.parts(kept, keys, ps)) return false;
+        for (const TriPart& p : ps) {
+            if (set < 0) {
+                timed.push_back(b.instance(p.h, Affine::identity(), 0, kHitTri, kMaskTimed, p.filters));
+                mark(p.tris);
+                mc.deformTris += (int)p.tris.size();
+            } else {
+                parts[(size_t)set].push_back(b.instance(p.h, Affine::identity(), 0, kHitTri, 255u, p.filters));
+                holding[(size_t)set].insert(holding[(size_t)set].end(), p.tris.begin(), p.tris.end());
+            }
+        }
+    }
+    for (size_t s = 0; s < nSets; ++s) {
+        if (steps[s] == 0) continue;
+        std::vector<TriPart> ps;
+        if (!b.parts(rigid[s], 0, ps)) return false;
+        for (const TriPart& p : ps) {
+            parts[s].push_back(b.instance(p.h, Affine::identity(), 0, kHitTri, 255u, p.filters));
+            holding[s].insert(holding[s].end(), p.tris.begin(), p.tris.end());
+        }
+    }
+    for (size_t k = 0; k < scene.instances.size(); ++k) {
+        const MeshInstance& mi = scene.instances[k];
+        if (mi.motion < 0 || !blasOf(mi) || steps[(size_t)mi.motion] == 0) continue;
+        parts[(size_t)mi.motion].push_back(b.instance(blasOf(mi), mi.toWorld, (unsigned)k + 1, kHitTri, 255u, false));
+        holding[(size_t)mi.motion].push_back((int)(iBase + k));
+    }
+    // FTRACE_RTCORES_FAIL_MOTION=1: OptiX's motion fails here, its geometry half built, as device memory running out
+    // would fail it -- for check_rtcores to take Accel::buildTimed's way back to the movers.
+    if (!software && optixcore::envSet("FTRACE_RTCORES_FAIL_MOTION")) {
+        err = "a failure asked for (FTRACE_RTCORES_FAIL_MOTION)";
+        return false;
+    }
+    // Each set's matrix motion transform: its poses at steps + 1 even times, which blend as its own keys do. Over
+    // its one part where it holds one -- the part's own placement taken into the keys, its id and any-hit the
+    // transform's instance's -- else over an instance AS of its parts (the graph's fourth level:
+    // kMaxMotionGraphDepth). The transforms in one buffer, each at OptiX's alignment.
+    struct Transform {
+        size_t at;
+        unsigned id;
+        bool anyHit;
+    };
+    std::vector<Transform> xfs;
+    std::vector<unsigned char> xf;
+    for (size_t s = 0; s < nSets; ++s) {
+        const int n = steps[s];
+        if (n == 0 || parts[s].empty()) continue;
+        OptixTraversableHandle child = 0;
+        Affine below = Affine::identity();
+        unsigned id = 0;
+        bool anyHit = true;   // an instance AS's own instances decide
+        if (parts[s].size() == 1) {
+            const Placed& p = parts[s][0];
+            child = p.oi.traversableHandle;
+            below = p.toWorld;
+            id = p.oi.instanceId;
+            anyHit = (p.oi.flags & OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT) == 0;
+        } else {
+            DevBuf out;
+            if (!b.ias(parts[s], out, child)) return false;
+            heldTimed.push_back(std::move(out));
+        }
+        const size_t bytes = sizeof(OptixMatrixMotionTransform) + (size_t)(n - 1) * 12 * sizeof(float);
+        const size_t at = (xf.size() + OPTIX_TRANSFORM_BYTE_ALIGNMENT - 1) & ~(OPTIX_TRANSFORM_BYTE_ALIGNMENT - 1);
+        xf.resize(at + bytes, 0);
+        OptixMatrixMotionTransform* t = reinterpret_cast<OptixMatrixMotionTransform*>(xf.data() + at);
+        t->child = child;
+        t->motionOptions.numKeys = (unsigned short)(n + 1);
+        t->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;   // held at its first and last pose outside [0, 1]
+        t->motionOptions.timeBegin = 0.0f;
+        t->motionOptions.timeEnd = 1.0f;
+        // The keys run on past the struct's two (optix_types.h).
+        float* key = reinterpret_cast<float*>(xf.data() + at + offsetof(OptixMatrixMotionTransform, transform));
+        for (int j = 0; j <= n; ++j) {
+            const Affine D = scene.motionAt((int)s, (double)j / (double)n).compose(below);
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) key[12 * j + 4 * r + c] = (float)D.m[3 * r + c];
+            }
+            key[12 * j + 3] = (float)D.t.x;
+            key[12 * j + 7] = (float)D.t.y;
+            key[12 * j + 11] = (float)D.t.z;
+        }
+        xfs.push_back(Transform{at, id, anyHit});
+        mark(holding[s]);
+        for (int g : holding[s])
+            if (g < (int)nT) mc.deformTris += scene.tris[(size_t)g].vkeys >= 0 ? 1 : 0;
+    }
+    if (!xfs.empty()) {
+        DevBuf xb;
+        if (!xb.upload(xf.data(), xf.size(), err)) return false;
+        for (const Transform& x : xfs) {
+            OptixTraversableHandle h = 0;
+            if (!check(optixConvertPointerToTraversableHandle(ctx, xb.p + x.at,
+                                                              OPTIX_TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM, &h),
+                       "optixConvertPointerToTraversableHandle", err))
+                return false;
+            timed.push_back(b.instance(h, Affine::identity(), x.id, kHitTri, kMaskTimed, x.anyHit));
+        }
+        heldTimed.push_back(std::move(xb));
+    }
+
+    // The movers -- every primitive that moves or deforms that OptiX's motion does not carry -- each boxed over the
+    // whole interval (Scene::moverBoxes), in a geometry AS of their own (kMaskTimed), tested where its time has
+    // them by the movers' intersection program (the CUDA walk's dIntersectTriNow and dIntersectOtherNow). Any-hit
+    // on, as for the curves: a moving soft fibre too.
+    std::vector<int> others, prims, keep;
+    std::vector<Aabb> otherBox, sweep;
+    scene.movingOthers(others, otherBox);
+    scene.moverBoxes(0.0, 1.0, others, otherBox, sweep, prims);
+    std::vector<OptixAabb> boxes;
+    for (size_t j = 0; j < prims.size(); ++j) {
+        const int g = prims[j];
+        if (carried[(size_t)g]) continue;
+        keep.push_back(g);
+        boxes.push_back(toOptix(sweep[j]));
+        (g < (int)nT ? mc.moverTris : g >= (int)iBase ? mc.moverInstances : mc.moverOthers) += 1;
+    }
+    if (!keep.empty()) {
+        DevBuf buf;
+        if (!buf.upload(boxes.data(), boxes.size() * sizeof(OptixAabb), err)) return false;
+        if (!movers.upload(keep.data(), keep.size() * sizeof(int), err)) return false;
+        nMovers = (unsigned)keep.size();
+        const unsigned moverFlags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
+        OptixBuildInput in{};
+        in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+        in.customPrimitiveArray.aabbBuffers = &buf.p;
+        in.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
+        in.customPrimitiveArray.flags = &moverFlags;
+        in.customPrimitiveArray.numSbtRecords = 1;
+        OptixTraversableHandle h = 0;
+        DevBuf out;
+        if (!buildAccel(ctx, &in, 1, out, h, err)) return false;
+        heldTimed.push_back(std::move(out));
+        timed.push_back(b.instance(h, Affine::identity(), (unsigned)scene.instances.size() + 2, kHitMover, kMaskTimed,
+                                   true));
+    }
+    // The timed instance AS: what `top` holds, and the timed geometry.
+    std::vector<Placed> all(inst);
+    all.insert(all.end(), timed.begin(), timed.end());
+    OptixTraversableHandle h = 0;
+    if (!b.ias(all, iasTimed, h)) return false;
+    topTimed = h;
     return true;
 }
 

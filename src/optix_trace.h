@@ -41,18 +41,26 @@ constexpr unsigned kHitTri = 0, kHitTriFiltered = 1, kHitCustom = 2, kHitCustomK
 // `why` given another reason: appended, after a semicolon where it holds one already.
 void addReason(std::string& why, const char* reason);
 
-// How a render build's acceleration structures carry what moves (Accel::build): of the motion sets that hold what a
-// transform carries (triangles, a deforming mesh, an instance), those on OptiX's matrix motion transforms
-// (`native`, the most keys one has) and those whose keys no even grid holds or that FTRACE_RTCORES_MOTION_SOFTWARE
-// leaves there (`software`, their primitives movers); and the movers -- those, and every moving sphere,
-// isosurface and curve. `regridded`: the native sets whose keys are not evenly spaced, their
-// transform's keys a finer grid through them.
+// How a render build's timed part carries what moves (Accel::buildTimed). Of the motion sets that hold what a
+// transform carries (triangles, a deforming mesh, an instance): those on OptiX's matrix motion transforms (`native`,
+// the most keys one has, and `regridded` of them whose keys are not evenly spaced, their transform's keys a finer
+// grid through them), those whose keys no even grid holds or that FTRACE_RTCORES_MOTION_SOFTWARE leaves to the
+// movers (`software`), and those past the scene's budget of keys (`budget`). The deforming triangles on motion
+// geometry (`deformTris`). The movers by kind: triangles, instances, and the rest (spheres, isosurfaces, curve
+// segments, which are movers always). `fellBack`: why OptiX's motion could not be built, everything that moves
+// then a mover (empty where it was).
 struct MotionCounts {
-    int native = 0, mostKeys = 0, regridded = 0, software = 0, movers = 0;
+    int native = 0, mostKeys = 0, regridded = 0, software = 0, budget = 0;
+    int deformTris = 0;
+    int moverTris = 0, moverInstances = 0, moverOthers = 0;
+    std::string fellBack;
 };
 // The most even steps a motion set's transform is given (its keys one more): a set whose keys no even grid of so
 // many holds is tested in software.
 constexpr int kMaxMotionSteps = 4096;
+// The deepest traversable graph the timed instance AS makes (Accel::buildTimed): itself, a set's motion transform,
+// the set's own instance AS, a geometry AS. The programs that enter it size their stack for it (optix_render.cpp).
+constexpr unsigned kMaxMotionGraphDepth = 4;
 
 // A scene's acceleration structures, built on the current CUDA device with context `ctx` (the one whose
 // pipelines will trace them). A hit names its triangle by its index in its set: instance id 0 for
@@ -67,18 +75,24 @@ public:
     Accel& operator=(const Accel&) = delete;
 
     // Build `scene`'s, in place of any built before -- for the render build's pipeline (`renderBuild`), its
-    // custom primitives too, and its geometry on that pipeline's hit records (kHitTri...). False, with the
-    // reason in `err`, if it does not support() the scene or a build fails; the handle is then 0.
+    // custom primitives too, and its geometry on that pipeline's hit records (kHitTri...): what a query without a
+    // time meets, the scene at its frame's instant. False, with the reason in `err`, if it does not support() the
+    // scene or a build fails; the handle is then 0.
     bool build(OptixDeviceContext ctx, const Scene& scene, std::string& err, bool renderBuild = false);
+    // Build what a query with a time meets besides, where the scene moves (the render build's): OptiX's motion,
+    // and the movers. Built once a build, on first asking -- a render at the instant asks for none of it -- and
+    // handle() stands meanwhile. Where OptiX's motion cannot be built, everything that moves is a mover
+    // (MotionCounts::fellBack). False, with the reason in `err`, if even that fails; asked again, the same.
+    bool buildTimed(std::string& err);
     // What the rays enter, or 0 before a build has succeeded: for programs that may trace at a path's time
     // (`timed`: those for motion, optixrender's kMoving), what a query with a time meets too -- a graph of
-    // motion transforms, up to four deep, which only programs compiled for motion blur may enter; for any other,
-    // an instance AS over geometry ASs alone.
+    // motion transforms, up to kMaxMotionGraphDepth deep, which only programs compiled for motion blur may enter
+    // (0 until buildTimed); for any other, an instance AS over geometry ASs alone.
     OptixTraversableHandle handle(bool timed = false) const;
-    // What carries the scene's motion, as last built.
+    // What carries the scene's motion, as buildTimed last built it.
     const MotionCounts& motion() const;
     // The movers' global primitive numbers in device memory, a mover's index in the movers' geometry its
-    // place here (`renderBuild`; null, with `n` 0, for a scene that holds still).
+    // place here (buildTimed's; null, with `n` 0, for a scene that holds still or before buildTimed).
     const int* movers(unsigned& n) const;
     // Its device memory, compacted.
     size_t bytes() const;

@@ -15,4 +15,7 @@ bool init(std::string& err);
 // Whether init() has touched CUDA, making the device's primary context current.
 bool usedCuda();
 
+// Whether environment switch `name` is on: set, and neither empty nor starting with '0'.
+bool envSet(const char* name);
+
 }  // namespace optixcore
