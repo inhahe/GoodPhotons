@@ -298,89 +298,73 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
     if window:
         common.append("-window")
     common.extend(extra_args)
-    server = _ShotServer(ftrace, common, outdir / f"{name}_serve_status.txt") if one_process else None
-    try:
-        return _render_frames(ftsl_paths, frames, frame_range, server, ftrace, common, stop, want,
-                              skip_existing, retries, stabilize, outdir, name, extra_args)
-    finally:
-        if server is not None:
-            server.close()
-
-
-def _render_frames(ftsl_paths, frames, frame_range, server, ftrace, common, stop, want, skip_existing, retries,
-                   stabilize, outdir, name, extra_args) -> List[Path]:
-    """render_range's frame loop: each frame through ``server`` (a :class:`_ShotServer`) or, without one, a
-    process of its own with ``common`` and its own flags."""
     pngs: List[Path] = []
-    for i, fp in enumerate(ftsl_paths):
-        png = fp.with_suffix(".png")
-        k = (frame_range[0] if frame_range is not None else 0) + i   # its place on the timeline
-        tag = f"[loom] frame {k + 1}/{frames}"
-        if stop is not None and stop.exists():
-            print(f"{tag}: stop requested -- not starting it", flush=True)
-            return pngs
-        have = checkpoint_spp(png) if want is not None else None
-        # Left by a stop or a Ctrl-C: the frame is not done. An -spp budget does not need it --
-        # the checkpoint's own count says whether the frame finished -- but a -noise or -time
-        # one has nothing else to go by.
-        stopped_mark = Path(str(png) + ".stopped")
-        if skip_existing and png.is_file() and png.stat().st_size > 0:
-            if (have is not None and have >= want) if want is not None else not stopped_mark.exists():
-                if stopped_mark.exists():
-                    stopped_mark.unlink()
-                print(f"{tag}: {png.name} done, skipping", flush=True)
-                pngs.append(png)
-                continue
-            print(f"{tag}: {png.name} is INCOMPLETE "
-                  f"({'no checkpoint' if have is None else f'{have}/{want} spp'}), "
-                  f"re-rendering", flush=True)
-        own0 = ["-in", str(fp), "-o", str(png), "-frame-label", f"frame {k + 1}/{frames}"]
-        for attempt in range(retries + 1):
-            # Continue from whatever the sidecar holds rather than discarding it.  A
-            # mismatched (stale-scene) checkpoint is rejected by ftrace's own identity
-            # guard, which restarts the frame and says so, so this is safe to pass
-            # whenever a usable sidecar exists.
-            #
-            # Note `-spp` is ADDITIONAL samples under `-resume`, not a total: resuming a
-            # 3-spp frame with `-spp 8` renders it to 11.  So ask for exactly the
-            # shortfall, which lands every frame on the same spp.  Because the sample
-            # lattice is indexed by ABSOLUTE sample index, `3 + 5` is bit-identical to a
-            # fresh `8`, so a resumed frame is not merely close to an un-interrupted one --
-            # it is the same image.  That is measured, not assumed: scraps/resume_check.py
-            # checks it by filecmp on both CPU and GPU, and its first run FAILED, which is
-            # how the GPU `-resume` bug (gpuSppChunks never applied prog.sampleBase) was
-            # found.  Requires ftrace >= 0.117.1; see known-issues.md.
-            have_now = checkpoint_spp(png) or 0
-            own = list(own0)   # after the common flags, so its -spp is the one taken
-            if have_now > 0 and want is not None and have_now < want:
-                own += ["-spp", str(want - have_now), "-resume"]
-            elif have_now > 0 and want is None:
-                own.append("-resume")
-            print(f"{tag}"
-                  f"{f' (attempt {attempt + 1}/{retries + 1})' if attempt else ''}: "
-                  f"{' '.join(own if server is not None else [str(ftrace), *common, *own])}", flush=True)
-            try:
-                rc, stopped = (server.frame(own, stop) if server is not None
-                               else _run_frame([str(ftrace), *common, *own], ftrace, stop))
-            except KeyboardInterrupt:
-                stopped_mark.write_text("interrupted before it finished; a rerun resumes it\n",
-                                        encoding="utf-8")
-                raise
-            if stopped or rc == _STOPPED:
-                stopped_mark.write_text("stopped before it finished; a rerun resumes it\n",
-                                        encoding="utf-8")
-                print(f"{tag}: stop requested -- {png.name} keeps what it rendered; "
-                      f"no further frames", flush=True)
+    with (_ShotServer(ftrace, common) if one_process else _FrameProcesses(ftrace, common)) as runner:
+        for i, fp in enumerate(ftsl_paths):
+            png = fp.with_suffix(".png")
+            k = (frame_range[0] if frame_range is not None else 0) + i   # its place on the timeline
+            tag = f"[loom] frame {k + 1}/{frames}"
+            if stop is not None and stop.exists():
+                print(f"{tag}: stop requested -- not starting it", flush=True)
                 return pngs
-            if rc == 0:
-                if stopped_mark.exists():
-                    stopped_mark.unlink()
-                break
-            if attempt == retries:
-                raise RuntimeError(f"ftrace failed on {fp} (exit {rc}) after "
-                                   f"{retries + 1} attempts")
-            print(f"{tag}: exit {rc}, retrying", flush=True)
-        pngs.append(png)
+            have = checkpoint_spp(png) if want is not None else None
+            # Left by a stop or a Ctrl-C: the frame is not done. An -spp budget does not need it --
+            # the checkpoint's own count says whether the frame finished -- but a -noise or -time
+            # one has nothing else to go by.
+            stopped_mark = Path(str(png) + ".stopped")
+            if skip_existing and png.is_file() and png.stat().st_size > 0:
+                if (have is not None and have >= want) if want is not None else not stopped_mark.exists():
+                    if stopped_mark.exists():
+                        stopped_mark.unlink()
+                    print(f"{tag}: {png.name} done, skipping", flush=True)
+                    pngs.append(png)
+                    continue
+                print(f"{tag}: {png.name} is INCOMPLETE "
+                      f"({'no checkpoint' if have is None else f'{have}/{want} spp'}), "
+                      f"re-rendering", flush=True)
+            own0 = ["-in", str(fp), "-o", str(png), "-frame-label", f"frame {k + 1}/{frames}"]
+            for attempt in range(retries + 1):
+                # Continue from whatever the sidecar holds rather than discarding it.  A
+                # mismatched (stale-scene) checkpoint is rejected by ftrace's own identity
+                # guard, which restarts the frame and says so, so this is safe to pass
+                # whenever a usable sidecar exists.
+                #
+                # Note `-spp` is ADDITIONAL samples under `-resume`, not a total: resuming a
+                # 3-spp frame with `-spp 8` renders it to 11.  So ask for exactly the
+                # shortfall, which lands every frame on the same spp -- the same image as one
+                # render of it on the CPU (the sample lattice is indexed by absolute sample
+                # index); on the GPU not yet (known-issues.md GPU-R-RESUME).
+                have_now = checkpoint_spp(png) or 0
+                own = list(own0)   # after the common flags, so its -spp is the one taken
+                if have_now > 0 and want is not None and have_now < want:
+                    own += ["-spp", str(want - have_now), "-resume"]
+                elif have_now > 0 and want is None:
+                    own.append("-resume")
+                print(f"{tag}{f' (attempt {attempt + 1}/{retries + 1})' if attempt else ''}: "
+                      f"{runner.describe(own)}", flush=True)
+                try:
+                    rc, stopped = runner.frame(own, stop)
+                except KeyboardInterrupt:
+                    stopped_mark.write_text("interrupted before it finished; a rerun resumes it\n",
+                                            encoding="utf-8")
+                    raise
+                if stopped or rc == _STOPPED:
+                    stopped_mark.write_text("stopped before it finished; a rerun resumes it\n",
+                                            encoding="utf-8")
+                    print(f"{tag}: stop requested -- {png.name} keeps what it rendered; "
+                          f"no further frames", flush=True)
+                    return pngs
+                if rc == 0:
+                    if stopped_mark.exists():
+                        stopped_mark.unlink()
+                    break
+                runner.failed()   # the retry in a fresh process, whatever this one's failure left behind
+                if attempt == retries:
+                    raise RuntimeError(f"ftrace failed on {fp} (exit {rc}) after "
+                                       f"{retries + 1} attempts")
+                print(f"{tag}: exit {rc}, retrying", flush=True)
+            pngs.append(png)
+    # After the renderer has ended: it would hold its device memory and window beside the re-develops.
     if stabilize:
         stabilize_exposure(pngs, anchor_file=outdir / f"{name}_exposure_anchor.txt",
                            develop_args=_develop_args(extra_args), ftrace=ftrace)
@@ -391,21 +375,65 @@ def _render_frames(ftsl_paths, frames, frame_range, server, ftrace, common, stop
 _STOPPED = 75
 
 
+class _FrameProcesses:
+    """render_range's frames a process each (``one_process=False``): a frame's ftrace has the shot's common flags
+    and the frame's own, and is run by :func:`_run_frame`. The same interface as :class:`_ShotServer`."""
+
+    def __init__(self, ftrace: Path, common: Sequence[str]):
+        self.ftrace, self.common = ftrace, list(common)
+
+    def __enter__(self) -> "_FrameProcesses":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def describe(self, args: Sequence[str]) -> str:
+        return " ".join([str(self.ftrace), *self.common, *(str(a) for a in args)])
+
+    def frame(self, args: Sequence[str], stop: Optional[Path]) -> Tuple[int, bool]:
+        return _run_frame([str(self.ftrace), *self.common, *(str(a) for a in args)], self.ftrace, stop)
+
+    def failed(self) -> None:
+        """A frame failed: its retry is a new process anyway."""
+
+
 class _ShotServer:
     """One ftrace rendering a shot's frames in turn (render_range's ``one_process``): ``ftrace -serve`` with the
     shot's common flags on its command line, each frame's own (``-in``, ``-o``, ``-frame-label``, a resume's
     ``-spp`` and ``-resume``) sent as a ``frame`` request on its stdin, and each frame's end read from the
-    ``-serve-status`` file it appends to. Its output is the console's, as a frame process's was, and it keeps the
-    CUDA and OptiX contexts, the compiled programs and the live window from frame to frame.
+    ``-serve-status`` file it appends to (a temp file of its own, removed when it ends). Its output is the
+    console's, as a frame process's was, and it keeps the CUDA and OptiX contexts, the compiled programs and the
+    live window from frame to frame. A context manager: it ends with the ``with``.
 
     Never killed: a stop is ``ftrace -stop`` (the frame writes its image and checkpoint, and the process ends after
-    it); on Ctrl-C, which the console hands ftrace too, :meth:`frame` waits for the frame to end, then passes the
-    Ctrl-C on. A process that died mid-frame is started again for the next request (a retry)."""
+    it -- or at once if it is waiting for a request); on Ctrl-C, which the console hands ftrace too, :meth:`frame`
+    waits for the frame to end, then ends the process and passes the Ctrl-C on. After a failed frame
+    (:meth:`failed`) or a process that died, the next request starts a new one."""
 
-    def __init__(self, ftrace: Path, common: Sequence[str], status: Path):
-        self.ftrace, self.common, self.status = ftrace, list(common), status
+    _POLL = 0.02   # seconds between looks at the status file: a frame's end is seen within it
+
+    def __init__(self, ftrace: Path, common: Sequence[str]):
+        self.ftrace, self.common = ftrace, list(common)
+        fd, path = tempfile.mkstemp(prefix="ftrace_serve_", suffix=".txt")
+        os.close(fd)
+        self.status = Path(path)
         self.p: Optional[subprocess.Popen] = None
         self.seen = 0   # the status file's lines already read
+
+    def __enter__(self) -> "_ShotServer":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.close()
+        try:
+            self.status.unlink()
+        except OSError:
+            pass
+        return False
+
+    def describe(self, args: Sequence[str]) -> str:
+        return "frame " + " ".join(str(a) for a in args)
 
     def _start(self) -> None:
         self.status.write_text("", encoding="utf-8")
@@ -437,37 +465,49 @@ class _ShotServer:
                 got = self._status()
                 if got is not None:
                     return got[0], got[1] or stop_sent
-                if self.p.poll() is not None:   # it died mid-frame
-                    rc = self.p.returncode or 1
+                if self.p.poll() is not None:   # it ended: its last word may still be in the file
+                    got = self._status()
+                    rc = self.p.returncode
                     self.p = None
-                    return rc, stop_sent
+                    if got is not None:
+                        return got[0], got[1] or stop_sent
+                    return (rc if rc != 0 else 1), stop_sent or rc == _STOPPED
                 if stop is not None and stop.exists() and not stop_sent:
                     subprocess.run([str(self.ftrace), "-stop", str(self.p.pid)], cwd=str(repo_root()))
                     stop_sent = True
-                time.sleep(0.25)
+                time.sleep(self._POLL)
         except KeyboardInterrupt:
             print("[loom] Ctrl-C: waiting for ftrace to write its image and checkpoint", flush=True)
             while True:
                 try:
-                    while self._status() is None and self.p.poll() is None:
-                        time.sleep(0.25)
+                    while self._status() is None and self.p is not None and self.p.poll() is None:
+                        time.sleep(self._POLL)
                     break
                 except KeyboardInterrupt:
                     continue
             self.close()
             raise
 
+    def failed(self) -> None:
+        """A frame failed (not stopped): the process is ended, so a retry starts afresh."""
+        self.close()
+
     def close(self) -> None:
-        """Ends the process once its frame is done (EOF on its stdin)."""
+        """Ends the process once its frame is done (EOF on its stdin), and waits for it."""
         if self.p is None:
             return
-        if self.p.poll() is None:
-            try:
+        try:
+            if self.p.poll() is None:
                 self.p.stdin.write("quit\n")
-                self.p.stdin.close()
-            except OSError:
-                pass
-            self.p.wait()
+            self.p.stdin.close()
+        except (OSError, ValueError):   # a broken pipe, or a stdin a first close() already closed
+            pass
+        while True:
+            try:
+                self.p.wait()
+                break
+            except KeyboardInterrupt:   # never leave it mid-checkpoint
+                continue
         self.p = None
 
 

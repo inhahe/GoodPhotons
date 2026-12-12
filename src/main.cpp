@@ -32206,6 +32206,70 @@ static int run(int argc, char** argv) {
     return sharedWriteFail ? 1 : 0;
 }
 
+// What an allocation the renderer does not size itself running out of HOST memory says (main's catch,
+// and a -serve frame's), and the finish reason it leaves. std::bad_alloc::what() is the bare string
+// "bad allocation", which names neither the buffer nor its size nor the flag that sized it -- so a
+// render that died here used to be diagnosable only by bisecting `-n` by hand. The buffers that
+// actually scale with the command line report themselves (see allocreport.h); this is the backstop
+// for every allocation that does not, and at least points at the knobs instead of at nothing.
+static void reportHostOutOfMemory() {
+    // -1: the catch never learns how big the failed request was, so the verdict rests on our share of
+    // the system's committed memory alone (see memAdvice).
+    const std::string memNote = ftalloc::memAdvice(-1.0);
+    std::fprintf(stderr,
+        "error: out of HOST memory (in an allocation the renderer does not size itself).%s\n"
+        "       The buffers that grow with the command line are, in rough order of size:\n"
+        "         -n <photons>        the photon map: ~%zu bytes per DEPOSITED photon\n"
+        "         -beamcount <n>      the photon-beam map: ~%zu bytes per stored beam\n"
+        "         -beamsplitmax <n>   the SPLIT beam array — the beam map times the mean\n"
+        "                             split factor, usually the largest of the three\n"
+        "         -res / -spp         the film, and one film per selected camera\n"
+        "       Halving -n is the usual first move; -beamcount / -beamsplitmax bound the\n"
+        "       beam side independently of how many photons were traced.\n",
+        memNote.c_str(), sizeof(Photon) + sizeof(Vec3), sizeof(PhotonBeam));
+    noteFinishReason("stopped by an error");
+}
+
+// This process's line in the stop channel (`ftrace -stop`'s listing) said again as `what`: a -serve
+// process names the frame it renders. The start line, which tells it from a process that inherited a
+// dead render's pid, is kept.
+static void stopChannelDescribe(const std::string& what) {
+    if (g_stopRunFile.empty()) return;
+    std::ofstream f(g_stopRunFile, std::ios::trunc);
+    f << what << "\n" << "start " << processStartTicks(ftraceCurrentPid()) << "\n";
+}
+
+// The next request line for -serve, waited for so that a stop from outside (`ftrace -stop`) or a closed
+// live window ends the wait: an idle server answers a stop as a rendering one does. False at the end of
+// stdin, on such a stop, or for a closed window. A line of any length.
+static bool serveNextLine(std::string& line) {
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    const DWORD type = GetFileType(in);
+    for (;;) {
+        if (g_extStopRequested.load()) return false;
+        if (g_showWindow && g_liveWin && g_liveWin->closed()) return false;
+        if (type == FILE_TYPE_PIPE) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(in, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) break;   // data, or the end
+        } else if (type == FILE_TYPE_CHAR) {
+            if (WaitForSingleObject(in, 50) == WAIT_OBJECT_0) break;   // console input (a line, presumably)
+            continue;
+        } else {
+            break;   // a file: always ready
+        }
+        Sleep(20);
+    }
+#endif
+    line.clear();
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), stdin)) {
+        line += buf;
+        if (!line.empty() && line.back() == '\n') return true;
+    }
+    return !line.empty();   // a last line without its newline
+}
+
 // --- Resident preview server (-serve) -----------------------------------------
 // `ftrace -serve -in <scene.ftsl> [render flags…]` keeps the process — and with it
 // the live window, CUDA context, spectral/upsampling tables — resident, re-rendering
@@ -32233,29 +32297,52 @@ static int run(int argc, char** argv) {
 // the same name overrides. With `-serve-status <file>` each such frame, when it ends,
 // appends `<exit code><TAB><stopped 0|1><TAB><its -in>` to that file, for a driver whose
 // stdout is the user's console: the exit code what the frame's own process would have
-// returned (-stop-exit's for a stop). A frame stopped from outside (-stop) is the last.
+// returned (-stop-exit's for a stop). A stop from outside (-stop) ends the process after the
+// frame in progress, or at once when it is waiting for a request (serveNextLine); a frame
+// request that arrives with it is answered as stopped, not rendered. The stop channel names
+// the frame being rendered.
 static int runServe(int argc, char** argv, int inValPos) {
     const char* statusPath = nullptr;   // -serve-status
-    for (int i = 1; i + 1 < argc; ++i)
+    for (int i = 1; i + 1 < argc; ++i) {
         if (!std::strcmp(argv[i], "-serve-status")) statusPath = argv[i + 1];
+        // Read now, not by a frame's parse: a stop before the first frame exits with it too.
+        if (!std::strcmp(argv[i], "-stop-exit")) g_stopExitCode = std::atoi(argv[i + 1]);
+    }
+    // A shot's frame's end in the status file: its exit code, whether it was stopped, its -in.
+    auto status = [&](int frc, bool stopped, const std::string& in) {
+        if (!statusPath) return;
+        if (std::FILE* f = std::fopen(statusPath, "ab")) {
+            std::fprintf(f, "%d\t%d\t%s\n", frc, stopped ? 1 : 0, in.c_str());
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "[serve] cannot append to -serve-status %s\n", statusPath);
+        }
+    };
+    // A frame's render: its exit code, an exception's message or the out-of-memory report said here, as
+    // main() would say them for a process of its own.
+    auto render = [](int ac, char** av) {
+        try {
+            return run(ac, av);
+        } catch (const std::bad_alloc&) {
+            reportHostOutOfMemory();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[serve] error: %s\n", e.what());
+            noteFinishReason("stopped by an error");
+        }
+        return 1;
+    };
     std::printf("[serve] ready\n");
     std::fflush(stdout);
     int rc = 0;
     // Initial render for whatever -in was on the command line (if any).
     if (inValPos >= 0) {
-        rc = run(argc, argv);
+        rc = render(argc, argv);
         std::printf("[serve] done %s\n", argv[inValPos]);
         std::fflush(stdout);
     }
-    // Stream subsequent scene paths from stdin, one per line. std::fgets (not iostream)
-    // keeps this dependency-free and blocks until a line or EOF.
-    std::string pathBuf;
-    char buf[4096];
-    while (true) {
-        // A closed live window means the user dismissed the preview: stop serving.
-        if (g_showWindow && g_liveWin && g_liveWin->closed()) break;
-        if (!std::fgets(buf, sizeof(buf), stdin)) break;             // EOF
-        std::string line(buf);
+    // Stream subsequent requests from stdin, one per line.
+    std::string pathBuf, line;
+    while (serveNextLine(line)) {
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
                                  line.back() == ' '  || line.back() == '\t'))
             line.pop_back();
@@ -32264,7 +32351,6 @@ static int runServe(int argc, char** argv, int inValPos) {
         line = line.substr(s);
         if (line == "quit" || line == "exit") break;
         if (line.compare(0, 6, "frame\t") == 0) {   // a shot's frame, with arguments of its own
-            if (g_extStopRequested.load()) break;
             std::vector<std::string> own;
             for (size_t a = 6;;) {
                 const size_t b = line.find('\t', a);
@@ -32277,31 +32363,24 @@ static int runServe(int argc, char** argv, int inValPos) {
                 if (!std::strcmp(argv[i], "-in") && i + 1 < argc) { ++i; continue; }   // the frame's rules
                 fargv.push_back(argv[i]);
             }
-            std::string in = "(no -in)";
+            std::string in = "(no -in)", out = "(default output)";
             for (size_t k = 0; k < own.size(); ++k) {
                 fargv.push_back(own[k].data());
                 if (own[k] == "-in" && k + 1 < own.size()) in = own[k + 1];
+                if (own[k] == "-o" && k + 1 < own.size()) out = own[k + 1];
             }
             fargv.push_back(nullptr);
-            clearStop();
-            int frc;
-            try {
-                frc = run((int)fargv.size() - 1, fargv.data());
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "[serve] error: %s\n", e.what());
-                frc = 1;
+            if (g_extStopRequested.load()) {   // a stop arrived with the request: the frame is not rendered
+                status(g_stopExitCode != 0 ? g_stopExitCode : 0, true, in);
+                break;
             }
+            stopChannelDescribe(in + " -> " + out);
+            clearStop();
+            int frc = render((int)fargv.size() - 1, fargv.data());
             const bool stopped = g_stopRequested != 0;
             if (frc == 0 && g_stopExitCode != 0 && stopped) frc = g_stopExitCode;   // as main() maps a stop
             rc = frc;
-            if (statusPath) {
-                if (std::FILE* f = std::fopen(statusPath, "ab")) {
-                    std::fprintf(f, "%d\t%d\t%s\n", frc, stopped ? 1 : 0, in.c_str());
-                    std::fclose(f);
-                } else {
-                    std::fprintf(stderr, "[serve] cannot append to -serve-status %s\n", statusPath);
-                }
-            }
+            status(frc, stopped, in);
             std::printf("[serve] done %s\n", in.c_str());
             std::fflush(stdout);
             if (g_extStopRequested.load()) break;   // a stop from outside ends the shot after its frame
@@ -32319,12 +32398,7 @@ static int runServe(int argc, char** argv, int inValPos) {
         // frame", so it must not be cleared and re-entered like a per-frame Ctrl-C.
         if (g_extStopRequested.load()) break;
         clearStop();   // clear any prior clean-stop request before the new frame
-        try {
-            rc = run(argc, argv);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[serve] error: %s\n", e.what());
-            rc = 1;
-        }
+        rc = render(argc, argv);
         std::printf("[serve] done %s\n", pathBuf.c_str());
         std::fflush(stdout);
     }
@@ -33019,28 +33093,8 @@ int main(int argc, char** argv) {
            : serve ? runServe(argc, argv, inValPos) : run(argc, argv);
         if (rc == 0 && g_stopExitCode != 0 && g_stopRequested) rc = g_stopExitCode;
     } catch (const std::bad_alloc&) {
-        // std::bad_alloc::what() is the bare string "bad allocation", which names neither
-        // the buffer nor its size nor the flag that sized it — so a render that died here
-        // used to be diagnosable only by bisecting `-n` by hand. The buffers that actually
-        // scale with the command line now report themselves (see allocreport.h); this catch
-        // is the backstop for every allocation that does not, and at least points at the
-        // knobs instead of at nothing.
-        // -1: this catch never learns how big the failed request was, so the verdict rests
-        // on our share of the system's committed memory alone (see memAdvice).
-        const std::string memNote = ftalloc::memAdvice(-1.0);
-        std::fprintf(stderr,
-            "error: out of HOST memory (in an allocation the renderer does not size itself).%s\n"
-            "       The buffers that grow with the command line are, in rough order of size:\n"
-            "         -n <photons>        the photon map: ~%zu bytes per DEPOSITED photon\n"
-            "         -beamcount <n>      the photon-beam map: ~%zu bytes per stored beam\n"
-            "         -beamsplitmax <n>   the SPLIT beam array — the beam map times the mean\n"
-            "                             split factor, usually the largest of the three\n"
-            "         -res / -spp         the film, and one film per selected camera\n"
-            "       Halving -n is the usual first move; -beamcount / -beamsplitmax bound the\n"
-            "       beam side independently of how many photons were traced.\n",
-            memNote.c_str(), sizeof(Photon) + sizeof(Vec3), sizeof(PhotonBeam));
+        reportHostOutOfMemory();
         rc = 1;
-        noteFinishReason("stopped by an error");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         rc = 1;

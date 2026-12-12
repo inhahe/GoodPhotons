@@ -1,28 +1,44 @@
-"""Regression check: a shot's frames rendered in one `-serve` process are the frames separate processes render.
+"""Regression check: a shot's frames rendered in one `-serve` process are the frames separate processes render,
+and loom's shot server stops as a frame process does.
 
     D:/python314/python.exe -u tools/check_serve_shot.py [--out png/check_serve_shot] [--exe ftrace.exe]
 
 loom.shot renders a shot's frames in one ftrace (`-serve`'s `frame` requests, drive.py _ShotServer), each frame a
-scene of its own with arguments of its own (-in, -o, -frame-label, a resume's -spp and -resume). Whatever a frame
+scene of its own with arguments of its own (-in, -o, -frame-label, a resume's budget and -resume). Whatever a frame
 leaves behind in the process -- a global a flag or a scene set, a cache keyed by an address the next frame's scene
-reuses -- shows as a frame that differs from its own process's. So: FRAMES frames, each the box with its sphere
-moved and its colour changed, rendered once a process each and once through one -serve process, in deterministic
-configurations (modes R and D on the CPU, mode R on the GPU through the CUDA walk and the RT cores), the HDR
-outputs required identical byte for byte. The third frame is rendered in two halves in both, the second a -resume
-with -spp for the rest (a stopped frame's resume, as loom's). And the -serve-status file must hold one line a
-request, each `0<TAB>0<TAB><its -in>`. (That a resumed frame is the uninterrupted one is not this check's: on the
-GPU it is not, known-issues.md GPU-R-RESUME.) Exits 1 on any failure.
+reuses -- shows as a frame that differs from its own process's. So:
+
+  frames    FRAMES frames, each the box with its sphere moved and its colour changed, rendered once a process each
+            and once through one -serve process, in deterministic configurations (modes R, D and B on the CPU,
+            mode R on the GPU through the CUDA walk and the RT cores, mode W on the GPU), the HDR outputs required
+            identical byte for byte. The third frame is rendered in two halves in both, the second a -resume for
+            the rest (a stopped frame's resume, as loom's). The -serve-status file must hold one line a request,
+            each `0<TAB>0<TAB><its -in>`. (That a resumed frame is the uninterrupted one is not this check's: on the
+            GPU it is not, known-issues.md GPU-R-RESUME.)
+  loom      mode R's frames through loom's own _ShotServer, identical to their own processes'.
+  stop      a long frame through _ShotServer stopped by its stop file: it ends within STOP_LIMIT s, says it was
+            stopped, and the process is gone; and an idle `-serve` (waiting for a request) answers `ftrace -stop`
+            within STOP_LIMIT s with -stop-exit's code.
+
+Exits 1 on any failure.
 """
 import argparse
 import filecmp
 import os
 import subprocess
 import sys
+import threading
+import time
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools", "loom"))
+from loom.drive import _ShotServer  # noqa: E402
+
 NL = chr(10)
 TAB = chr(9)
 FRAMES = 4
+STOP_LIMIT = 20.0
 SCENE = """scene {{ units meters  spectral 360 830 1 }}
 material "white" {{ type diffuse  reflect 0.75 }}
 material "red"   {{ type diffuse  reflect rgb 0.7 0.15 0.1 }}
@@ -42,12 +58,16 @@ camera "cam" {{
     film {{ res 96 72 }}
 }}
 """
-# (label, flags): each configuration's render flags, every frame the same.
-CONFIGS = [("R_cpu", ["-mode", "R", "-device", "cpu", "-spp", "8"]),
-           ("D_cpu", ["-mode", "D", "-device", "cpu", "-spp", "4"]),
-           ("R_gpu", ["-mode", "R", "-device", "gpu", "-rtcores", "off", "-spp", "16"]),
-           ("R_rt", ["-mode", "R", "-device", "gpu", "-rtcores", "on", "-spp", "16"])]
-HALF = 2   # the resumed frame: rendered to its -spp in two halves
+# (label, flags, budget): each configuration's render flags, every frame the same, and the flag of its budget,
+# which the resumed frame's halves split.
+CONFIGS = [("R_cpu", ["-mode", "R", "-device", "cpu", "-spp", "8"], "-spp"),
+           ("D_cpu", ["-mode", "D", "-device", "cpu", "-spp", "4"], "-spp"),
+           ("B_cpu", ["-mode", "B", "-device", "cpu", "-n", "200000"], "-n"),
+           ("R_gpu", ["-mode", "R", "-device", "gpu", "-rtcores", "off", "-spp", "16"], "-spp"),
+           ("R_rt", ["-mode", "R", "-device", "gpu", "-rtcores", "on", "-spp", "16"], "-spp"),
+           ("W_gpu", ["-mode", "W", "-device", "gpu", "-spp", "4"], "-spp")]
+HALF = 2   # the resumed frame: rendered to its budget in two halves
+EXTRA = ["-hdr", "-checkpoint", "-no-meter", "-seed", "5", "-stop-exit", "75"]
 
 
 def frame_scenes(out):
@@ -60,17 +80,126 @@ def frame_scenes(out):
     return paths
 
 
-def own_args(scene, png, k, spp, resume):
-    """Frame k's own flags: its scene, output and label; for the resumed frame's halves, its -spp (and -resume)."""
+def own_args(scene, png, k, budget, amount, resume):
+    """Frame k's own flags: its scene, output and label; for the resumed frame's halves, its budget's half (and
+    -resume)."""
     a = ["-in", scene, "-o", png, "-frame-label", "frame %d/%d" % (k + 1, FRAMES)]
     if k == HALF:
-        a += ["-spp", str(spp // 2)] + (["-resume"] if resume else [])
+        a += [budget, str(amount // 2)] + (["-resume"] if resume else [])
     return a
+
+
+def clear(png):
+    for p in (png, png + ".ftbuf", png[:-4] + ".pfm"):
+        if os.path.exists(p):
+            os.remove(p)
 
 
 def run(exe, args):
     r = subprocess.run([exe] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
     return r.returncode, r.stdout + r.stderr
+
+
+def same_pfm(a, b):
+    a, b = a[:-4] + ".pfm", b[:-4] + ".pfm"
+    return os.path.exists(a) and os.path.exists(b) and filecmp.cmp(a, b, shallow=False)
+
+
+def requests(scenes, pngs, budget, amount):
+    """Each frame's own flags, in order: the resumed frame twice."""
+    return [own_args(scenes[k], pngs[k], k, budget, amount, resume)
+            for k in range(FRAMES) for resume in ((False, True) if k == HALF else (False,))]
+
+
+def check_frames(exe, out, scenes, label, flags, budget):
+    """One configuration: its frames once a process each and once in one -serve; the separate ones' paths."""
+    amount = int(flags[flags.index(budget) + 1])
+    common = flags + EXTRA
+    sep = [os.path.join(out, "%s_sep%d.png" % (label, k)) for k in range(FRAMES)]
+    srv = [os.path.join(out, "%s_srv%d.png" % (label, k)) for k in range(FRAMES)]
+    for p in sep + srv:
+        clear(p)
+    ok = True
+    for own in requests(scenes, sep, budget, amount):
+        rc, text = run(exe, common + own)
+        if rc != 0:
+            print("  %-6s a frame's own process failed (exit %d):%s%s" % (label, rc, NL, text[-600:]))
+            ok = False
+    status = os.path.join(out, "%s_status.txt" % label)
+    if os.path.exists(status):
+        os.remove(status)
+    reqs = ["frame" + TAB + TAB.join(own) for own in requests(scenes, srv, budget, amount)]
+    p = subprocess.run([exe, "-serve", "-serve-status", status] + common, input=NL.join(reqs) + NL,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
+    if p.returncode != 0:
+        print("  %-6s the -serve process failed (exit %d):%s%s" % (label, p.returncode, NL,
+                                                                   (p.stdout + p.stderr)[-600:]))
+        ok = False
+    lines = open(status, encoding="utf-8").read().split(NL)[:-1] if os.path.exists(status) else []
+    want = [("0", "0", scenes[k]) for k in range(FRAMES) for _ in ((0, 1) if k == HALF else (0,))]
+    if [tuple(ln.split(TAB, 2)) for ln in lines] != want:
+        print("  %-6s -serve-status holds %r, not one '0 0 <scene>' line a request" % (label, lines))
+        ok = False
+    same = [same_pfm(sep[k], srv[k]) for k in range(FRAMES)]
+    good = ok and all(same)
+    print("  %-6s frames identical to their own processes' (the third resumed in both): %s   %s"
+          % (label, " ".join("yes" if s else "NO" for s in same), "ok" if good else "FAIL"))
+    return good, sep, common, amount
+
+
+def check_loom(exe, out, scenes, sep, common, budget, amount):
+    """Mode R's frames through loom's _ShotServer, against their own processes'."""
+    ldr = [os.path.join(out, "R_cpu_loom%d.png" % k) for k in range(FRAMES)]
+    for p in ldr:
+        clear(p)
+    results = []
+    with _ShotServer(Path(exe), common) as server:
+        for own in requests(scenes, ldr, budget, amount):
+            results.append(server.frame(own, None))
+    same = [same_pfm(sep[k], ldr[k]) for k in range(FRAMES)]
+    good = all(r == (0, False) for r in results) and all(same)
+    print("  loom   _ShotServer's frames %s, identical to their own processes': %s   %s"
+          % (results, " ".join("yes" if s else "NO" for s in same), "ok" if good else "FAIL"))
+    return good
+
+
+def check_stop(exe, out, scenes):
+    """A long frame stopped by the stop file through _ShotServer; and an idle -serve stopped by ftrace -stop."""
+    stop = Path(out) / "stop_request"
+    if stop.exists():
+        stop.unlink()
+    png = os.path.join(out, "stop_long.png")
+    clear(png)
+    common = ["-mode", "R", "-device", "cpu", "-spp", "1000000"] + EXTRA
+    threading.Timer(2.0, lambda: stop.write_text("stop", encoding="utf-8")).start()
+    t0 = time.perf_counter()
+    with _ShotServer(Path(exe), common) as server:
+        rc, stopped = server.frame(["-in", scenes[0], "-o", png, "-frame-label", "long"], stop)
+        took = time.perf_counter() - t0
+        gone = server.p is None or server.p.poll() is not None
+    stop.unlink()
+    good = stopped and rc == 75 and gone and took < STOP_LIMIT and os.path.exists(png + ".ftbuf")
+    print("  stop   a long frame by the stop file: exit %d, stopped %s, process gone %s, %.1f s, checkpoint %s   %s"
+          % (rc, stopped, gone, took, os.path.exists(png + ".ftbuf"), "ok" if good else "FAIL"))
+    # Idle: nothing requested; `ftrace -stop` must end it.
+    p = subprocess.Popen([exe, "-serve", "-stop-exit", "75"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
+    for line in p.stdout:
+        if line.startswith("[serve] ready"):
+            break
+    time.sleep(0.5)   # the stop channel is joined before the loop starts; give the watcher a beat
+    t0 = time.perf_counter()
+    subprocess.run([exe, "-stop", str(p.pid)], capture_output=True, text=True, cwd=ROOT)
+    try:
+        code = p.wait(timeout=STOP_LIMIT)
+    except subprocess.TimeoutExpired:
+        code = None
+        p.stdin.close()   # its way out: EOF
+        p.wait()
+    took = time.perf_counter() - t0
+    idle = code == 75 and took < STOP_LIMIT
+    print("  stop   an idle -serve by ftrace -stop: exit %s in %.1f s   %s" % (code, took, "ok" if idle else "FAIL"))
+    return good and idle
 
 
 def main():
@@ -82,50 +211,15 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     scenes = frame_scenes(a.out)
     ok = True
-    for label, flags in CONFIGS:
-        spp = int(flags[flags.index("-spp") + 1])
-        common = flags + ["-hdr", "-checkpoint", "-no-meter", "-seed", "5", "-stop-exit", "75"]
-        sep, srv = [], []
-        for k in range(FRAMES):
-            sep.append(os.path.join(a.out, "%s_sep%d.png" % (label, k)))
-            srv.append(os.path.join(a.out, "%s_srv%d.png" % (label, k)))
-            for p in (sep[k], srv[k]):
-                for ext in ("", ".ftbuf"):
-                    if os.path.exists(p + ext):
-                        os.remove(p + ext)
-        # A process a frame (the resumed frame twice: its first half, then -resume for the rest).
-        for k in range(FRAMES):
-            for resume in ((False, True) if k == HALF else (False,)):
-                rc, text = run(exe, common + own_args(scenes[k], sep[k], k, spp, resume))
-                if rc != 0:
-                    print("  %-6s frame %d's own process failed (exit %d):%s%s" % (label, k, rc, NL, text[-600:]))
-                    ok = False
-        # One -serve process, the frames as `frame` requests in the same order.
-        status = os.path.join(a.out, "%s_status.txt" % label)
-        if os.path.exists(status):
-            os.remove(status)
-        reqs = []
-        for k in range(FRAMES):
-            for resume in ((False, True) if k == HALF else (False,)):
-                reqs.append("frame" + TAB + TAB.join(own_args(scenes[k], srv[k], k, spp, resume)))
-        p = subprocess.run([exe, "-serve", "-serve-status", status] + common, input=NL.join(reqs) + NL,
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
-        if p.returncode != 0:
-            print("  %-6s the -serve process failed (exit %d):%s%s" % (label, p.returncode, NL,
-                                                                       (p.stdout + p.stderr)[-600:]))
-            ok = False
-        lines = open(status, encoding="utf-8").read().split(NL)[:-1] if os.path.exists(status) else []
-        want = [("0", "0", scenes[k]) for k in range(FRAMES) for _ in ((0, 1) if k == HALF else (0,))]
-        if [tuple(ln.split(TAB, 2)) for ln in lines] != want:
-            print("  %-6s -serve-status holds %r, not one '0 0 <scene>' line a request" % (label, lines))
-            ok = False
-        same = [filecmp.cmp(sep[k][:-4] + ".pfm", srv[k][:-4] + ".pfm", shallow=False)
-                if os.path.exists(sep[k][:-4] + ".pfm") and os.path.exists(srv[k][:-4] + ".pfm") else False
-                for k in range(FRAMES)]
-        good = all(same)
+    print("frames:")
+    r_cpu = None
+    for label, flags, budget in CONFIGS:
+        good, sep, common, amount = check_frames(exe, a.out, scenes, label, flags, budget)
         ok &= good
-        print("  %-6s frames identical to their own processes' (the third resumed in both): %s   %s"
-              % (label, " ".join("yes" if s else "NO" for s in same), "ok" if good else "FAIL"))
+        if label == "R_cpu":
+            r_cpu = (sep, common, budget, amount)
+    ok &= check_loom(exe, a.out, scenes, *r_cpu)
+    ok &= check_stop(exe, a.out, scenes)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
