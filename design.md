@@ -10626,8 +10626,14 @@ as the one at fault.
   strip removes only what the camera's mode lacks and only what no camera of the run renders
   (`keepFire`/`keepGrin`, computed over the selected cameras), because every camera renders the
   one shared `Scene`; a camera that falls back keeps every strippable feature, so a run in which
-  one camera falls back strips nothing. The exposure meter resolves each camera's mode with the same
-  functions (`renderedMode`), after the run loop applied the policy.
+  one camera falls back strips nothing. A strip's trial (`stripFixes`, which copies the media) is
+  made once a pass for each (mode, projection) the cameras share, not once a camera. The exposure meter
+  resolves each camera's mode with the same functions (`renderedMode`), after the run loop applied the
+  policy. A scope check that asks which materials a surface shows (mode D's fluorescence; mode W's
+  `-heroc 1` warning) reads `Scene::materialsShown`: build()'s record of every material a triangle, a
+  sphere, an isosurface, a curve segment or an instance (its asset's materials, or its override) shows,
+  a compound's lobes included, so a flyby's every camera asks it for a pass over the materials.
+  `tools/check_fluo_modes.py` holds mode D to refusing a fluorescent dye on each kind of surface.
 - **`rng.h`** — Pcg32 + `seedUnit(rng, unitIndex, salt)` splitmix64 mixing:
   **every work unit (photon or pixel-sample) seeds its own stream**, so results are
   independent of chunk splits / thread count / banding / `-resume` boundaries. The device's

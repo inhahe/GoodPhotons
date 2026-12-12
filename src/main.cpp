@@ -16083,19 +16083,11 @@ static void warnSealedLights(const Scene& scene) {
 // giving up correctness for a rounding error. So name the offending material and say so.
 //
 // Returns the material type that makes the bundle load-bearing, or nullptr if the scene is
-// achromatic enough that a 1-wavelength preview is honest. Only materials actually attached
-// to geometry count; an unused library material is not a reason to nag.
+// achromatic enough that a 1-wavelength preview is honest. Only materials a surface shows count
+// (Scene::materialsShown, a compound's lobes included); an unused library material is not a
+// reason to nag.
 static const char* whittedNeedsBundle(const Scene& scene) {
-    std::vector<char> matUsed(scene.mats.size(), 0);
-    auto markUsed = [&](int id) {
-        if (id < 0 || id >= (int)scene.mats.size()) return;
-        matUsed[id] = 1;
-        if (scene.mats[id].type == MatType::Mix)
-            for (int c : scene.mats[id].mixChildren)
-                if (c >= 0 && c < (int)scene.mats.size()) matUsed[c] = 1;
-    };
-    for (const auto& tr : scene.tris) markUsed(tr.matId);
-    for (const auto& sp : scene.spheres) markUsed(sp.matId);
+    const std::vector<char> matUsed = scene.materialsShown();
     for (size_t i = 0; i < scene.mats.size(); ++i) {
         if (!matUsed[i]) continue;
         const Material& m = scene.mats[i];
@@ -19826,12 +19818,9 @@ static const char* bdptUnsupportedFeature(const Scene& scene) {
         if (md.enabled && md.grin())
             return "gradient-index (GRIN) media (use mode A/B/C or R)";
 
-    // The materials a triangle or a sphere shows, its compound's lobes included: build()'s record, as a run
-    // asks this for every camera of a flyby (a scan of every triangle each time); scanned here only where the
-    // scene has not been built since its materials last grew.
-    const std::vector<char> scanned =
-        scene.matOnSurface.size() == scene.mats.size() ? std::vector<char>() : scene.surfaceMaterials();
-    const std::vector<char>& matUsed = scanned.empty() ? scene.matOnSurface : scanned;
+    // The materials a surface shows, its compound's lobes included (build()'s record: a run asks this for
+    // every camera of a flyby).
+    const std::vector<char> matUsed = scene.materialsShown();
     for (size_t i = 0; i < scene.mats.size(); ++i)
         if (matUsed[i] && scene.mats[i].type == MatType::Fluorescent)
             return "fluorescent materials";
@@ -20101,12 +20090,23 @@ static bool resolveCameraModes(Scene& scene, const std::vector<CamRequest>& cams
     int removed = 0;
     if (g_onUnsupported == OnUnsupported::Strip) {
         bool keepFire = false, keepGrin = false;
+        // A strip's trial copies the media: tried once a pass for each (mode, projection) the cameras share.
+        std::map<std::pair<char, int>, bool> fixes;
         for (;;) {
             bool kf = false, kg = false;
+            fixes.clear();
             for (size_t i = 0; i < n; ++i) {
                 const CamRequest& c = cams[i];
                 char m = c.mode;
-                strip[i] = why[i] && stripFixes(scene, m, c.projection, keepFire, keepGrin);
+                if (why[i]) {
+                    auto it = fixes.find({m, c.projection});
+                    if (it == fixes.end())
+                        it = fixes.emplace(std::make_pair(m, c.projection),
+                                           stripFixes(scene, m, c.projection, keepFire, keepGrin)).first;
+                    strip[i] = it->second;
+                } else {
+                    strip[i] = false;
+                }
                 if (why[i] && !strip[i]) m = fallbackModeFor(scene, c.projection);
                 kf |= modeRendersVolumeEmission(m);
                 kg |= modeRendersGrin(m);

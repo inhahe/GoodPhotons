@@ -1951,8 +1951,8 @@ struct Scene {
             return *this;
         }
     } buildTimes;
-    // Per material: whether a triangle or a sphere shows it, its compound's lobes included (surfaceMaterials).
-    // Derived by build(), as the run's mode checks ask it for every camera of a flyby.
+    // Per material: whether a surface shows it, its compound's lobes included (surfaceMaterials). Derived by
+    // build(), as the run's mode checks ask it for every camera of a flyby; read through materialsShown().
     std::vector<char> matOnSurface;
     // Where build() takes the world BVH and the near data from, and offers them to, by their inputs (AccelStore);
     // none outside a -serve server. Not owned.
@@ -5690,9 +5690,10 @@ struct Scene {
         matOnSurface = surfaceMaterials();   // after the coats, which append materials
         buildTimes.total = msSince(tBuild);
     }
-    // Per material: whether a triangle or a sphere shows it -- and, as a compound's lobes are reachable at
-    // runtime, a used mix's children and a used layered stack's body lobes and coat (one level: a mix's
-    // children cannot themselves be mixes).
+    // Per material: whether a surface shows it -- a triangle, a sphere, an isosurface, a curve segment, an
+    // instance's triangles or its override -- and, as a compound's lobes are reachable at runtime, a used mix's
+    // children and a used layered stack's body lobes and coat (one level: a mix's children cannot themselves be
+    // mixes).
     std::vector<char> surfaceMaterials() const {
         std::vector<char> used(mats.size(), 0);
         const auto mark = [&](int id) {
@@ -5707,7 +5708,21 @@ struct Scene {
         };
         for (const auto& tr : tris) mark(tr.matId);
         for (const auto& sp : spheres) mark(sp.matId);
+        for (const auto& im : implicits) mark(im.matId);
+        for (const auto& c : curveSegs) mark(c.matId);
+        std::vector<char> blasSeen(blasList.size(), 0);   // an asset's own materials, once however often placed
+        for (const auto& inst : instances) {
+            if (inst.matOverride >= 0) { mark(inst.matOverride); continue; }
+            if (inst.blasId < 0 || inst.blasId >= (int)blasList.size() || blasSeen[(size_t)inst.blasId]) continue;
+            blasSeen[(size_t)inst.blasId] = 1;
+            for (const Tri& tr : blasList[(size_t)inst.blasId].tris) mark(tr.matId);
+        }
         return used;
+    }
+    // surfaceMaterials, from build()'s record where it is current. Every change to the surfaces goes through
+    // build(), which re-derives it (the BVH needs the build as well); materials appended since are scanned for.
+    std::vector<char> materialsShown() const {
+        return matOnSurface.size() == mats.size() ? matOnSurface : surfaceMaterials();
     }
     void finalizeTris() { build(); }   // kept for existing call sites
 
