@@ -1,0 +1,3 @@
+# Batch files check out with CRLF: cmd reads a script in blocks, and in a file of bare LFs a `goto`/`call` can miss a
+# label that a block boundary splits. (core.autocrlf=input stores them with LF, as everything else.)
+*.bat text eol=crlf
