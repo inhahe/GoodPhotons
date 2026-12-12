@@ -13638,8 +13638,8 @@ that selection, so none of them needs to know the default.
 ## Output retention (`tools/clean_outputs.py`)
 
 ftrace deletes nothing it writes; `tools/clean_outputs.py` prunes `png/`, `scraps/` and
-`gallery/` (the maintainer's local, untracked `build.bat` runs it with `--delete` after every
-successful build). Five rules, each a property of the file rather than a guess about intent
+`gallery/` (the maintainer's local, untracked `build.bat` runs it with `--delete` before every
+build's compile, whose eviction of the file cache would otherwise make its walk slow). Five rules, each a property of the file rather than a guess about intent
 ("written" is the later of mtime and creation time, so a copy is as new as the copying):
 
 - a checkpoint, or an HDR sidecar (a `.pfm` beside an image of its stem; a lone `.pfm` is an
@@ -13666,7 +13666,9 @@ runs of slashes collapsed, as a string literal doubles them) or a quoted file na
 resolved beside the citer, from the root, or from the top of each output root. Cited sources,
 OBJ/MTL files (their `mtllib` and map lines) and glTF files are read in turn, so a known-issues
 repro keeps its script, the mesh the script loads and the mesh's textures. Everything runs off
-one walk of the output roots, so a citation costs a set lookup rather than a stat. What each source names
+one walk of the output roots, so a citation costs a set lookup rather than a stat; the walk takes each
+file's size and times from its directory's listing (one read a directory, not one a file), and a file a rule
+takes is stat'ed afresh and left if it has changed since it was listed. What each source names
 (`cite_strings`) is cached by its size, modification time and file identity in the git directory
 (`clean_cites.json`, by `git rev-parse --git-path`: per worktree, and nothing the cleaner scans or prunes),
 stamped with the script's own hash, read once as it loads, so any change to the extraction reads every

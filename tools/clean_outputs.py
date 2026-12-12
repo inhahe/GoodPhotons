@@ -173,23 +173,39 @@ def age_stamp(st):
 
 
 class Tree:
-    """Every file under the output roots, walked once: key(repo-relative path) -> os.stat
-    result, the files of each directory, and a sorted list for directory and glob lookups."""
+    """Every file under the output roots, listed once: key(repo-relative path) -> its stat as its directory's
+    listing gives it, the files of each directory, and a sorted list for directory and glob lookups.
+
+    On Windows a directory's listing carries each file's size and times, so the walk reads each directory once
+    rather than each file's own record: after a device build, whose compiles push the file system's metadata out
+    of the cache, those were 52,000 random reads of a hard disk, minutes. A listing's copy of a file still open for
+    writing can lag the file's own, so find() stats what it would delete afresh."""
 
     def __init__(self):
         self.stat = {}
         self.dirs = collections.defaultdict(list)          # full directory path -> file names
         for top in PRUNED:
-            for d, subs, files in os.walk(os.path.join(ROOT, top)):
-                subs[:] = [s for s in subs
-                           if s != ".settle_cache" and not is_link(os.path.join(d, s))]
-                for f in files:
-                    full = os.path.join(d, f)
+            stack = [os.path.join(ROOT, top)]
+            while stack:
+                d = stack.pop()
+                try:
+                    with os.scandir(d) as it:
+                        entries = list(it)
+                except OSError:
+                    continue
+                for e in entries:
                     try:
-                        self.stat[key(rel(full))] = os.stat(full)
+                        if e.is_dir():
+                            # A symlink or an NTFS junction is not descended (is_link), read off the listing.
+                            link = e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction())
+                            if e.name != ".settle_cache" and not link:
+                                stack.append(e.path)
+                            continue
+                        st = e.stat()
                     except OSError:
                         continue
-                    self.dirs[d].append(f)
+                    self.stat[key(rel(e.path))] = st
+                    self.dirs[d].append(e.name)
         self.sorted = sorted(self.stat)
 
     def of(self, full):
@@ -559,8 +575,17 @@ def find(rules, days):
         nd = os.path.normcase(os.path.abspath(full))
         if any(nd.startswith(d + os.sep) for d in live):
             return
+        # The rules read the listing (Tree), whose copy of a file still open for writing can lag the file's own:
+        # what one takes is stat'ed afresh, and left for another run if it has changed since it was listed.
+        try:
+            st = os.stat(full)
+        except OSError:
+            return
+        listed = tree.stat[r]
+        if (st.st_size, st.st_mtime) != (listed.st_size, listed.st_mtime):
+            return
         taken.add(r)
-        out.append((rule, full, tree.stat[r].st_size))
+        out.append((rule, full, st.st_size))
 
     def old(full):
         return age_stamp(tree.of(full)) < cutoff

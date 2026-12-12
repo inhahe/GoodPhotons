@@ -85,6 +85,23 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## DONE (2026-12-12): BUILD-CLEAN-WALK — after a device build the cleaner's walk of the output roots took 2.5-3.5 min
+
+build.bat's `clean_outputs.py --timing` logged "the output roots' walk 198.0 s" and "146.6 s" after the two
+device builds of GPU-R-RESUME, against 0.5 s for the same walk warm (and after a build of main.cpp alone). Its
+`Tree` listed every directory under png/, scraps/ and gallery/ and then called `os.stat` on each of their 52,000
+files, which on Windows opens the file. After a device build, whose compiles push the file system's metadata
+out of the cache and leave D: (a hard disk) writing their output, each of those reads waits. (BUILD-CLEAN-COLD,
+below, measured this walk at 1-5 s cold with fewer files.)
+
+**Fix.** `Tree` takes each file's size and times from its directory's listing (`os.scandir`: on Windows the
+listing carries them), one read a directory -- the same 52,418 files, sizes, modification and birth times as
+`os.stat` gave, compared file by file. A listing's copy of a file still open for writing can lag the file's
+own, so what a rule takes is stat'ed afresh and left for another run if it has changed since it was listed.
+After a forced device build (render_cuda_dev.cuh touched, 3:07 of compiles) the walk took 30.0 s, the 1,361
+directory reads. And build.bat (local, untracked) now runs the cleaner before the compile rather than after it,
+where neither the eviction nor the write-back has happened yet. `tools/check_clean_outputs.py` passes.
+
 ## DONE (2026-12-12, 0.473.2): GPU-R-RESUME — on the GPU, modes R and D stopped and resumed were not the uninterrupted render
 
 Found by `tools/check_serve_shot.py` (ANIM-UNIFY stage a), whose first version compared a frame rendered in

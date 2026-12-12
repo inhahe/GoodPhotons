@@ -7509,7 +7509,7 @@ A `.ftsl` is a *scene*, not an image, and `-topng` refuses it: render it with
 
 ftrace itself deletes nothing it writes. **`tools/clean_outputs.py`** prunes what has outlived
 its use: run it for a dry run of what would go, and with `--delete` to delete it. Running it
-after every build keeps the output directories from growing (this repository's maintainer
+with every build keeps the output directories from growing (this repository's maintainer
 does, from a local build script). It keeps what each source in the tree names in the git
 directory (`clean_cites.json`), by the file's size and modification time and under the script's
 own hash, so a run reads only the sources that changed.
