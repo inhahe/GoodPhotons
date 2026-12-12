@@ -5,7 +5,8 @@ range of ``.ftsl`` files, render each with ftrace, and assemble a seamless loop.
 Design notes:
 - Loom animates *geometry*, which ftrace cannot do internally (its own animation
   is a moving *camera* via ``camera_curve``), so we emit one scene per frame and
-  invoke ftrace once per frame.
+  render them in one ftrace process (``-serve``'s frame requests, :class:`_ShotServer`),
+  or one a frame (``render_range(..., one_process=False)``).
 - Per the project render rules every ftrace call passes ``-window`` (a live,
   watchable preview) plus a crash-safe ``-interval`` and ``-checkpoint``.  We do
   NOT pass ``-keepwindow`` on a batch (it blocks until the user closes the
@@ -25,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -201,8 +203,13 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
                  frame_range: Optional[Tuple[int, int]] = None,
                  ftrace: Optional[os.PathLike] = None,
                  stop_file: Optional[os.PathLike] = None,
-                 extra_args: Sequence[str] = ()) -> List[Path]:
+                 extra_args: Sequence[str] = (),
+                 one_process: bool = True) -> List[Path]:
     """Emit and render a frame range; return the rendered PNG paths.
+
+    ``one_process=True`` (default) renders every frame in one ftrace (``-serve``'s ``frame`` requests:
+    :class:`_ShotServer`), which keeps its contexts, compiled programs and live window from frame to frame;
+    ``False`` starts a process a frame, as before 0.473.0. The frames are the same either way.
 
     ``motion`` (a :class:`~loom.ftsl_emit.Motion`) writes each frame with motion keys, so a
     camera given a ``shutter`` renders it motion-blurred — in mode R, the mode that blurs.
@@ -283,6 +290,27 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
     if skip_existing and want is None:
         print("[loom] note: budget is not -spp based, so a resume cannot verify that an "
               "existing frame finished; falling back to existence alone", flush=True)
+    # The flags every frame shares, and (per frame) its own: -in, -o, -frame-label, a resume's.
+    # -frame-label: each frame is its own scene file, so only this loop knows the frame's place in the sequence;
+    # the live window's title shows it. -stop-exit: a frame ended early by -stop or Ctrl-C -- the shot's stop, or a
+    # stop aimed at the frame itself -- exits with _STOPPED rather than 0, so it is never taken for done.
+    common = ["-interval", f"{interval:g}", "-checkpoint", *budget, "-stop-exit", str(_STOPPED)]
+    if window:
+        common.append("-window")
+    common.extend(extra_args)
+    server = _ShotServer(ftrace, common, outdir / f"{name}_serve_status.txt") if one_process else None
+    try:
+        return _render_frames(ftsl_paths, frames, frame_range, server, ftrace, common, stop, want,
+                              skip_existing, retries, stabilize, outdir, name, extra_args)
+    finally:
+        if server is not None:
+            server.close()
+
+
+def _render_frames(ftsl_paths, frames, frame_range, server, ftrace, common, stop, want, skip_existing, retries,
+                   stabilize, outdir, name, extra_args) -> List[Path]:
+    """render_range's frame loop: each frame through ``server`` (a :class:`_ShotServer`) or, without one, a
+    process of its own with ``common`` and its own flags."""
     pngs: List[Path] = []
     for i, fp in enumerate(ftsl_paths):
         png = fp.with_suffix(".png")
@@ -306,16 +334,7 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
             print(f"{tag}: {png.name} is INCOMPLETE "
                   f"({'no checkpoint' if have is None else f'{have}/{want} spp'}), "
                   f"re-rendering", flush=True)
-        # -frame-label: each frame is its own ftrace process and scene file, so only this loop
-        # knows the frame's place in the sequence; the live window's title shows it.
-        # -stop-exit: a frame ended early by -stop or Ctrl-C -- the shot's stop, or a stop aimed
-        # at the frame itself -- exits with _STOPPED rather than 0, so it is never taken for done.
-        cmd = [str(ftrace), "-in", str(fp), "-o", str(png),
-               "-interval", f"{interval:g}", "-checkpoint", *budget,
-               "-frame-label", f"frame {k + 1}/{frames}", "-stop-exit", str(_STOPPED)]
-        if window:
-            cmd.append("-window")
-        cmd.extend(extra_args)
+        own0 = ["-in", str(fp), "-o", str(png), "-frame-label", f"frame {k + 1}/{frames}"]
         for attempt in range(retries + 1):
             # Continue from whatever the sidecar holds rather than discarding it.  A
             # mismatched (stale-scene) checkpoint is rejected by ftrace's own identity
@@ -332,17 +351,17 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
             # how the GPU `-resume` bug (gpuSppChunks never applied prog.sampleBase) was
             # found.  Requires ftrace >= 0.117.1; see known-issues.md.
             have_now = checkpoint_spp(png) or 0
-            run = list(cmd)
+            own = list(own0)   # after the common flags, so its -spp is the one taken
             if have_now > 0 and want is not None and have_now < want:
-                run[run.index("-spp") + 1] = str(want - have_now)
-                run.append("-resume")
+                own += ["-spp", str(want - have_now), "-resume"]
             elif have_now > 0 and want is None:
-                run.append("-resume")
+                own.append("-resume")
             print(f"{tag}"
                   f"{f' (attempt {attempt + 1}/{retries + 1})' if attempt else ''}: "
-                  f"{' '.join(run)}", flush=True)
+                  f"{' '.join(own if server is not None else [str(ftrace), *common, *own])}", flush=True)
             try:
-                rc, stopped = _run_frame(run, ftrace, stop)
+                rc, stopped = (server.frame(own, stop) if server is not None
+                               else _run_frame([str(ftrace), *common, *own], ftrace, stop))
             except KeyboardInterrupt:
                 stopped_mark.write_text("interrupted before it finished; a rerun resumes it\n",
                                         encoding="utf-8")
@@ -370,6 +389,86 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
 
 # The exit code render_range asks a frame's ftrace to use when it is stopped early (-stop-exit).
 _STOPPED = 75
+
+
+class _ShotServer:
+    """One ftrace rendering a shot's frames in turn (render_range's ``one_process``): ``ftrace -serve`` with the
+    shot's common flags on its command line, each frame's own (``-in``, ``-o``, ``-frame-label``, a resume's
+    ``-spp`` and ``-resume``) sent as a ``frame`` request on its stdin, and each frame's end read from the
+    ``-serve-status`` file it appends to. Its output is the console's, as a frame process's was, and it keeps the
+    CUDA and OptiX contexts, the compiled programs and the live window from frame to frame.
+
+    Never killed: a stop is ``ftrace -stop`` (the frame writes its image and checkpoint, and the process ends after
+    it); on Ctrl-C, which the console hands ftrace too, :meth:`frame` waits for the frame to end, then passes the
+    Ctrl-C on. A process that died mid-frame is started again for the next request (a retry)."""
+
+    def __init__(self, ftrace: Path, common: Sequence[str], status: Path):
+        self.ftrace, self.common, self.status = ftrace, list(common), status
+        self.p: Optional[subprocess.Popen] = None
+        self.seen = 0   # the status file's lines already read
+
+    def _start(self) -> None:
+        self.status.write_text("", encoding="utf-8")
+        self.seen = 0
+        self.p = subprocess.Popen([str(self.ftrace), "-serve", "-serve-status", str(self.status), *self.common],
+                                  cwd=str(repo_root()), stdin=subprocess.PIPE, text=True, encoding="utf-8")
+
+    def _status(self) -> Optional[Tuple[int, bool]]:
+        """The next frame's (exit code, stopped) once its line is whole in the status file, else None."""
+        try:
+            lines = self.status.read_text(encoding="utf-8").split("\n")[:-1]   # a line is whole at its newline
+        except OSError:
+            return None
+        if len(lines) <= self.seen:
+            return None
+        rc, stopped, _ = lines[self.seen].split("\t", 2)
+        self.seen += 1
+        return int(rc), stopped == "1"
+
+    def frame(self, args: Sequence[str], stop: Optional[Path]) -> Tuple[int, bool]:
+        """Render one frame with its own ``args``; (exit code, whether it was stopped), as :func:`_run_frame`."""
+        if self.p is None or self.p.poll() is not None:
+            self._start()
+        self.p.stdin.write("frame\t" + "\t".join(str(a) for a in args) + "\n")
+        self.p.stdin.flush()
+        stop_sent = False
+        try:
+            while True:
+                got = self._status()
+                if got is not None:
+                    return got[0], got[1] or stop_sent
+                if self.p.poll() is not None:   # it died mid-frame
+                    rc = self.p.returncode or 1
+                    self.p = None
+                    return rc, stop_sent
+                if stop is not None and stop.exists() and not stop_sent:
+                    subprocess.run([str(self.ftrace), "-stop", str(self.p.pid)], cwd=str(repo_root()))
+                    stop_sent = True
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            print("[loom] Ctrl-C: waiting for ftrace to write its image and checkpoint", flush=True)
+            while True:
+                try:
+                    while self._status() is None and self.p.poll() is None:
+                        time.sleep(0.25)
+                    break
+                except KeyboardInterrupt:
+                    continue
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Ends the process once its frame is done (EOF on its stdin)."""
+        if self.p is None:
+            return
+        if self.p.poll() is None:
+            try:
+                self.p.stdin.write("quit\n")
+                self.p.stdin.close()
+            except OSError:
+                pass
+            self.p.wait()
+        self.p = None
 
 
 def _run_frame(cmd: Sequence[str], ftrace: Path,

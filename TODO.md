@@ -241,9 +241,11 @@ Each names the section its line is in.
     (tools/loom/examples: patterns and roughness, an isosurface's field, curve control points, a re-tessellated
     mesh), which no key carries -- so step 3's keys cover part of animation, and the rest must stay a scene a
     frame, made cheap. The stages, each measured on gallery_rain and a loom shot as it lands:
-    a. **A shot in one process**: loom.shot feeds its frames to one ftrace (`-serve` grown per-frame outputs,
-       resume and the stop channel) instead of a process each -- the frame from source text, no file needed.
-       Small on its own; every stage below lives in that process.
+    a. ~~**A shot in one process**~~ (0.473.0): loom.shot feeds its frames to one ftrace (`-serve`'s `frame`
+       requests and `-serve-status`; drive.py `_ShotServer`) instead of a process each. motion_shot.py's first
+       6 frames at 16 spp on the GPU: 2.58 s against 4.72 s, the frames byte-identical;
+       tools/check_serve_shot.py holds the frames to their own processes'. Left: a frame from source text,
+       no file (loomlink), when a stage needs it.
     b. **Caches across frames, by content**: the parsed assets (meshes, textures, spectral fits; 3.3 s and
        2.9 s above), fur grooms (keyed by their inputs and the skin they grow on), and each asset's BLAS.
     c. **The still part built once**: a frame's scene split into what matches the last frame's and what does

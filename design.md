@@ -12591,21 +12591,32 @@ everything else after `--` for the frames, and starts Python with `tools/loom` o
 ANSI code page. `loom.shot` (`tools/loom/loom/shot.py`) owns the timeline: it loads the file's
 `build` contract, takes `FRAMES` / `FPS` / `LOOP` / `SHUTTER` / `MOTION` from it unless the flags
 say otherwise (a shutter on the built `Camera` counts), and calls `drive.render_range`, which
-writes each frame's `.ftsl` and runs the same ftrace binary on it, one process per frame. A frame
-whose checkpoint holds the target `-spp` and has no `.stopped` marker is skipped, so the same
-command resumes the shot.
+writes each frame's `.ftsl` and renders them with the same ftrace binary -- since 0.473.0 all in
+one process (ANIM-UNIFY stage a): `ftrace -serve -serve-status <file>` with the shot's common flags
+(`_ShotServer`), each frame a `frame<TAB>arg<TAB>...` request on its stdin with its own (`-in`, `-o`,
+`-frame-label`, a resume's `-spp` and `-resume`), its end read from the status file
+(`<exit code><TAB><stopped><TAB><its -in>`), the process's output the console's. The base command's
+`-in` is dropped from a frame's arguments (the parse takes the first `-in`), and `run()` resets the
+one global a frame's own flag sets (`g_frameLabelCli`) beside those a scene sets. A process that dies
+mid-frame is started again for the frame's retry. `tools/check_serve_shot.py` renders frames that
+differ in scene, once a process each and once in one `-serve`, a resumed one among them, and
+requires them byte-identical (modes R and D on the CPU, R on the GPU's CUDA walk and RT cores):
+what a frame leaves behind in the process would show there. `--process-per-frame` (loom.shot)
+keeps the old way. A frame whose checkpoint holds the target `-spp` and has no `.stopped` marker
+is skipped, so the same command resumes the shot.
 
 **Stopping crosses the processes by file.** `runShot` joins the stop channel like a render; when
 `ftrace -stop <its pid>` arrives it writes `<temp>/ftrace_shot_<pid>.stop`, which `render_range`
-(`_run_frame`) polls: it runs `ftrace -stop <frame pid>` on the frame in progress, which writes
-its image and checkpoint, marks it `<png>.stopped`, and starts no other frame. Nothing in the
-chain is ever killed: on Ctrl-C (which the console delivers to the frame too) `_run_frame` waits
-for the frame to finish instead of letting `subprocess.run` terminate it.
+polls: it runs `ftrace -stop` on the rendering process (`_ShotServer.frame`, or `_run_frame` a
+process a frame), whose frame in progress writes its image and checkpoint -- a `-serve` process then
+ends rather than reading the next request -- marks it `<png>.stopped`, and starts no other frame.
+Nothing in the chain is ever killed: on Ctrl-C (which the console delivers to the frame too) loom
+waits for the frame to finish, then ends the process by closing its stdin.
 
-**Why a process per frame:** measured, a GPU render's process start and CUDA context cost 0.6 s,
-small beside a frame. One process per shot (`-serve` extended with a per-frame output and resume)
-would keep the context, the asset cache and one live window; it is ROADMAP 11's open item, and
-the temporal denoiser does not need it (each frame's guides can be saved).
+**What a process a shot buys, and what it does not yet:** the contexts and compiled programs, under
+a second a frame, and one live window. A frame's load is the rest (gallery_rain: 34.8 s of a frame,
+22.3 s of it the BVH builds, `FTRACE_LOADSTATS=1`), which the later stages of ANIM-UNIFY (TODO.md)
+take on in this process: caches across frames by content, the still part of the scene built once.
 
 ## A dispersive film index, and titania (0.402.0)
 

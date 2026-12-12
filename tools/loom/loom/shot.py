@@ -76,6 +76,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--mp4", action="store_true", help="assemble <name>.mp4 at the end")
     ap.add_argument("--no-window", action="store_true", help="no live preview per frame")
     ap.add_argument("--stop-file", help="stop the shot cleanly when this file appears")
+    ap.add_argument("--process-per-frame", action="store_true",
+                    help="an ftrace process a frame rather than one for the shot (to compare)")
     a = ap.parse_args(argv)
 
     from .viewer import load_build, build_scene
@@ -123,7 +125,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
           f" -> {outdir}", flush=True)
     pngs = render_range(scene, frames, name=name, outdir=outdir, fps=fps, loop=loop,
                         window=False, skip_existing=True, motion=motion, frame_range=fr,
-                        ftrace=a.ftrace, stop_file=a.stop_file, extra_args=extra)
+                        ftrace=a.ftrace, stop_file=a.stop_file, extra_args=extra,
+                        one_process=not a.process_per_frame)
     stopped = a.stop_file is not None and os.path.exists(a.stop_file)
     whole = fr is None or (fr[0] == 0 and fr[1] == frames - 1)
     if a.mp4 and not stopped:

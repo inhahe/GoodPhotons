@@ -24477,7 +24477,10 @@ static void printHelp(const char* prog) {
 "                        order, writing each frame's cache record (deform elastic { dynamic })\n"
 "  -export-tris <o.obj> [-export-tris-at <frames>]   the scene's triangles as loaded (deformed,\n"
 "                        every transform applied), at the instant or at a time; no render\n"
-"  -serve                resident loop: re-render scene paths streamed on stdin\n"
+"  -serve                resident loop: re-render scene paths streamed on stdin; a line\n"
+"                        frame<TAB>arg<TAB>... renders with these args after the command line's\n"
+"                        (its -in dropped), and -serve-status <file> appends each such frame's\n"
+"                        exit code, stopped flag and -in to that file\n"
 "  -shot <scene.py>      render a loom file as a shot, every frame (loom.shot runs it):\n"
 "                        -frames A B, -shot-length N, -fps F, -open|-loop, -shutter O C,\n"
 "                        -motion A B KEYS, -no-motion, -name, -outdir, -mp4, -func, -no-window\n"
@@ -24507,6 +24510,8 @@ static int run(int argc, char** argv) {
     // mode_spp }`): left over, frame 1's values would override frame 2's own, or its defaults.
     g_jSurfRadius = 0.0;
     g_modeSppD = 1.0; g_modeSppJ = 1.0; g_modeSppCli = false;
+    // And a flag a shot's frame passes for itself (runServe's `frame` requests): the next frame's own, or none.
+    g_frameLabelCli.clear();
     // Normalize GNU-style double-dash options to the single-dash spellings the parser
     // uses, so EVERY flag accepts either form (`--window` == `-window`, `--beams` ==
     // `-beams`, etc.). We simply advance the pointer past one leading dash for any token
@@ -25843,7 +25848,11 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-resume")) resume = true;
         else if (!std::strcmp(argv[i], "-checkpoint")) wantCheckpointFlag = true;
         else if (!std::strcmp(argv[i], "-in") && i + 1 < argc) ++i; // handled in pre-scan
-        else if (!std::strcmp(argv[i], "-serve")) { /* resident loop; driven by main(), ignored here */ }
+        else if (!std::strcmp(argv[i], "-serve") || !std::strcmp(argv[i], "-serve-status")) {
+            // The resident loop and its status file: driven by main() and runServe, ignored here. (One branch,
+            // and no statement nested in it: this chain is at MSVC's nesting limit, C1061.)
+            i += (argv[i][6] != '\0' && i + 1 < argc) ? 1 : 0;
+        }
         // Retired in 0.79.0 along with the hand-written parser they selected. Accepted so
         // an existing script does not hit the unknown-flag error, but SAID OUT LOUD — a
         // flag that quietly stopped doing anything is worse than one that is gone.
@@ -32217,7 +32226,18 @@ static int run(int argc, char** argv) {
 // rendering, static-geometry/BVH caching between frames, or a reduced preview LOD —
 // each frame is a full independent render. The live window is created lazily on the
 // first frame and keeps that first frame's resolution for the session.
+//
+// A SHOT's frames (loom.shot, a process a shot): a request line `frame<TAB>arg<TAB>arg…`
+// renders with the -serve command line's flags -- its own -in dropped -- followed by
+// these, the frame's own (-in, -o, -frame-label, -spp, -resume, …), which a later flag of
+// the same name overrides. With `-serve-status <file>` each such frame, when it ends,
+// appends `<exit code><TAB><stopped 0|1><TAB><its -in>` to that file, for a driver whose
+// stdout is the user's console: the exit code what the frame's own process would have
+// returned (-stop-exit's for a stop). A frame stopped from outside (-stop) is the last.
 static int runServe(int argc, char** argv, int inValPos) {
+    const char* statusPath = nullptr;   // -serve-status
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!std::strcmp(argv[i], "-serve-status")) statusPath = argv[i + 1];
     std::printf("[serve] ready\n");
     std::fflush(stdout);
     int rc = 0;
@@ -32243,6 +32263,50 @@ static int runServe(int argc, char** argv, int inValPos) {
         if (s == std::string::npos) continue;                        // blank line
         line = line.substr(s);
         if (line == "quit" || line == "exit") break;
+        if (line.compare(0, 6, "frame\t") == 0) {   // a shot's frame, with arguments of its own
+            if (g_extStopRequested.load()) break;
+            std::vector<std::string> own;
+            for (size_t a = 6;;) {
+                const size_t b = line.find('\t', a);
+                own.push_back(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
+                if (b == std::string::npos) break;
+                a = b + 1;
+            }
+            std::vector<char*> fargv;
+            for (int i = 0; i < argc; ++i) {
+                if (!std::strcmp(argv[i], "-in") && i + 1 < argc) { ++i; continue; }   // the frame's rules
+                fargv.push_back(argv[i]);
+            }
+            std::string in = "(no -in)";
+            for (size_t k = 0; k < own.size(); ++k) {
+                fargv.push_back(own[k].data());
+                if (own[k] == "-in" && k + 1 < own.size()) in = own[k + 1];
+            }
+            fargv.push_back(nullptr);
+            clearStop();
+            int frc;
+            try {
+                frc = run((int)fargv.size() - 1, fargv.data());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[serve] error: %s\n", e.what());
+                frc = 1;
+            }
+            const bool stopped = g_stopRequested != 0;
+            if (frc == 0 && g_stopExitCode != 0 && stopped) frc = g_stopExitCode;   // as main() maps a stop
+            rc = frc;
+            if (statusPath) {
+                if (std::FILE* f = std::fopen(statusPath, "ab")) {
+                    std::fprintf(f, "%d\t%d\t%s\n", frc, stopped ? 1 : 0, in.c_str());
+                    std::fclose(f);
+                } else {
+                    std::fprintf(stderr, "[serve] cannot append to -serve-status %s\n", statusPath);
+                }
+            }
+            std::printf("[serve] done %s\n", in.c_str());
+            std::fflush(stdout);
+            if (g_extStopRequested.load()) break;   // a stop from outside ends the shot after its frame
+            continue;
+        }
         if (inValPos < 0) {
             std::fprintf(stderr, "[serve] no -in slot to swap; ignoring '%s'\n", line.c_str());
             continue;
