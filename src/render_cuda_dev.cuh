@@ -5046,11 +5046,17 @@ __device__ static bool intersectCurveSeg(const DCurveRay& cr, const DVec3& ro, c
     const Real  m0 = dot(ba, ba);
     if (!(m0 > (Real)0)) return false;           // zero-length segment: nothing to sweep
 
-    // Slide the origin to its closest approach to p0 (dn is unit) — the conditioning fix.
-    const Real  shift = dot(s.p0 - ro, dn);
-    const DVec3 o  = ro + dn * shift;
-    const DVec3 oa = o - s.p0;
-    const DVec3 ob = o - s.p1;
+    // Slide the origin to its closest approach to p0 (dn is unit) — the conditioning fix —
+    // formed as an offset from p0, never in world coordinates, and the cap at p1 measured
+    // from the closest approach to p1 (its roots moved into p0's parameterisation by dShift):
+    // curve.h curveSegCrossings says why each.
+    const DVec3 toP0  = s.p0 - ro;
+    const Real  shift = dot(toP0, dn);
+    const DVec3 oa = dn * shift - toP0;
+    const DVec3 toP1   = s.p1 - ro;
+    const Real  shift1 = dot(toP1, dn);
+    const DVec3 ob = dn * shift1 - toP1;
+    const Real  dShift = shift1 - shift;
 
     const Real rr = s.r0 - s.r1;
     const Real m1 = dot(ba, oa);
@@ -5076,32 +5082,38 @@ __device__ static bool intersectCurveSeg(const DCurveRay& cr, const DVec3& ro, c
     } while (0)
 
     if (d2 > (Real)0) {
-        const Real k2 = d2 - m2 * m2;
+        // The pieces' y bounds overlapped, so a crossing at a cap's rim is found by one or the other (curve.h).
+        const Real yTol = d2 * (Real)(sizeof(Real) == sizeof(float) ? 64.0 * 1.1920928955078125e-7
+                                                                     : 64.0 * 2.220446049250313e-16);
+        const DVec3 bx = cross(ba, dn);
+        const Real k2 = dot(bx, bx) - rr * rr;   // d2 - m2^2 without its cancellation end-on (curve.h)
         const Real k1 = d2 * m3 - m1 * m2 + m2 * rr * s.r0;
         const Real k0 = d2 * m5 - m1 * m1 + m1 * rr * s.r0 * (Real)2 - m0 * s.r0 * s.r0;
         const Real h  = k1 * k1 - k0 * k2;
-        if (h >= (Real)0 && k2 != (Real)0) {
+        if (h >= (Real)0) {   // the roots without cancellation (curve.h curveSegCrossings)
             const Real sq = sqrt(h);
-            Real ta = (-sq - k1) / k2, tb = (sq - k1) / k2;
-            if (ta > tb) { Real tmp = ta; ta = tb; tb = tmp; }
-            const Real base = m1 - s.r0 * rr;
-            const Real ya = base + ta * m2, yb = base + tb * m2;
-            if (ya > (Real)0 && ya < d2) CURVE_OFFER(ta, 0, ya);
-            if (yb > (Real)0 && yb < d2) CURVE_OFFER(tb, 0, yb);
+            const Real q = -(k1 + (k1 >= (Real)0 ? sq : -sq));
+            if (q != (Real)0) {
+                const Real ta = q / k2, tb = k0 / q;
+                const Real base = m1 - s.r0 * rr;
+                const Real ya = base + ta * m2, yb = base + tb * m2;
+                if (ya > -yTol && ya < d2 + yTol) CURVE_OFFER(ta, 0, ya);
+                if (yb > -yTol && yb < d2 + yTol) CURVE_OFFER(tb, 0, yb);
+            }
         }
         const Real h1 = m3 * m3 - m5 + s.r0 * s.r0;
         if (h1 > (Real)0) {
             const Real q = sqrt(h1), base = m1 - s.r0 * rr;
             const Real ta = -m3 - q, tb = -m3 + q;
-            if (base + ta * m2 <= (Real)0) CURVE_OFFER(ta, 1, (Real)0);
-            if (base + tb * m2 <= (Real)0) CURVE_OFFER(tb, 1, (Real)0);
+            if (base + ta * m2 <= yTol) CURVE_OFFER(ta, 1, (Real)0);
+            if (base + tb * m2 <= yTol) CURVE_OFFER(tb, 1, (Real)0);
         }
         const Real h2 = m6 * m6 - m7 + s.r1 * s.r1;
-        if (h2 > (Real)0) {
-            const Real q = sqrt(h2), base = m1 - s.r0 * rr;
-            const Real ta = -m6 - q, tb = -m6 + q;
-            if (base + ta * m2 >= d2) CURVE_OFFER(ta, 2, d2);
-            if (base + tb * m2 >= d2) CURVE_OFFER(tb, 2, d2);
+        if (h2 > (Real)0) {   // its band test in p1's own terms (curve.h)
+            const Real q = sqrt(h2), n1 = dot(ba, ob) - rr * s.r1;
+            const Real t1a = -m6 - q, t1b = -m6 + q;
+            if (n1 + t1a * m2 >= -yTol) CURVE_OFFER(dShift + t1a, 2, d2);
+            if (n1 + t1b * m2 >= -yTol) CURVE_OFFER(dShift + t1b, 2, d2);
         }
     } else {
         // One ball swallows the other: the hull is just the bigger sphere.
@@ -5109,11 +5121,12 @@ __device__ static bool intersectCurveSeg(const DCurveRay& cr, const DVec3& ro, c
         const Real rc    = useP0 ? s.r0 : s.r1;
         const Real mm    = useP0 ? m3 : m6;
         const Real mq    = useP0 ? m5 : m7;
+        const Real at    = useP0 ? (Real)0 : dShift;   // its centre's closest approach, in p0's parameterisation
         const Real hh    = mm * mm - mq + rc * rc;
         if (hh > (Real)0) {
             const Real q = sqrt(hh);
-            CURVE_OFFER(-mm - q, useP0 ? 1 : 2, useP0 ? (Real)0 : d2);
-            CURVE_OFFER(-mm + q, useP0 ? 1 : 2, useP0 ? (Real)0 : d2);
+            CURVE_OFFER(at + (-mm - q), useP0 ? 1 : 2, useP0 ? (Real)0 : d2);
+            CURVE_OFFER(at + (-mm + q), useP0 ? 1 : 2, useP0 ? (Real)0 : d2);
         }
     }
     #undef CURVE_OFFER
@@ -5132,7 +5145,7 @@ __device__ static bool intersectCurveSeg(const DCurveRay& cr, const DVec3& ro, c
     DVec3 ng;
     if (piece == 0)      ng = (oa + dn * bestTn) * d2 - ba * bestY;   // lateral (iq)
     else if (piece == 1) ng = oa + dn * bestTn;                       // sphere at p0
-    else                 ng = ob + dn * bestTn;                       // sphere at p1
+    else                 ng = ob + dn * (bestTn - dShift);            // sphere at p1 (ob is p1's own)
     const Real nl = sqrt(dot(ng, ng));
     ng = (nl > (Real)1e-18) ? ng * ((Real)1 / nl) : normalize(ba);
     hit.ng = ng;

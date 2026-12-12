@@ -4102,7 +4102,8 @@ the *conditioning* — and it is what makes the intersector usable in the fp32 C
 megakernel. Without it, 12–36 % of fiber hits are lost outright and the rest land tens of
 radii off (strands render as speckled holes on the GPU while looking perfect on the CPU);
 with it the fp32 error stays under 0.06 radii. `-checkcurve` §6 instantiates the real
-intersector at `float` and guards exactly this.
+intersector at `float` and guards exactly this -- at the origin and 100 m from it, and for
+rays from any direction and from within 0.2 rad of a strand's axis (end-on).
 
 **Limits (v1).** Curves run on **both the CPU and the GPU** in the ray-traced modes as of
 0.151.0 (measured 74× on a 96 000-segment fur patch), and the `-raster` / `-raster-gpu`
