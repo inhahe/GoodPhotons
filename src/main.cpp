@@ -214,6 +214,9 @@ using SceneHoldPtr = std::unique_ptr<CudaSceneHold, void (*)(CudaSceneHold*)>;
 #include <shellapi.h>         // -shot: CommandLineToArgvW
 #pragma comment(lib, "shell32.lib")
 #include <psapi.h>            // ftalloc's memStat hook: this process's own commit charge
+#else
+#include <unistd.h>           // -serve's stdin reader: read()
+#include <cerrno>
 #endif
 
 // stb_image_write encoders (implementation compiled once in stb_image_impl.cpp).
@@ -18007,6 +18010,20 @@ static void onInterrupt(int sig) {
     if (g_stopRequested) { std::signal(sig, SIG_DFL); std::raise(sig); return; }
     raiseStop();
 }
+// Ctrl-C asks for the clean stop (onInterrupt) while it lives; the handler before it is restored after.
+struct SigintGuard {
+    void (*prev)(int);
+    SigintGuard() : prev(std::signal(SIGINT, onInterrupt)) {}
+    ~SigintGuard() { std::signal(SIGINT, prev); }
+    SigintGuard(const SigintGuard&) = delete;
+    SigintGuard& operator=(const SigintGuard&) = delete;
+};
+// -stop-exit read from the command line itself, for a driver of frames (-serve, -bake-elastic) that needs
+// it before, or without, a frame's own parse.
+static void readStopExitArg(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!std::strcmp(argv[i], "-stop-exit")) g_stopExitCode = std::atoi(argv[i + 1]);
+}
 
 // --- External graceful stop (`ftrace -stop [<pid>|all]`) -----------------------
 // Ctrl-C only reaches a render that owns the console it was started from. A render
@@ -18099,6 +18116,15 @@ static unsigned long long processStartTicks(long pid) {
 #endif
 }
 
+// This process's .run file: `what` (the line `ftrace -stop` lists it by), then its start, which tells it
+// from a process that has since inherited a dead render's pid. Said again as what it does changes: a
+// -serve process names the frame it renders, or that it waits for one.
+static void stopChannelDescribe(const std::string& what) {
+    if (g_stopRunFile.empty()) return;
+    std::ofstream f(g_stopRunFile, std::ios::trunc);
+    f << what << "\n" << "start " << processStartTicks(ftraceCurrentPid()) << "\n";
+}
+
 // Publish this process in the stop channel and start watching for its sentinel.
 static void stopChannelStart(const std::string& what) {
     std::filesystem::path dir = stopChannelDir();
@@ -18113,7 +18139,7 @@ static void stopChannelStart(const std::string& what) {
     // ack, which would otherwise make our first -stop look pre-acknowledged.
     std::filesystem::remove(g_stopSentinelFile, ec);
     std::filesystem::remove(g_stopAckFile, ec);
-    { std::ofstream f(g_stopRunFile); f << what << "\n" << "start " << processStartTicks(pid) << "\n"; }
+    stopChannelDescribe(what);
     g_stopWatchQuit.store(false);
     g_stopWatchThread = std::thread([] {
         while (!g_stopWatchQuit.load(std::memory_order_relaxed)) {
@@ -32207,10 +32233,9 @@ static int run(int argc, char** argv) {
 
 // What an allocation the renderer does not size itself running out of HOST memory says (main's catch,
 // and a -serve frame's), and the finish reason it leaves. std::bad_alloc::what() is the bare string
-// "bad allocation", which names neither the buffer nor its size nor the flag that sized it -- so a
-// render that died here used to be diagnosable only by bisecting `-n` by hand. The buffers that
-// actually scale with the command line report themselves (see allocreport.h); this is the backstop
-// for every allocation that does not, and at least points at the knobs instead of at nothing.
+// "bad allocation", which names neither the buffer nor its size nor the flag that sized it. The
+// buffers that actually scale with the command line report themselves (see allocreport.h); this is
+// the backstop for every allocation that does not, and names the flags that size the rest.
 static void reportHostOutOfMemory() {
     // -1: the catch never learns how big the failed request was, so the verdict rests on our share of
     // the system's committed memory alone (see memAdvice).
@@ -32229,44 +32254,82 @@ static void reportHostOutOfMemory() {
     noteFinishReason("stopped by an error");
 }
 
-// This process's line in the stop channel (`ftrace -stop`'s listing) said again as `what`: a -serve
-// process names the frame it renders. The start line, which tells it from a process that inherited a
-// dead render's pid, is kept.
-static void stopChannelDescribe(const std::string& what) {
-    if (g_stopRunFile.empty()) return;
-    std::ofstream f(g_stopRunFile, std::ios::trunc);
-    f << what << "\n" << "start " << processStartTicks(ftraceCurrentPid()) << "\n";
+// -serve's stdin, read by a thread of its own so that the wait for a request can watch for a stop as well:
+// what it has read and not yet handed out as lines, and whether the input has ended. It reads through the
+// OS rather than the CRT's stdin, whose buffer would hold lines out of sight of any test for pending input.
+struct ServeInput {
+    std::mutex mu;
+    std::condition_variable cv;   // signalled as bytes arrive and when the input ends
+    std::string buf;
+    bool ended = false;
+};
+static ServeInput& serveInput() {
+    // Never destroyed: the reader may still be blocked in its read when the process exits.
+    static ServeInput* const input = [] {
+        ServeInput* s = new ServeInput;
+        std::thread([s] {
+            static char chunk[1 << 16];
+            for (;;) {
+#ifdef _WIN32
+                HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+                DWORD n = 0;
+                const bool ok = ReadFile(h, chunk, sizeof chunk, &n, nullptr) != 0;
+                if (n == 0) {
+                    // A console's read that Ctrl-C interrupts ends with nothing; the Ctrl-C is the
+                    // handler's to act on, and the console is still there to read from.
+                    if (GetFileType(h) == FILE_TYPE_CHAR && (ok || GetLastError() == ERROR_OPERATION_ABORTED)) {
+                        Sleep(10);
+                        continue;
+                    }
+                    break;   // the end of a pipe or a file, or a handle that cannot be read
+                }
+#else
+                const ssize_t r = ::read(0, chunk, sizeof chunk);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                const size_t n = (size_t)r;
+#endif
+                std::lock_guard<std::mutex> g(s->mu);
+                s->buf.append(chunk, n);
+                s->cv.notify_all();
+            }
+            std::lock_guard<std::mutex> g(s->mu);
+            s->ended = true;
+            s->cv.notify_all();
+        }).detach();
+        return s;
+    }();
+    return *input;
 }
 
-// The next request line for -serve, waited for so that a stop from outside (`ftrace -stop`) or a closed
-// live window ends the wait: an idle server answers a stop as a rendering one does. False at the end of
-// stdin, on such a stop, or for a closed window. A line of any length.
-static bool serveNextLine(std::string& line) {
-#ifdef _WIN32
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-    const DWORD type = GetFileType(in);
+// Why -serve's wait for a request ended.
+enum class ServeWait { line, ended, stopped, windowClosed };
+
+// The next request line for -serve, with its newline if it had one, and of any length. Waited for so that
+// a stop ends the wait: `ftrace -stop`, or a Ctrl-C while no frame renders. A line already received is
+// handed out before a stop is heeded, so the server answers every request it has. A line that starts with
+// ^Z (a console's end of input) ends the input.
+static ServeWait serveNextLine(std::string& line) {
+    ServeInput& in = serveInput();
+    std::unique_lock<std::mutex> g(in.mu);
     for (;;) {
-        if (g_extStopRequested.load()) return false;
-        if (g_showWindow && g_liveWin && g_liveWin->closed()) return false;
-        if (type == FILE_TYPE_PIPE) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(in, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) break;   // data, or the end
-        } else if (type == FILE_TYPE_CHAR) {
-            if (WaitForSingleObject(in, 50) == WAIT_OBJECT_0) break;   // console input (a line, presumably)
-            continue;
-        } else {
-            break;   // a file: always ready
+        const size_t nl = in.buf.find('\n');
+        if (nl != std::string::npos || (in.ended && !in.buf.empty())) {
+            const size_t len = nl == std::string::npos ? in.buf.size() : nl + 1;
+            line.assign(in.buf, 0, len);
+            in.buf.erase(0, len);
+            if (line[0] == '\x1a') {
+                in.buf.clear();
+                in.ended = true;
+                return ServeWait::ended;
+            }
+            return ServeWait::line;
         }
-        Sleep(20);
+        if (in.ended) return ServeWait::ended;
+        if (g_extStopRequested.load() || g_stopRequested) return ServeWait::stopped;
+        if (g_showWindow && g_liveWin && g_liveWin->closed()) return ServeWait::windowClosed;
+        in.cv.wait_for(g, std::chrono::milliseconds(50));
     }
-#endif
-    line.clear();
-    char buf[4096];
-    while (std::fgets(buf, sizeof(buf), stdin)) {
-        line += buf;
-        if (!line.empty() && line.back() == '\n') return true;
-    }
-    return !line.empty();   // a last line without its newline
 }
 
 // --- Resident preview server (-serve) -----------------------------------------
@@ -32296,17 +32359,21 @@ static bool serveNextLine(std::string& line) {
 // the same name overrides. With `-serve-status <file>` each such frame, when it ends,
 // appends `<exit code><TAB><stopped 0|1><TAB><its -in>` to that file, for a driver whose
 // stdout is the user's console: the exit code what the frame's own process would have
-// returned (-stop-exit's for a stop). A stop from outside (-stop) ends the process after the
-// frame in progress, or at once when it is waiting for a request (serveNextLine); a frame
-// request that arrives with it is answered as stopped, not rendered. The stop channel names
-// the frame being rendered.
+// returned (-stop-exit's for a stop).
+//
+// Stops. A stop from outside (-stop) ends the process after the frame in progress, or at
+// once when it is waiting for a request; so does a Ctrl-C while it waits, whereas one during
+// a frame stops only that frame. Every request already received when the stop is heeded is
+// answered as stopped rather than rendered, and the process exits with -stop-exit's code.
+// A driver should take the process's end as the stop of any request it has not had answered.
+// The stop channel lists the process by the frame it renders, or as waiting.
 static int runServe(int argc, char** argv, int inValPos) {
     const char* statusPath = nullptr;   // -serve-status
-    for (int i = 1; i + 1 < argc; ++i) {
+    for (int i = 1; i + 1 < argc; ++i)
         if (!std::strcmp(argv[i], "-serve-status")) statusPath = argv[i + 1];
-        // Read now, not by a frame's parse: a stop before the first frame exits with it too.
-        if (!std::strcmp(argv[i], "-stop-exit")) g_stopExitCode = std::atoi(argv[i + 1]);
-    }
+    readStopExitArg(argc, argv);   // now, not by a frame's parse: a stop before the first frame exits with it too
+    // Ctrl-C asks for the clean stop for the server's whole life, not only while a frame's driver traps it.
+    SigintGuard sigGuard;
     // A shot's frame's end in the status file: its exit code, whether it was stopped, its -in.
     auto status = [&](int frc, bool stopped, const std::string& in) {
         if (!statusPath) return;
@@ -32317,31 +32384,56 @@ static int runServe(int argc, char** argv, int inValPos) {
             std::fprintf(stderr, "[serve] cannot append to -serve-status %s\n", statusPath);
         }
     };
-    // A frame's render: its exit code, an exception's message or the out-of-memory report said here, as
-    // main() would say them for a process of its own.
-    auto render = [](int ac, char** av) {
+    // A frame's render: its exit code as main() makes it for a process of its own (an exception's message
+    // or the out-of-memory report said here, a stop's -stop-exit code), and in `stopped` whether it was
+    // stopped. The stop is then cleared and Ctrl-C armed again (a handler is disarmed as it runs): a
+    // Ctrl-C was that frame's, and an external stop stays in g_extStopRequested, which ends the wait
+    // for the next request.
+    auto render = [](int ac, char** av, bool& stopped) {
+        g_finishReason.clear();   // the live window's last word is the last frame's
+        int frc = 1;
         try {
-            return run(ac, av);
+            frc = run(ac, av);
         } catch (const std::bad_alloc&) {
             reportHostOutOfMemory();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[serve] error: %s\n", e.what());
             noteFinishReason("stopped by an error");
         }
-        return 1;
+        stopped = g_stopRequested != 0;
+        if (frc == 0 && g_stopExitCode != 0 && stopped) frc = g_stopExitCode;
+        clearStop();
+        std::signal(SIGINT, onInterrupt);
+        return frc;
     };
+    // The value after the last `flag` in an argument list (a later flag overrides), or `none`.
+    auto lastValue = [](const std::vector<char*>& args, const char* flag, const char* none) {
+        std::string v = none;
+        for (size_t k = 0; k + 1 < args.size(); ++k)
+            if (args[k] && args[k + 1] && !std::strcmp(args[k], flag)) v = args[k + 1];
+        return v;
+    };
+    const std::vector<char*> base(argv, argv + argc);
     std::printf("[serve] ready\n");
     std::fflush(stdout);
     int rc = 0;
+    bool stopped = false;
     // Initial render for whatever -in was on the command line (if any).
     if (inValPos >= 0) {
-        rc = render(argc, argv);
+        rc = render(argc, argv, stopped);
         std::printf("[serve] done %s\n", argv[inValPos]);
         std::fflush(stdout);
     }
     // Stream subsequent requests from stdin, one per line.
     std::string pathBuf, line;
-    while (serveNextLine(line)) {
+    for (;;) {
+        stopChannelDescribe("-serve: waiting for a request");
+        const ServeWait w = serveNextLine(line);
+        if (w == ServeWait::stopped) {
+            rc = g_stopExitCode != 0 ? g_stopExitCode : rc;
+            break;
+        }
+        if (w != ServeWait::line) break;
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
                                  line.back() == ' '  || line.back() == '\t'))
             line.pop_back();
@@ -32349,6 +32441,10 @@ static int runServe(int argc, char** argv, int inValPos) {
         if (s == std::string::npos) continue;                        // blank line
         line = line.substr(s);
         if (line == "quit" || line == "exit") break;
+        // A stop already pending when a request is taken: the request is answered as stopped, not
+        // rendered. Tested before the render rather than cleared there, so a stop that lands after the
+        // test is the frame's to see.
+        const bool stopPending = g_extStopRequested.load() || g_stopRequested != 0;
         if (line.compare(0, 6, "frame\t") == 0) {   // a shot's frame, with arguments of its own
             std::vector<std::string> own;
             for (size_t a = 6;;) {
@@ -32362,42 +32458,31 @@ static int runServe(int argc, char** argv, int inValPos) {
                 if (!std::strcmp(argv[i], "-in") && i + 1 < argc) { ++i; continue; }   // the frame's rules
                 fargv.push_back(argv[i]);
             }
-            std::string in = "(no -in)", out = "(default output)";
-            for (size_t k = 0; k < own.size(); ++k) {
-                fargv.push_back(own[k].data());
-                if (own[k] == "-in" && k + 1 < own.size()) in = own[k + 1];
-                if (own[k] == "-o" && k + 1 < own.size()) out = own[k + 1];
+            for (std::string& a : own) fargv.push_back(a.data());
+            const std::string in = lastValue(fargv, "-in", "(no -in)");
+            if (stopPending) {
+                status(g_stopExitCode, true, in);
+                continue;
             }
+            stopChannelDescribe(in + " -> " + lastValue(fargv, "-o", "(default output)"));
             fargv.push_back(nullptr);
-            if (g_extStopRequested.load()) {   // a stop arrived with the request: the frame is not rendered
-                status(g_stopExitCode != 0 ? g_stopExitCode : 0, true, in);
-                break;
-            }
-            stopChannelDescribe(in + " -> " + out);
-            clearStop();
-            int frc = render((int)fargv.size() - 1, fargv.data());
-            const bool stopped = g_stopRequested != 0;
-            if (frc == 0 && g_stopExitCode != 0 && stopped) frc = g_stopExitCode;   // as main() maps a stop
-            rc = frc;
-            status(frc, stopped, in);
+            rc = render((int)fargv.size() - 1, fargv.data(), stopped);
+            status(rc, stopped, in);
             std::printf("[serve] done %s\n", in.c_str());
             std::fflush(stdout);
-            if (g_extStopRequested.load()) break;   // a stop from outside ends the shot after its frame
             continue;
         }
         if (inValPos < 0) {
             std::fprintf(stderr, "[serve] no -in slot to swap; ignoring '%s'\n", line.c_str());
             continue;
         }
+        if (stopPending) continue;
         // Point the -in argv slot at the new path and re-render. pathBuf owns the
         // storage for the duration of this run() call.
         pathBuf = line;
         argv[inValPos] = const_cast<char*>(pathBuf.c_str());
-        // An EXTERNAL stop (-stop) means "shut this process down", not "abandon this
-        // frame", so it must not be cleared and re-entered like a per-frame Ctrl-C.
-        if (g_extStopRequested.load()) break;
-        clearStop();   // clear any prior clean-stop request before the new frame
-        rc = render(argc, argv);
+        stopChannelDescribe(pathBuf + " -> " + lastValue(base, "-o", "(default output)"));
+        rc = render(argc, argv, stopped);
         std::printf("[serve] done %s\n", pathBuf.c_str());
         std::fflush(stdout);
     }
@@ -32419,15 +32504,10 @@ static int runBakeElastic(int argc, char** argv, int at) {
         std::fprintf(stderr, "error: -bake-elastic <scene%%04d.ftsl> <first> <last>\n");
         return 2;
     }
-    for (int i = 1; i + 1 < argc; ++i)
-        if (!std::strcmp(argv[i], "-stop-exit")) g_stopExitCode = std::atoi(argv[i + 1]);
+    readStopExitArg(argc, argv);
     // Ctrl-C asks for the stop a render's does (onInterrupt); each frame's load is a process group
     // of its own (below), so the console's Ctrl-C reaches this process alone, which passes it on.
-    struct SigGuard {
-        void (*prev)(int);
-        SigGuard() : prev(std::signal(SIGINT, onInterrupt)) {}
-        ~SigGuard() { std::signal(SIGINT, prev); }
-    } sigGuard;
+    SigintGuard sigGuard;
     const std::string pat = argv[at + 1];
     char* e1 = nullptr;
     char* e2 = nullptr;

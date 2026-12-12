@@ -218,7 +218,8 @@ spells the same flags the ftrace way (`-frames A B`, `-shutter O C`, `-mp4`, …
 `REFERENCE.md`, `-shot`) and turns `ftrace -stop <its pid>` into a clean end: the frame in
 progress is stopped with `-stop` and keeps what it rendered, and no other frame starts. The
 frames render in one ftrace process (`-serve`'s frame requests), which keeps its contexts,
-compiled programs and live window from frame to frame; `--process-per-frame` (or
+compiled programs and live window from frame to frame; `ftrace -stop` aimed at that process
+ends the shot too, between frames as during one. `--process-per-frame` (or
 `render_range(..., one_process=False)`) starts one a frame instead, rendering the same frames.
 
 ### Reading `.ftsl` back

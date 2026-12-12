@@ -409,7 +409,8 @@ class _ShotServer:
     Never killed: a stop is ``ftrace -stop`` (the frame writes its image and checkpoint, and the process ends after
     it -- or at once if it is waiting for a request); on Ctrl-C, which the console hands ftrace too, :meth:`frame`
     waits for the frame to end, then ends the process and passes the Ctrl-C on. After a failed frame
-    (:meth:`failed`) or a process that died, the next request starts a new one."""
+    (:meth:`failed`) or a process that died, the next request starts a new one; a process stopped between frames
+    answers the next request as stopped instead, as a frame process would have."""
 
     _POLL = 0.02   # seconds between looks at the status file: a frame's end is seen within it
 
@@ -419,7 +420,7 @@ class _ShotServer:
         os.close(fd)
         self.status = Path(path)
         self.p: Optional[subprocess.Popen] = None
-        self.seen = 0   # the status file's lines already read
+        self.read_to = 0   # the status file's bytes already read (whole lines)
 
     def __enter__(self) -> "_ShotServer":
         return self
@@ -437,25 +438,35 @@ class _ShotServer:
 
     def _start(self) -> None:
         self.status.write_text("", encoding="utf-8")
-        self.seen = 0
+        self.read_to = 0
         self.p = subprocess.Popen([str(self.ftrace), "-serve", "-serve-status", str(self.status), *self.common],
                                   cwd=str(repo_root()), stdin=subprocess.PIPE, text=True, encoding="utf-8")
 
     def _status(self) -> Optional[Tuple[int, bool]]:
-        """The next frame's (exit code, stopped) once its line is whole in the status file, else None."""
+        """The next frame's (exit code, stopped) once its line is whole in the status file, else None. Reads only
+        what the file gained since the last whole line."""
         try:
-            lines = self.status.read_text(encoding="utf-8").split("\n")[:-1]   # a line is whole at its newline
+            with open(self.status, "rb") as f:
+                f.seek(self.read_to)
+                new = f.read()
         except OSError:
             return None
-        if len(lines) <= self.seen:
+        end = new.find(b"\n")
+        if end < 0:
             return None
-        rc, stopped, _ = lines[self.seen].split("\t", 2)
-        self.seen += 1
+        self.read_to += end + 1
+        rc, stopped, _ = new[:end].decode("utf-8").split("\t", 2)
         return int(rc), stopped == "1"
 
     def frame(self, args: Sequence[str], stop: Optional[Path]) -> Tuple[int, bool]:
         """Render one frame with its own ``args``; (exit code, whether it was stopped), as :func:`_run_frame`."""
-        if self.p is None or self.p.poll() is not None:
+        if self.p is not None and self.p.poll() is not None:
+            # It ended between frames: a stop (`ftrace -stop` on it) is the shot's, not a cue to start another.
+            rc = self.p.returncode
+            self.p = None
+            if rc == _STOPPED:
+                return _STOPPED, True
+        if self.p is None:
             self._start()
         self.p.stdin.write("frame\t" + "\t".join(str(a) for a in args) + "\n")
         self.p.stdin.flush()

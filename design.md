@@ -12599,17 +12599,25 @@ one process (ANIM-UNIFY stage a): `ftrace -serve -serve-status <file>` with the 
 of its own: `<exit code><TAB><stopped><TAB><its -in>`), the process's output the console's. The base
 command's `-in` is dropped from a frame's arguments (the parse takes the first `-in`), and `run()`
 resets the one global a frame's own flag sets (`g_frameLabelCli`) beside those a scene sets. The
-server waits for a request in `serveNextLine` (on a pipe, polling it beside the stop flag), so an
-idle server answers `ftrace -stop` at once rather than after its driver's next line, and a request
-arriving with a stop is answered stopped; it names its frame in the stop channel
-(`stopChannelDescribe`); an out-of-memory frame says what `main()`'s would (`reportHostOutOfMemory`).
-loom's frame runners share one interface (`_ShotServer`, `_FrameProcesses`, context managers): a
-failed frame's retry is a fresh process, and the server ends before `stabilize_exposure`'s
-re-develops. `tools/check_serve_shot.py` renders frames that differ in scene, once a process each
+server's stdin is read by a thread of its own (`serveInput`, through the OS, not the CRT's buffered
+stdin, whose buffer would hide queued lines from a test for pending input), and `serveNextLine` waits
+on what it has read beside the stop flags, so an idle server answers `ftrace -stop`, or a Ctrl-C, at
+once rather than after its driver's next line. A line already received is handed out before a stop is
+heeded, and a request taken while a stop is pending is answered stopped rather than rendered, so every
+request the server has received is answered; the stop is tested before a frame renders rather than
+cleared there, and cleared after it (a Ctrl-C is the frame's; an external stop stays in
+`g_extStopRequested` and ends the server). `runServe` traps Ctrl-C for its whole life (`SigintGuard`)
+and re-arms it after each frame. It names its frame, or that it waits, in the stop channel
+(`stopChannelDescribe`, which also writes the process's first line); an out-of-memory frame says what
+`main()`'s would (`reportHostOutOfMemory`). loom's frame runners share one interface (`_ShotServer`,
+`_FrameProcesses`, context managers): a failed frame's retry is a fresh process, a server stopped
+between frames answers the next frame as stopped (the shot is over) rather than start another, and
+the server ends before `stabilize_exposure`'s re-develops. `tools/check_serve_shot.py` renders frames that differ in scene, once a process each
 and once in one `-serve`, a resumed one among them, and requires them byte-identical (modes R, D and
 B on the CPU, R on the GPU's CUDA walk and RT cores, W on the GPU) -- what a frame leaves behind in
-the process would show there -- the same through loom's `_ShotServer`, and its stops: a long frame
-by the stop file, an idle server by `ftrace -stop`. `--process-per-frame` (loom.shot) keeps the old
+the process would show there -- the same through loom's `_ShotServer`; requests queued in one write
+with stdin left open, one longer than any fixed buffer; and its stops: a long frame by the stop file,
+an idle server by `ftrace -stop`, `_ShotServer` stopped between frames, a stop with requests queued. `--process-per-frame` (loom.shot) keeps the old
 way. A frame whose checkpoint holds the target `-spp` and has no `.stopped` marker
 is skipped, so the same command resumes the shot.
 

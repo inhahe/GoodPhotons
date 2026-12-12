@@ -15,9 +15,17 @@ reuses -- shows as a frame that differs from its own process's. So:
             the rest (a stopped frame's resume, as loom's). The -serve-status file must hold one line a request,
             each `0<TAB>0<TAB><its -in>`. (That a resumed frame is the uninterrupted one is tools/check_resume.py's.)
   loom      mode R's frames through loom's own _ShotServer, identical to their own processes'.
+  queue     three requests in one write, stdin left open: each answered within STOP_LIMIT s, none held back until
+            more input comes, and each rendered. Twice: three short ones, which arrive in one read; and with the
+            first longer than any fixed read buffer, which must arrive whole.
   stop      a long frame through _ShotServer stopped by its stop file: it ends within STOP_LIMIT s, says it was
-            stopped, and the process is gone; and an idle `-serve` (waiting for a request) answers `ftrace -stop`
-            within STOP_LIMIT s with -stop-exit's code.
+            stopped, and the process is gone; an idle `-serve` (waiting for a request) answers `ftrace -stop`
+            within STOP_LIMIT s with -stop-exit's code; _ShotServer's process stopped between two frames answers the
+            second as stopped rather than start another process for it; and a stop during a long frame with two
+            requests queued behind it answers all three as stopped, renders neither queued one, and ends the process
+            with -stop-exit's code.
+
+--only takes a comma-separated list of these parts to run (default: all).
 
 Exits 1 on any failure.
 """
@@ -162,63 +170,187 @@ def check_loom(exe, out, scenes, sep, common, budget, amount):
     return good
 
 
-def check_stop(exe, out, scenes):
-    """A long frame stopped by the stop file through _ShotServer; and an idle -serve stopped by ftrace -stop."""
-    stop = Path(out) / "stop_request"
-    if stop.exists():
-        stop.unlink()
-    png = os.path.join(out, "stop_long.png")
-    clear(png)
-    common = ["-mode", "R", "-device", "cpu", "-spp", "1000000"] + EXTRA
-    threading.Timer(2.0, lambda: stop.write_text("stop", encoding="utf-8")).start()
-    t0 = time.perf_counter()
-    with _ShotServer(Path(exe), common) as server:
-        rc, stopped = server.frame(["-in", scenes[0], "-o", png, "-frame-label", "long"], stop)
-        took = time.perf_counter() - t0
-        gone = server.p is None or server.p.poll() is not None
-    stop.unlink()
-    good = stopped and rc == 75 and gone and took < STOP_LIMIT and os.path.exists(png + ".ftbuf")
-    print("  stop   a long frame by the stop file: exit %d, stopped %s, process gone %s, %.1f s, checkpoint %s   %s"
-          % (rc, stopped, gone, took, os.path.exists(png + ".ftbuf"), "ok" if good else "FAIL"))
-    # Idle: nothing requested; `ftrace -stop` must end it.
-    p = subprocess.Popen([exe, "-serve", "-stop-exit", "75"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def serve(exe, args):
+    """A -serve process with a pipe for stdin, its output drained (and kept) by a thread, and ready: after its
+    `[serve] ready`. (process, its output lines so far)."""
+    p = subprocess.Popen([exe, "-serve"] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
-    for line in p.stdout:
-        if line.startswith("[serve] ready"):
-            break
-    time.sleep(0.5)   # the stop channel is joined before the loop starts; give the watcher a beat
-    t0 = time.perf_counter()
-    subprocess.run([exe, "-stop", str(p.pid)], capture_output=True, text=True, cwd=ROOT)
+    lines, ready = [], threading.Event()
+
+    def drain():
+        for ln in p.stdout:
+            lines.append(ln)
+            if ln.startswith("[serve] ready"):
+                ready.set()
+        ready.set()
+    threading.Thread(target=drain, daemon=True).start()
+    ready.wait(STOP_LIMIT)
+    return p, lines
+
+
+def status_lines(path, count, limit):
+    """The status file's first `count` whole lines, as (rc, stopped, in) tuples, waited for up to `limit` s: fewer if
+    they do not come."""
+    end = time.perf_counter() + limit
+    while True:
+        got = open(path, encoding="utf-8").read().split(NL)[:-1] if os.path.exists(path) else []
+        if len(got) >= count or time.perf_counter() > end:
+            return [tuple(ln.split(TAB, 2)) for ln in got]
+        time.sleep(0.05)
+
+
+def ftrace_stop(exe, pid):
+    """`ftrace -stop <pid>`, sent without waiting: its own wait is up to the 120 s it gives a busy target, and the
+    checks time the target themselves."""
+    return subprocess.Popen([exe, "-stop", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
+
+
+def end(p, stopper=None):
+    """Wait up to STOP_LIMIT s for `p` to end; then end it by EOF if it has not. Its exit code if it ended in time,
+    else None. `stopper` (an ftrace -stop) is reaped as well."""
     try:
         code = p.wait(timeout=STOP_LIMIT)
     except subprocess.TimeoutExpired:
         code = None
         p.stdin.close()   # its way out: EOF
         p.wait()
+    if stopper is not None:
+        stopper.wait()
+    return code
+
+
+def check_stop(exe, out, scenes):
+    """A long frame stopped by the stop file through _ShotServer; an idle -serve stopped by ftrace -stop; a stop with
+    requests queued behind a long frame, every one of them answered as stopped."""
+    stop = Path(out) / "stop_request"
+    if stop.exists():
+        stop.unlink()
+    png = os.path.join(out, "stop_long.png")
+    clear(png)
+    common = ["-mode", "R", "-device", "cpu", "-spp", "1000000"] + EXTRA
+    timer = threading.Timer(2.0, lambda: stop.write_text("stop", encoding="utf-8"))
+    timer.daemon = True
+    timer.start()
+    t0 = time.perf_counter()
+    with _ShotServer(Path(exe), common) as server:
+        rc, stopped = server.frame(["-in", scenes[0], "-o", png, "-frame-label", "long"], stop)
+        took = time.perf_counter() - t0
+        gone = server.p is None or server.p.poll() is not None
+    timer.cancel()
+    if stop.exists():
+        stop.unlink()
+    good = stopped and rc == 75 and gone and took < STOP_LIMIT and os.path.exists(png + ".ftbuf")
+    print("  stop   a long frame by the stop file: exit %d, stopped %s, process gone %s, %.1f s, checkpoint %s   %s"
+          % (rc, stopped, gone, took, os.path.exists(png + ".ftbuf"), "ok" if good else "FAIL"))
+
+    # Idle: nothing requested; `ftrace -stop` must end it.
+    p, _ = serve(exe, ["-stop-exit", "75"])
+    time.sleep(0.5)   # give the stop watcher a beat to start
+    t0 = time.perf_counter()
+    code = end(p, ftrace_stop(exe, p.pid))
     took = time.perf_counter() - t0
     idle = code == 75 and took < STOP_LIMIT
     print("  stop   an idle -serve by ftrace -stop: exit %s in %.1f s   %s" % (code, took, "ok" if idle else "FAIL"))
-    return good and idle
+
+    # Between frames: _ShotServer's process stopped after a frame, while it waits; the next frame must be answered
+    # as stopped -- the shot is over -- not rendered by a new process.
+    quick = ["-mode", "R", "-device", "cpu", "-spp", "1"] + EXTRA
+    pngs = [os.path.join(out, "stop_between%d.png" % k) for k in range(2)]
+    for q in pngs:
+        clear(q)
+    with _ShotServer(Path(exe), quick) as server:
+        first = server.frame(["-in", scenes[0], "-o", pngs[0]], None)
+        end(server.p, ftrace_stop(exe, server.p.pid))
+        second = server.frame(["-in", scenes[1], "-o", pngs[1]], None)
+        restarted = server.p is not None
+    between = first == (0, False) and second == (75, True) and not restarted and not os.path.exists(pngs[1])
+    print("  stop   _ShotServer stopped between frames: first %s, the next %s, a new process started %s   %s"
+          % (first, second, restarted, "ok" if between else "FAIL"))
+
+    # Queued: a long frame and two quick ones behind it in one write, stdin left open. The stop lands in the long
+    # one; it and both requests queued behind it must be answered as stopped, none rendered, and the process end
+    # with -stop-exit's code.
+    status = os.path.join(out, "stop_queued_status.txt")
+    if os.path.exists(status):
+        os.remove(status)
+    pngs = [os.path.join(out, "stop_queued%d.png" % k) for k in range(3)]
+    for q in pngs:
+        clear(q)
+    p, _ = serve(exe, ["-serve-status", status] + common)
+    reqs = [["-in", scenes[k], "-o", pngs[k]] + (["-spp", "1"] if k else []) for k in range(3)]
+    p.stdin.write("".join("frame" + TAB + TAB.join(r) + NL for r in reqs))
+    p.stdin.flush()
+    time.sleep(2.0)
+    code = end(p, ftrace_stop(exe, p.pid))
+    got = status_lines(status, 3, 0)
+    want = [("75", "1", scenes[k]) for k in range(3)]
+    queued = code == 75 and got == want and not any(os.path.exists(q) for q in pngs[1:])
+    print("  stop   a stop with two requests queued behind a long frame: exit %s, answers %s   %s"
+          % (code, got, "ok" if queued else "FAIL"))
+    return good and idle and between and queued
+
+
+def queue_case(exe, out, scenes, label, long_first):
+    """Three requests written at once, stdin left open, each required answered within STOP_LIMIT s (a request held
+    back until more input came would never be) and rendered. With `long_first` the first carries a 20 KB
+    -frame-label ahead of its -in and -o, so it must arrive whole; without, all three are short, so they arrive in
+    one read and two of them wait in whatever buffer the server reads through."""
+    status = os.path.join(out, "queue_%s_status.txt" % label)
+    if os.path.exists(status):
+        os.remove(status)
+    pngs = [os.path.join(out, "queue_%s%d.png" % (label, k)) for k in range(3)]
+    for q in pngs:
+        clear(q)
+    p, _ = serve(exe, ["-serve-status", status, "-mode", "R", "-device", "cpu", "-spp", "1"] + EXTRA)
+    reqs = [(["-frame-label", "x" * 20000] if long_first and k == 0 else []) + ["-in", scenes[k], "-o", pngs[k]]
+            for k in range(3)]
+    p.stdin.write("".join("frame" + TAB + TAB.join(r) + NL for r in reqs))
+    p.stdin.flush()
+    got = status_lines(status, 3, STOP_LIMIT)
+    p.stdin.close()
+    code = end(p)
+    want = [("0", "0", scenes[k]) for k in range(3)]
+    good = got == want and code == 0 and all(os.path.exists(q) for q in pngs)
+    print("  queue  three requests in one write, the first %d bytes long: %d of 3 answered, exit %s   %s"
+          % (len(TAB.join(reqs[0])), len(got), code, "ok" if good else "FAIL"))
+    if not good:
+        print("         answers: %r" % (got,))
+    return good
+
+
+def check_queue(exe, out, scenes):
+    """Requests that arrive together, stdin left open: short ones, each answered without waiting for more input; and
+    a line longer than any fixed read buffer, which arrives whole."""
+    return queue_case(exe, out, scenes, "short", False) & queue_case(exe, out, scenes, "long", True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split(NL)[0])
     ap.add_argument("--out", default=os.path.join(ROOT, "png", "check_serve_shot"))
     ap.add_argument("--exe", default=os.path.join(ROOT, "ftrace.exe"))
+    ap.add_argument("--only", default="", help="the parts to run, comma-separated: frames, loom, queue, stop")
     a = ap.parse_args()
     exe = os.path.abspath(a.exe)
     os.makedirs(a.out, exist_ok=True)
     scenes = frame_scenes(a.out)
+    parts = {s for s in a.only.split(",") if s} or {"frames", "loom", "queue", "stop"}
     ok = True
-    print("frames:")
-    r_cpu = None
-    for label, flags, budget in CONFIGS:
-        good, sep, common, amount = check_frames(exe, a.out, scenes, label, flags, budget)
-        ok &= good
-        if label == "R_cpu":
-            r_cpu = (sep, common, budget, amount)
-    ok &= check_loom(exe, a.out, scenes, *r_cpu)
-    ok &= check_stop(exe, a.out, scenes)
+    if parts & {"frames", "loom"}:
+        print("frames:")
+        r_cpu = None
+        for label, flags, budget in CONFIGS:
+            if "frames" not in parts and label != "R_cpu":
+                continue
+            good, sep, common, amount = check_frames(exe, a.out, scenes, label, flags, budget)
+            ok &= good
+            if label == "R_cpu":
+                r_cpu = (sep, common, budget, amount)
+        if "loom" in parts:
+            ok &= check_loom(exe, a.out, scenes, *r_cpu)
+    if "queue" in parts:
+        ok &= check_queue(exe, a.out, scenes)
+    if "stop" in parts:
+        ok &= check_stop(exe, a.out, scenes)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 
