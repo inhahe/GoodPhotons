@@ -1070,6 +1070,9 @@ public:
     // assetbytes.h for the ~8 ms/file this is dodging. Borrowed, not owned: the caller
     // keeps it alive across `build`.
     const assetbytes::Overlay* assets = nullptr;
+    // A -serve server's frame cache (framecache.h), where the scene's build takes its world BVH and near data from
+    // and offers them to; null for every load but a served frame's own. Borrowed, as `assets` is.
+    FrameCache* frameCache = nullptr;
 
     // Bytes for `file` if the overlay has them, else null ("open it yourself").
     const std::string* assetBytes(const std::string& file) const {
@@ -1096,7 +1099,7 @@ public:
     }
 
     bool build(std::vector<Block>& blocks, Loaded& L) {
-        L.scene.accelStore = activeFrameCache();   // a -serve shot's world BVH and near data, by their inputs
+        L.scene.accelStore = frameCache;   // a -serve shot's world BVH and near data, by their inputs
         // FTRACE_LOADSTATS=2: each pass's time, printed as the build ends (however it ends).
         struct PassLaps {
             bool on = false;
@@ -11586,13 +11589,15 @@ inline std::string includeKey(const std::string& file) {
 }
 }  // namespace detail
 
+// `cache`: a -serve server's frame cache, which keeps each included file's parse for the next frame (or null).
 inline bool expandIncludes(std::vector<Block>& blocks, const std::string& fromFile,
-                           std::vector<std::string>& chain, std::string& err, int depth = 0) {
+                           std::vector<std::string>& chain, std::string& err, int depth = 0,
+                           FrameCache* cache = nullptr) {
     for (size_t i = 0; i < blocks.size(); ++i) {
         Block& b = blocks[i];
         if (b.type == "prefer") {                                   // includes inside branches
             for (auto& branch : b.branches)
-                if (!expandIncludes(branch, fromFile, chain, err, depth)) return false;
+                if (!expandIncludes(branch, fromFile, chain, err, depth, cache)) return false;
             continue;
         }
         if (b.type != "include") continue;
@@ -11631,15 +11636,15 @@ inline bool expandIncludes(std::vector<Block>& blocks, const std::string& fromFi
         std::vector<Block> sub;
         // A -serve shot's frames include the same files: the parse of one (seconds, for a generated file of hair
         // guides) is the last frame's where the file's path and bytes are its (FrameCache).
-        FrameCache* fc = activeFrameCache();
-        if (!fc || !fc->takeInclude(path, text, sub)) {
+        const ContentKey parseKey = cache ? FrameCache::includeKey(path, text) : ContentKey{};
+        if (!cache || !cache->takeInclude(parseKey, sub)) {
             std::string perr;
             if (!ftsl_gpda::parse(text, sub, perr)) { err = "in included file " + path + ": " + perr; return false; }
             detail::tagSource(sub, path);                            // nested includes retag their own below
-            if (fc) fc->keepInclude(path, text, sub);
+            if (cache) cache->keepInclude(parseKey, sub);
         }
         chain.push_back(key);
-        if (!expandIncludes(sub, path, chain, err, depth + 1)) return false;
+        if (!expandIncludes(sub, path, chain, err, depth + 1, cache)) return false;
         chain.pop_back();
         // Splice in place: the included blocks take the include's slot, in order.
         const size_t n = sub.size();
@@ -11657,7 +11662,8 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
                        Loaded& L, std::string& err,
                        const SupportFn& supported = {},
                        LoadTiming* timing = nullptr,
-                       const assetbytes::Overlay* assets = nullptr) {
+                       const assetbytes::Overlay* assets = nullptr,
+                       FrameCache* cache = nullptr) {
     // Assets this scene names are looked for beside the scene as well as in the cwd
     // (assetbytes.h documents the whole order and why). `nameForMsgs` is the scene's
     // path for a real file and a placeholder like "<live>" for the loom channel — a
@@ -11742,7 +11748,7 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
         std::vector<std::string> chain;
         chain.push_back(detail::includeKey(nameForMsgs));
         detail::tagSource(blocks, nameForMsgs);
-        if (!expandIncludes(blocks, nameForMsgs, chain, err)) return false;
+        if (!expandIncludes(blocks, nameForMsgs, chain, err, 0, cache)) return false;
     }
 
     // Collect top-level `prefer` nodes. The common case (none) is the original fast path.
@@ -11753,6 +11759,7 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
     if (preferIdx.empty()) {
         Builder bld;
         bld.assets = assets;
+        bld.frameCache = cache;
         if (!bld.build(blocks, L)) { err = bld.err; return false; }
         reportUnknownKeys(L);
         return true;
@@ -11780,6 +11787,7 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
         std::vector<Block> flat = flattenPrefer(blocks, preferIdx, ch);
         Builder bld;
         bld.assets = assets;
+        bld.frameCache = cache;
         if (!bld.build(flat, out)) return {false, bld.err, nullptr};
         return {true, {}, supported ? supported(out) : nullptr};
     };
@@ -11878,6 +11886,7 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
         std::vector<Block> flat = flattenPrefer(blocks, preferIdx, choice);
         Builder bld;
         bld.assets = assets;
+        bld.frameCache = cache;
         if (!bld.build(flat, L)) {
             err = anyUnresolved
                 ? "every branch of a 'prefer' block failed to build — the scene cannot be "
@@ -11893,14 +11902,16 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
     return true;
 }
 
+// `cache`: a -serve server's frame cache (framecache.h), which the load takes products from and offers them to;
+// null for a load of its own.
 inline bool load(const std::string& path, Loaded& L, std::string& err,
                  const SupportFn& supported = {}, LoadTiming* timing = nullptr,
-                 const assetbytes::Overlay* assets = nullptr) {
+                 const assetbytes::Overlay* assets = nullptr, FrameCache* cache = nullptr) {
     std::ifstream f(path);
     if (!f) { err = "cannot open scene file: " + path; return false; }
     std::stringstream ss; ss << f.rdbuf();
     std::string src = ss.str();
-    return loadSource(src, path, L, err, supported, timing, assets);
+    return loadSource(src, path, L, err, supported, timing, assets, cache);
 }
 
 } // namespace ftsl

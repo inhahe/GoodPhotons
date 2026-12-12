@@ -1914,23 +1914,38 @@ inline double emitterSamplePoint(const Scene& scene, const Emitter& em, double u
                                  Vec3& y, Vec3& nOut, double* areaScaleOut = nullptr,
                                  Pcg32* rng = nullptr);
 
+// A product's key in an AccelStore, which the store makes from the product's inputs and the scene hands back to
+// take and keep, so the inputs are read once: 128 bits, opaque here; `valid` false where a stop cut the reading
+// short, and then nothing is taken or kept.
+struct AccelKey {
+    uint64_t lo = 0, hi = 0;
+    bool valid = false;
+};
+
 // Acceleration structures kept from one build to another by their INPUTS (a -serve server's frame cache, ftsl
 // FrameCache, keys them by those inputs' content): Scene::build takes the world BVH, or the primitives' near data,
 // from the store where it holds one made from exactly the inputs at hand, and builds and offers it otherwise.
-// Each is a pure function of the inputs it is offered with, so a scene built from the store is the scene built
-// afresh. Keys are the store's: the device code includes this header, and the hashing stays out of it.
+// Each is a pure function of the inputs it is keyed by, so a scene built from the store is the scene built
+// afresh. The hashing is the store's: the device code includes this header.
 struct AccelStore {
     virtual ~AccelStore() = default;
-    // The world BVH over `boxes` (collectPrimBoxes'): copied into `out` where the store holds one built over exactly
-    // these boxes, else false.
-    virtual bool takeBvh(const std::vector<Aabb>& boxes, Bvh& out) = 0;
-    virtual void keepBvh(const std::vector<Aabb>& boxes, const Bvh& bvh) = 0;
-    // The near data's inputs, fed to `sink` in order by a NearFeed: everything buildPrimNear reads (the primitive
-    // counts, eps, each primitive's box and feature size). In runs, so the inputs are never held whole twice.
+    // The world BVH over `boxes` (collectPrimBoxes').
+    virtual AccelKey bvhKey(const std::vector<Aabb>& boxes) = 0;
+    virtual bool takeBvh(const AccelKey& key, Bvh& out) = 0;   // copied into `out` where held, else false
+    virtual void keepBvh(const AccelKey& key, const Bvh& bvh) = 0;
+    // Everything buildPrimNear reads: `head` (the primitive counts and eps), then `chunks` runs of per-primitive
+    // records (box and feature size), run `i` written to `sink` by `chunk(i, sink)` -- runs the store may read at
+    // once, on as many threads, so that neither the inputs are held whole twice nor one thread reads them all.
     using NearSink = std::function<void(const void* bytes, size_t n)>;
-    using NearFeed = std::function<void(const NearSink&)>;
-    virtual bool takePrimNear(const NearFeed& feed, std::vector<float>& out) = 0;
-    virtual void keepPrimNear(const NearFeed& feed, const std::vector<float>& nearData) = 0;   // (`near`: a windows.h macro)
+    struct NearInputs {
+        const void* head = nullptr;
+        size_t headBytes = 0;
+        size_t chunks = 0;
+        std::function<void(size_t i, const NearSink& sink)> chunk;
+    };
+    virtual AccelKey nearKey(const NearInputs& in) = 0;
+    virtual bool takePrimNear(const AccelKey& key, std::vector<float>& out) = 0;
+    virtual void keepPrimNear(const AccelKey& key, const std::vector<float>& nearData) = 0;   // (`near`: a windows.h macro)
 };
 
 struct Scene {
@@ -5939,27 +5954,31 @@ struct Scene {
             return blasMin[(size_t)inst.blasId] / inst.curvScale;
         };
         // Everything the near data is made from, for the store's key: the counts, eps, each primitive's box and size.
-        const AccelStore::NearFeed feed = [&](const AccelStore::NearSink& sink) {
-            const uint64_t head[6] = {nT, nS, nI, nC, (uint64_t)instances.size(), 0};
-            sink(head, sizeof head);
-            sink(&eps, sizeof eps);
+        struct NearHead { uint64_t nT, nS, nI, nC, nInst; double eps; } head{nT, nS, nI, nC, instances.size(), eps};
+        static_assert(sizeof(NearHead) == 6 * 8, "the key's head is its fields, no padding");
+        constexpr size_t kRun = size_t(1) << 14;
+        AccelStore::NearInputs in;
+        in.head = &head;
+        in.headBytes = sizeof head;
+        in.chunks = (n + kRun - 1) / kRun;
+        in.chunk = [&](size_t i, const AccelStore::NearSink& sink) {
             struct Rec { Aabb box; double size; };
+            static_assert(sizeof(Rec) == 7 * 8, "a record is its fields, no padding");
+            const size_t g0 = i * kRun, g1 = std::min(n, g0 + kRun);
             std::vector<Rec> run;
-            run.reserve(1 << 14);
-            for (size_t g = 0; g < n; ++g) {
-                run.push_back({primBox(g), sizeOf(g)});
-                if (run.size() == run.capacity()) { sink(run.data(), run.size() * sizeof(Rec)); run.clear(); }
-            }
-            if (!run.empty()) sink(run.data(), run.size() * sizeof(Rec));
+            run.reserve(g1 - g0);
+            for (size_t g = g0; g < g1; ++g) run.push_back({primBox(g), sizeOf(g)});
+            sink(run.data(), run.size() * sizeof(Rec));
         };
-        if (accelStore && accelStore->takePrimNear(feed, primNear)) return;
+        const AccelKey key = accelStore ? accelStore->nearKey(in) : AccelKey{};
+        if (key.valid && accelStore->takePrimNear(key, primNear)) return;
         std::vector<int> smallFeat;   // (`small` is a macro in the Windows headers)
         for (size_t g = 0; g < n; ++g) {
             const double sz = sizeOf(g);
             if (sz > 0.0 && 1e-3 * sz < eps) smallFeat.push_back((int)g);
         }
         if (smallFeat.empty()) {
-            if (accelStore) accelStore->keepPrimNear(feed, primNear);
+            if (key.valid) accelStore->keepPrimNear(key, primNear);
             return;
         }
         const auto bitsOf = [](float f) { uint32_t u; std::memcpy(&u, &f, sizeof u); return u; };
@@ -5989,15 +6008,16 @@ struct Scene {
             const uint32_t u = nearBits[g].load(std::memory_order_relaxed);
             std::memcpy(&primNear[g], &u, sizeof u);
         }
-        if (accelStore) accelStore->keepPrimNear(feed, primNear);
+        if (key.valid) accelStore->keepPrimNear(key, primNear);
     }
 
     void buildBvh() {
         std::vector<Aabb> boxes;
         collectPrimBoxes(boxes, /*dropHair=*/false, nullptr);
-        if (!accelStore || !accelStore->takeBvh(boxes, bvh)) {
+        const AccelKey key = accelStore ? accelStore->bvhKey(boxes) : AccelKey{};
+        if (!key.valid || !accelStore->takeBvh(key, bvh)) {
             bvh.build(boxes);
-            if (accelStore && !bvh.stopped) accelStore->keepBvh(boxes, bvh);   // a stopped build is coarse
+            if (key.valid && !bvh.stopped) accelStore->keepBvh(key, bvh);   // a stopped build is coarse
         }
         bvhMove.clear(); movePrim.clear(); motionSegments_ = 0;
         useStillTree_ = false; bvhStill = Bvh{}; stillPrim.clear(); bvhStillNoHair = Bvh{}; stillNoHairPrim.clear();

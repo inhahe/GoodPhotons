@@ -19,13 +19,7 @@
 
 struct ContentKey {
     std::uint64_t lo = 0, hi = 0;
-    bool operator==(const ContentKey& o) const { return lo == o.lo && hi == o.hi; }
-    bool operator!=(const ContentKey& o) const { return !(*this == o); }
-    bool empty() const { return lo == 0 && hi == 0; }
-};
-
-struct ContentKeyHash {
-    std::size_t operator()(const ContentKey& k) const { return (std::size_t)(k.lo ^ (k.hi * 0x9E3779B97F4A7C15ull)); }
+    bool operator<(const ContentKey& o) const { return hi != o.hi ? hi < o.hi : lo < o.lo; }   // a map's order
 };
 
 class ContentHasher {
@@ -47,6 +41,7 @@ public:
     // A run of plain values, by its length and its bytes.
     template <class T>
     ContentHasher& span(const T* p, std::size_t n) {
+        static_assert(std::is_trivially_copyable_v<T>, "a content key hashes plain data, not what points at it");
         pod((std::uint64_t)n);
         return bytes(p, n * sizeof(T));
     }
@@ -57,7 +52,6 @@ public:
         return bytes(s.data(), s.size());
     }
     ContentHasher& str(const char* s) { return str(std::string(s)); }
-    ContentHasher& key(const ContentKey& k) { return pod(k.lo).pod(k.hi); }
     ContentKey key() const {
         const XXH128_hash_t h = XXH3_128bits_digest(&st_);
         return {h.low64, h.high64};

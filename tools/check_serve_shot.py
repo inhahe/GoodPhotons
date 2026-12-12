@@ -31,7 +31,8 @@ reuses -- shows as a frame that differs from its own process's. So:
             BVH and the near data taken from the last frame where their inputs are its, made again where not (f1 a
             colour changed: 3 hits; f2 a sphere moved: the include only; f3 f1's geometry again, which f2 dropped) --
             each frame identical to its own process's, with the cache, under FTRACE_CACHE_VERIFY (every hit made
-            again and found the same) and with `-frame-cache off`.
+            again and found the same) and with `-frame-cache off`; and -frame-cache refused where it would do
+            nothing, in a frame's own arguments and in a run with no -serve.
   eof       a -serve whose stdin is the NUL device renders its initial frame and ends within STOP_LIMIT s; one whose
             stdin is a request file with ^Z (DOS's end-of-file mark), on a line of its own or ending the last line,
             renders the requests before it and stops there; and so does one sent ^Z with no newline, its pipe left
@@ -469,7 +470,8 @@ def check_cache(exe, out):
     taken, the BVH and near data made again), f3 f1's geometry again (made again: f2's load dropped what it did not
     use) -- each frame byte-identical to its own process, the hits and misses as stated, the include's unread
     nested key warned of in every frame (the cache keeps a parse as parsed, before a load reads it); the same under
-    FTRACE_CACHE_VERIFY=1, every hit made again and found the same; and with `-frame-cache off`, no cache."""
+    FTRACE_CACHE_VERIFY=1, every hit made again and found the same; and with `-frame-cache off`, no cache. Last,
+    -frame-cache refused in a frame's own arguments (the frame answered with exit 2) and in a run with no -serve."""
     rc, text = run(exe, ["-checkframecache"])
     ok = rc == 0 and "[checkframecache] PASS" in text
     print("  cache  -checkframecache   %s" % ("ok" if ok else "FAIL" + NL + text[-1500:]))
@@ -503,9 +505,10 @@ def check_cache(exe, out):
         reqs = os.path.join(out, "cache_%s_requests.txt" % label)
         with open(reqs, "w", encoding="utf-8", newline="") as f:
             f.write("".join("frame" + TAB + TAB.join(["-in", s, "-o", q]) + NL for s, q in zip(scenes, pngs)))
+        run_env = {k: v for k, v in os.environ.items() if k != "FTRACE_CACHE_VERIFY"}   # each run's own
+        run_env.update(FTRACE_LOADSTATS="1", **env)
         with open(reqs, "rb") as fin:
-            code, text = bounded([exe, "-serve", "-serve-status", status] + common + extra, fin,
-                                 env=dict(os.environ, FTRACE_LOADSTATS="1", **env))
+            code, text = bounded([exe, "-serve", "-serve-status", status] + common + extra, fin, env=run_env)
         got = [tuple(int(n) for n in m) for m in re.findall(r"frame cache: (\d+) hit\(s\), (\d+) miss\(es\)", text)]
         outs[label] = pngs
         if code != 0:
@@ -545,6 +548,27 @@ def check_cache(exe, out):
         ok &= good
         print("  cache  frame cache %s: frames identical to their own processes' %s   %s"
               % (label, " ".join("yes" if s else "NO" for s in same), "ok" if good else "FAIL"))
+
+    # -frame-cache where it would do nothing: in a frame's own arguments (the cache is the server's) the frame is
+    # refused, exit 2 in the status file; in a run that is no -serve, the run.
+    status = os.path.join(out, "cache_flag_status.txt")
+    if os.path.exists(status):
+        os.remove(status)
+    reqs = os.path.join(out, "cache_flag_requests.txt")
+    with open(reqs, "w", encoding="utf-8", newline="") as f:
+        f.write("frame" + TAB + TAB.join(["-in", scenes[0], "-o", os.path.join(out, "cache_flag.png"),
+                                          "-frame-cache", "off"]) + NL)
+    with open(reqs, "rb") as fin:
+        code, text = bounded([exe, "-serve", "-serve-status", status] + common, fin)
+    answers = status_lines(status, 1, 1.0)
+    good = code == 0 and [a[0] for a in answers] == ["2"] and "-frame-cache is the server's" in text
+    ok &= good
+    print("  cache  a frame's own -frame-cache: answered %s, exit %s   %s"
+          % ([a[0] for a in answers], code, "ok" if good else "FAIL"))
+    rc, text = run(exe, common + ["-in", scenes[0], "-o", os.path.join(out, "cache_flag.png"), "-frame-cache", "off"])
+    good = rc == 2 and "is -serve's" in text
+    ok &= good
+    print("  cache  -frame-cache with no -serve: exit %d   %s" % (rc, "ok" if good else "FAIL"))
     return ok
 
 

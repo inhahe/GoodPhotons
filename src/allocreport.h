@@ -103,6 +103,12 @@ inline std::string memAdvice(double failedBytes) {
     return std::string(buf);
 }
 
+// What reportOom throws: a runtime_error, so every handler of errors catches it as one, of a type of its own
+// for the handlers that must give memory back (a -serve server's frame cache).
+struct OutOfMemory : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // The message. `what` names the buffer ("the photon map"), `flags` names the knobs that
 // size it ("-n"), and the count x element size is spelled out so the user can scale the flag by
 // arithmetic instead of by bisection.
@@ -116,7 +122,7 @@ inline std::string memAdvice(double failedBytes) {
                   "       Lower %s and re-run. (Host RAM, not VRAM — this buffer lives on "
                   "the CPU side\n       even when the trace ran on the GPU.)",
                   what, count, elemBytes, humanBytes(bytes).c_str(), note.c_str(), flags);
-    throw std::runtime_error(buf);
+    throw OutOfMemory(buf);
 }
 
 // resize()/reserve() that report instead of throwing a bare "bad allocation". A vector

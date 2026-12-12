@@ -85,6 +85,15 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-12, needs a decision): HASH-UNIFY — three content hashes for one job
+
+`contentkey.h`'s 128-bit XXH3 `ContentHasher` (the frame cache, 0.474.0), `elastic_cache.h`'s 64-bit FNV-1a
+`Hasher` (byte at a time: slow over a large mesh, and 64-bit) and `radcache.h`'s inline FNV-1a identity hash
+each key a product by its content (Opus review of 5d3078e). **The fix:** build the other two on
+`ContentHasher`. The elastic cache writes its keys into its record files, so that one changes the record
+format and invalidates every elastic bake on disk (each re-simulated once) -- QUESTIONS.md 10 asks whether
+that is wanted; `radcache.h`'s keeps nothing on disk and can move either way.
+
 ## OPEN (2026-12-12): PARSE-REST — the .ftsl parser still spends 3.1 s on gallery_rain's 8 MB of hair guides
 
 What PARSE-SLOW (below) left, by the samples of its parse of `meshes/alice2_gallery_guides.ftsl` (tools/ftslbench

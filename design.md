@@ -12660,38 +12660,48 @@ of ANIM-UNIFY (TODO.md) take on in this process: caches across frames by content
 below, holds the first of them), the still part of the scene built once.
 
 **The frame cache (ANIM-UNIFY stage b, 0.474.0).** A `-serve` server keeps what one frame's load made
-for the next frame's: `framecache.h FrameCache`, owned by `runServe` and reached through
-`activeFrameCache()` while it serves (null otherwise, so a lone render consults nothing). Each product
-is keyed by a 128-bit XXH3 hash (`contentkey.h ContentHasher`; xxHash 0.8.3, BSD-2, vendored in
-`src/third_party/`) of everything it is a function of, never by an address or a name, so a frame that
-changes an input misses and makes the product afresh:
+for the next frame's: `framecache.h FrameCache`, owned by `runServe`. The loader is handed it
+(`ftsl::load`'s `cache`, which reaches `expandIncludes` and the `Builder`, as the `assets` overlay does),
+and only the render's own load in a served frame passes it (`run()`, from `activeFrameCache()`): a lone
+render, a self-test's load, a groom consult nothing. Each product is keyed by a 128-bit XXH3 hash
+(`contentkey.h ContentHasher`; xxHash 0.8.3, BSD-2, vendored in `src/third_party/`) of everything it is a
+function of, never by an address or a name, so a frame that changes an input misses and makes the
+product afresh:
 
 - an included file's parsed blocks, by its resolved path and its bytes (`expandIncludes`; the blocks
   tagged with the path, before their own includes expand, so a nested file is read again each frame);
 - the world BVH, by the primitive boxes it is built over (`Scene::buildBvh`);
 - the primitives' near data, by the primitive counts, `eps`, and every primitive's box and feature size
   (`Scene::buildPrimNear`; the neighbour query reads only those, as the tree it walks holds each box,
-  and its atomic min is order-free). The inputs reach the hasher in runs (`AccelStore::NearFeed`), so
-  they are never held whole twice.
+  and its atomic min is order-free).
 
-The scene reaches the cache through `AccelStore` (scene.h), an interface of raw inputs, so the hashing
-stays out of a header the device code includes. The cache shares nothing with a scene: a product is
-copied in as it is offered and out as it is taken, since later passes write into what they hold. For
-the blocks that is a deep copy (`deepCopy`): a `Value`'s nested block and array are `shared_ptr`s, and the
-loader marks every statement it reads (`Stmt::used`), so a shared nested block would carry one frame's
-reads into the next and hide its unknown-key warnings. A frame that ends well drops every entry it did
-not use, so the cache holds at most one frame's products. A failed or stopped frame drops nothing, and a
-stopped build offers nothing (a BVH whose build a stop cut short is coarse, `Bvh::stopped`; a stopped
-near-data pass returns before offering). A frame that runs out of host memory empties the cache.
-`-frame-cache off` turns it off. `FTRACE_LOADSTATS=1` reports each frame's hits and misses and what the
-cache holds. `FTRACE_CACHE_VERIFY=1` makes every hit afresh as well, compares it with what the cache held
-(blocks by content, the BVH and near data bit for bit), and reports a difference as `[framecache] VERIFY
-FAILED`: a key that misses an input. `-checkframecache` tests the cache's contract without a scene, and
-`tools/check_serve_shot.py cache` runs it, then renders frames that hit, miss and partly hit the cache.
-It requires their hit and miss counts, images byte-identical to each frame's own process (with the cache,
-under verification, and off), and verification's every hit the same. On gallery_rain the second frame of a
-`-serve` loads in 9.1 s against 22-25 s (the BVH 0.5 s against 3.0, the near data 0.4 s against 9.4, the
-guides' parse taken), and the cache holds 911 MB.
+The scene reaches the cache through `AccelStore` (scene.h), whose key (`AccelKey`) is opaque there, so the
+hashing stays out of a header the device code includes. A key is made once a product: the producer asks
+for it (`bvhKey`, `nearKey`), then hands it to take and, on a miss, to keep. Its inputs are read in runs
+(`AccelStore::NearInputs`; the boxes in runs of 65,536), each hashed on its own thread, then the runs'
+hashes in order (`runsKey`), so they are never held whole twice nor read by one thread; a stop cuts the
+key short and leaves it invalid, and nothing is then taken or kept. The cache shares nothing with a
+scene: a product is copied in as it is offered and out as it is taken, since later passes write into
+what they hold. For the blocks that is a deep copy (`deepCopy`): a `Value`'s nested block and array are
+`shared_ptr`s, and the loader marks every statement it reads (`Stmt::used`), so a shared nested block
+would carry one frame's reads into the next and hide its unknown-key warnings; static_asserts on the
+structs' sizes tie their fields to the functions that name them all. A frame that loaded through the
+cache (asked it for anything) drops, as it ends, every entry it did not use, whether it rendered or not,
+so the cache holds at most one frame's products; one that asked for nothing (a request that loads no
+scene, or one that failed before its load) keeps it all. A stopped build offers nothing (a BVH whose
+build a stop cut short is coarse, `Bvh::stopped`; a stopped near-data pass returns before offering). A
+frame that runs out of host memory empties the cache: a `std::bad_alloc`, or what `ftalloc::reportOom`
+throws, `ftalloc::OutOfMemory`. `-frame-cache off` turns it off; the flag is the server's, refused in a
+frame request's own arguments and in a run that is no `-serve`. `FTRACE_LOADSTATS=1` reports each frame's
+hits and misses and what the cache holds. `FTRACE_CACHE_VERIFY=1` makes every hit afresh as well,
+compares it with what the cache held (blocks by content, the BVH and near data bit for bit), and reports
+a difference as `[framecache] VERIFY FAILED`: a key that misses an input. `-checkframecache` tests the
+cache's contract without a scene, and `tools/check_serve_shot.py cache` runs it, then renders frames
+that hit, miss and partly hit the cache. It requires their hit and miss counts, images byte-identical to
+each frame's own process (with the cache, under verification, and off), verification's every hit the
+same, and the flag's refusals. On gallery_rain the second frame of a `-serve` loads in 9.1 s against
+22-25 s (the BVH 0.5 s against 3.0, the near data 0.4 s against 9.4, the guides' parse taken), and the
+cache holds 911 MB.
 
 ## A dispersive film index, and titania (0.402.0)
 

@@ -25179,7 +25179,8 @@ static int run(int argc, char** argv) {
         }();
         ftsl::LoadTiming ltim;
         ftslScene.studioIfUnlit = previewPrescan;   // a preview lights a lightless scene (see above)
-        if (!ftsl::load(inFile, ftslScene, ferr, supportFn, loadStats ? &ltim : nullptr)) {
+        if (!ftsl::load(inFile, ftslScene, ferr, supportFn, loadStats ? &ltim : nullptr, nullptr,
+                        ftsl::activeFrameCache())) {
             // A clean stop that landed mid-load is not a scene error. Say so plainly
             // rather than printing a diagnostic that points the finger at the .ftsl —
             // but still exit non-zero: no scene was built, so nothing can be rendered.
@@ -32455,7 +32456,7 @@ static int runServe(int argc, char** argv, int inValPos) {
     // stopped. The stop is then cleared and Ctrl-C armed again: a Ctrl-C was that frame's, and an
     // external stop stays in g_extStopRequested, a closed window closed, either of which ends the wait
     // for the next request.
-    // A frame that fails or is stopped keeps the frame cache as it was (FrameCache::endFrame).
+    // A frame out of host memory empties the frame cache, whose memory is then the next frame's.
     auto render = [&](int ac, char** av, bool& stopped) {
         g_finishReason.clear();   // the live window's last word is the last frame's
         frameCache.beginFrame();
@@ -32463,14 +32464,18 @@ static int runServe(int argc, char** argv, int inValPos) {
         try {
             frc = run(ac, av);
         } catch (const std::bad_alloc&) {
-            frameCache.clear();   // the memory it holds is the next frame's
+            frameCache.clear();
             reportHostOutOfMemory();
+        } catch (const ftalloc::OutOfMemory& e) {
+            frameCache.clear();
+            std::fprintf(stderr, "[serve] error: %s\n", e.what());
+            noteFinishReason("stopped by an error");
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[serve] error: %s\n", e.what());
             noteFinishReason("stopped by an error");
         }
         stopped = g_stopRequested != 0;
-        frameCache.endFrame(frc == 0 && !stopped);
+        frameCache.endFrame();
         if (frc == 0 && g_stopExitCode != 0 && stopped) frc = g_stopExitCode;
         clearStop();
         StopSignalGuard::arm();
@@ -32531,6 +32536,18 @@ static int runServe(int argc, char** argv, int inValPos) {
             if (stopPending) {   // answered in the status file and on stdout, as a path request is
                 status(g_stopExitCode, true, in);
                 std::printf("[serve] skipped %s: stopped\n", in.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const char* serverOnly = nullptr;   // a flag of the server's whole life, which a frame's would not change
+            for (const std::string& a : own)
+                for (const char* f : {"-frame-cache", "-serve-status"})
+                    if (a == f) serverOnly = f;
+            if (serverOnly) {
+                std::fprintf(stderr, "[serve] error: %s is the server's, given on its command line, not a frame's\n",
+                             serverOnly);
+                status(2, false, in);
+                std::printf("[serve] done %s\n", in.c_str());
                 std::fflush(stdout);
                 continue;
             }
@@ -33234,6 +33251,12 @@ int main(int argc, char** argv) {
             if (!std::strcmp(argv[i], "-serve")) serve = true;
             else if (!std::strcmp(argv[i], "-in") && i + 1 < argc) inValPos = i + 1;
         }
+        if (!serve)   // -serve's flags, which run() passes over: alone they would do nothing
+            for (int i = 1; i < argc; ++i)
+                if (!std::strcmp(argv[i], "-frame-cache") || !std::strcmp(argv[i], "-serve-status")) {
+                    std::fprintf(stderr, "error: %s is -serve's, and this run is not a -serve\n", argv[i]);
+                    return 2;
+                }
         // Publish this render in the stop channel (see `-stop` above) so it can be asked
         // to finish cleanly from outside, and keep the watcher alive across the whole
         // run INCLUDING the -keepwindow hold below. stopChannelEnd() unpublishes it on
