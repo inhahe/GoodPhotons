@@ -41,6 +41,11 @@ unsigned long long traversable(const Scene& scene, bool forMotion, std::string& 
 // motion (traversable's `forMotion`), which alone meet the movers.
 const int* movers(unsigned& n);
 
+// FTRACE_RTCORES_DEBUG's level (optix_render.cpp says what each adds): 0 where it is unset, empty or 0, 1 for a word
+// that is not a number; and whether it is above 0 -- the one reading every [rtcores] diagnostic asks.
+int debugLevel();
+bool debugging();
+
 // The families of programs (optix_render_dc.h's FT_OT_FAMILY_*, which optix_render.cpp asserts they are): the
 // backward walk's (mode R: __raygen__backward, launched with a gpu::DOtLaunch), the forward trace's (a photon
 // pass: __raygen__forward, with a gpu::DOtForwardLaunch), the gathers' (mode M's camera side,

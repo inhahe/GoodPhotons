@@ -706,8 +706,9 @@ extern "C" __global__ void __anyhit__filter() {
 }
 #endif
 
-// With FTRACE_RTCORES_DEBUG=2 the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),
-// and this reports them; otherwise none is raised and this never runs.
+// With FTRACE_RTCORES_DEBUG=2 or more the pipeline raises OptiX's exceptions (a stack overflow, a trace too deep),
+// and this reports them -- at 3, OptiX's validation mode, its own codes besides; otherwise none is raised and this
+// never runs.
 extern "C" __global__ void __exception__report() {
     printf("[rtcores] OptiX exception %d at launch index %u\n", optixGetExceptionCode(), optixGetLaunchIndex().x);
 }

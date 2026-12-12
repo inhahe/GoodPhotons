@@ -398,6 +398,7 @@ State* g_state = nullptr;
 // FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters,
 // kMaxRegistersBdptMotion).
 // FTRACE_RTCORES_MOTION=1: every scene rendered with the programs for motion (prepare), to measure them.
+}  // namespace
 int debugLevel() {
     static const int level = [] {
         const char* v = std::getenv("FTRACE_RTCORES_DEBUG");
@@ -409,6 +410,7 @@ int debugLevel() {
     return level;
 }
 bool debugging() { return debugLevel() > 0; }
+namespace {
 // An environment knob's whole number: `fallback` where it is unset or empty, and where it is not a number in
 // [lo, hi] (with a warning).
 unsigned envUInt(const char* name, unsigned fallback, unsigned lo, unsigned hi) {
@@ -1089,8 +1091,9 @@ bool launch(const Prepared& p, const char* raygen, const void* params, size_t by
     // The card's memory a launch takes that reserves more than any launch since the runtime's limit last changed
     // (FTRACE_RTCORES_DEBUG): its local memory, which no allocation shows, beyond what the context held -- at least
     // the larger of the limit and those launches' reservation (heldBytesPerThread), all of it where it held none.
-    const bool weigh = debugging() && (pl.reserveBytes > g_state->launchedReserve ||
-                                       runtimeStackLimit() != g_state->limitAtLaunch);
+    // Not under validation mode (FTRACE_RTCORES_DEBUG=3), whose own device memory would read as the launch's.
+    const bool weigh = debugging() && debugLevel() < 3 &&
+                       (pl.reserveBytes > g_state->launchedReserve || runtimeStackLimit() != g_state->limitAtLaunch);
     const size_t held = weigh ? heldBytesPerThread() : 0;
     size_t freeBefore = 0, total = 0;
     if (weigh && (cudaDeviceSynchronize() != cudaSuccess || cudaMemGetInfo(&freeBefore, &total) != cudaSuccess))

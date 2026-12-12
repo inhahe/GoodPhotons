@@ -5531,7 +5531,7 @@ struct OtRoute {
     // A family's own copies its destructor frees (release). Under FTRACE_RTCORES_DEBUG it says how many launches
     // took the RT cores, which check_rtcores reads: a route decided and never launched would otherwise pass.
     virtual ~OtRoute() {
-        static const bool debug = std::getenv("FTRACE_RTCORES_DEBUG") != nullptr;
+        const bool debug = optixrender::debugging();
         if (debug && (taken > 0 || handle != 0))
             std::printf("[rtcores] %s: %lld launches on the RT cores\n", what, taken);
     }
@@ -5656,7 +5656,7 @@ struct OtBdpt : OtRoute {
     // Under FTRACE_RTCORES_DEBUG it says where mode J's light passes went (`taken` counts the samples' launches),
     // which check_rtcores reads: a pass that took the CUDA kernel through a route on the RT cores shows.
     ~OtBdpt() override {
-        static const bool debug = std::getenv("FTRACE_RTCORES_DEBUG") != nullptr;
+        const bool debug = optixrender::debugging();
         if (debug && (lightTaken > 0 || lightCuda > 0))
             std::printf("[rtcores] mode-J light passes: %lld on the RT cores, %lld on the CUDA kernel\n", lightTaken,
                         lightCuda);

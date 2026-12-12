@@ -30,6 +30,8 @@ path went on differently: a few pixels, never the image's level.
                      intersection program run again for its primitive ended the march at its own root)
               gallery scenes/gallery.ftsl at 320x180: spheres, isosurfaces, glass, a mirror
               curve  the box with a diffuse curve for the torus
+              endon  black fibres pointing at the camera before a lit wall, single 1 m segments and
+                     8-segment strands: rays along a curve's axis (where OptiX's own curve test lost hits)
               hidden the box with a second light in view, `hide_camera on`: camera rays pass it (a
                      camera-hidden triangle's any-hit program), the rest meet it
               gel    the box with a gel and a half mirror before the tori (light-passing materials,
@@ -73,8 +75,10 @@ path went on differently: a few pixels, never the image's level.
                      multiplied up by the any-hit program
               pat    the same, its opacity a pattern
               null   at `opacity 0` the coat must vanish: on the RT cores, against the ball with no fur
-              far    solid's box 100 m from the origin on each axis: a curve test's precision there (the
-                     fibres' vertices in float an eightieth of a fibre's radius apart)
+              far    solid's box 100 m from the origin on each axis (the fibres' vertices in float an
+                     eightieth of a fibre's radius apart): the RT cores' boxes and traversal against the
+                     CUDA walk's there -- both test a fibre alike, so the test's own precision far out is
+                     -checkcurve's (section 6)
   photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), mode M's
             gathers and mode S's visible points and gathers (the gather's programs): each case below with
             -rtcores on and off (same seed). The on run says its photons and the rest traced on the RT cores
@@ -286,6 +290,31 @@ GLASS_ISO = BOX.replace("{medium}",
                         '{medium}')
 CURVE = BOX.replace('mesh "glass_torus"', 'curve {{ material white  radius 0.02  segments 16  point 0.3 0.1 0.4'
                     '  point 0.5 0.4 0.5  point 0.7 0.2 0.6  point 0.6 0.6 0.4 }}\n# mesh "glass_torus"')
+
+
+def endon_scene():
+    """Black fibres pointing at the camera before a lit wall: a 9x9 grid, rays from along a fibre's axis at the
+    centre to ~0.2 rad off at the edge, the columns alternately a single 1 m segment and an 8-segment strand -- where
+    OptiX's own curve test lost hits (design.md, *OptiX's own curves were tried and declined*)."""
+    fibres = []
+    for i in range(9):
+        segs = 1 if i % 2 == 0 else 8
+        for j in range(9):
+            x, y = -0.24 + 0.06 * i, -0.24 + 0.06 * j
+            pts = "  ".join("point %r %r %r" % (x, y, -1.5 + k / segs) for k in range(segs + 1))
+            fibres.append("curve { material black  radius 0.004  segments %d  %s }" % (segs, pts))
+    return """scene { units meters  spectral 360 830 1 }
+material "white" { type diffuse  reflect 0.8 }
+material "black" { type diffuse  reflect 0 }
+quad { origin -2 -2 -2   u 4 0 0   v 0 4 0   material white }
+light area { origin -1 -1 0.8   u 2 0 0   v 0 2 0   normal 0 0 -1   power 400   spd preset:d65 }
+%s
+camera "cam" {
+    eye 0 0 0.5   look_at 0 0 -1   up 0 1 0   fov_y 30
+    mode R
+    film { res 320 320 }
+}
+""" % "\n".join(fibres)
 HIDDEN = BOX.replace("{medium}", """light area {{
     origin 0.12 0.3 0.25   u 0.18 0 0   v 0 0.18 0   normal 0 0 1
     spd preset:bb6500
@@ -434,6 +463,7 @@ material "grey"  {{ type diffuse  reflect 0.30 }}
 material "skin"  {{ type diffuse  reflect rgb 0.35 0.26 0.22 }}
 pattern "op" {{ expr "0.2 + 0.6*clamp(y*4 - 0.6, 0, 1)" }}
 material "blonde" {{ type hair  reflect rgb 0.72 0.55 0.28  beta_m 0.30  beta_n 0.30  opacity {opacity} }}
+{open}
 quad {{ origin 0 0 0   u 1 0 0   v 0 0 1   material white }}
 quad {{ origin 0 1 0   u 0 0 1   v 1 0 0   material white }}
 quad {{ origin 0 0 0   u 0 1 0   v 1 0 0   material grey  }}
@@ -444,9 +474,10 @@ light area {{
     power 120   spd preset:d65
 }}
 sphere "b1" {{ center 0.5 0.22 0.5  radius 0.12  material skin }}
+{close}
 {coat}
 camera "cam" {{
-    eye 0.50 0.50 1.9   look_at 0.50 0.22 0.5   up 0 1 0   fov_y 40
+    eye {eye}   look_at {look}   up 0 1 0   fov_y 40
     mode R
     film {{ res 320 180 }}
 }}
@@ -456,16 +487,18 @@ COAT = """fur "b1_coat" {
     count 40000   length 0.06  length_jitter 0.35   radius 0.0006
     droop 0.55   jitter 0.25   seed 1
 }"""
-# FUR 100 m from the origin on each axis (the box, its light and the skin in a group, the coat grown on the skin
-# where it stands, the camera moved alike): the fibres' vertices in float an eightieth of a fibre's radius apart, a
-# curve test's precision at a distance from the origin.
+# The hair cases' far one: FUR 100 m from the origin on each axis.
 FAR = 100.0
-FUR_FAR = (FUR.replace('quad {{ origin 0 0 0   u 1 0 0', 'group {{ translate %g %g %g\nquad {{ origin 0 0 0   u 1 0 0'
-                       % (FAR, FAR, FAR), 1)
-           .replace('{coat}', '}}\n{coat}', 1)
-           .replace('eye 0.50 0.50 1.9   look_at 0.50 0.22 0.5', 'eye %g %g %g   look_at %g %g %g'
-                    % (FAR + 0.5, FAR + 0.5, FAR + 1.9, FAR + 0.5, FAR + 0.22, FAR + 0.5), 1))
-assert FUR_FAR.count("group {{") == 1 and "}}\n{coat}" in FUR_FAR and "eye %g" % (FAR + 0.5) in FUR_FAR
+
+
+def fur_scene(opacity, coat, at=0.0):
+    """FUR with its fibres' `opacity` and coat `coat`, the box, its light, the skin and the camera `at` metres from the
+    origin on each axis (a group around them, the coat grown on the skin where it stands)."""
+    xyz = lambda x, y, z: "%r %r %r" % (at + x, at + y, at + z)
+    return FUR.format(opacity=opacity, coat=coat, open="group { translate %s" % xyz(0, 0, 0) if at else "",
+                      close="}" if at else "", eye=xyz(0.5, 0.5, 1.9), look=xyz(0.5, 0.22, 0.5))
+
+
 # Sunlight through glass on an open floor: mode D's light subpaths from a sun, most of them aimed at the glass (the
 # aimed sun, -sunaim's default: its targets the launch's, DBdptKnobs).
 SUN = """scene {{ units meters  spectral 360 830 1 }}
@@ -781,6 +814,9 @@ def main():
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
+    p = os.path.join(a.out, "endon.ftsl")
+    open(p, "w", encoding="utf-8").write(endon_scene())
+    scenes["endon"] = (p, ["-spp", "64"])
     scenes["motionsw"] = scenes["motion"] + (SOFTWARE,)   # its environment, on both routes
     scenes["motionfail"] = scenes["motion2"] + (FAIL_MOTION,)
     scenes["gallery"] = (os.path.join(ROOT, "scenes", "gallery.ftsl"), ["-spp", "64", "-r", "320", "180"])
@@ -1205,9 +1241,9 @@ def main():
     for name, opacity, coat in (("solid", "1", COAT), ("half", "0.5", COAT), ("pat", "pattern:op", COAT),
                                 ("zero", "0", COAT), ("bare", "1", "")):
         fur[name] = os.path.join(a.out, "fur_%s.ftsl" % name)
-        open(fur[name], "w", encoding="utf-8").write(FUR.format(opacity=opacity, coat=coat))
+        open(fur[name], "w", encoding="utf-8").write(fur_scene(opacity, coat))
     fur["far"] = os.path.join(a.out, "fur_far.ftsl")
-    open(fur["far"], "w", encoding="utf-8").write(FUR_FAR.format(opacity="1", coat=COAT))
+    open(fur["far"], "w", encoding="utf-8").write(fur_scene("1", COAT, FAR))
     hair = [h for h in HAIR_CASES if wanted(h[0])]
     if hair:
         print("hair:")

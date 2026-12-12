@@ -14444,7 +14444,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   crossing strands in a coat, a ray whose `curveTmin` ends inside a neighbour -- where ours reports it, and NVIDIA
   says that cannot be turned off. Confirming every candidate with our test in an any-hit program, from radii
   inflated to catch the misses, cures the end-on fibres but not the coat (the culled exits never reach any-hit;
-  the inflation, two thirds of a fibre's radius in 32 float steps 100 m out, orders hits by the inflated surface:
+  the inflation, 1 % of the radius and 32 x |coord| x 2^-23 -- 3.9e-4 m 100 m out, two thirds of a fibre's
+  radius -- orders hits by the inflated surface:
   +0.43 %), and leaves 2.5-6.5 % of the speed. Two things learned on the way stand for any built-in primitive:
   OptiX's built-in intersection module (`optixBuiltinISModuleGet`) failed to link into the second family's
   pipeline a process made ("failed to create pipeline", no reason under validation mode either) unless the

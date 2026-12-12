@@ -1087,13 +1087,13 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   hair_basics and fur_basics, gallery_rain the same, nothing lost without curves -- but biased against the CUDA
   walk: +0.07..0.09 % light in check_rtcores' hair cases, +0.19 % (5 standard errors) in the new `far` case
   100 m out, 1-3 % where rays run along the strands. OptiX's test misses hits ours makes on rays near a
-  segment's axis (end-on fibres, scraps/_endon.py on the branch: 1.4 % more light through a single 1 m
+  segment's axis (end-on fibres, now check_rtcores' `endon` case: 1.4 % more light through a single 1 m
   segment), and culls the exit of a ray starting inside a curve, which crossing strands make common and which
   cannot be turned off. Confirming each candidate with our test from inflated radii cured the end-on fibres
   but not the coat (+0.09 % near, +0.43 % far, the inflation reordering hits) and kept 2.5-6.5 % of the gain.
   Worth trying again only on hardware that tests swept spheres itself (the RTX 50 series, understood but
-  unverified), and then measured the same way: check_rtcores' hair cases, `far` among them, and the end-on
-  fibres.
+  unverified), and then measured the same way: check_rtcores' hair cases (`far` among them) and its `endon`
+  case, all on main.
 - [x] **DSCENE-GRID-CONSTANT** (0.452.2) — every kernel copied `DScene` to each thread's stack: it takes
   it `const __grid_constant__` now; J, S, U and M 5-8 % faster, R and D 2-4 % (tools/time_gpu_modes.py).
 - [x] **JSPEC-CARRIER-SIZE** (0.451.27) — every mode-J GPU thread reserves a 120-byte spectral carrier per
