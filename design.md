@@ -4353,22 +4353,24 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
     renderer instantiates it at `double`; `-checkcurve` §6 instantiates the *same code* at
     `float`. Without the templating, the self-test could only have validated algebra the
     GPU does not run. §6 sweeps fibre proportions at the origin, 100 m from it, and with
-    rays within 0.2 rad of the axis (a strand end-on, a 1 m one among them), against the
-    double test given the same float-rounded inputs, so it measures the algebra's
-    conditioning and not float storage. A hit's error is what it costs: the float hit's
-    distance from the true surface (the exact SDF) and the deepest the ray runs inside the
-    fibre between the double hit and a later float one -- not the gap in t, which a ray
-    grazing a long strand along its axis makes large on the surface itself. Its 100 m and
-    end-on rows found the algebra's weak spots, fixed in 0.472.4 (up to 0.89 radii of skipped
-    fibre, and 0.08 % of hits lost 100 m out, before): the recentred origin was formed in
-    world coordinates (`ro + rd*shift`, rounded to the world's float grid); the cap at p1 was
-    solved from p0's closest approach, and its band test carried that parameterisation's
-    rounding (the ray's distance), where p1's own terms do not; `k2 = d2 - m2^2` cancelled
-    two lengths squared on a strand seen end-on, where it is rr^2 or less (now
-    `|ba x rd|^2 - rr^2`); the lateral roots took the textbook formula, which loses the finite
-    root as a ray turns parallel to the cone's side (now q / k2 and k0 / q, q = -(k1 + sign(k1)
-    sqrt(h))); and the pieces' band bounds only met, so a rim crossing could fail both (now
-    they overlap by 64 ulps of d2).
+    rays within 0.2 rad of the axis (a strand end-on, a 1 m one among them), on tapering,
+    thickening and swallowed segments: the float test on the inputs rounded as the device
+    holds them, the double one on the true geometry, so it measures what a GPU render does,
+    storage and algebra together. A hit's error is what it costs: the float hit's distance
+    from the true surface (the exact SDF), the deepest the ray runs inside the fibre between
+    the double hit and a later float one, and a float hit off the surface on a ray the double
+    test misses -- not the gap in t, which a ray grazing a long strand along its axis makes
+    large on the surface itself. Its 100 m and end-on rows found the algebra's weak spots,
+    fixed in 0.472.4: the recentred origin was formed in world coordinates (`ro + rd*shift`,
+    rounded to the world's float grid; now `rd*shift - (p0 - ro)`); the cap at p1 was solved
+    from p0's closest approach, its far-cap quadric cancelling a long segment's length
+    squared (now from p1's own, `ob = oa + rd*m2 - ba`, rounded as oa is, and its band test in
+    p1's own terms); `k2 = d2 - m2^2` cancelled two lengths squared on a strand seen end-on,
+    where it is rr^2 or less (now `|ba x rd|^2 - rr^2`); the lateral roots took the textbook
+    formula, which loses the finite root as a ray turns parallel to the cone's side (now
+    q / k2 and k0 / q, q = -(k1 + sign(k1) sqrt(h))); and the pieces' band bounds only met, so a
+    rim crossing could fail both (now they overlap by 64 ulps of m0, `curve_band.h`, the one
+    tolerance both twins include).
   - *Bases.* `linear` (exact, `segments` forced to 1), uniform **Catmull-Rom** (default,
     interpolating — an authored guide hair passes through its points; ends
     clamp-duplicated), **Bezier** (cubic chain, `3k+1` points), uniform cubic

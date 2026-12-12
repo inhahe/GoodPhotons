@@ -35,6 +35,7 @@
 #include <cfloat>
 #include <cmath>
 #include <algorithm>
+#include "curve_band.h"
 #include "linalg.h"
 #include "geometry.h"
 #include "bvh.h"
@@ -150,10 +151,12 @@ inline CurveRay makeCurveRay(const Vec3& d) {
 //
 // (Inigo Quilez's round-cone parameterisation): y <= 0 is the p0 cap, y >= d2 the p1 cap,
 // and in between the lateral surface.  Testing every root of all three quadrics and
-// keeping only those that satisfy their own piece's y range therefore enumerates exactly
-// the hull's boundary crossings — no root is missed and none is spurious, including for
-// a ray whose origin is INSIDE the fiber (which is why both roots of each quadric are
-// offered, not just the near one: a shadow ray leaving a strand must find the exit).
+// keeping those that satisfy their own piece's y range enumerates the hull's boundary
+// crossings, including for a ray whose origin is INSIDE the fiber (which is why both roots
+// of each quadric are offered, not just the near one: a shadow ray leaving a strand must
+// find the exit).  Each piece's range is widened by the band overlap (curve_band.h), so a
+// crossing at a cap's rim may be offered twice, once by each piece, at one t: a caller
+// takes the nearest and must not count crossings for parity.
 //
 // Degenerate case: when one ball contains the other (d2 <= 0) the hull IS the larger
 // ball and the lateral surface does not exist, so only that sphere is tested.
@@ -173,13 +176,13 @@ inline CurveRay makeCurveRay(const Vec3& d) {
 // while their difference is O(m0*r0^2) ~ 1e-10 — a six-decade cancellation.  Double has
 // the headroom to absorb that (which is why it was invisible at first), but the CUDA
 // megakernel is fp32 by default (`using Real = float`), where six decades is the entire
-// mantissa.  Measured on 109 k rays aimed at exactly that configuration, the naive form
-// loses **16 016 hits outright (15%)** and errs by up to **11.8 radii** — it renders a
-// strand as speckled holes and misplaced surface, not as a slightly noisy strand.
-// Recentered: 4 grazing misses (0.004%), max error 0.008 radii.  At 0.5 mm radius / 2 cm
-// segments the naive form is worse still (31 837 misses, 42 radii); recentered stays at
-// 0.036 radii.  After recentering every term is O(r^2) with no large common part to
-// cancel away.
+// mantissa: on rays aimed at exactly that configuration the naive form loses some 15 % of
+// the hits outright and places the rest radii away along the ray -- a strand rendered as
+// speckled holes and misplaced surface, not as a slightly noisy strand.  After recentering
+// every term is O(r^2) with no large common part to cancel away.  The recentred offsets
+// are formed from the segment's own points, not in world coordinates (the world's float
+// grid is coarse far from the origin), and the cap at p1 from the ray's closest approach
+// to p1, `m2` past p0's.
 //
 // The host uses the same formulation as the device deliberately: it costs two dot
 // products, it buys the CPU the same robustness at large world coordinates (double merely
@@ -213,42 +216,33 @@ inline bool curveSegCrossings(const S ro[3], const S rd[3],
 
     // Slide the origin to its closest approach to p0 (rd is unit, so this is a dot), formed as an offset from p0,
     // never in world coordinates: ro + rd*shift would round to the world's float grid, a step aside of half an ulp
-    // of the coordinates (100 m out, 0.6 % of a fibre's radius) that a grazing ray draws out along itself.
+    // of the coordinates that a grazing ray draws out along itself.
     const S toP0[3] = {p0[0] - ro[0], p0[1] - ro[1], p0[2] - ro[2]};
     shift = d3(toP0, rd);
     const S oa[3] = {rd[0]*shift - toP0[0], rd[1]*shift - toP0[1], rd[2]*shift - toP0[2]};
-    // The cap at p1 measured from the ray's closest approach to p1 alike (`shift1` along the ray; its roots moved
-    // into p0's parameterisation by dShift): from p0's, a long segment's far cap lies a length away, and its
-    // quadric cancels that length squared against itself to leave r1^2 -- eight bits of a float on a 1 m strand.
-    const S toP1[3] = {p1[0] - ro[0], p1[1] - ro[1], p1[2] - ro[2]};
-    const S shift1 = d3(toP1, rd);
-    const S ob[3] = {rd[0]*shift1 - toP1[0], rd[1]*shift1 - toP1[1], rd[2]*shift1 - toP1[2]};
-    const S dShift = shift1 - shift;
 
     const S rr = r0 - r1;
     const S m1 = d3(ba, oa);
     const S m2 = d3(ba, rd);
     const S m3 = d3(rd, oa);
     const S m5 = d3(oa, oa);
+    // The cap at p1 from the ray's closest approach to p1, m2 further along the ray than p0's: its offset is oa's
+    // plus terms of the segment's own size, rounded as oa is, so the two caps and the lateral surface test the one
+    // ray. From p0's closest approach a long segment's far-cap quadric would cancel its length squared against
+    // itself.
+    const S ob[3] = {oa[0] + rd[0]*m2 - ba[0], oa[1] + rd[1]*m2 - ba[1], oa[2] + rd[2]*m2 - ba[2]};
     const S m6 = d3(ob, rd);
     const S m7 = d3(ob, ob);
     const S d2 = m0 - rr * rr;
 
     if (d2 > S(0)) {
-        // Each piece's own y bounds overlap its neighbours' by yTol: a crossing at a cap's rim is tested twice, by
-        // the cap's root and by the lateral one, each a rounding apart, and with bounds that only meet a float test
-        // can find it outside both -- the near crossing lost and the far side reported (a strand entered 8 degrees
-        // off its axis, a segment away). Overlapped, it is offered by one or both, at one t.
-        const S yTol = d2 * S(64) * S(sizeof(S) == sizeof(float) ? FLT_EPSILON : DBL_EPSILON);
+        const S yTol = FT_CURVE_BAND_TOL(S, m0);   // the pieces' y ranges overlapped (curve_band.h)
         // --- lateral (tangent) cone -----------------------------------------------
-        // k2 t^2 + 2 k1 t + k0 = 0. Its roots taken without cancellation: q = -(k1 + sign(k1) sqrt(h)) gives one
-        // as q / k2 and the other as k0 / q. The textbook (-k1 -+ sqrt(h)) / k2 loses the finite root as k2 goes
-        // to 0 -- a ray parallel to the cone's side, which along a long segment seen end-on is within a few
-        // thousandths of a radian of the axis -- and put it a whole segment away. At k2 == 0 the one crossing is
-        // k0 / q, and q / k2 is infinite, which the band rejects (as it does a NaN).
-        // k2 = d2 - m2^2 = |ba x rd|^2 - rr^2, from the cross product: d2 - m2^2 subtracts two lengths squared
-        // that agree on a strand seen end-on, and k2 there is rr^2 or less -- float's rounding of the two was 4 %
-        // of it on a 1 m strand, which moved the lateral roots by centimetres and lost the crossing.
+        // k2 t^2 + 2 k1 t + k0 = 0, its roots taken without cancellation: q = -(k1 + sign(k1) sqrt(h)) gives one as
+        // q / k2 and the other as k0 / q. (-k1 -+ sqrt(h)) / k2 would lose the finite root as k2 goes to 0, a ray
+        // parallel to the cone's side; at k2 == 0 the one crossing is k0 / q, and q / k2 is infinite, which the band
+        // rejects (as it does a NaN). k2 = d2 - m2^2 = |ba x rd|^2 - rr^2 is formed from the cross product: on a
+        // strand seen end-on d2 and m2^2 agree, and k2, rr^2 or less, would be their rounding.
         const S bx[3] = {ba[1]*rd[2] - ba[2]*rd[1], ba[2]*rd[0] - ba[0]*rd[2], ba[0]*rd[1] - ba[1]*rd[0]};
         const S k2 = d3(bx, bx) - rr * rr;
         const S k1 = d2 * m3 - m1 * m2 + m2 * rr * r0;
@@ -257,12 +251,15 @@ inline bool curveSegCrossings(const S ro[3], const S rd[3],
         if (h >= S(0)) {
             const S sq = std::sqrt(h);
             const S q = -(k1 + (k1 >= S(0) ? sq : -sq));
+            const S base = m1 - r0 * rr;
             if (q != S(0)) {
                 const S ta = q / k2, tb = k0 / q;
-                const S base = m1 - r0 * rr;
                 const S ya = base + ta * m2, yb = base + tb * m2;
                 if (ya > -yTol && ya < d2 + yTol) offer(ta, 0, ya);
                 if (yb > -yTol && yb < d2 + yTol) offer(tb, 0, yb);
+            } else if (k2 != S(0)) {
+                // k1 == h == 0, so k0 == 0: a double root at the closest approach, a ray tangent there.
+                if (base > -yTol && base < d2 + yTol) offer(S(0), 0, base);
             }
         }
         // --- cap at p0 (the hull boundary only where y <= 0) ------------------------
@@ -274,15 +271,14 @@ inline bool curveSegCrossings(const S ro[3], const S rd[3],
             if (base + tb * m2 <= yTol) offer(tb, 1, S(0));
         }
         // --- cap at p1 (the hull boundary only where y >= d2) -----------------------
-        // Its band test in p1's own terms: y - d2 = dot(ba, p - p1) - rr r1, with p - p1 = ob + rd t1 (t1 its root
-        // from p1's closest approach). Through p0's parameterisation the root would carry dShift's rounding, which
-        // the ray's distance sets (a strand 10 m off: ten times yTol).
+        // In p1's own terms: y - d2 = dot(ba, p - p1) - rr r1, with p - p1 = ob + rd t1, t1 the root from p1's
+        // closest approach (m2 + t1 in p0's parameterisation).
         const S h2 = m6 * m6 - m7 + r1 * r1;
         if (h2 > S(0)) {
             const S q = std::sqrt(h2), n1 = d3(ba, ob) - rr * r1;
             const S t1a = -m6 - q, t1b = -m6 + q;
-            if (n1 + t1a * m2 >= -yTol) offer(dShift + t1a, 2, d2);
-            if (n1 + t1b * m2 >= -yTol) offer(dShift + t1b, 2, d2);
+            if (n1 + t1a * m2 >= -yTol) offer(m2 + t1a, 2, d2);
+            if (n1 + t1b * m2 >= -yTol) offer(m2 + t1b, 2, d2);
         }
     } else {
         // One ball swallows the other: the hull is just the bigger sphere.
@@ -290,7 +286,7 @@ inline bool curveSegCrossings(const S ro[3], const S rd[3],
         const S    rc    = useP0 ? r0 : r1;
         const S    mm    = useP0 ? m3 : m6;
         const S    mq    = useP0 ? m5 : m7;
-        const S    at    = useP0 ? S(0) : dShift;   // its centre's closest approach, in p0's parameterisation
+        const S    at    = useP0 ? S(0) : m2;   // its centre's closest approach, in p0's parameterisation
         const S    hh    = mm * mm - mq + rc * rc;
         if (hh > S(0)) {
             const S q = std::sqrt(hh);
@@ -337,14 +333,14 @@ inline bool intersectCurveSeg(const CurveRay& cr, const Ray& r, const CurveSeg& 
     hit.valid = true;
     if (anyHit) return true;
 
-    // Rebuild the recentered offset vectors for the normal. Only reached on an accepted
-    // non-anyHit hit, so the occlusion path (the majority of a fur render's rays) never
-    // pays for them.
+    // Rebuild the recentered offset vectors for the normal, as curveSegCrossings forms them
+    // (and the device twin does). Only reached on an accepted non-anyHit hit, so the
+    // occlusion path (the majority of a fur render's rays) never pays for them.
     const double rr = s.r0 - s.r1;
     const double d2 = m0 - rr * rr;
-    const Vec3 ro = r.o + rd * shift;
-    const Vec3 oa = ro - s.p0;
-    const Vec3 ob = ro - s.p1;
+    const double m2 = dot(ba, rd);
+    const Vec3 oa = rd * shift - (s.p0 - r.o);
+    const Vec3 ob = oa + rd * m2 - ba;   // from the closest approach to p1, m2 past p0's
 
     const Vec3 p = r.o + r.d * t;
     hit.p = p;
@@ -359,7 +355,7 @@ inline bool intersectCurveSeg(const CurveRay& cr, const Ray& r, const CurveSeg& 
     Vec3 ng;
     if (piece == 0)      ng = (oa + rd * bestTn) * d2 - ba * bestY;   // lateral (iq)
     else if (piece == 1) ng = oa + rd * bestTn;                       // sphere at p0
-    else                 ng = ob + rd * bestTn;                       // sphere at p1
+    else                 ng = ob + rd * (bestTn - m2);                // sphere at p1
     double nl = std::sqrt(dot(ng, ng));
     ng = (nl > 1e-18) ? ng * (1.0 / nl) : normalize(ba);
     hit.ng = ng;

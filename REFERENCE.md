@@ -4101,9 +4101,14 @@ that shift on each accepted root. This is an exact re-parameterisation — it ch
 the *conditioning* — and it is what makes the intersector usable in the fp32 CUDA
 megakernel. Without it, 12–36 % of fiber hits are lost outright and the rest land tens of
 radii off (strands render as speckled holes on the GPU while looking perfect on the CPU);
-with it the fp32 error stays under 0.06 radii. `-checkcurve` §6 instantiates the real
-intersector at `float` and guards exactly this -- at the origin and 100 m from it, and for
-rays from any direction and from within 0.2 rad of a strand's axis (end-on).
+with it, and the rest of its conditioning (offsets formed from the segment's own points,
+each cap solved from its own closest approach, the lateral roots without cancellation), a
+fp32 hit stays within 0.02 radii of the surface. `-checkcurve` §6 instantiates the real
+intersector at `float`, on inputs rounded as the GPU holds them, and guards exactly this --
+at the origin and 100 m from it, for rays from any direction and from within 0.2 rad of a
+strand's axis (end-on), on tapering, thickening and swallowed segments: hits lost, a hit's
+distance from the surface or the depth of fibre it passes, and hits off the surface on rays
+the strand misses.
 
 **Limits (v1).** Curves run on **both the CPU and the GPU** in the ray-traced modes as of
 0.151.0 (measured 74× on a 96 000-segment fur patch), and the `-raster` / `-raster-gpu`

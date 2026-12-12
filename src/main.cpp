@@ -916,31 +916,38 @@ static int checkCurve(long long rays) {
     // well-conditioned in single precision or a furred scene renders as speckled holes on
     // the GPU while looking perfect on the CPU — a divergence no image-vs-image test would
     // attribute to the intersector. This section instantiates the SAME `curveSegCrossings`
-    // the renderer uses at `float` and measures it against the double path.
+    // the renderer uses at `float`, given the ray and the segment rounded to float as the
+    // device holds them, and measures its hits against the double path on the true geometry:
+    // the end-to-end error a GPU render makes, storage and algebra together.
     //
     // Scale matters more than ray count here: §1's cones have centimetre-to-decimetre
     // radii, which are perfectly conditioned. The cancellation only bites at real fiber
-    // proportions — a sub-millimetre radius with the origin metres away — so this section
-    // sweeps exactly that regime. (Before the origin-recentering fix, the first row below
-    // read `15.0% lost, 11.8 radii`; it is what motivated the fix.)
+    // proportions — a sub-millimetre radius with the origin metres away — and far from the
+    // origin, and on rays along a long segment, so this section sweeps those regimes, with
+    // tapering and thickening strands and the segments one end ball swallows.
     {
         // `centre`: where the segments sit (each coordinate), so the float vertices are rounded as far out;
         // `axial`: the rays run within 0.2 rad of the segment's axis (a strand seen end-on, where the
-        // lateral quadric degenerates and the end caps carry the hit) rather than from any direction.
-        struct Cfg { double seglen, radius, dist, centre; bool axial; };
+        // lateral quadric degenerates and the end caps carry the hit) rather than from any direction;
+        // r1 is r0 times a factor drawn from [r1lo, r1hi).
+        struct Cfg { double seglen, radius, dist, centre; bool axial; double r1lo, r1hi; };
         const Cfg cfgs[] = {
-            {0.01,  0.0010, 2.0, 0.0, false},     // 1 mm hair, 1 cm segments, arm's length
-            {0.01,  0.0010, 10.0, 0.0, false},    // ... across a room
-            {0.02,  0.0005, 2.0, 0.0, false},     // finer fur, longer segments
-            {0.005, 0.0002, 5.0, 0.0, false},     // 0.2 mm down fiber
-            {0.0075, 0.0006, 2.0, 100.0, false},  // fur 100 m from the origin (float steps 1/80 of a radius)
-            {0.0075, 0.0006, 2.0, 0.0, true},     // fur seen end-on
-            {1.0,   0.0040, 2.0, 0.0, true},      // a 1 m strand seen end-on (aspect 250)
-            {0.0075, 0.0006, 2.0, 100.0, true},   // fur end-on, 100 m out
+            {0.01,  0.0010, 2.0, 0.0, false, 0.3, 1.0},     // 1 mm hair, 1 cm segments, arm's length
+            {0.01,  0.0010, 10.0, 0.0, false, 0.3, 1.0},    // ... across a room
+            {0.02,  0.0005, 2.0, 0.0, false, 0.3, 1.0},     // finer fur, longer segments
+            {0.005, 0.0002, 5.0, 0.0, false, 0.3, 1.0},     // 0.2 mm down fiber
+            {0.01,  0.0010, 2.0, 0.0, false, 1.0, 2.0},     // a strand thickening toward p1
+            {0.0005, 0.0010, 2.0, 0.0, false, 2.0, 3.0},    // p1's ball swallows p0's
+            {0.0005, 0.0030, 2.0, 0.0, false, 0.3, 0.5},    // p0's ball swallows p1's
+            {0.0075, 0.0006, 2.0, 100.0, false, 0.3, 1.0},  // fur 100 m from the origin (float steps 1/80 of a radius)
+            {0.0075, 0.0006, 2.0, 0.0, true, 0.3, 1.0},     // fur seen end-on
+            {1.0,   0.0040, 2.0, 0.0, true, 0.3, 1.0},      // a 1 m strand seen end-on (aspect 250)
+            {1.0,   0.0040, 2.0, 0.0, true, 1.0, 1.6},      // ... thickening toward p1
+            {0.0075, 0.0006, 2.0, 100.0, true, 0.3, 1.0},   // fur end-on, 100 m out
         };
         int bad = 0;
         for (const Cfg& c : cfgs) {
-            long long tested = 0, lost = 0;
+            long long tested = 0, lost = 0, missed = 0, spurious = 0;
             double maxErrRadii = 0.0;
             for (long long i = 0; i < rays / 4; ++i) {
                 CurveSeg s;
@@ -949,7 +956,7 @@ static int checkCurve(long long rays) {
                 const Vec3 axis = unitDir();
                 s.p1 = s.p0 + axis * c.seglen;
                 s.r0 = c.radius;
-                s.r1 = c.radius * (0.3 + 0.7 * rng.uniform());
+                s.r1 = c.radius * (c.r1lo + (c.r1hi - c.r1lo) * rng.uniform());
                 // Aim at a jittered point on the fiber (nothing random hits a 1 mm strand).
                 const double along = rng.uniform();
                 const Vec3 off = unitDir();
@@ -962,60 +969,61 @@ static int checkCurve(long long rays) {
                     back = normalize(axis * ((rng.uniform() < 0.5 ? 1.0 : -1.0) * std::cos(tilt)) +
                                      (side * std::cos(spin) + side2 * std::sin(spin)) * std::sin(tilt));
                 }
-                const Vec3 o0 = target + back * c.dist;
-                const Vec3 d0 = normalize(target - o0);
-                // The float test's inputs, rounded as the device holds them; the double reference takes the same
-                // rounded values, so what is measured is the algorithm's conditioning, not float storage (100 m
-                // out the vertices alone are rounded an eightieth of a radius, which a grazing ray draws out
-                // along itself into a third of one).
-                const float roF[3] = {(float)o0.x, (float)o0.y, (float)o0.z};
-                const float rdF[3] = {(float)d0.x, (float)d0.y, (float)d0.z};
+                const Vec3 o = target + back * c.dist;
+                const Vec3 d = normalize(target - o);
+                // The float test's inputs, rounded as the device holds them.
+                const float roF[3] = {(float)o.x, (float)o.y, (float)o.z};
+                const float rdF[3] = {(float)d.x, (float)d.y, (float)d.z};
                 const float p0F[3] = {(float)s.p0.x, (float)s.p0.y, (float)s.p0.z};
                 const float p1F[3] = {(float)s.p1.x, (float)s.p1.y, (float)s.p1.z};
                 const float r0F = (float)s.r0, r1F = (float)s.r1;
-                s.p0 = Vec3{p0F[0], p0F[1], p0F[2]};
-                s.p1 = Vec3{p1F[0], p1F[1], p1F[2]};
-                s.r0 = r0F;
-                s.r1 = r1F;
-                const Vec3 o{roF[0], roF[1], roF[2]}, d{rdF[0], rdF[1], rdF[2]};
-
-                const CurveRay cr = makeCurveRay(d);
-                Hit h; h.t = DBL_MAX;
-                if (!intersectCurveSeg(cr, Ray{o, d}, s, 1e-9, h)) continue;
-                ++tested;
-
-                // Same algebra, float instantiation, nearest forward root.
+                // Same algebra, float instantiation, nearest forward root; its hit where the device puts it,
+                // along the rounded ray.
                 float shiftF = 0.0f, bestF = FLT_MAX;
                 curveSegCrossings<float>(roF, rdF, p0F, p1F, r0F, r1F, shiftF,
                     [&](float tn, int, float) {
                         if (tn < bestF && tn + shiftF > 0.0f) bestF = tn;
                     });
-                if (bestF == FLT_MAX) { ++lost; continue; }
+                const double tF = (double)(bestF + shiftF);
+                const Vec3 pF = Vec3{roF[0], roF[1], roF[2]} + Vec3{rdF[0], rdF[1], rdF[2]} * tF;
                 // Error in FIBER RADII, of what a wrong hit costs: the float hit's distance from
                 // the true surface (the exact SDF), and the deepest the ray runs inside the fiber
                 // between the double hit and a later float one -- the strand it would see
                 // through. One radius means the hit slid off the strand, or passed its core,
                 // which is what is visible. Not the gap in t: a ray grazing a strand nearly
                 // along its axis meets the side anywhere along a stretch of it, a slide along
-                // the surface that two tests make differently (two double ones, millimetres on a
-                // 1 m strand) and nothing shows.
-                const double tF = (double)(bestF + shiftF);
-                double err = std::fabs(sdRoundCone(o + d * tF, s.p0, s.p1, s.r0, s.r1));
+                // the surface that two tests make differently and nothing shows.
+                const double surfErr = (bestF == FLT_MAX) ? 0.0 : std::fabs(sdRoundCone(pF, s.p0, s.p1, s.r0, s.r1));
+
+                const CurveRay cr = makeCurveRay(d);
+                Hit h; h.t = DBL_MAX;
+                if (!intersectCurveSeg(cr, Ray{o, d}, s, 1e-9, h)) {
+                    // The double path's miss: a float hit there must lie on the surface (a ray grazing
+                    // it), not inside or off it -- a strand drawn fatter than it is.
+                    ++missed;
+                    if (bestF != FLT_MAX && surfErr > 0.25 * c.radius) ++spurious;
+                    continue;
+                }
+                ++tested;
+                if (bestF == FLT_MAX) { ++lost; continue; }
+                double err = surfErr;
                 for (int k = 1; k < 64 && tF > h.t; ++k)
                     err = std::max(err, -sdRoundCone(o + d * (h.t + (tF - h.t) * k / 64.0), s.p0, s.p1, s.r0, s.r1));
                 maxErrRadii = std::max(maxErrRadii, err / c.radius);
             }
             const double lostPct = tested ? 100.0 * (double)lost / (double)tested : 0.0;
+            const double spuriousPct = missed ? 100.0 * (double)spurious / (double)missed : 0.0;
             // Thresholds: grazing rays are a genuine coin flip in fp32, so a few tenths of
             // a percent of losses is physics, not a bug; a hit 0.25 radii off the surface, or
-            // past 0.25 radii of fibre, is invisible on a fiber a fraction of a pixel wide.
-            // The broken forms missed them by >40x (the unrecentred one) and >3x (end-on).
-            const bool ok = (lostPct <= 0.5) && (maxErrRadii <= 0.25);
+            // past 0.25 radii of fibre, is invisible on a fiber a fraction of a pixel wide; a hit
+            // that far from the surface on a ray the strand misses is a strand drawn fatter, held
+            // to as little as a loss.
+            const bool ok = (lostPct <= 0.5) && (maxErrRadii <= 0.25) && (spuriousPct <= 0.5);
             if (!ok) ++bad;
-            std::printf("[checkcurve]    fp32 seg=%.4fm r=%.4fm dist=%.0fm at %.0fm%s: %lld hits,"
-                        " %.3f%% lost, max err %.3f radii%s\n",
-                        c.seglen, c.radius, c.dist, c.centre, c.axial ? " end-on" : "", tested, lostPct,
-                        maxErrRadii, ok ? "" : "   <== FAIL");
+            std::printf("[checkcurve]    fp32 seg=%.4fm r=%.4fm r1/r0 %.1f-%.1f dist=%.0fm at %.0fm%s: %lld hits,"
+                        " %.3f%% lost, max err %.3f radii; %lld misses, %.3f%% hit off the surface%s\n",
+                        c.seglen, c.radius, c.r1lo, c.r1hi, c.dist, c.centre, c.axial ? " end-on" : "", tested,
+                        lostPct, maxErrRadii, missed, spuriousPct, ok ? "" : "   <== FAIL");
         }
         fails += bad;
         std::printf("[checkcurve] 6. fp32 conditioning at fiber scale (CUDA twin): %d failures -> %s\n",
