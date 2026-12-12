@@ -23348,8 +23348,8 @@ struct DSurfMergeW {
 };
 
 // -checkjsurfw (jsurf_tap.h, known-issues JCHROMA-JSURF-WEAK): where `n` > 0 (cudaJSurfTapArm),
-// kBdptT records the camera subpath of each sample whose key is below n (sampleKey: the first
-// sample of each of the first n pixels), in the key's slot, and the camera half of every point
+// kBdptT records the camera subpath of each sample whose key is below n (sampleKey: every pixel's
+// first sample, then every pixel's second), in the key's slot, and the camera half of every point
 // merge's weight it builds on it, for the host to rebuild from the same vertices.
 struct DSurfTap {
     int n;

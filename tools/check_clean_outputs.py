@@ -54,8 +54,9 @@ def set_created(path, when):
         raise OSError(ctypes.get_last_error(), "SetFileTime failed", path)
 
 
-def build(t):
-    """Lay out the test tree under `t`; return (files a rule must take, files that must stay)."""
+def build(t, procs):
+    """Lay out the test tree under `t`; return (files a rule must take, files that must stay). The processes it
+    starts to stand for live renders go in `procs`, for the caller to end."""
     gone, kept = set(), set()
 
     def put(rel, data=b"x", age_days=0.0, created_now=False):
@@ -214,10 +215,31 @@ def build(t):
     subprocess.run(git + ["add", "-f", "png/tracked.pfm"], check=True)
     subprocess.run(git + ["commit", "-q", "-m", "t"], check=True)
 
-    chan = os.path.join(t, "_channel")              # a live render writing png/live/
+    chan = os.path.join(t, "_channel")              # live renders' .run files (stopChannelDescribe)
     os.makedirs(chan)
-    with open(os.path.join(chan, "%d.run" % os.getpid()), "w", encoding="utf-8") as f:
-        f.write("x.ftsl -> png/live/out.png\nstart %d\n" % co.pid_start_ticks(os.getpid()))
+
+    def run_file(pid, text):
+        with open(os.path.join(chan, "%d.run" % pid), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def sleeper():
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        procs.append(p)
+        return p
+
+    # This process as a render writing png/live/: its `out` line, absolute, names it; the description's arrow,
+    # which names png/decoy, is not read when there is an `out` line.
+    run_file(os.getpid(), "x.ftsl -> png/decoy/out.png\nstart %d\nout %s\n"
+             % (co.pid_start_ticks(os.getpid()), os.path.join(t, "png", "live", "out.png")))
+    put("png/decoy/old.png.ftbuf", age_days=10); gone.add("png/decoy/old.png.ftbuf")
+    # A render that names no output (`out -`): nothing kept for it, whatever its description says.
+    quiet = sleeper()
+    run_file(quiet.pid, "y.ftsl -> png/quiet/out.png\nstart %d\nout -\n" % co.pid_start_ticks(quiet.pid))
+    put("png/quiet/old.png.ftbuf", age_days=10); gone.add("png/quiet/old.png.ftbuf")
+    # An older build's .run, without the `out` line: its description's output is taken (from the root).
+    older = sleeper()
+    run_file(older.pid, "z.ftsl -> png/older/out.png\nstart %d\n" % co.pid_start_ticks(older.pid))
+    put("png/older/old.png.ftbuf", age_days=10); kept.add("png/older/old.png.ftbuf")
     with open(os.path.join(chan, "999999.run"), "w", encoding="utf-8") as f:   # long gone
         f.write("x.ftsl -> png/a/out.png\n")
     # A dead render's .run whose pid a live process has since inherited: its start time is not
@@ -225,6 +247,39 @@ def build(t):
     with open(os.path.join(chan, "%d.run" % os.getppid()), "w", encoding="utf-8") as f:
         f.write("x.ftsl -> png/a/out.png\nstart 1\n")
     return gone, kept, chan
+
+
+def restat_case(t):
+    """A file a rule takes, then the same file rewritten after the walk listed it (as one still being written can
+    be, its listing lagging): taken the first time, left the second. A list of problems."""
+    p = os.path.join(t, "scraps", "growing.npy")
+    with open(p, "wb") as fh:
+        fh.write(b"x")
+    old = time.time() - 10 * DAY
+    os.utime(p, (old, old))
+    set_created(p, old)
+
+    def doomed():
+        return "scraps/growing.npy" in {co.rel(full) for _, full, _ in co.find({"scraps"}, 7.0)}
+
+    problems = []
+    if not doomed():
+        problems.append("restat: scraps/growing.npy, a week old and cited by nothing, was not taken")
+    real = co.Tree
+
+    class Late(real):
+        def __init__(self):
+            super().__init__()
+            with open(p, "ab") as fh:
+                fh.write(b"more")
+
+    co.Tree = Late
+    try:
+        if doomed():
+            problems.append("restat: would delete scraps/growing.npy, which changed after the walk listed it")
+    finally:
+        co.Tree = real
+    return problems
 
 
 def cache_cases(t):
@@ -373,10 +428,10 @@ def main():
         print("SKIPPED: this platform's birth times cannot be back-dated")
         return 0
     real_root, real_chan, real_argv = co.ROOT, co.stop_channel_dir, sys.argv
-    problems = []
+    problems, procs = [], []
     with tempfile.TemporaryDirectory(prefix="clean_outputs_") as t:
         try:
-            gone, kept, chan = build(t)
+            gone, kept, chan = build(t, procs)
             co.ROOT = t
             co.stop_channel_dir = lambda: chan
             found = {co.rel(full) for _, full, _ in co.find(set(co.RULES), 7.0)}
@@ -397,8 +452,12 @@ def main():
             if os.path.isdir(os.path.join(t, "scraps", "sub")):
                 problems.append("--delete left the directory it emptied, scraps/sub")
             problems += cache_cases(t)
+            problems += restat_case(t)
         finally:
             co.ROOT, co.stop_channel_dir, sys.argv = real_root, real_chan, real_argv
+            for p in procs:                         # the live renders' stand-ins, this check's own
+                p.kill()
+                p.wait()
             link = os.path.join(t, "png", "link")
             if os.path.isdir(link):
                 os.rmdir(link)                      # the junction itself, never its target's files

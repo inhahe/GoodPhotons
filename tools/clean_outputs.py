@@ -478,10 +478,12 @@ def stop_channel_dir():
 
 def live_output_dirs():
     """Output directories of the ftrace processes alive now, from their stop-channel
-    registrations: <pid>.run, whose first line is "<scene> -> <output>" and whose second,
-    "start <ticks>", when the process started (stopChannelStart in src/main.cpp). A .run whose
-    pid is alive under another start time is a dead render's, the pid reused; one with no start
-    line (an older build's) is taken at its word. A relative output is taken from the repo root."""
+    registrations: <pid>.run, whose lines are its listing ("<scene> -> <output>"), "start <ticks>",
+    when the process started, and "out <path>", the output it writes now, absolute, or "out -" for
+    none (stopChannelDescribe in src/main.cpp). A .run whose pid is alive under another start time
+    is a dead render's, the pid reused; one with no start line is taken at its word. One with no
+    out line (an older build's) names its output in its listing line, a relative one taken from
+    the repo root."""
     d = stop_channel_dir()
     dirs = []
     for f in (os.listdir(d) if os.path.isdir(d) else []):
@@ -491,6 +493,7 @@ def live_output_dirs():
             with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
                 what = fh.readline().strip()
                 start = fh.readline().strip()
+                out_line = fh.readline().strip()
         except OSError:
             continue
         recorded = int(start[6:]) if start.startswith("start ") and start[6:].isdigit() else 0
@@ -498,11 +501,14 @@ def live_output_dirs():
             now = pid_start_ticks(int(f[:-4]))
             if now and now != recorded:
                 continue
-        if " -> " not in what:                # not "<scene> -> <output>": no output it names
-            continue
-        out = what.rsplit(" -> ", 1)[-1].strip()
-        if not out or out.startswith("("):     # "(default output)", "(loom viewer)", "(waiting for a request)"
-            continue
+        if out_line.startswith("out "):
+            out = out_line[4:].strip()
+            if out == "-":                     # it names no output
+                continue
+        else:                                  # an older build's .run: its listing line, "<scene> -> <output>"
+            out = what.rsplit(" -> ", 1)[-1].strip() if " -> " in what else ""
+            if not out or out.startswith("("):     # "(default output)", "(loom viewer)"
+                continue
         full = out if os.path.isabs(out) else os.path.join(ROOT, out)
         dirs.append(os.path.normcase(os.path.dirname(os.path.abspath(full))))
         print("[clean] live render (pid %s) writing %s: its directory is left alone" % (f[:-4], out))

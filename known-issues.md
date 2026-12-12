@@ -137,7 +137,7 @@ image, as a change of seed gives), B and U identical, S within its own run-to-ru
 
 **What else read the key.** `-checkjsurfw`'s tap records "samples gidx < n" as dense slots. Under the 10^9
 stride that was pixel 0's alone, and `tools/check_jsurfw.py` failed with one camera path recorded; under the
-sample-major key the first n keys are the first sample of each of the first n pixels (at the check's one sample
+sample-major key the first n keys are every pixel's first sample, then every pixel's second (at the check's one sample
 a pixel, the paths it always recorded): 4096 paths. Nothing else on the device reads the key's shape: mode M's
 stratified wavelength reads the sample's absolute index.
 

@@ -7420,7 +7420,7 @@ have reason to doubt that the clean runs mean anything.
 **`-checkjsurfw`** also instruments a real render: mode `J` on the GPU with `-jsurf`. It holds
 **the device's point-merge MIS weights to the CPU's**, including the per-wavelength tables a
 weight carries where a medium's extinction varies with wavelength. The render's first call
-records the camera subpaths of the first sample of each of its first 4096 pixels, and the weight's camera half at every
+records the camera subpaths of its first 4096 samples in key order (every pixel's first sample before any pixel's second), and the weight's camera half at every
 point-merge site on them. The CPU then rebuilds the same halves from those same vertices with
 its own code and requires every field, every table bin, which vertices are merge sites, and the
 weight itself at a spread of photon states and wavelengths to agree (to `1e-4` of themselves: the

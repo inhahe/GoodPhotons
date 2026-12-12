@@ -6831,19 +6831,20 @@ Film renderBackwardRGBCuda(const Scene& scene, const Camera& cam, int resX, int 
     preferL1({(const void*)kBackwardRGB});
     if (!cudaAvailable() || !cudaBackwardRGBSupported(scene, cam)) return out;
 
+    // Same keys as renderBackwardCuda (sampleKey), checked before anything is allocated.
+    const size_t npix = (size_t)resX * resY;
+    const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
+    const long long nPix = sampleKeyPixels((long long)npix, sppBase + spp);
+
     DUpload up;
     buildUpload(scene, cam, resX, resY, up);
     if (maxBounce >= 1) up.sc.bkMaxBounce = maxBounce;   // Stage 3: -max-bounce cap
     up.sc.bkDirectOnly = directOnly ? 1 : 0;             // Stage 3: -direct-only (Whitted)
 
-    const size_t npix = (size_t)resX * resY;
     double* d_film = nullptr; CUDA_CHECK(cudaMalloc(&d_film, npix * 3 * sizeof(double)));
     double* d_hits = nullptr; CUDA_CHECK(cudaMalloc(&d_hits, npix * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_film, 0, npix * 3 * sizeof(double)));
     CUDA_CHECK(cudaMemset(d_hits, 0, npix * sizeof(double)));
-    // Same keys as renderBackwardCuda (sampleKey).
-    const long long sppBase  = prog ? (long long)prog->sampleBase : 0;
-    const long long nPix = sampleKeyPixels((long long)npix, sppBase + spp);
     const unsigned long long seed = 0x9e3779b97f4a7c15ULL
         ^ g_rngSalt;   // `-seed`; 0 by default, so XOR is a no-op
 

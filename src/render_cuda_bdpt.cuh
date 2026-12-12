@@ -441,7 +441,7 @@ __device__ __forceinline__ static void FT_OT_DC(bdSample)(const DScene& sc, cons
             const double vmNorm = 1.0 / kappaSurf;
             const int kEnd = (nE < maxDepth + 1) ? nE : maxDepth + 1;   // past it every merge is capped
             // -checkjsurfw: this sample's subpath and each half below, as built here, where its key is
-            // one of the tap's first n (sampleKey: the first sample of each of the first n pixels).
+            // one of the tap's first n (sampleKey: every pixel's first sample, then every pixel's second).
             const bool tapped = MERGE && c_surfTap.n > 0 && sub == 0 && gidx < c_surfTap.n;
             if (tapped) dSurfTapPath(gidx, eye, nE, (double)lambda);
             if (chromaOn) crun.reset();

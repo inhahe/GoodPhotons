@@ -3364,7 +3364,8 @@ recomputed every camera-side term at the beam's exact wavelength for each hit.
 image can hold them: they matter where beams and point merges compete for one path, and there
 the point merges carry well under a seed's scatter of the frame (JCHROMA-JSURF-WEAK). So a mode-J
 GPU render under `-checkjsurfw` arms a tap (`jsurf_tap.h`, `DSurfTap`): kBdptT records the camera
-subpaths of its first call's first sample of each of the first 4096 pixels and, at every point-merge
+subpaths of its first call's first 4096 samples in key order (`sampleKey`: every pixel's first, then every
+pixel's second) and, at every point-merge
 site, the camera half
 of the weight as it built it, its bins read through the weight's own pointers so the wiring is
 held too. The host (`checkJSurfTap`) turns the device's vertices into its own, rebuilds each half
@@ -13326,9 +13327,13 @@ may be in a different session / window station (the same split that makes `-wind
 invisible under a sandboxed shell) and `Local\` objects are per-session.
 
 - `<pid>.run` — published by `stopChannelStart()` for the whole process lifetime
-  (including the `-keepwindow` hold), holding a `scene -> output` line; removed by
-  `stopChannelEnd()`. A stale one left by a hard kill is reaped by the next `-stop`,
-  which probes the pid first.
+  (including the `-keepwindow` hold), holding three lines (`stopChannelDescribe`): the
+  `scene -> output` line `-stop` lists, `start <ticks>` (which tells it from a reused pid), and
+  `out <path>`, the output the process writes now, absolute (`out -` for none), which
+  `clean_outputs.py` reads. A change of description is written to `<pid>.run.tmp` and renamed over
+  it, so a reader never finds it half written; removed by `stopChannelEnd()`. A stale one left by
+  a hard kill (or a `.run.tmp` its writer died writing) is reaped by the next `-stop`, which probes
+  the pid first.
 - `<pid>.stop` — written by `ftrace -stop <pid>`; a watcher thread in the target, looking every
   250 ms, consumes it once, sets `g_extStopRequested` **and** `g_stopRequested`, then exits. It
   waits between looks on a condition variable that `stopChannelEnd()` notifies, so a process's end
@@ -13665,8 +13670,9 @@ build's compile, whose eviction of the file cache would otherwise make its walk 
 
 Four exclusions bind every rule: git tracks it; something cites it; a live render writes under
 it (the stop channel's `<pid>.run` registrations, found where ftrace's GetTempPath puts them,
-each pid checked alive, and whose line names an output: `<scene> -> <output>`, the output not in
-parentheses); it is reached through a junction or symlink. Paths are compared
+each pid checked alive, and the output its `out` line names -- an older build's .run has none,
+and names it in its `<scene> -> <output>` line, an output in parentheses none); it is reached
+through a junction or symlink. Paths are compared
 case-insensitively on Windows. Citation is a closure. The seeds are every source outside the
 output roots — tracked, untracked, and ignored local notes and scripts, but not environments,
 caches, build directories or vendored code. A citation is a path into an output root (a file;

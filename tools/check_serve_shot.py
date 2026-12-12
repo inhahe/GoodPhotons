@@ -25,9 +25,11 @@ reuses -- shows as a frame that differs from its own process's. So:
             requests queued behind it answers all three as stopped, renders neither queued one, and ends the process
             with -stop-exit's code; the same with two plain paths queued, each said skipped; and Ctrl-Break at an
             idle server (sent to its own process group) ends it cleanly with -stop-exit's code.
-  eof       a -serve whose stdin is the NUL device renders its initial frame and ends within STOP_LIMIT s.
-  channel   an idle -serve's stop-channel line keeps the `<scene> -> <output>` shape, naming no output, so
-            tools/clean_outputs.py protects no directory for it (the repo root least of all).
+  eof       a -serve whose stdin is the NUL device renders its initial frame and ends within STOP_LIMIT s; one whose
+            stdin is a request file ending in ^Z (DOS's end-of-file mark) renders the requests before it and
+            stops there.
+  channel   an idle -serve's stop-channel .run names no output (`out -`), so tools/clean_outputs.py protects no
+            directory for it (the repo root least of all).
 
 --only takes a comma-separated list of these parts to run (default: all).
 
@@ -390,7 +392,23 @@ def check_eof(exe, out, scenes):
     good = code == 0 and "[serve] shutdown" in text and os.path.exists(png)
     print("  eof    stdin the NUL device: exit %s in %.1f s, shut down %s   %s"
           % (code, took, "[serve] shutdown" in text, "ok" if good else "FAIL"))
-    return good
+
+    # A request file that ends in DOS's end-of-file mark (`copy /a` writes one), a stray line after it: the
+    # requests before it are rendered, and the input ends there.
+    reqs = os.path.join(out, "eof_requests.txt")
+    with open(reqs, "w", encoding="utf-8", newline="") as f:
+        f.write(scenes[1] + NL + chr(26) + NL + os.path.join(out, "no_such_scene.ftsl") + NL)
+    with open(reqs, "rb") as fin:
+        r = subprocess.run([exe, "-serve", "-in", scenes[0], "-o", png, "-mode", "R", "-device", "cpu", "-spp", "1"]
+                           + EXTRA, stdin=fin, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           cwd=ROOT, timeout=STOP_LIMIT * 3)
+    dones = [ln.strip() for ln in r.stdout.splitlines() if ln.startswith("[serve] done")]
+    want = ["[serve] done " + s for s in scenes[:2]]
+    ctrl_z = r.returncode == 0 and dones == want
+    print("  eof    a request file ending in ^Z, a line after it: exit %d, %d request(s) rendered of 2 before it, "
+          "the line after %s   %s" % (r.returncode, len(dones), "taken" if len(dones) > 2 else "left",
+                                       "ok" if ctrl_z else "FAIL"))
+    return good and ctrl_z
 
 
 def check_channel(exe):
@@ -402,13 +420,13 @@ def check_channel(exe):
     time.sleep(0.5)
     dirs = clean_outputs.live_output_dirs()
     run_file = os.path.join(clean_outputs.stop_channel_dir(), "%d.run" % p.pid)
-    line = open(run_file, encoding="utf-8").readline().strip() if os.path.exists(run_file) else None
+    lines = open(run_file, encoding="utf-8").read().splitlines() if os.path.exists(run_file) else []
     p.stdin.close()
     code = end(p)
     root = os.path.normcase(ROOT)
-    good = line is not None and " -> " in line and root not in dirs and code == 0
-    print("  channel an idle -serve lists as %r; the cleaner protects the repo root: %s; exit %s   %s"
-          % (line, root in dirs, code, "ok" if good else "FAIL"))
+    good = len(lines) == 3 and lines[2] == "out -" and root not in dirs and code == 0
+    print("  channel an idle -serve's .run %r; the cleaner protects the repo root: %s; exit %s   %s"
+          % (lines, root in dirs, code, "ok" if good else "FAIL"))
     return good
 
 

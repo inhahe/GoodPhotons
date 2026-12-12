@@ -131,6 +131,27 @@ def test_close_sends_quit():
     assert srv.proc is None
 
 
+def test_render_path_raises_when_skipped():
+    """A server stopped with a request in hand answers `[serve] skipped <path>: stopped`: render_path says the
+    server was stopped, rather than wait for a `done` that will not come."""
+    srv = PreviewServer(outdir=_tmpdir("skip"), name="pv")
+    fake = _FakeProc()
+    srv.proc = fake
+    srv._wait_for("[serve] ready")
+
+    def skip(s):
+        fake.stdin.lines.append(s)
+        fake._q.append(f"[serve] skipped {s.strip()}: stopped\n")
+        fake._q.append("[serve] shutdown\n")
+    fake.stdin.write = skip
+    try:
+        srv.render_path("frame.ftsl")
+    except RuntimeError as e:
+        assert "stopped" in str(e) and "frame.ftsl" in str(e), e
+        return
+    raise AssertionError("expected RuntimeError when the server skips the request")
+
+
 def test_wait_for_raises_on_eof():
     srv = PreviewServer(outdir=_tmpdir("eof"), name="pv")
 

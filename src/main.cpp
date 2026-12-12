@@ -16339,11 +16339,11 @@ static long long g_jSurfCount = 4000000;
 static bool g_misAudit = false;
 
 // `-checkjsurfw` (jsurf_tap.h, known-issues JCHROMA-JSURF-WEAK): mode J's first device call
-// records its first pixels' first samples' point-merge weights (cudaJSurfTapArm), checkJSurfTap holds them
+// records its first samples' point-merge weights (cudaJSurfTapArm), checkJSurfTap holds them
 // against the host's, and the verdict is printed at the end like -misaudit's. -2: not asked;
 // -1: asked, not run (no mode-J device call, or nothing recorded); else the number of failures.
 static int g_checkJSurfWRc = -2;
-static constexpr int kCheckJSurfWSamples = 4096;   // samples recorded: the first keys (sampleKey), a pixel's first each
+static constexpr int kCheckJSurfWSamples = 4096;   // samples recorded: the first keys (sampleKey)
 
 #ifdef HAVE_CUDA
 // The device's halves against the host's, rebuilt from the device's own vertices: the scalar
@@ -18061,9 +18061,10 @@ static void readStopExitArg(int argc, char** argv) {
 // -window invisible when launched from a sandboxed shell), and `Local\` kernel
 // objects are per-session. The filesystem is the one namespace both sides share.
 //
-//   <temp>/ftrace/<pid>.run    exists while this process runs; holds a one-line
-//                              "scene -> output" description. `-stop` with no
-//                              argument lists these, `-stop all` targets them all.
+//   <temp>/ftrace/<pid>.run    exists while this process runs; holds a description
+//                              ("scene -> output"), its start and `out <path>`
+//                              (stopChannelDescribe). `-stop` with no argument
+//                              lists these, `-stop all` targets them all.
 //                              Removed on exit; one left behind by a hard kill is
 //                              reaped by the next -stop (the pid is probed first).
 //   <temp>/ftrace/<pid>.stop   created by `ftrace -stop <pid>`. The target's watcher
@@ -18136,33 +18137,41 @@ static unsigned long long processStartTicks(long pid) {
 #endif
 }
 
-// This process's .run file: `what` (the line `ftrace -stop` lists it by, `<scene> -> <output>`, which
-// tools/clean_outputs.py reads for the directory a live render writes; an output in parentheses names
-// none), then its start, which tells it from a process that has since inherited a dead render's pid.
-// Said again as what it does changes -- a -serve process names the frame it renders, or that it waits --
-// and only then; written beside and renamed over the last, so a reader never finds it half written.
-static void stopChannelDescribe(const std::string& what) {
+// This process's .run file, three lines: `what`, the line `ftrace -stop` lists it by ("<scene> ->
+// <output>"); its start, which tells it from a process that has since inherited a dead render's pid; and
+// `out <path>`, the output it writes now (`out` as given, made absolute; `out -` for none), by which
+// tools/clean_outputs.py keeps a live render's directory. Said again as what it does changes -- a -serve
+// process names the frame it renders, or that it waits -- and only then; written beside (<pid>.run.tmp,
+// which -stop reaps once its owner is gone) and renamed over the last, so a reader never finds it half
+// written.
+static void stopChannelDescribe(const std::string& what, const std::string& out) {
     static std::string said, startLine;
-    if (g_stopRunFile.empty() || what == said) return;
+    if (g_stopRunFile.empty()) return;
     if (startLine.empty()) startLine = "start " + std::to_string(processStartTicks(ftraceCurrentPid()));
+    std::string outLine = "out -";
+    if (!out.empty()) {
+        std::error_code ec;
+        const std::u8string a = std::filesystem::absolute(std::filesystem::path(out), ec).u8string();
+        if (!ec) outLine = "out " + std::string(a.begin(), a.end());
+    }
+    const std::string text = what + "\n" + startLine + "\n" + outLine + "\n";
+    if (text == said) return;
     std::filesystem::path tmp = g_stopRunFile;
     tmp += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        f << what << "\n" << startLine << "\n";
-    }
+    { std::ofstream f(tmp, std::ios::trunc); f << text; }
     std::error_code ec;
     std::filesystem::rename(tmp, g_stopRunFile, ec);
     if (ec) {   // held open by a reader: written in place instead
         std::filesystem::remove(tmp, ec);
         std::ofstream f(g_stopRunFile, std::ios::trunc);
-        f << what << "\n" << startLine << "\n";
+        f << text;
     }
-    said = what;
+    said = text;
 }
 
-// Publish this process in the stop channel and start watching for its sentinel.
-static void stopChannelStart(const std::string& what) {
+// Publish this process in the stop channel as `what`, writing `out` (stopChannelDescribe), and start watching
+// for its sentinel.
+static void stopChannelStart(const std::string& what, const std::string& out) {
     std::filesystem::path dir = stopChannelDir();
     if (dir.empty()) return;                     // no temp dir: run without the channel
     const long pid = ftraceCurrentPid();
@@ -18175,7 +18184,7 @@ static void stopChannelStart(const std::string& what) {
     // ack, which would otherwise make our first -stop look pre-acknowledged.
     std::filesystem::remove(g_stopSentinelFile, ec);
     std::filesystem::remove(g_stopAckFile, ec);
-    stopChannelDescribe(what);
+    stopChannelDescribe(what, out);
     g_stopWatchQuit.store(false);
     g_stopWatchThread = std::thread([] {
         while (!g_stopWatchQuit.load(std::memory_order_relaxed)) {
@@ -18218,7 +18227,12 @@ static void stopChannelEnd() {
                         1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     std::error_code ec;
-    if (!g_stopRunFile.empty()) std::filesystem::remove(g_stopRunFile, ec);
+    if (!g_stopRunFile.empty()) {
+        std::filesystem::remove(g_stopRunFile, ec);
+        std::filesystem::path tmp = g_stopRunFile;
+        tmp += ".tmp";
+        std::filesystem::remove(tmp, ec);
+    }
     // The ack has done its job once we are gone (the waiter keys off process liveness for
     // the final verdict); leaving it would only be litter for the next -stop to reap.
     if (!g_stopAckFile.empty()) std::filesystem::remove(g_stopAckFile, ec);
@@ -18262,11 +18276,13 @@ static int runStopCommand(const char* who) {
     std::error_code ec;
     for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
         const std::string ext = de.path().extension().string();
-        if (ext != ".run" && ext != ".stop" && ext != ".ack") continue;
+        // <pid>.run.tmp: a description being written (stopChannelDescribe), or one its writer died writing.
+        const bool tmp = ext == ".tmp" && de.path().stem().extension() == ".run";
+        if (ext != ".run" && ext != ".stop" && ext != ".ack" && !tmp) continue;
         const long pid = std::strtol(de.path().stem().string().c_str(), nullptr, 10);
         if (pid <= 0) continue;
         if (!ftraceProcessAlive(pid)) { std::filesystem::remove(de.path(), ec); continue; }
-        if (ext != ".run") continue;                 // a live target's pending sentinel / ack
+        if (ext != ".run") continue;                 // a live target's pending sentinel / ack / description
         std::string what, startLine;
         { std::ifstream f(de.path()); std::getline(f, what); std::getline(f, startLine); }
         // A recorded start time that is not the live process's: the pid was reused after its
@@ -20356,10 +20372,7 @@ static int runSppProgressive(
     if (preview) { enableAnsiTerminal(); g_previewRows = 0; }
     // Trap Ctrl-C (and Windows Ctrl-Break) so a long render stops cleanly with the
     // accumulated image saved, instead of losing everything since the last periodic write.
-    auto prev = std::signal(SIGINT, onInterrupt);
-#ifdef SIGBREAK
-    auto prevBrk = std::signal(SIGBREAK, onInterrupt);
-#endif
+    StopSignalGuard sigGuard;
 
     const auto t0 = clk::now();
     auto lastSave = t0;
@@ -20473,10 +20486,6 @@ static int runSppProgressive(
 
     renderChunked(sppTarget, &prog);
 
-    std::signal(SIGINT, prev);
-#ifdef SIGBREAK
-    std::signal(SIGBREAK, prevBrk);
-#endif
     noteFinishReason(failed          ? "stopped short: a light-side refresh traced nothing"
                    : g_stopRequested ? "stopped early"
                    : metNoise        ? "noise target met"
@@ -20567,10 +20576,7 @@ static int runCompositeProgressive(
                 (resume && (acc.N > 0 || acc.spp > 0)) ? " [resuming]" : "");
 
     if (preview) { enableAnsiTerminal(); g_previewRows = 0; }
-    auto prev = std::signal(SIGINT, onInterrupt);
-#ifdef SIGBREAK
-    auto prevBrk = std::signal(SIGBREAK, onInterrupt);
-#endif
+    StopSignalGuard sigGuard;   // Ctrl-C / Ctrl-Break: a clean stop
 
     const auto t0 = clk::now();
     auto lastSave = t0;
@@ -20743,10 +20749,6 @@ static int runCompositeProgressive(
         if (done) break;
     }
 
-    std::signal(SIGINT, prev);
-#ifdef SIGBREAK
-    std::signal(SIGBREAK, prevBrk);
-#endif
     noteFinishReason(g_stopRequested ? "stopped early"
                    : metNoise        ? "noise target met"
                    : metTime         ? "time budget reached"
@@ -23633,12 +23635,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                         mode, noiseTarget, batchN, res, resY, backend.c_str(), lightLabel, resumeTag);
         std::fflush(stdout);   // the render has started: a log read through a pipe says so now
         if (preview) { enableAnsiTerminal(); g_previewRows = 0; }  // fresh preview per render
-        // Trap Ctrl-C so a long/indefinite render stops cleanly (final image +
+        // Trap Ctrl-C (and Ctrl-Break) so a long/indefinite render stops cleanly (final image +
         // checkpoint) instead of losing the batch since the last periodic save.
-        auto prev = std::signal(SIGINT, onInterrupt);
-#ifdef SIGBREAK
-        auto prevBrk = std::signal(SIGBREAK, onInterrupt);  // Windows Ctrl-Break too
-#endif
+        StopSignalGuard sigGuard;
         auto t0 = clk::now();
         auto lastSave = t0;
         long long batches = 0;
@@ -23736,10 +23735,6 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             }
             if (done) break;
         }
-        std::signal(SIGINT, prev);                    // restore prior handler
-#ifdef SIGBREAK
-        std::signal(SIGBREAK, prevBrk);
-#endif
         noteFinishReason(g_stopRequested ? "stopped early"
                        : metNoise        ? "noise target met"
                        : metTime         ? "time budget reached"
@@ -31297,10 +31292,7 @@ static int run(int argc, char** argv) {
                             "%lld-photon batches on %s (light=%s)%s (Ctrl-C to stop early) ...\n",
                             groupMode, nc, noiseTarget, batchN, backend.c_str(), lightLabel, resumeTag);
             if (preview) { enableAnsiTerminal(); g_previewRows = 0; }
-            auto prev = std::signal(SIGINT, onInterrupt);
-#ifdef SIGBREAK
-            auto prevBrk = std::signal(SIGBREAK, onInterrupt);
-#endif
+            StopSignalGuard sigGuard;   // Ctrl-C / Ctrl-Break: a clean stop
             auto t0 = clk::now();
             auto lastSave = t0;
             long long batches = 0;
@@ -31400,10 +31392,6 @@ static int run(int argc, char** argv) {
                 }
                 if (done) break;
             }
-            std::signal(SIGINT, prev);
-#ifdef SIGBREAK
-            std::signal(SIGBREAK, prevBrk);
-#endif
             noteFinishReason(g_stopRequested ? "stopped early"
                            : metNoise        ? "noise target met"
                            : metTime         ? "time budget reached"
@@ -31493,20 +31481,10 @@ static int run(int argc, char** argv) {
         // exists to avoid (async nvlddmkm teardown BSOD). With the handler, an interrupt
         // just sets g_stopRequested; the gather finishes the current frame (the writeFrame /
         // liveProg callbacks and the CPU loop below both poll it), returns, and main() runs
-        // the orderly teardown. The RAII guard restores the prior handlers on every exit
-        // path (including the GPU branch's early return). A window close already routes
+        // the orderly teardown. The guard restores the prior handlers on every exit path
+        // (including the GPU branch's early return). A window close already routes
         // through the same g_stopRequested via liveWindowUpdate.
-        struct SigGuard {
-            void (*prevInt)(int) = std::signal(SIGINT, onInterrupt);
-#ifdef SIGBREAK
-            void (*prevBrk)(int) = std::signal(SIGBREAK, onInterrupt);
-#endif
-            ~SigGuard() { std::signal(SIGINT, prevInt);
-#ifdef SIGBREAK
-                          std::signal(SIGBREAK, prevBrk);
-#endif
-            }
-        } sigGuard;
+        StopSignalGuard sigGuard;
 #ifdef HAVE_CUDA
         // GPU photon map: build the map once on the device and gather every frame there —
         // the same amortization as the CPU shared path, but the (expensive) gather runs on
@@ -32352,7 +32330,8 @@ static bool serveStopPending() {
 
 // The next request line for -serve, with its newline if it had one, and of any length. Waited for so that
 // a stop (serveStopPending) ends the wait. A line already received is handed out before a stop is heeded,
-// so the server answers every request it has.
+// so the server answers every request it has. A line that starts with ^Z, DOS's end-of-file mark (`copy /a`
+// ends a file with one), ends the input; a console reports its own ^Z as the end (serveInput).
 static ServeWait serveNextLine(std::string& line) {
     ServeInput& in = serveInput();
     std::unique_lock<std::mutex> g(in.mu);
@@ -32362,6 +32341,11 @@ static ServeWait serveNextLine(std::string& line) {
             const size_t len = nl == std::string::npos ? in.buf.size() : nl + 1;
             line.assign(in.buf, 0, len);
             in.buf.erase(0, len);
+            if (line[0] == '\x1a') {
+                in.buf.clear();
+                in.ended = true;
+                return ServeWait::ended;
+            }
             return ServeWait::line;
         }
         if (in.ended) return ServeWait::ended;
@@ -32468,7 +32452,7 @@ static int runServe(int argc, char** argv, int inValPos) {
     // Stream subsequent requests from stdin, one per line.
     std::string pathBuf, line;
     for (;;) {
-        stopChannelDescribe("-serve -> (waiting for a request)");
+        stopChannelDescribe("-serve -> (waiting for a request)", "");
         const ServeWait w = serveNextLine(line);
         if (w == ServeWait::stopped) {
             rc = g_stopExitCode != 0 ? g_stopExitCode : rc;
@@ -32505,7 +32489,8 @@ static int runServe(int argc, char** argv, int inValPos) {
                 status(g_stopExitCode, true, in);
                 continue;
             }
-            stopChannelDescribe(in + " -> " + lastValue(fargv, "-o", "(default output)"));
+            const std::string out = lastValue(fargv, "-o", "");
+            stopChannelDescribe(in + " -> " + (out.empty() ? "(default output)" : out), out);
             fargv.push_back(nullptr);
             rc = render((int)fargv.size() - 1, fargv.data(), stopped);
             status(rc, stopped, in);
@@ -32526,7 +32511,8 @@ static int runServe(int argc, char** argv, int inValPos) {
         // storage for the duration of this run() call.
         pathBuf = line;
         argv[inValPos] = const_cast<char*>(pathBuf.c_str());
-        stopChannelDescribe(pathBuf + " -> " + lastValue(base, "-o", "(default output)"));
+        const std::string out = lastValue(base, "-o", "");
+        stopChannelDescribe(pathBuf + " -> " + (out.empty() ? "(default output)" : out), out);
         rc = render(argc, argv, stopped);
         std::printf("[serve] done %s\n", pathBuf.c_str());
         std::fflush(stdout);
@@ -32974,7 +32960,7 @@ static int runShot(int argc, char** argv, int at) {
     // writing its image and checkpoint -- so this one waits for them instead of dying first and
     // handing the console back while they are still writing.
     SetConsoleCtrlHandler(shotIgnoreCtrlC, TRUE);
-    stopChannelStart("shot " + toU8(scenePy));   // listed by a bare `ftrace -stop`
+    stopChannelStart("shot " + toU8(scenePy), "");   // listed by a bare `ftrace -stop`
     bool told = false;
     while (WaitForSingleObject(pi.hProcess, 250) == WAIT_TIMEOUT) {
         if (!told && g_extStopRequested.load()) {
@@ -33153,7 +33139,7 @@ int main(int argc, char** argv) {
             if (groomScene) {
                 // The groom tool is a long-lived GUI holding ftrace.exe open, exactly like the
                 // viewer, so it is published in the stop channel for the same reason.
-                stopChannelStart(std::string(groomScene) + " -> (groom tool)");
+                stopChannelStart(std::string(groomScene) + " -> (groom tool)", "");
                 int grc = runGroomGui(groomScene, guiMinimized);
                 stopChannelEnd();
                 return grc;
@@ -33164,7 +33150,7 @@ int main(int argc, char** argv) {
                 // open, so `-stop` has to be able to list and end it — otherwise the only
                 // way out is the force-kill the whole channel exists to avoid. The GUI
                 // loop polls ft::stopRequested() once per frame; see viewer_gui.cpp.
-                stopChannelStart(std::string(viewerSidecar) + " -> (loom viewer)");
+                stopChannelStart(std::string(viewerSidecar) + " -> (loom viewer)", "");
                 int vrc = runViewerGui(viewerSidecar, viewerLoom ? viewerLoom : "", viewerPlay,
                                        viewerPrebake, viewerCapMB);
                 stopChannelEnd();
@@ -33205,7 +33191,7 @@ int main(int argc, char** argv) {
                 else if (!std::strcmp(argv[i], "-o") && i + 1 < argc)  outPath = argv[i + 1];
             }
             stopChannelStart(std::string(inPath ? inPath : "(no -in)") + " -> " +
-                             (outPath ? outPath : "(default output)"));
+                             (outPath ? outPath : "(default output)"), outPath ? outPath : "");
         }
         int denoiseShotAt = 0, bakeElasticAt = 0;
         for (int i = 1; i < argc && !denoiseShotAt && !bakeElasticAt; ++i) {
