@@ -2141,14 +2141,11 @@ private:
 
     // The material's free-input set: the union of the inputs read by its pattern slots
     // and by its record bindings' drivers, in order of first use (so diagnostics list
-    // inputs the way the author wrote them). Keep the slot list in sync with
-    // Material's `*Pat` members (scene.h).
+    // inputs the way the author wrote them). Its slots are Material::patSlots (scene.h).
     static void materialFreeInputs(const Material& m, const Loaded& L,
                                    std::vector<PatOp>& out) {
         out.clear();
-        const int pats[6] = { m.roughnessPat, m.filmThicknessPat, m.mixWeightPat,
-                              m.reflectPat,   m.transmitPat,      m.emitPat };
-        for (int pi : pats)
+        for (int pi : m.patSlotValues())
             if (pi >= 0 && pi < (int)L.scene.patterns.size())
                 patternCollectVars(L.scene.patterns[pi].nodes, out);
         for (const RecBinding& rb : m.recBindings) patternCollectVars(rb.driver, out);
@@ -2340,9 +2337,7 @@ private:
         if (binds.empty()) { applyCache_[key] = matIdx; return matIdx; }
 
         Material m = L.scene.mats[matIdx];
-        int* slots[6] = { &m.roughnessPat, &m.filmThicknessPat, &m.mixWeightPat,
-                          &m.reflectPat,   &m.transmitPat,      &m.emitPat };
-        for (int* pi : slots) {
+        for (int* pi : m.patSlots()) {
             if (*pi < 0 || *pi >= (int)L.scene.patterns.size()) continue;
             const std::vector<PatNode>& src = L.scene.patterns[*pi].nodes;
             bool touched = false;

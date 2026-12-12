@@ -10578,6 +10578,27 @@ static int checkCavity() {
                 chkb("S9 non-reading materials stay unflagged", anyClean);
             }
         }
+        // (b3) a hair material's own slots count too: its `opacity` and `specular` read through patterns like any
+        // other slot (Material::patSlots), and one that reads `cavity` arms the probe -- unflagged, its fibres read
+        // a flat 0 there.
+        for (const char* slot : {"opacity", "specular"}) {
+            ftsl::Loaded L; std::string e;
+            const std::string body =
+                std::string("pattern \"cav\" { expr \"0.2 + 0.6*cavity\" }\n"
+                            "material \"probe\" { type diffuse reflect rgb 0.5 0.5 0.5 }\n"
+                            "material \"fur\" { type hair  reflect rgb 0.72 0.55 0.28  ") +
+                slot + " pattern:cav }\n"
+                       "curve { material fur  radius 0.01  segments 4  point 0.2 0.3 0.2  point 0.8 0.3 0.2 }";
+            if (!loadSrc(body.c_str(), L, e)) {
+                std::printf("[checkcavity] S9 hair %s load FAILED: %s\n", slot, e.c_str());
+                ok = false;
+                continue;
+            }
+            bool hairFlagged = false;
+            for (const auto& m : L.scene.mats) hairFlagged = hairFlagged || (m.type == MatType::Hair && m.readsCavity);
+            chkb((std::string("S9 a hair material's ") + slot + " reading `cavity` arms the probe").c_str(),
+                 L.scene.needsCavity && hairFlagged);
+        }
         // (c) explicit overrides win
         {
             ftsl::Loaded L; std::string e;

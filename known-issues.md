@@ -550,6 +550,18 @@ stops; first, interior, past-64 and last segments) and the GPU's per-hit driven 
 band by band; on 0.453.2 it fails the two past-64 segments (pixels off 3.6x and 190x) and finds the GPU
 render on the CPU.
 
+## DONE (2026-12-12, 0.470.0): HAIR-SLOTS-UNREAD — a hair material's `opacity` and `specular` patterns were invisible to the loader's scan of what a material reads
+
+The loader finds what a material's patterns read by walking its pattern slots (ftsl.h `materialFreeInputs`),
+from a list kept by hand beside `Material`'s `*Pat` members -- six of them, the hair material's two
+(`hairOpacityPat`, `hairSpecPat`) missing. So a hair fibre whose opacity or specular read `cavity` left the
+material unflagged (`readsCavity`), the scene without the probe (`needsCavity`), and the pattern read a flat 0
+on every device; one reading `curv` was neither warned of nor given its isosurface Hessian; and a material
+application (`material fur(u=v)`) left the two slots' variables unbound, from a second copy of the list. Found
+when check_rtcores' refusal of a hair material reading `cavity` did not refuse: the scene did not read it.
+Fixed: `Material::patSlots` is the one list, which both read; `-checkcavity`'s S9 (b3) holds a hair material's
+opacity and specular arming the probe (BAD before the fix).
+
 ## DONE (2026-12-11, 0.469.0): RT-MOTION-LIGHTS — the photon passes on the RT cores run 20-27x slower where the lights move
 
 Fixed by TODO RT-MOTION-NATIVE: a moving group's triangles and instances, and every deforming mesh, ride OptiX's

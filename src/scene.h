@@ -2,6 +2,7 @@
 #pragma once
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <climits>
 #include <cstring>
@@ -557,6 +558,19 @@ struct Material {
     // value t at the hit is the probability of child 0 (child 1 gets 1-t, no leftover
     // absorption). -1 => use the constant mixWeights above. Resolved via scalarAt.
     int mixWeightTex = -1;
+
+    // Every pattern slot above (Scene::patterns indices, -1 unbound), one list for whatever walks a material's
+    // inputs -- the variables it reads (ftsl.h materialFreeInputs: `cavity`, `curv`, an application's free inputs)
+    // and an application's substitution into them -- so a slot added to the material is one added here.
+    static constexpr size_t kPatSlots = 8;
+    std::array<int*, kPatSlots> patSlots() {
+        return {&roughnessPat, &filmThicknessPat, &mixWeightPat, &reflectPat,
+                &transmitPat,  &emitPat,          &hairOpacityPat, &hairSpecPat};
+    }
+    std::array<int, kPatSlots> patSlotValues() const {
+        return {roughnessPat, filmThicknessPat, mixWeightPat, reflectPat,
+                transmitPat,  emitPat,          hairOpacityPat, hairSpecPat};
+    }
 };
 
 // CURVE-GATHER: a `type diffuse` strand (fur, grass, wire: any curve; `fiberRadius` is its Hit's)
