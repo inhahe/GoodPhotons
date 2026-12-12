@@ -390,9 +390,11 @@ State* g_state = nullptr;
 
 // FTRACE_RTCORES_DEBUG=1 (or any word but a number): OptiX's log on stderr, and the pipeline's stack printed,
 // each callable's frame with it; =2 also raises OptiX's exceptions (a stack overflow, a trace too deep), reported
-// by __exception__report -- which changes the code and its frames. FTRACE_RTCORES_NOCACHE: the driver's disk
-// cache unused (a compile timed, or one option against another; OptiX's log then holds each program's own
-// frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one thread, not on every core.
+// by __exception__report -- which changes the code and its frames; =3 also OptiX's validation mode, which checks
+// every call and launch (slow) and may say why a module, a program group or a pipeline is refused.
+// FTRACE_RTCORES_NOCACHE: the driver's disk cache unused (a compile timed, or one option against another; OptiX's
+// log then holds each program's own frame). FTRACE_RTCORES_ONETHREAD: the module's compile tasks run on one
+// thread, not on every core.
 // FTRACE_RTCORES_MAXREG=<n>: the programs compiled to n registers a thread, 0 for OptiX's own (kMaxRegisters,
 // kMaxRegistersBdptMotion).
 // FTRACE_RTCORES_MOTION=1: every scene rendered with the programs for motion (prepare), to measure them.
@@ -452,6 +454,7 @@ bool context(std::string& err) {
             o.logCallbackFunction = logToStderr;
             o.logCallbackLevel = 4;
         }
+        if (debugLevel() >= 3) o.validationMode = OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL;
         if (!check(optixDeviceContextCreate(nullptr, &o, &g_state->ctx), "optixDeviceContextCreate", err))
             return false;
         if (envSet("FTRACE_RTCORES_NOCACHE")) optixDeviceContextSetCacheEnabled(g_state->ctx, 0);

@@ -14376,7 +14376,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   70 KB a scene of a few GB was already past that edge; below it the size costs little (50 against 70 KB,
   3 %). `FTRACE_RTCORES_DEBUG=1` (or any word but a number) puts OptiX's log on stderr and prints each direct callable's frame and the
   stack; `=2` also raises OptiX's stack-overflow exception (reported by `__exception__report`), which changes
-  the code and its frames. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
+  the code and its frames; `=3` also OptiX's validation mode (`OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL`), which
+  checks every call and launch and may say why a module or pipeline is refused. `FTRACE_RTCORES_NOCACHE` skips the driver's disk cache (OptiX's log then holds
   each program's own frame and spills, `Function properties`), `FTRACE_RTCORES_ONETHREAD` runs the compile's tasks on one
   thread, `FTRACE_RTCORES_MOTION=1` renders every scene with the programs for motion (what they cost a still
   one), `FTRACE_RTCORES_FAIL_PHOTON_LAUNCH=<n>`, `FTRACE_RTCORES_FAIL_GATHER_LAUNCH=<n>`,
@@ -14433,6 +14434,22 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   flags. Hair renders agree with the CUDA walk's in law but not sample by sample: a fibre's hit a last bit
   apart samples another lobe, and a path through a coat bounces off dozens, so check_rtcores compares its
   hair cases' mean images over seeds.
+- **OptiX's own curves were tried and declined** (RT-CURVES, 2026-12-12; the implementation is the local branch
+  `rt-curves-prototype`). Our segment is exactly OptiX's round linear curve, so the still segments went on
+  `OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR`, OptiX's test choosing the segment and ours making the record. On the
+  RTX 4090 that was 10-11 % faster on hair, but biased: check_rtcores' hair cases read +0.07..0.09 % light near
+  the origin and +0.19 % (5 standard errors) 100 m out, up to 3 % where rays run along the strands. Two causes,
+  neither ours to fix. OptiX's test misses hits ours makes on rays near a segment's axis (end-on fibres: 1.4 %
+  more light through a single 1 m segment's disc). And it culls the exit of a ray that starts inside a curve --
+  crossing strands in a coat, a ray whose `curveTmin` ends inside a neighbour -- where ours reports it, and NVIDIA
+  says that cannot be turned off. Confirming every candidate with our test in an any-hit program, from radii
+  inflated to catch the misses, cures the end-on fibres but not the coat (the culled exits never reach any-hit;
+  the inflation, two thirds of a fibre's radius in 32 float steps 100 m out, orders hits by the inflated surface:
+  +0.43 %), and leaves 2.5-6.5 % of the speed. Two things learned on the way stand for any built-in primitive:
+  OptiX's built-in intersection module (`optixBuiltinISModuleGet`) failed to link into the second family's
+  pipeline a process made ("failed to create pipeline", no reason under validation mode either) unless the
+  families' pipelines were compiled with the same launch-parameter size, which the prototype padded every
+  family's to; and a built-in primitive's hit is told by `optixGetPrimitiveType` of its hit kind.
 - **Camera-hidden triangles** (a material with `hide_camera`, a `light area`'s): the scene's own triangles
   take a second hit record of their own (`optixtrace::kHitTriFiltered`, chosen a triangle by an SBT index
   buffer; the moving ones take it too, below), whose any-hit program (`__anyhit__triFilter`) ignores the hit

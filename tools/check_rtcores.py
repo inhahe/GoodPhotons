@@ -73,6 +73,8 @@ path went on differently: a few pixels, never the image's level.
                      multiplied up by the any-hit program
               pat    the same, its opacity a pattern
               null   at `opacity 0` the coat must vanish: on the RT cores, against the ball with no fur
+              far    solid's box 100 m from the origin on each axis: a curve test's precision there (the
+                     fibres' vertices in float an eightieth of a fibre's radius apart)
   photon    the photon passes of modes M and S on the RT cores (the forward trace's programs), mode M's
             gathers and mode S's visible points and gathers (the gather's programs): each case below with
             -rtcores on and off (same seed). The on run says its photons and the rest traced on the RT cores
@@ -454,6 +456,16 @@ COAT = """fur "b1_coat" {
     count 40000   length 0.06  length_jitter 0.35   radius 0.0006
     droop 0.55   jitter 0.25   seed 1
 }"""
+# FUR 100 m from the origin on each axis (the box, its light and the skin in a group, the coat grown on the skin
+# where it stands, the camera moved alike): the fibres' vertices in float an eightieth of a fibre's radius apart, a
+# curve test's precision at a distance from the origin.
+FAR = 100.0
+FUR_FAR = (FUR.replace('quad {{ origin 0 0 0   u 1 0 0', 'group {{ translate %g %g %g\nquad {{ origin 0 0 0   u 1 0 0'
+                       % (FAR, FAR, FAR), 1)
+           .replace('{coat}', '}}\n{coat}', 1)
+           .replace('eye 0.50 0.50 1.9   look_at 0.50 0.22 0.5', 'eye %g %g %g   look_at %g %g %g'
+                    % (FAR + 0.5, FAR + 0.5, FAR + 1.9, FAR + 0.5, FAR + 0.22, FAR + 0.5), 1))
+assert FUR_FAR.count("group {{") == 1 and "}}\n{coat}" in FUR_FAR and "eye %g" % (FAR + 0.5) in FUR_FAR
 # Sunlight through glass on an open floor: mode D's light subpaths from a sun, most of them aimed at the glass (the
 # aimed sun, -sunaim's default: its targets the launch's, DBdptKnobs).
 SUN = """scene {{ units meters  spectral 360 830 1 }}
@@ -615,7 +627,8 @@ def carried(name, out, env):
 HAIR_CASES = (("solid", ("solid", "on"), ("solid", "off")),
               ("half", ("half", "on"), ("half", "off")),
               ("pat", ("pat", "on"), ("pat", "off")),
-              ("null", ("zero", "on"), ("bare", "on")))
+              ("null", ("zero", "on"), ("bare", "on")),
+              ("far", ("far", "on"), ("far", "off")))
 SEEDS, BLOCK = 8, 40   # the hair cases': renders a walk, and the side of a block compared
 # Photon cases held in law, as the hair is: B_sphcam's connections through glass near a caustic's singularity turn
 # a vertex the routes place a last bit apart (the RT cores' own triangle test) into a firefly on one route and not
@@ -1193,6 +1206,8 @@ def main():
                                 ("zero", "0", COAT), ("bare", "1", "")):
         fur[name] = os.path.join(a.out, "fur_%s.ftsl" % name)
         open(fur[name], "w", encoding="utf-8").write(FUR.format(opacity=opacity, coat=coat))
+    fur["far"] = os.path.join(a.out, "fur_far.ftsl")
+    open(fur["far"], "w", encoding="utf-8").write(FUR_FAR.format(opacity="1", coat=COAT))
     hair = [h for h in HAIR_CASES if wanted(h[0])]
     if hair:
         print("hair:")

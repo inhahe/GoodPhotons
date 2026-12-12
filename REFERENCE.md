@@ -1823,7 +1823,8 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   programs' own (raygen, hit, callables'), the pipeline's stack a thread and what its launches reserve a thread (the stack and, beside it, the module's
   largest frame), and what each family's first launch took of the card's memory, warning where that is more than
   it is weighed at; `=2` also raises OptiX's stack-overflow and trace-depth exceptions, which
-  changes the compiled code. `FTRACE_RTCORES_NOCACHE=1` skips the driver's disk cache (a compile timed, and
+  changes the compiled code; `=3` also turns on OptiX's validation mode, which checks every call and launch
+  (slow) and may say why a module or pipeline is refused. `FTRACE_RTCORES_NOCACHE=1` skips the driver's disk cache (a compile timed, and
   OptiX's log then holds each program's own frame and spills); `FTRACE_RTCORES_ONETHREAD=1` runs the compile's
   tasks on one thread. `FTRACE_RTCORES_MAXREG=<n>` compiles the programs to `n` registers a thread (`0`:
   OptiX's own 128) in place of the budget, 176 (160 for the BDPT programs for motion; measured on an RTX 4090),
