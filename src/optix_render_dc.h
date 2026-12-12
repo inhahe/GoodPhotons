@@ -19,6 +19,10 @@
 // function, moves the warps' reconvergence points (the walks ran 2-3x slower, a few lanes in 32 active); as a
 // program of its own it does not.
 //
+// Every family's list ends with the `cavity` probe (dCavityAt, reach CAVITY): a walk calls it where it gets a hit
+// whose material reads `cavity` (render_cuda_dev.cuh, dFillCavity), as the probe traces and a fill at the patterns'
+// reading would copy every shading helper into each walk.
+//
 // X(label, function, reach): `label` names the program __direct_callable__<label>; `function` is the body it runs
 // (render_cuda_dev.cuh, FT_OT_DC), read only by the device code; `reach` what a render must reach to call it
 // (FT_OT_REACH_<reach>, optix_reach.h): a render that cannot has a stack that leaves its frames out, and in a family
@@ -52,7 +56,8 @@
     X(bkInteractHair, (bkInteractHair_otdc), HAIR)                                       \
     X(bkGiGather, (bkGiGather_otdc), NONE)                                               \
     X(bkGiGatherHero, (bkGiGatherHero_otdc), NONE)                                       \
-    X(bkHairHeroStep, (bkHairHeroStep_otdc), HAIR)
+    X(bkHairHeroStep, (bkHairHeroStep_otdc), HAIR)                                       \
+    X(bkCavity, (dCavityAt_otdc), CAVITY)
 
 // The forward trace's: a photon's walk, the single-wavelength one and the hero bundle's, each a program as the
 // backward walks are (shadeStep, which each calls at every bounce, inlined into it); and the splats to the
@@ -67,7 +72,8 @@
     X(fwSplatSurfaceHero, (splatSurfaceAllHero_otdc), CAMERAS)                           \
     X(fwSplatSurfaceHair, (splatSurfaceAllHair_otdc), CAMERAS)                           \
     X(fwSplatVolume, (splatVolumeAll_otdc), CAMERAS)                                     \
-    X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc), CAMERAS)
+    X(fwCamSpecular, (camSpecularSplatAllVtxN_otdc), CAMERAS)                            \
+    X(fwCavity, (dCavityAt_otdc), CAVITY)
 
 // The photon map's gather: the camera's walk to its gathering surfaces, a program as the backward walks are; and
 // the footprint's coverage, which the walk calls from four sites -- inlined, each copied the footprint's walks
@@ -77,7 +83,8 @@
 #define FT_OT_DC_LIST_GATHER(X)                                                           \
     X(gaGather, (dPhotonGather_otdc), NONE)                                              \
     X(gaCoverage, (dGatherCoverage_otdc), NONE)                                          \
-    X(gaSppmVisible, (sppmVisibleSamples_otdc), NONE)
+    X(gaSppmVisible, (sppmVisibleSamples_otdc), NONE)                                    \
+    X(gaCavity, (dCavityAt_otdc), CAVITY)
 
 // BDPT's (modes D and J): a sample of each instantiation (bdSample, render_cuda_bdpt.cuh; mode D's scalar and hero
 // bundle and mode J's merges, each at the default stack and at the deep one), each a program whose frame holds its
@@ -97,7 +104,8 @@
     X(bdSampleJDeep, (bdSample_otdc<0, BDPT_DEEPDEPTH, true>), MERGE_DEEP)               \
     X(bdFootprint, (dSurfFootprint_otdc), MERGE)                                         \
     X(jsLight, (jsLightPath_otdc<BDPT_MAXDEPTH>), MERGE)                                 \
-    X(jsLightDeep, (jsLightPath_otdc<BDPT_DEEPDEPTH>), MERGE_DEEP)
+    X(jsLightDeep, (jsLightPath_otdc<BDPT_DEEPDEPTH>), MERGE_DEEP)                       \
+    X(bdCavity, (dCavityAt_otdc), CAVITY)
 
 // Mode U's (VCM): its light pass is its raygen's work (vcmLightSamples, render_cuda_dev2.cuh), its walk inlined
 // there; its camera pass a path a call (vcmCameraPath, the single wavelength's and the hero bundle's), a program
@@ -107,7 +115,8 @@
 #define FT_OT_DC_LIST_VCM(X)                                                              \
     X(vcFootprint, (dSurfFootprint_otdc), NONE)                                          \
     X(vcCamera, (vcmCameraPath_otdc<0>), NONE)                                           \
-    X(vcCameraHero, (vcmCameraPath_otdc<BDPT_NSEC>), NONE)
+    X(vcCameraHero, (vcmCameraPath_otdc<BDPT_NSEC>), NONE)                               \
+    X(vcCavity, (dCavityAt_otdc), CAVITY)
 
 // Whether family `f`'s programs answer the footprint walk's crossing queries (kOtCrossing; optix_render_dev.cu's
 // FT_OT_CROSSINGS, the host's FamilyDesc::triAnyHit): every family whose code reaches the footprint

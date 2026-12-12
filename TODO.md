@@ -208,8 +208,8 @@ Each names the section its line is in.
     (modes M and S) done, 0.458.0: 5.7x on rtbench_meshes, 1.6x on gallery_rain; kGather next.
 31. **RT-SCENES** (4.5) — what keeps a scene off the RT cores. (2026-12-08: first, at the user's word.)
     Spheres and isosurfaces done (0.454.0), curves and hair (0.455.0), camera-hidden and light-passing
-    materials (0.456.0), motion (0.457.0): the user's list. Left: `cavity` and GRIN (compiled out for their
-    stack) and mode W (its gathers), each rarer than what RT-MODES buys.
+    materials (0.456.0), motion (0.457.0): the user's list; `cavity` (0.470.0). Left: GRIN (compiled out for
+    its stack) and mode W (its gathers).
 32. **RT-CURVES** (4.5) — hair through OptiX's built-in curves rather than our intersection program
     (2026-12-08, at the user's word). After RT-MODES: on this card OptiX's curve test runs in software too
     (NVIDIA's tuned one), so its gain is unmeasured, where kTrace's serves five modes for certain.
@@ -1016,6 +1016,21 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   (0.455.0) -- custom primitives running the CUDA walk's own intersectors -- camera-hidden and
   light-passing materials (0.456.0: an any-hit program on the hidden triangles' own record), and motion
   (0.457.0: the movers in a geometry of their own, tested by the CUDA walk's timed intersectors).
+  `cavity` done (0.470.0; design.md, *`cavity`*), as planned: the probe traces from inside pattern evaluation,
+  so a lazy fill there makes OptiX copy every shading helper into each walk. Instead the OptiX build fills
+  `DHit::cavity` where a walk gets its hit: closestHit, after dFinishHit, calls a direct callable that runs dCavityAt where the hit's material
+  reads cavity. closestHit traces already, so it is inlined already and a direct call adds no copying. A new
+  reach bit keeps that callable's frame out of every stack but a cavity scene's. The audit of what else reaches
+  dPatternScalarAt, with what hit:
+  * light samples read their emission pattern with cavity 0 (dEmitterPatMulAt), as the host does;
+  * vertex records carry the walk's reading (DVertex::cavity);
+  * a composite material reads cavity where a component does (ftsl.h markCavityReaders), so the fill at the hit
+    covers a layered material's resolved body;
+  * a Glow emitter's sample point (dGlowSamplePoint) is a hit no walk made: its material reading cavity keeps
+    the scene off (supports), as filling it there would force the out-of-line sampler inline everywhere;
+  * the specular connections' hits are kSphConnect's, a CUDA kernel's, which fills cavity lazily as it does now.
+  dCavityOf in the OptiX build then reads the filled value, trapping where one went unfilled (a path the audit
+  missed). check_rtcores gets a cavity scene in each family's modes.
 - [x] **RT-MOTION-NATIVE** (0.469.0) — the RT cores' moving triangles, instances and deforming meshes on OptiX's
   own motion (known-issues RT-MOTION-LIGHTS, DONE). The planned design -- a 2-key transform an interval between
   a set's keys, each vanishing outside it -- would have had a ray through a spinning group (up to 1025 keys) visit

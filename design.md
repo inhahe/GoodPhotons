@@ -14315,7 +14315,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   (`tools/optix_inline_size.py`), where the module is 0.3 M, and optixModuleCreate ran past 37 GB. A direct
   callable is a program of its own, which no caller inlines -- but its caller still holds a direct call, and
   is still inlined into its own callers, so a callable cuts the copying below it and not above: a function
-  called from many places must hold no OptiX call at all (which is why `cavity` stays with the CUDA walks).
+  called from many places must hold no OptiX call at all (which is why `cavity` is probed where the walk gets
+  its hit, below, not where a pattern reads it).
   The walks themselves -- the hero loops, the split loop and the single-wavelength walk, a gather ray's
   compiled out -- are direct callables (`optix_render_dc.h`), as are the trapping stubs of what the build
   compiles out (hair, the gathers); each is defined as `FT_OT_DC(name)` -- the name itself in the CUDA build,
@@ -14527,8 +14528,22 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
     programs for motion's compile options cost still geometry 0-3 % (`FTRACE_RTCORES_MOTION=1` on still scenes
     against 0.468.2: rtbench_meshes mode R +1.0 %, gallery 0, rtbench_meshes mode D +2.8 %).
   * **Measured.** See known-issues RT-MOTION-LIGHTS (DONE).
-- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): `cavity`, GRIN;
-  mode W.
+- **`cavity`** (since 0.470.0). The CUDA walk probes a hit's cavity where a pattern first reads it (`dCavityOf`,
+  cached on the hit). The probe traces, so in the OptiX build that would copy every shading helper into each walk
+  (above). The walks fill it where they get the hit instead: `closestHit`, after `dFinishHit`, runs `dFillCavity`,
+  which calls the probe (`dCavityAt`) as a direct callable where the hit's material reads cavity. `closestHit` has
+  traced already, so the call adds no copying. `kShade` false (its second template switch) skips the fill for a
+  query that only looks: the footprint's probes (which fill before reading a fibre's opacity) and the
+  enclosure's walk. `dCavityOf` then reads the filled value, or a path vertex's (`DVertHitState`); one unfilled
+  where the material reads cavity traps, failing the launch, whose route the CUDA kernel takes. The callable is
+  every family's (`bkCavity`, `fwCavity`, `gaCavity`, `bdCavity`, `vcCavity`) at reach `CAVITY`, so its frame
+  joins a stack only where the scene reads cavity (`reachOf`); a family split by reach keeps it in its base
+  module (`FT_OT_REACH_IN_BASE`, `partOf`). Two hits no walk makes keep a scene off: a glowing primitive's
+  sample point (`dGlowSamplePoint`, inside the light sampler, which a trace would copy into every caller) and a
+  soft hair fibre's opacity, read in the intersection program, which cannot trace -- a hair material or a
+  glowing primitive's material reading cavity.
+- What still keeps a scene off (`supports` names every reason, `optixtrace::addReason`): GRIN; mode W; `cavity`
+  read where no walk makes the hit (above).
 - **Device globals.** The unit is relocatable, so a `FT_DEVGLOBAL` the programs read stays an unresolved
   extern, which optixModuleCreate refuses, unless the unit provides it. Mode R reads one, `c_lenScale`,
   which this build maps to the launch's scene's `lenScale` (`dOtLenScale`). A global a newly ported

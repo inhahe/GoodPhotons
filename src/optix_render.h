@@ -59,14 +59,16 @@ enum : unsigned {
     kReachCameras = FT_OT_REACH_CAMERAS,   // the camera splats: a forward pass with a camera (modes A, B and C)
     kReachDeep = FT_OT_REACH_DEEP,         // BDPT's deep vertex stacks: a depth past the default stack's
     kReachMerge = FT_OT_REACH_MERGE,       // BDPT's merges: mode J's samples
+    kReachCavity = FT_OT_REACH_CAVITY,     // the `cavity` probe: a material reads it
 };
 static_assert((kReachMotion & (FT_OT_REACH_SPLIT | FT_OT_REACH_HAIR | FT_OT_REACH_CAMERAS | FT_OT_REACH_DEEP |
-                               FT_OT_REACH_MERGE)) == 0,
+                               FT_OT_REACH_MERGE | FT_OT_REACH_CAVITY)) == 0,
               "the programs for motion's bit is the host's alone");
 
-// The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`, and
-// kReachMotion where something in it moves and its paths carry a time (`timed`: a camera that sees motion, a pass
-// at a time) -- a moving scene rendered at its instant needs nothing of the programs for motion.
+// The reach of a render of `scene`: kReachHair where it holds a hair material, kReachSplit where `split`,
+// kReachCavity where a material reads `cavity`, and kReachMotion where something in it moves and its paths carry a
+// time (`timed`: a camera that sees motion, a pass at a time) -- a moving scene rendered at its instant needs nothing
+// of the programs for motion.
 unsigned reachOf(const Scene& scene, bool split, bool timed);
 
 // Whether prepare() picks the programs for motion for a render that reaches `reach`: it holds kReachMotion, or

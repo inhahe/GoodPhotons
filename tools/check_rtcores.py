@@ -50,6 +50,9 @@ path went on differently: a few pixels, never the image's level.
             build carried its motion so: its sets on transforms and none left to software, motion2's on a finer
             grid, motionsw's every one left to software (carried()).
               cammove the box under a shutter, its camera moving (a still scene: no movers' program)
+              cavity the box with its glossy steel's roughness read from `cavity` (CAVITY): the probe a direct
+                     callable each walk calls where it meets the steel, which the stack then holds; M_cavity,
+                     S_cavity, B_cavity, D_cavity, J_cavity and U_cavity the same in the other families' modes
   hair    hair does not keep to one path: a fibre's hit a last bit apart picks another lobe, and a path
             through a coat bounces off dozens. So the walks agree in law, not sample by sample: each case
             renders over 8 seeds a walk, and the mean images agree -- the whole image's light within 4
@@ -172,7 +175,8 @@ path went on differently: a few pixels, never the image's level.
   reserve   every -rtcores on run under FTRACE_RTCORES_DEBUG: no launch took more of the card's memory than ftrace
             weighs it at (Prepared::reserveBytes: its stack and its module's largest frame beside it), which the
             VRAM preflight would otherwise underestimate
-  refuse   a scene whose material reads `cavity` (compiled out of the build): -rtcores on fails and names
+  refuse   a scene whose hair material reads `cavity` (its opacity read in the intersection program, which cannot
+           trace the probe: optixrender::supports): -rtcores on fails and names
             it; -rtcores auto renders it with the CUDA walk and says so. In mode R, in mode M (its photon
             passes, refused before the render allocates anything), in mode D and in mode J. Modes D and B whose
             stack does not fit beside the render where their CUDA kernels' local memory does (FTRACE_VRAMFREE
@@ -454,9 +458,20 @@ camera "cam" {{
     film {{ res 192 192 }}
 }}
 """
+# The box with its glossy steel's roughness read from `cavity` (the probe a direct callable each family calls where a
+# walk meets the steel: dFillCavity).
 CAVITY = BOX.replace('material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness 0.3 }}',
                      'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
                      'material "steel" {{ type glossy reflect rgb 0.86 0.86 0.88 roughness pattern:cav }}')
+# A hair fibre whose opacity reads `cavity`: read in the intersection program, which cannot trace the probe, so the
+# scene stays the CUDA walk's (optixrender::supports).
+HAIR_CAVITY = BOX.replace('material "steel"',
+                          'pattern "cav" {{ expr "0.1 + 0.6*cavity" }}\n'
+                          'material "fur" {{ type hair  reflect rgb 0.72 0.55 0.28  beta_m 0.30  beta_n 0.30  '
+                          'opacity pattern:cav }}\n'
+                          'curve {{ material fur  radius 0.01  segments 8  point 0.2 0.3 0.75  point 0.5 0.4 0.8  '
+                          'point 0.8 0.3 0.75 }}\n'
+                          'material "steel"', 1)
 
 
 # The renders one of whose launches on the RT cores, growing the context's memory, took more of it than ftrace weighs
@@ -479,18 +494,19 @@ def sized_for(name, out, split, hair, movers="without", family="render", cameras
               merges="without"):
     """Whether an -rtcores on run (FTRACE_RTCORES_DEBUG=1, its output `out`) rendered with the stack `split` the
     split loops, `hair` hair, `movers` the movers' program, `cameras` the camera splats, `deep` the deep BDPT
-    stacks and `merges` mode J's ("with" or "without"): the last one set (the decision sizes it for -herosplit,
-    the render then for what it can reach) of the `family` programs ("render", mode R's; "photon", a photon
-    pass's; "BDPT", modes D's and J's). Says so where not."""
+    stacks and `merges` mode J's ("with" or "without"), and the cavity probe where the case is named for it: the
+    last one set (the decision sizes it for -herosplit, the render then for what it can reach) of the `family`
+    programs ("render", mode R's; "photon", a photon pass's; "BDPT", modes D's and J's). Says so where not."""
     sized = re.findall(r"\[rtcores\] OptiX " + family + r" programs(?: for motion)?: stack a thread [\d.]+ KB, "
                        r"[\d.]+ KB reserved \((with|without) the split loops, (with|without) hair, "
                        r"(with|without) movers, (with|without) cameras, (with|without) the deep stacks, "
-                       r"(with|without) the merges\)", out)
-    want = (split, hair, movers, cameras, deep, merges)
+                       r"(with|without) the merges, (with|without) the cavity probe\)", out)
+    want = (split, hair, movers, cameras, deep, merges, "with" if "cavity" in name else "without")
     got = sized[-1] if sized else None
     if got == want:
         return True
-    says = "%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks and %s the merges"
+    says = ("%s the split loops, %s hair, %s movers, %s cameras, %s the deep stacks, %s the merges and %s the cavity "
+            "probe")
     print("%-7s rendered with the stack %s, not %s" % (name, says % got if got else "(none printed)", says % want))
     return False
 
@@ -697,7 +713,8 @@ def main():
     scenes["meshes"] = (os.path.join(ROOT, "scenes", "rtbench_meshes.ftsl"), ["-spp", "64", "-r", "320", "180"])
     for name, text in (("sphere", SPHERE), ("iso", ISO), ("glassiso", GLASS_ISO), ("curve", CURVE),
                        ("hidden", HIDDEN), ("gel", GEL),
-                       ("motion", MOTION), ("motion2", MOTION2), ("motionflat", MOTIONFLAT), ("cammove", CAMMOVE)):
+                       ("motion", MOTION), ("motion2", MOTION2), ("motionflat", MOTIONFLAT), ("cammove", CAMMOVE),
+                       ("cavity", CAVITY)):
         p = os.path.join(a.out, name + ".ftsl")
         open(p, "w", encoding="utf-8").write(text.format(torus=torus, medium=""))
         scenes[name] = (p, ["-spp", "64", "-heroc", "4"])
@@ -726,6 +743,9 @@ def main():
         "M_gel": (foot["gel"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
         "M_curve": (foot["curve"], "M", ["-n", "2000000", "-spp", "8", "-pmradius", "0.05"]),
         "M_motion": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "M_cavity": (scenes["cavity"][0], "M", ["-n", "2000000", "-spp", "8"]),
+        "S_cavity": (scenes["cavity"][0], "S", ["-spp", "8"]),
+        "B_cavity": (scenes["cavity"][0], "B", ["-n", "2000000"]),
         "M_motion2": (scenes["motion2"][0], "M", ["-n", "2000000", "-spp", "8"]),
         "M_motionsw": (scenes["motion"][0], "M", ["-n", "2000000", "-spp", "8"], ("",), SOFTWARE),
         "S_box": (scenes["box"][0], "S", ["-spp", "8"]),
@@ -779,6 +799,7 @@ def main():
         "D_hidden": (scenes["hidden"][0], d_args, False),
         "D_gel": (scenes["gel"][0], d_args, False),
         "D_motion": (scenes["motion"][0], d_args, False),
+        "D_cavity": (scenes["cavity"][0], d_args, False),
         # 64 spp: at 32, seed 7 (the cases' own), a glossy sample off the steel torus that the RT cores' walk turns
         # -- as much with the movers' path as with OptiX's motion -- holds 3.5 % of its block.
         "D_motion2": (scenes["motion2"][0], ["-spp", "64", "-heroc", "4"], False),
@@ -802,6 +823,7 @@ def main():
         "J_deep": (scenes["fog"][0], j_args + beams + ["-max-bounce", "12"], True, True, {}),
         "J_nojsurf": (scenes["box"][0], j_args + ["-nojsurf"], False, False, {}),
         "J_motion": (scenes["motion"][0], j_args, False, True, {}),
+        "J_cavity": (scenes["cavity"][0], j_args, False, True, {}),
         "J_motion2": (scenes["motion2"][0], j_args, False, True, {}),
         "J_motionsw": (scenes["motion"][0], j_args, False, True, SOFTWARE),
         "J_meshes": (scenes["meshes"][0], j_args + ["-r", "320", "180"], False, True, {}),
@@ -811,6 +833,7 @@ def main():
         "U_box": (scenes["box"][0], ["-spp", "16"]),
         "U_box1": (scenes["box"][0], ["-spp", "16", "-heroc", "1"]),
         "U_motion": (scenes["motion"][0], ["-spp", "16"]),
+        "U_cavity": (scenes["cavity"][0], ["-spp", "16"]),
         "U_motion2": (scenes["motion2"][0], ["-spp", "16"]),
         "U_meshes": (scenes["meshes"][0], ["-spp", "16", "-r", "320", "180"]),
     }
@@ -1081,12 +1104,12 @@ def main():
         print("  %-6s %s   %s" % (name, line, "ok" if good else "FAIL"))
 
     if wanted("refuse"):
-        cav = os.path.join(a.out, "cavity.ftsl")
-        open(cav, "w", encoding="utf-8").write(CAVITY.format(torus=torus, medium=""))
+        cav = os.path.join(a.out, "haircavity.ftsl")
+        open(cav, "w", encoding="utf-8").write(HAIR_CAVITY.format(torus=torus, medium=""))
         on = run(exe, cav, os.path.join(a.out, "cavity_on.png"), ["-spp", "1", "-rtcores", "on"])
         auto = run(exe, cav, os.path.join(a.out, "cavity_auto.png"), ["-spp", "1", "-rtcores", "auto"])
         refused = on.returncode != 0 and "cavity" in (on.stdout + on.stderr)
-        fell = auto.returncode == 0 and "takes the CUDA walk: a pattern reads `cavity`" in (auto.stdout + auto.stderr)
+        fell = auto.returncode == 0 and "takes the CUDA walk: a hair material reads `cavity`" in (auto.stdout + auto.stderr)
         print("refuse:  mode R: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA walk" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
@@ -1097,7 +1120,7 @@ def main():
         m_text = m_on.stdout + m_on.stderr
         refused = m_on.returncode != 0 and "photon passes cannot trace this scene" in m_text and "cavity" in m_text
         fell = (m_auto.returncode == 0 and
-                "photon passes take the CUDA kernel: a pattern reads `cavity`" in (m_auto.stdout + m_auto.stderr))
+                "photon passes take the CUDA kernel: a hair material reads `cavity`" in (m_auto.stdout + m_auto.stderr))
         print("         mode M: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refused else "DID NOT REFUSE", "took the CUDA kernel" if fell else "DID NOT FALL BACK"))
         ok &= refused and fell
@@ -1106,7 +1129,7 @@ def main():
         d_text = d_on.stdout + d_on.stderr
         refusedD = d_on.returncode != 0 and "mode-D samples cannot trace this scene" in d_text and "cavity" in d_text
         fellD = (d_auto.returncode == 0 and
-                 "mode-D samples take the CUDA kernel: a pattern reads `cavity`" in (d_auto.stdout + d_auto.stderr))
+                 "mode-D samples take the CUDA kernel: a hair material reads `cavity`" in (d_auto.stdout + d_auto.stderr))
         print("         mode D: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refusedD else "DID NOT REFUSE", "took the CUDA kernel" if fellD else "DID NOT FALL BACK"))
         if not (refusedD and fellD):
@@ -1118,7 +1141,7 @@ def main():
         j_text = j_on.stdout + j_on.stderr
         refusedJ = j_on.returncode != 0 and "mode-J samples cannot trace this scene" in j_text and "cavity" in j_text
         fellJ = (j_auto.returncode == 0 and
-                 "mode-J samples take the CUDA kernel: a pattern reads `cavity`" in (j_auto.stdout + j_auto.stderr))
+                 "mode-J samples take the CUDA kernel: a hair material reads `cavity`" in (j_auto.stdout + j_auto.stderr))
         print("         mode J: -rtcores on %s, -rtcores auto %s"
               % ("refused" if refusedJ else "DID NOT REFUSE", "took the CUDA kernel" if fellJ else "DID NOT FALL BACK"))
         if not (refusedJ and fellJ):

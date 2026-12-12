@@ -1830,7 +1830,8 @@ enum : unsigned { kOtReachSplit = FT_OT_REACH_SPLIT,       // the split loops (-
                   kOtReachHair = FT_OT_REACH_HAIR,         // the hair code
                   kOtReachCameras = FT_OT_REACH_CAMERAS,   // the forward trace's camera splats
                   kOtReachDeep = FT_OT_REACH_DEEP,         // the BDPT sample's deep stack (BDPT_DEEPDEPTH)
-                  kOtReachMerge = FT_OT_REACH_MERGE };     // the BDPT sample's merges (mode J's)
+                  kOtReachMerge = FT_OT_REACH_MERGE,       // the BDPT sample's merges (mode J's)
+                  kOtReachCavity = FT_OT_REACH_CAVITY };   // the `cavity` probe (dCavityAt)
 #ifdef FT_OPTIX
 __device__ static DOtThread& dOtThread();
 // Whether the launch's stack holds what reach bit `bit` stands for (DOtCommon::reach).
@@ -6239,11 +6240,24 @@ __device__ static inline bool dOtBlocked(const DScene& sc, const DVec3& o, const
 // `skipSph`: a sphere it does not see (a specular connection's legs end on theirs, which in float a grazing
 // leg's end rounds inside as often as out), or -1.
 #ifdef FT_OPTIX
+// dCavityAt's dispatcher (defined with the probe, below).
+__device__ static double dCavityAt(const DScene& sc, const DHit& h);
+// A walk's hit `h`, its cavity probed now where its material reads one (DHit::cavity): what dCavityOf reads in the
+// OptiX build. The probe traces, and OptiX copies a function on the way to a trace into each of its callers, so a fill
+// at the patterns' reading (the CUDA walk's, dCavityOf) would copy every shading helper into each walk; here, where
+// the walk has traced already, it costs a direct call (dCavityAt's).
+__device__ static inline void dFillCavity(const DScene& sc, const DHit& h) {
+    if (sc.needsCavity && h.valid && !h.cavityDone && h.matId >= 0 && sc.mats[h.matId].readsCavity) {
+        h.cavity = (Real)dCavityAt(sc, h);
+        h.cavityDone = true;
+    }
+}
 // The OptiX build's (dOtClosest): what hides from a camera ray is passed by the filtered triangles' any-hit
 // program and the custom primitives' intersection program, as the CUDA walk passes it (kOtCamHide, set only
 // where the scene has any: it turns any-hit on); a query at the path's time meets the movers where it has them
-// (kOtTimed).
-template <bool kTri = false>
+// (kOtTimed). `kShade`: the hit is shaded, so its cavity is probed where its material reads one (dFillCavity) --
+// false for a query that only looks at what it met (the footprint's probes, the enclosure's walk).
+template <bool kTri = false, bool kShade = true>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
                                    bool camHide = false, Real curveTmin = (Real)0, int* boundsOut = nullptr,
@@ -6256,10 +6270,12 @@ __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3
                curveTmin, skipSph, h, kTri ? &b : nullptr);
     if constexpr (kTri) { if (h.valid) *boundsOut = b; }   // the CUDA walk's: written by a hit alone
     dFinishHit(sc, h);
+    if constexpr (kShade) dFillCavity(sc, h);
     return h;
 }
 #else
-template <bool kTri = false>
+// `kShade`: the OptiX build's (its cavity filled there); the CUDA walk's patterns probe it as they read it.
+template <bool kTri = false, bool kShade = true>
 __device__ static DHit closestHit(const DScene& sc, const DVec3& ro, const DVec3& rd,
                                    Real tmin = RAY_TMIN, Real tCap = BIG,
                                    bool camHide = false, Real curveTmin = (Real)0, int* boundsOut = nullptr,
@@ -6904,7 +6920,8 @@ __device__ static inline Real shadowTransmittanceTo(const DScene& sc, const DVec
 // Deliberately NOT a pattern-VM function: DPatEnvT carries only sampler tables, and
 // giving the VM a scene/BVH pointer to call through would cost far more than a
 // variable slot. See the design note in todo.md O3 stage 2.
-__device__ static double dCavityAt(const DScene& sc, const DHit& h) {
+// In the OptiX build a direct callable, every family's (optix_render_dc.h, reach CAVITY), its dispatcher below.
+__device__ static double FT_OT_DC(dCavityAt)(const DScene& sc, const DHit& h) {
     const int N = sc.cavitySamples;
     if (N <= 0 || sc.cavityRadius <= 0.0) return 0.0;
     // The geometric normal on the side the intersector shaded, or on a surface light can
@@ -6936,16 +6953,40 @@ __device__ static double dCavityAt(const DScene& sc, const DHit& h) {
     return (double)blocked / (double)N;
 }
 
+#ifdef FT_OPTIX
+// dCavityAt's dispatcher in the OptiX build: the probe above as the family's direct callable, whose frame a stack holds
+// only where the scene reads cavity (kOtReachCavity).
+__device__ static double dCavityAt(const DScene& sc, const DHit& h) {
+    static_assert(cuda::std::is_same<decltype(&dCavityAt), decltype(&dCavityAt_otdc)>::value,
+                  "the dispatcher's signature is its body's");
+    if (!dOtReaches(kOtReachCavity)) __trap();   // the host's reachOf sets it where the scene reads cavity
+#if FT_OT_FAMILY == FT_OT_FAMILY_BACKWARD
+    return dOtCall(kOtDc_bkCavity, &dCavityAt_otdc, sc, h);
+#elif FT_OT_FAMILY == FT_OT_FAMILY_FORWARD
+    return dOtCall(kOtDc_fwCavity, &dCavityAt_otdc, sc, h);
+#elif FT_OT_FAMILY == FT_OT_FAMILY_GATHER
+    return dOtCall(kOtDc_gaCavity, &dCavityAt_otdc, sc, h);
+#elif FT_OT_FAMILY == FT_OT_FAMILY_BDPT
+    return dOtCall(kOtDc_bdCavity, &dCavityAt_otdc, sc, h);
+#else
+    return dOtCall(kOtDc_vcCavity, &dCavityAt_otdc, sc, h);
+#endif
+}
+#endif
+
 // Lazy-fill accessor used at every pattern-eval site that has a surface hit. Cached on
 // the DHit because one shading point builds several pattern contexts (mix weight,
 // roughness, film thickness, a driven reflect record) and each probe costs N rays.
 #ifdef FT_OPTIX
-// The OptiX build renders no scene that reads `cavity` (optixrender::supports): its probe traces from inside
-// every pattern evaluation, and OptiX compiles a function holding a trace or a direct call into each of its
-// callers, so every shading helper that may read a pattern would be copied into every site that calls it.
+// The OptiX build's reads what the walk filled where it got the hit (dFillCavity) or what a path vertex kept of it
+// (dRestoreHitState): the probe cannot run here (dFillCavity says why). A hit whose material reads cavity and holds
+// none came by a way neither takes -- the host keeps off the scenes it knows of (optixrender::supports: a glowing
+// primitive's sample, a soft fibre's opacity) -- and traps, failing the launch, whose route the CUDA kernel takes.
 __device__ static inline double dCavityOf(const DScene& sc, const DHit& h) {
-    (void)h;
-    if (sc.needsCavity) __trap();   // the host's gate let one through
+    if (!sc.needsCavity) return 0.0;
+    if (h.cavityDone) return (double)h.cavity;
+    if (h.matId < 0 || !sc.mats[h.matId].readsCavity) return 0.0;
+    __trap();
     return 0.0;
 }
 #else
@@ -9596,8 +9637,8 @@ __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const 
         for (int pass = 0, skip = 0; pass < 16 + skip; ++pass) {   // a strand costs none, to 48 (host twin)
             // Past a strand the curve tmin clears its tube and a surface just behind it must
             // still be found: tmin 0 then, as every curve-tmin caller does.
-            h = closestHit(sc, o, dn, (curveTmin > (Real)0) ? (Real)0 : relTmin,
-                           (Real)2 * r - tAcc, false, curveTmin);
+            h = closestHit<false, false>(sc, o, dn, (curveTmin > (Real)0) ? (Real)0 : relTmin,
+                                         (Real)2 * r - tAcc, false, curveTmin);
             if (!h.valid) break;
             h.t += tAcc;
             const DMaterial& hm = sc.mats[h.matId];
@@ -9628,6 +9669,9 @@ __device__ static DProbe dCoverageProbe(const DScene& sc, const DVec3& p, const 
                 continue;
             }
             if (hm.type == D_HAIR && h.fiberRadius > (Real)0) {
+#ifdef FT_OPTIX
+                dFillCavity(sc, h);   // its opacity's pattern may read cavity (closestHit's kShade, above)
+#endif
                 const double op = dHairOpacityAt(sc, hm, h);
                 if (op >= 1.0 || (double)rng.uniform() < op) { found = ended = true; break; }   // the strand IS here
                 tAcc = h.t; o = h.p; relTmin = dHitEps(h); curveTmin = (Real)2.5 * h.fiberRadius;
@@ -14925,7 +14969,8 @@ __device__ static void dEnclosureAt(const DScene& sc, const DVec3& p, DMediumSta
             // curveTmin BIG: every curve is passed (no strand bounds anything). `bounds`: the solid the hit
             // triangle's closed piece bounds where its own material encloses none (DTri::bounds).
             int bounds = -1;
-            const DHit h = closestHit<true>(sc, o, d, RAY_TMIN, BIG, /*camHide=*/false, /*curveTmin=*/BIG, &bounds);
+            const DHit h = closestHit<true, false>(sc, o, d, RAY_TMIN, BIG, /*camHide=*/false, /*curveTmin=*/BIG,
+                                                   &bounds);
             if (!h.valid) { left = true; break; }
             tAcc += (double)h.t;
             int si = sc.mats[h.matId].encSolid;           // else its closed piece's (host twin)

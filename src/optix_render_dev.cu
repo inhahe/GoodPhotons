@@ -217,6 +217,13 @@ __device__ static bool dOtTraceTransmit(unsigned long long handle, float3 o, flo
 #else
 #define FT_OT_EMIT_MERGE_DEEP(...)
 #endif
+// A reach a split family keeps in its base module (FT_OT_REACH_IN_BASE).
+static_assert((FT_OT_REACH_IN_BASE & FT_OT_REACH_CAVITY) != 0, "the cavity probe is the base module's");
+#if FT_OT_IN_PART(FT_OT_REACH_NONE)
+#define FT_OT_EMIT_CAVITY(...) __VA_ARGS__
+#else
+#define FT_OT_EMIT_CAVITY(...)
+#endif
 
 // The direct callables, in FT_OT_DC_LIST's order (the shader binding table's), each in its reach's module.
 #define FT_OT_DC_ENTRY(label, fn, reach)                                                \

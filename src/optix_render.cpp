@@ -160,10 +160,11 @@ constexpr unsigned kMaxRegistersBdptMotion = 160;
 // mode J's merges, for any stack set. This margin over the largest frame is what Pipeline::base adds.
 constexpr unsigned kStackBaseMargin = 8192;
 // Every reach mask is a subset of this.
-constexpr unsigned kReaches = kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge;
+constexpr unsigned kReaches =
+    kReachSplit | kReachHair | kReachMotion | kReachCameras | kReachDeep | kReachMerge | kReachCavity;
 // The reaches a direct callable may need: the deepest chain is worked out for each mask up to these, kReachMotion
 // choosing the variant (prepare), not a chain.
-constexpr unsigned kChainReaches = kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge;
+constexpr unsigned kChainReaches = kReachSplit | kReachHair | kReachCameras | kReachDeep | kReachMerge | kReachCavity;
 constexpr bool needsWithin(const unsigned* needs, size_t n) {
     for (size_t k = 0; k < n; ++k)
         if ((needs[k] & ~kChainReaches) != 0) return false;
@@ -222,7 +223,7 @@ const Part kVcmParts[] = {
 constexpr unsigned kBdptPartReaches[] = {FT_OT_REACH_NONE, FT_OT_REACH_DEEP, FT_OT_REACH_MERGE, FT_OT_REACH_MERGE_DEEP};
 constexpr bool bdptNeedsParted() {
     for (unsigned need : kBdptNeeds) {
-        bool found = false;
+        bool found = (need & FT_OT_REACH_IN_BASE) == need && need != 0;   // the base module's (partOf)
         for (unsigned r : kBdptPartReaches) found = found || r == need;
         if (!found) return false;
     }
@@ -272,10 +273,12 @@ const FamilyDesc kFamilies[kNumFamilies] = {
 #undef FT_OT_FAMILY_DESC
 // The part of family `f`'s whose module holds callable `k`: the base for a family that is not split; else the one
 // whose reach is the callable's. -1 where none does, which loading the family's base refuses.
+// A callable whose reach the split family keeps in its base (FT_OT_REACH_IN_BASE) is the base's.
 constexpr int partOf(const FamilyDesc& f, unsigned k, bool split) {
     if (!split) return 0;
     for (unsigned p = 0; p < f.numParts; ++p)
         if (f.parts[p].reach == f.needs[k]) return (int)p;
+    if (f.needs[k] != 0 && (f.needs[k] & FT_OT_REACH_IN_BASE) == f.needs[k]) return 0;
     return -1;
 }
 static_assert(kBackward == FT_OT_FAMILY_BACKWARD && kForward == FT_OT_FAMILY_FORWARD &&
@@ -813,7 +816,23 @@ bool linkPipeline(OptixDeviceContext ctx, Programs& s, Family family, Variant v,
 bool supports(const Scene& scene, std::string& why) {
     optixtrace::supports(scene, why, /*renderBuild=*/true);   // every reason, this build's added
     using optixtrace::addReason;
-    if (scene.needsCavity) addReason(why, "a pattern reads `cavity`");
+    // `cavity` where no walk makes the hit that reads it (render_cuda_dev.cuh, dFillCavity, which the walks run where
+    // they get a hit): a glowing primitive's sample point (dGlowSamplePoint, inside the light sampler, which a trace
+    // would copy into every caller), and a soft hair fibre's opacity (read in the intersection program, which cannot
+    // trace) -- any hair material's that reads it, as a fibre's softness is its own.
+    if (scene.needsCavity) {
+        bool glow = false, hair = false;
+        for (const Emitter& e : scene.emitters) {
+            if (e.shape != EmitterShape::Glow || e.glowPrim < 0) continue;
+            const int m = e.glowSphere ? ((size_t)e.glowPrim < scene.spheres.size() ? scene.spheres[e.glowPrim].matId : -1)
+                                       : ((size_t)e.glowPrim < scene.implicits.size() ? scene.implicits[e.glowPrim].matId
+                                                                                      : -1);
+            glow = glow || (m >= 0 && (size_t)m < scene.mats.size() && scene.mats[(size_t)m].readsCavity);
+        }
+        for (const Material& m : scene.mats) hair = hair || (m.type == MatType::Hair && m.readsCavity);
+        if (glow) addReason(why, "a glowing primitive's material reads `cavity`");
+        if (hair) addReason(why, "a hair material reads `cavity`");
+    }
     // What the build compiles out (render_cuda_dev.cuh, FT_OPTIX): OptiX copies a helper that reaches a trace into
     // every caller, each copy with stack of its own, so what these scenes need would swell every program's stack.
     if (grin::sceneHasGrin(scene)) addReason(why, "it bends rays (GRIN)");
@@ -882,6 +901,7 @@ unsigned reachOf(const Scene& scene, bool split, bool timed) {
             break;
         }
     if (timed && scene.hasMotion()) reach |= kReachMotion;
+    if (scene.needsCavity) reach |= kReachCavity;
     return reach;
 }
 
@@ -913,12 +933,12 @@ bool sizeStack(Pipeline& pl, Family family, Variant v, unsigned reach, std::stri
     pl.reserveBytes = pl.stackBytes + pl.base;
     if (debugging()) {
         std::printf("[rtcores] %s: stack a thread %.1f KB, %.1f KB reserved (%s the split loops, %s hair, %s movers, "
-                    "%s cameras, %s the deep stacks, %s the merges)\n",
+                    "%s cameras, %s the deep stacks, %s the merges, %s the cavity probe)\n",
                     programsName(family, v).c_str(), pl.stackBytes / 1024.0, pl.reserveBytes / 1024.0,
                     (reach & kReachSplit) ? "with" : "without",
                     (reach & kReachHair) ? "with" : "without", v == kMoving ? "with" : "without",
                     (reach & kReachCameras) ? "with" : "without", (reach & kReachDeep) ? "with" : "without",
-                    (reach & kReachMerge) ? "with" : "without");
+                    (reach & kReachMerge) ? "with" : "without", (reach & kReachCavity) ? "with" : "without");
         std::fflush(stdout);
     }
     return true;

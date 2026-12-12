@@ -880,10 +880,10 @@ cores against 1.30 on the CUDA kernel, where its samples alone run 3.5x as fast.
   sorts them by what they do next would be the lever, a larger change).
 * **The other modes** (RT-MODES; J, U and V): each kernel's body becomes a raygen the same way. Modes A, B
   and C are done (0.462.0-0.465.0), M's and S's camera sides, and D (0.466.0), whose family J's merges join.
-* **More scenes (RT-SCENES):** `cavity` and GRIN (compiled out for their stack), mode W. Spheres,
-  isosurfaces, curves, hair, camera-hidden and light-passing materials and motion are done (above). The
-  movers' boxes span the whole interval, looser than the CPU's per-stretch trees: a scene of fast movers
-  would want OptiX's motion AABBs, keyed per stretch (a motion pipeline; measure what it costs a still scene).
+* **More scenes (RT-SCENES):** GRIN (compiled out for its stack), mode W. Spheres, isosurfaces, curves, hair,
+  camera-hidden and light-passing materials, motion (on OptiX's own motion since 0.469.0) and `cavity` (0.470.0:
+  a direct callable the walks call where they get a hit; not a hair material's or a glowing primitive's) are
+  done (above, design.md).
 
 ## DONE (2026-12-09, no change): RT-COMPILE-ROUNDING — the RT cores' programs and the CUDA kernels fuse multiply-adds differently
 
