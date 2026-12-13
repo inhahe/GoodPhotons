@@ -7832,14 +7832,27 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
                 b.pad2  = 0;
             }
         }
-        // Into an order of the beams' own (canonicalOrder): the atomic cursor stored them in whatever
-        // order the threads reached it, and the trim below keeps a beam by its index.
-        canonicalOrder(bmap->beams);
         bmap->nEmitted   = pm.nEmitted;      // same pass, same normalisation
         bmap->nDeposited = bmap->beams.size();
-        // The one exact, unbiased trim that makes -beamcount mean what it says (host twin:
-        // tracePhotonPass). Set nDeposited FIRST so the overshoot stays reportable.
-        if (beams->target > 0) bmap->decimateTo((size_t)beams->target);
+        // The beams in an order of their own (canonicalOrder): the atomic cursor stored them in
+        // whatever order the threads reached it, and what follows reads that order -- the one exact,
+        // unbiased trim that makes -beamcount mean what it says (host twin: tracePhotonPass) keeps a
+        // beam by its place in its walk, and the map's build sizes its kernels from a probe that
+        // counts a strided subsample by index (BeamMap::probeGatherCount). Trimmed, the trim walks
+        // the order and moves only the beams it keeps; untrimmed, the beams are put in it. Set
+        // nDeposited FIRST so the overshoot stays reportable.
+        if (!bmap->beams.empty()) {
+            const auto ord0 = std::chrono::steady_clock::now();
+            const std::vector<uint32_t> order = canonicalOrder(bmap->beams);
+            const double ordMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ord0).count();
+            const bool trim = beams->target > 0 && bmap->beams.size() > (size_t)beams->target;
+            if (trim) bmap->decimateTo((size_t)beams->target, &order);
+            else      bmap->reorder(order);
+            if (beamDiag().on)   // FTRACE_BEAM_DIAG: what the order costs a pass
+                std::printf("[beams] ordered %zu chords in %.1f ms%s%zu\n", (size_t)bmap->nDeposited, ordMs,
+                            trim ? ", then trimmed them to " : ", kept all ", bmap->beams.size());
+        }
     }
     if (d_beams)     cudaFree(d_beams);
     if (d_beamCount) cudaFree(d_beamCount);

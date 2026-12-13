@@ -135,6 +135,7 @@
 #include <sstream>              // readToneNote
 #include <vector>
 #include <algorithm>
+#include <random>               // checkBeamOrder's shuffles
 #include <thread>
 #include <map>
 #include <set>
@@ -3953,6 +3954,98 @@ static bool checkPrimNear() {
     std::printf("[checkpatops] near features: a surface a strand touches takes the strand's size %s\n",
                 ok ? "ok" : "FAIL");
     return ok;
+}
+
+// -checkbeamorder [n]: canonicalOrder (photonbeams.h), the order in which decimateTo walks a GPU deposit's
+// beams, stored in whatever order its atomic cursor gave them (GPU-M-BEAMS-NONDET). On n synthetic
+// crossings -- some exact duplicates, some sharing all but one field, as two photons crossing one medium
+// together can -- two shufflings of one list must come out in the same order, and the maps decimateTo
+// trims from them to half, walking that order, must be bit for bit the same; the control, the same trims
+// walking the stored orders, must differ. It also times the order and trim against 0.479.1's way (the
+// records themselves sorted under the field-by-field comparison, then trimmed), the two alternated on
+// copies of one shuffled list, each side's first run discarded.
+static int checkBeamOrder(long long n) {
+    Pcg32 rng; rng.seed(0xB3A40ULL, 0x5EEDULL);
+    std::vector<PhotonBeam> a((size_t)n);
+    for (size_t i = 0; i < a.size(); ++i) {
+        PhotonBeam& b = a[i];
+        b = PhotonBeam{};
+        if (i >= 16 && i % 97 == 0) { b = a[i - 7]; continue; }                         // an exact duplicate
+        if (i >= 16 && i % 89 == 0) { b = a[i - 3]; b.power *= 1.5f; continue; }        // one field apart
+        // One draw a statement: an argument list's order is the compiler's (tools/check_rng_args.py).
+        const double ox = rng.uniform(), oy = rng.uniform(), oz = rng.uniform();
+        const double dx = rng.uniform(), dy = rng.uniform(), dz = rng.uniform();
+        b.o = Vec3(ox * 10, oy * 3, oz * 10);
+        b.d = normalize(Vec3(dx - 0.5, dy - 0.5, dz - 0.5));
+        b.len = (float)rng.uniform(); b.power = (float)rng.uniform(); b.lambda = 380.0f + 400.0f * (float)rng.uniform();
+        b.med = (int)(rng.uniform() * 3.0);
+        b.nSec = (int)(rng.uniform() * (kBeamSecMax + 1));
+        for (int k = 0; k < kBeamSecMax; ++k) { b.lamS[k] = k < b.nSec ? 380.0f + 400.0f * (float)rng.uniform() : 0.0f; b.wS[k] = k < b.nSec ? 1.0f : 0.0f; }
+        b.order = (unsigned char)(rng.uniform() * 8.0);
+        b.emIdx = -1; b.srcEm = (short)(rng.uniform() * 4.0); b.surf = 255;
+    }
+    std::vector<PhotonBeam> b = a, c = a;
+    std::mt19937_64 sh1(1), sh2(2);
+    std::shuffle(b.begin(), b.end(), sh1);
+    std::shuffle(c.begin(), c.end(), sh2);
+    std::vector<PhotonBeam>().swap(a);
+    const size_t half = b.size() / 2;
+    const auto same = [](const std::vector<PhotonBeam>& x, const std::vector<PhotonBeam>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); ++i)
+            if (beamContentLess(x[i], y[i]) || beamContentLess(y[i], x[i])) return false;
+        return true;
+    };
+    // The control: the trims of two orders of one list, walking the stored orders, must differ (as sets:
+    // sorted first), or the check below could not tell an order-free trim from one that happens to agree.
+    bool controlDiffers = false;
+    {
+        BeamMap ub, uc;
+        ub.beams = b; uc.beams = c;
+        ub.decimateTo(half); uc.decimateTo(half);
+        std::sort(ub.beams.begin(), ub.beams.end(), beamContentLess);
+        std::sort(uc.beams.begin(), uc.beams.end(), beamContentLess);
+        controlDiffers = !same(ub.beams, uc.beams);
+    }
+    const std::vector<uint32_t> ob = canonicalOrder(b), oc = canonicalOrder(c);
+    bool ordered = ob.size() == oc.size();
+    for (size_t i = 0; ordered && i < ob.size(); ++i)
+        ordered = !beamContentLess(b[ob[i]], c[oc[i]]) && !beamContentLess(c[oc[i]], b[ob[i]]);
+    BeamMap mb, mc;
+    mb.beams = b; mc.beams = c;
+    mb.decimateTo(half, &ob); mc.decimateTo(half, &oc);
+    const bool trimmed = same(mb.beams, mc.beams);
+    // The timing, on copies of b: this way (order, then a trim walking it) against 0.479.1's (the records
+    // sorted whole, then a trim walking them), alternated, each side's first run discarded.
+    const auto secsSince = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    std::vector<double> tNew, tOld;
+    for (int rep = 0; rep < 4; ++rep) {
+        {
+            BeamMap m; m.beams = b;
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::vector<uint32_t> o = canonicalOrder(m.beams);
+            m.decimateTo(half, &o);
+            tNew.push_back(secsSince(t0));
+        }
+        {
+            BeamMap m; m.beams = b;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::sort(m.beams.begin(), m.beams.end(), beamContentLess);
+            m.decimateTo(half);
+            tOld.push_back(secsSince(t0));
+        }
+    }
+    std::printf("[checkbeamorder] %lld beams, order and trim to half (s), this way vs 0.479.1's:", n);
+    for (size_t r = 1; r < tNew.size(); ++r) std::printf("  %.3f vs %.3f", tNew[r], tOld[r]);
+    std::printf("  (first pair discarded: %.3f vs %.3f)\n", tNew[0], tOld[0]);
+    std::printf("[checkbeamorder] two shufflings ordered alike: %s; their trims to half alike: %s; "
+                "the same trims walking the stored orders differ (the control): %s\n",
+                ordered ? "yes" : "NO", trimmed ? "yes" : "NO", controlDiffers ? "yes" : "NO");
+    const bool ok = ordered && trimmed && controlDiffers;
+    std::printf("[checkbeamorder] %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }
 
 static int checkPatOps() {
@@ -25805,6 +25898,7 @@ static int run(int argc, char** argv) {
     bool checkSphereQueryOnly = false;
     bool checkBoxQueryOnly = false;
     bool checkFrameCacheOnly = false;
+    long long checkBeamOrderN = 0;   // -checkbeamorder [n]: canonicalOrder's contract and cost, on n beams
     bool checkLexerOnly = false;
     bool checkSunLegOnly = false;
     bool checkBvhParallelOnly = false;
@@ -26978,6 +27072,10 @@ static int run(int argc, char** argv) {
         if (!std::strcmp(argv[i], "-checkspherequery")) checkSphereQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checkboxquery")) checkBoxQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checkframecache")) checkFrameCacheOnly = true;
+        else if (!std::strcmp(argv[i], "-checkbeamorder")) {
+            checkBeamOrderN = 2000000;
+            if (i + 1 < argc && std::isdigit((unsigned char)argv[i + 1][0])) checkBeamOrderN = std::atoll(argv[++i]);
+        }
         else if (!std::strcmp(argv[i], "-checklexer")) checkLexerOnly = true;
         else if (!std::strcmp(argv[i], "-checksunleg")) checkSunLegOnly = true;
         else if (!std::strcmp(argv[i], "-checkrastertone")) checkRasterToneOnly = true;
@@ -27324,6 +27422,7 @@ static int run(int argc, char** argv) {
     if (checkSphereQueryOnly) return bvhSphereQuerySelfTest() ? 0 : 1;  // ditto (Bvh::traverseSphere)
     if (checkBoxQueryOnly) return bvhBoxQuerySelfTest() ? 0 : 1;        // ditto (Bvh::traverseBox)
     if (checkFrameCacheOnly) return ftsl::FrameCache::selfTest() ? 0 : 1;   // ditto (-serve's frame cache)
+    if (checkBeamOrderN > 0) return checkBeamOrder(checkBeamOrderN);
     if (checkLexerOnly) return gpda_lex::lexerSelfTest(ftsl_gen::ftsl_scene_lex_rules()) ? 0 : 1;   // the .ftsl lexer
     if (checkSunLegOnly)   return checkSunLeg();   // ditto (sunLegFactor's inverse, HAZE-BLUR-INVERSE-TR)
     if (checkBvhParallelOnly) return bvhParallelSelfTest() ? 0 : 1;     // parallel build == serial build

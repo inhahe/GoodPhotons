@@ -730,36 +730,88 @@ struct BeamHit {
 // uses traverseAny() with a leaf callback that always returns false, which turns the
 // occlusion traversal into "visit every intersected leaf primitive" — exactly the all-hits
 // traversal a density estimate needs, with no new traversal code to keep in sync.
-// Put whole crossings (as a deposit stores them, before any split) into an order that is a function
-// of their contents alone: lexicographic on the bits of every field a deposit sets. The device's
-// deposit appends beams through an atomic cursor, so the order it leaves them in changes from run to
-// run, and everything that walks the list by index -- BeamMap::decimateTo's thinning above all, which
-// keeps a beam by its place in an RNG stream -- would make a different map of the same photons.
-// Bits, not values: a total order whatever a float holds.
-inline void canonicalOrder(std::vector<PhotonBeam>& v) {
+// An order of whole crossings (as a deposit stores them, before any split) that is a function of their
+// contents alone, for BeamMap::decimateTo to walk. The device's deposit appends beams through an atomic
+// cursor, so the order it leaves them in changes from run to run, and decimateTo keeps a beam by its
+// place in an RNG stream: walked in the stored order, each run would trim a different map of the same
+// photons (GPU-M-BEAMS-NONDET).
+//
+// beamContentLess: the bits of every field a deposit sets, compared field by field (a total order on
+// contents). beamContentKey: a 64-bit hash of the same bits.
+inline bool beamContentLess(const PhotonBeam& a, const PhotonBeam& b) {
     const auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
     const auto bitsD = [](double f) { uint64_t u; std::memcpy(&u, &f, 8); return u; };
-    std::sort(v.begin(), v.end(), [&](const PhotonBeam& a, const PhotonBeam& b) {
-        const uint64_t ka[6] = {bitsD(a.o.x), bitsD(a.o.y), bitsD(a.o.z), bitsD(a.d.x), bitsD(a.d.y), bitsD(a.d.z)};
-        const uint64_t kb[6] = {bitsD(b.o.x), bitsD(b.o.y), bitsD(b.o.z), bitsD(b.d.x), bitsD(b.d.y), bitsD(b.d.z)};
-        for (int i = 0; i < 6; ++i) if (ka[i] != kb[i]) return ka[i] < kb[i];
-        const uint32_t fa[5] = {bits(a.len), bits(a.power), bits(a.lambda), bits(a.absorb), bits(a.s0)};
-        const uint32_t fb[5] = {bits(b.len), bits(b.power), bits(b.lambda), bits(b.absorb), bits(b.s0)};
-        for (int i = 0; i < 5; ++i) if (fa[i] != fb[i]) return fa[i] < fb[i];
-        if (a.med != b.med) return a.med < b.med;
-        if (a.nSec != b.nSec) return a.nSec < b.nSec;
-        for (int k = 0; k < kBeamSecMax; ++k) {
-            if (bits(a.lamS[k]) != bits(b.lamS[k])) return bits(a.lamS[k]) < bits(b.lamS[k]);
-            if (bits(a.wS[k]) != bits(b.wS[k])) return bits(a.wS[k]) < bits(b.wS[k]);
-        }
-        for (int k = 0; k < 3; ++k)
-            if (bits(a.cieA[k]) != bits(b.cieA[k])) return bits(a.cieA[k]) < bits(b.cieA[k]);
-        if (a.achro != b.achro) return a.achro < b.achro;
-        if (a.order != b.order) return a.order < b.order;
-        if (a.emIdx != b.emIdx) return a.emIdx < b.emIdx;
-        if (a.srcEm != b.srcEm) return a.srcEm < b.srcEm;
-        return a.surf < b.surf;
-    });
+    const uint64_t ka[6] = {bitsD(a.o.x), bitsD(a.o.y), bitsD(a.o.z), bitsD(a.d.x), bitsD(a.d.y), bitsD(a.d.z)};
+    const uint64_t kb[6] = {bitsD(b.o.x), bitsD(b.o.y), bitsD(b.o.z), bitsD(b.d.x), bitsD(b.d.y), bitsD(b.d.z)};
+    for (int i = 0; i < 6; ++i) if (ka[i] != kb[i]) return ka[i] < kb[i];
+    const uint32_t fa[5] = {bits(a.len), bits(a.power), bits(a.lambda), bits(a.absorb), bits(a.s0)};
+    const uint32_t fb[5] = {bits(b.len), bits(b.power), bits(b.lambda), bits(b.absorb), bits(b.s0)};
+    for (int i = 0; i < 5; ++i) if (fa[i] != fb[i]) return fa[i] < fb[i];
+    if (a.med != b.med) return a.med < b.med;
+    if (a.nSec != b.nSec) return a.nSec < b.nSec;
+    for (int k = 0; k < kBeamSecMax; ++k) {
+        if (bits(a.lamS[k]) != bits(b.lamS[k])) return bits(a.lamS[k]) < bits(b.lamS[k]);
+        if (bits(a.wS[k]) != bits(b.wS[k])) return bits(a.wS[k]) < bits(b.wS[k]);
+    }
+    for (int k = 0; k < 3; ++k)
+        if (bits(a.cieA[k]) != bits(b.cieA[k])) return bits(a.cieA[k]) < bits(b.cieA[k]);
+    if (a.achro != b.achro) return a.achro < b.achro;
+    if (a.order != b.order) return a.order < b.order;
+    if (a.emIdx != b.emIdx) return a.emIdx < b.emIdx;
+    if (a.srcEm != b.srcEm) return a.srcEm < b.srcEm;
+    return a.surf < b.surf;
+}
+inline uint64_t beamContentKey(const PhotonBeam& b) {
+    uint64_t h = 14695981039346656037ULL;                 // FNV-1a over the fields' bits, 8 bytes a step
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; h ^= h >> 29; };
+    const auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint64_t)u; };
+    const auto bitsD = [](double f) { uint64_t u; std::memcpy(&u, &f, 8); return u; };
+    mix(bitsD(b.o.x)); mix(bitsD(b.o.y)); mix(bitsD(b.o.z));
+    mix(bitsD(b.d.x)); mix(bitsD(b.d.y)); mix(bitsD(b.d.z));
+    mix(bits(b.len) | (bits(b.power) << 32)); mix(bits(b.lambda) | (bits(b.absorb) << 32));
+    mix(bits(b.s0) | ((uint64_t)(uint32_t)b.med << 32));
+    for (int k = 0; k < kBeamSecMax; ++k) mix(bits(b.lamS[k]) | (bits(b.wS[k]) << 32));
+    mix(bits(b.cieA[0]) | (bits(b.cieA[1]) << 32));
+    mix(bits(b.cieA[2]) | ((uint64_t)(uint32_t)b.nSec << 32));
+    mix((uint64_t)b.achro | ((uint64_t)b.order << 8) | ((uint64_t)(uint16_t)b.emIdx << 16) |
+        ((uint64_t)(uint16_t)b.srcEm << 32) | ((uint64_t)b.surf << 48));
+    return h;
+}
+// The beams' indices in that order: by key (an LSD radix sort, 16 bits a pass), and where keys meet --
+// exact duplicates, or a rare collision -- by the contents themselves, so the order is a function of the
+// contents whatever the hash does. The beams stay where they are: decimateTo walks the indices and moves
+// only the beams it keeps. (0.479.1 sorted the ~120-byte records themselves under the field-by-field
+// comparison; -checkbeamorder times the two.)
+inline std::vector<uint32_t> canonicalOrder(const std::vector<PhotonBeam>& v) {
+    const size_t n = v.size();
+    if (n > (size_t)UINT32_MAX) {
+        std::fprintf(stderr, "canonicalOrder: %zu beams do not fit 32-bit indices\n", n);
+        std::abort();
+    }
+    struct KeyIdx { uint64_t key; uint32_t idx; };
+    std::vector<KeyIdx> a(n), b(n);
+    for (size_t i = 0; i < n; ++i) a[i] = {beamContentKey(v[i]), (uint32_t)i};
+    std::vector<size_t> at(65536 + 1);
+    for (int pass = 0; pass < 4; ++pass) {
+        const int sh = 16 * pass;
+        std::fill(at.begin(), at.end(), (size_t)0);
+        for (const KeyIdx& e : a) ++at[((e.key >> sh) & 0xFFFF) + 1];
+        for (size_t d = 1; d <= 65536; ++d) at[d] += at[d - 1];
+        for (const KeyIdx& e : a) b[at[(e.key >> sh) & 0xFFFF]++] = e;
+        a.swap(b);
+    }
+    std::vector<KeyIdx>().swap(b);
+    std::vector<uint32_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = a[i].idx;
+    for (size_t i = 0; i < n;) {
+        size_t j = i + 1;
+        while (j < n && a[j].key == a[i].key) ++j;
+        if (j - i > 1)
+            std::sort(order.begin() + (std::ptrdiff_t)i, order.begin() + (std::ptrdiff_t)j,
+                      [&](uint32_t x, uint32_t y) { return beamContentLess(v[x], v[y]); });
+        i = j;
+    }
+    return order;
 }
 
 struct BeamMap {
@@ -899,8 +951,35 @@ struct BeamMap {
     // through an atomic cursor, whose order changes from run to run -- its download sorts the beams
     // first (canonicalOrder), or every GPU mode-M beam render would keep a different map
     // (GPU-M-BEAMS-NONDET).
-    void decimateTo(size_t target, uint64_t seed = 0x243F6A8885A308D3ULL) {
+    // The beams (and their MIS indices) put in `order` (canonicalOrder's): a map no trim thins, whose
+    // build still reads its order (probeGatherCount counts a strided subsample by index).
+    void reorder(const std::vector<uint32_t>& order) {
+        if (order.size() != beams.size()) {
+            std::fprintf(stderr, "reorder: an order of %zu for %zu beams\n", order.size(), beams.size());
+            std::abort();
+        }
+        misEnsureIdx();   // an empty misIdx means "in the original order", which this changes
+        std::vector<PhotonBeam> out;
+        out.reserve(beams.size());
+        for (uint32_t i : order) out.push_back(beams[i]);
+        beams.swap(out);
+        if (!misIdx.empty()) {
+            std::vector<int> idxOut;
+            idxOut.reserve(misIdx.size());
+            for (uint32_t i : order) idxOut.push_back(misIdx[i]);
+            misIdx.swap(idxOut);
+        }
+    }
+    // `order` (canonicalOrder's, or null for the stored order): the order the trim walks the beams in,
+    // and the kept ones keep in the map -- so a map stored in an order of its own (a device deposit's)
+    // is trimmed to the same beams, in the same order, whatever that order was.
+    void decimateTo(size_t target, const std::vector<uint32_t>* order = nullptr,
+                    uint64_t seed = 0x243F6A8885A308D3ULL) {
         if (target == 0 || beams.size() <= target) return;
+        if (order && order->size() != beams.size()) {
+            std::fprintf(stderr, "decimateTo: an order of %zu for %zu beams\n", order->size(), beams.size());
+            std::abort();
+        }
         const double q = (double)target / (double)beams.size();
         const float  boost = (float)(1.0 / q);
         // `-seed`: which beams the final trim keeps is part of the realization too.
@@ -910,8 +989,9 @@ struct BeamMap {
         std::vector<int> idxOut;
         out.reserve(target + target / 8 + 16);
         if (!misIdx.empty()) idxOut.reserve(out.capacity());
-        for (size_t i = 0; i < beams.size(); ++i) {
+        for (size_t k = 0; k < beams.size(); ++k) {
             if (rng.uniform() >= q) continue;
+            const size_t i = order ? (size_t)(*order)[k] : k;
             out.push_back(beams[i]);
             out.back().power *= boost;
             if (!misIdx.empty()) idxOut.push_back(misIdx[i]);
