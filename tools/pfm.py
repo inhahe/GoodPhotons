@@ -4,7 +4,8 @@
     img = read_pfm(path, top_down=True)    # (h, w, c) float64, row 0 the image's top
     img = read_pfm(path, top_down=False)   # rows as the file stores them, bottom-up
 
-ftrace's -hdr output is scene-linear XYZ, before any tone map. The reader skips comment lines and
+ftrace's -hdr output is scene-linear sRGB (Rec. 709 primaries), before any exposure or tone map:
+the buffer filmToLinear makes and the tone map consumes. The reader skips comment lines and
 refuses a file that is not a PFM. Its rows' order is always the caller's to say: a reader that
 flipped and one that did not are both in tools/, and a default would pass either off as the other.
 Import the names, not the module: many scripts call a path `pfm`.
@@ -42,8 +43,8 @@ def read_pfm_flat(path):
 
 
 def luma(img):
-    """0.2126, 0.7152 and 0.0722 of an image's three channels, or its one channel. (ftrace's PFM
-    holds XYZ, whose Y alone is luminance; the checks that weigh it so keep their numbers.)"""
+    """0.2126, 0.7152 and 0.0722 of an image's three channels, or its one channel: the luminance
+    of ftrace's PFM, which holds linear sRGB."""
     if img.shape[-1] == 1:
         return img[..., 0]
     return img[..., 0] * 0.2126 + img[..., 1] * 0.7152 + img[..., 2] * 0.0722
