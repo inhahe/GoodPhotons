@@ -363,6 +363,7 @@ Useful CMake options:
 | *(CUDA auto-detected)* | If a CUDA toolkit is found, the GPU backend (`src/render_cuda.cu`) is compiled and `-device gpu` becomes available; otherwise a CPU-only binary is built. |
 | `-DFTRACE_CUDA_ARCH=native\|all-major\|"75;86;89"` | GPU architectures to target (default `native`). |
 | `-DFTRACE_GPU_FP32=ON\|OFF` | GPU transport in float with double film accumulation (default `ON`); `OFF` = full FP64 (slower, CPU-matching). |
+| `-DFTRACE_OPTIX_LINEINFO=ON\|OFF` | Compile the OptiX programs (`-rtcores`) with source line info, so compute-sanitizer or a profiler can name a source line (default `OFF`: OptiX's compiler reads line info, so with it any edit that moves a line in a device header changes the RT cores' output in its last bits). |
 
 ---
 

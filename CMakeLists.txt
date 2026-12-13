@@ -215,6 +215,15 @@ if(CMAKE_CUDA_COMPILER)
         # them to OptiX-IR, which is embedded in the executable and compiled by the driver's OptiX for
         # the card it meets, when first used. compute_75 (Turing, the first RT cores), so one binary
         # serves every RTX card.
+        # The OptiX programs carry nvcc's line info (-lineinfo) only when asked: OptiX's compiler reads it, at every
+        # debug level, so with it a line moved in any header they include moves the last bits of some results, and
+        # now and then a sample's path, which tools/check_bitid.py then reports. A build chasing a fault in them, for
+        # compute-sanitizer or a profiler to name its source line, turns it on.
+        option(FTRACE_OPTIX_LINEINFO "OptiX programs with nvcc's line info, for a fault's or profile's source line" OFF)
+        set(FTRACE_OPTIX_LINEINFO_FLAG)
+        if(FTRACE_OPTIX_LINEINFO)
+            set(FTRACE_OPTIX_LINEINFO_FLAG -lineinfo)
+        endif()
         # The OptiX programs' nvcc runs (22: the modules, the call graphs, the tracer's) share a pool sized to the
         # machine's memory, so a smaller one than this project's (62 GB) does not run out of it with every one at
         # once. Measured 2026-12-12: an OptiX run takes up to 1.7 GB (VCM's programs for motion, the largest), a
@@ -230,7 +239,7 @@ if(CMAKE_CUDA_COMPILER)
         set(FTRACE_OPTIX_IR "${CMAKE_CURRENT_BINARY_DIR}/optix_trace_dev.optixir")
         set(FTRACE_OPTIX_IR_CPP "${CMAKE_CURRENT_BINARY_DIR}/optix_trace_dev_ir.cpp")
         add_custom_command(OUTPUT "${FTRACE_OPTIX_IR}"
-            COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir -arch=compute_75 -std=c++17 -lineinfo
+            COMMAND "${CMAKE_CUDA_COMPILER}" -optix-ir -arch=compute_75 -std=c++17 ${FTRACE_OPTIX_LINEINFO_FLAG}
                     -ccbin "${CMAKE_CXX_COMPILER}"
                     -I "${FTRACE_OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"
                     -MD -MT "${FTRACE_OPTIX_IR}" -MF "${FTRACE_OPTIX_IR}.d"
@@ -275,7 +284,7 @@ if(CMAKE_CUDA_COMPILER)
         # exact twin.
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND AND FTRACE_GPU_FP32)
-            set(FTRACE_OPTIX_RENDER_FLAGS -rdc=true -arch=compute_75 -std=c++20 -lineinfo
+            set(FTRACE_OPTIX_RENDER_FLAGS -rdc=true -arch=compute_75 -std=c++20 ${FTRACE_OPTIX_LINEINFO_FLAG}
                 -ccbin "${CMAKE_CXX_COMPILER}"
                 -DHAVE_CUDA=1 -DHAVE_OPTIX=1 ${FTRACE_OPTIX_FP32} -DNDEBUG
                 -I "${FTRACE_OPTIX_INCLUDE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src"

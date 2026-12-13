@@ -85,7 +85,7 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-12): OPTIX-LINEINFO — a comment added to a device header changes what the RT cores render
+## DONE (2026-12-12, 0.474.11): OPTIX-LINEINFO — a comment added to a device header changed what the RT cores render
 
 **What.** The OptiX render modules (`optix_render_<family>[_motion].optixir`, CMakeLists.txt) are made by nvcc
 with `-lineinfo`, and `optix_render.cpp` hands them to OptiX at `OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL`. Three comment
@@ -104,12 +104,22 @@ moves a line fails a GPU case by a pixel or two, which is no `--tol` (a relative
 pixel). 0.474.10's batch, and earlier the J pixel between 0.474.1 and 0.474.7, looked like regressions
 until this was found.
 
-**Proper fix.** Compile the modules at `OPTIX_COMPILE_DEBUG_LEVEL_NONE` unless `FTRACE_RTCORES_DEBUG` asks for
-line info (`MINIMAL`, which compute-sanitizer needs to name a line). Then check the result: a build with the
-three comment lines and one without must render shapes_D_gpu and shapes_J_gpu identically. If OptiX's JIT
-still differs at `NONE`, drop `-lineinfo` from FTRACE_OPTIX_RENDER_FLAGS and keep it as a CMake option for a
-debugging build. Also check whether the CUDA kernels' SASS moves with line info (`cuobjdump -sass` of two such
-builds, with the line tables set aside).
+**Fixed.** The OptiX programs, the 16 render modules and `-rtbench`'s tracer, are compiled without
+`-lineinfo` unless the CMake option `FTRACE_OPTIX_LINEINFO` asks for it, in a build chasing a fault in them.
+- With the three comment lines and without them, all 17 modules are now byte-identical, so the renders are
+  too.
+- The modules are a quarter smaller (the backward one 4.3 → 3.2 MB).
+- No speed cost: after warm-up, mode R on gallery_settled at 64 spp took 26.4/26.4/26.3 s against
+  0.474.10's 26.3/26.3/26.4 s, and mode D at 16 spp took 3:43/3:43/3:46 against 3:45/3:45/3:45.
+- Compiling the modules at `OPTIX_COMPILE_DEBUG_LEVEL_NONE` instead was tried first, and does not work:
+  two builds at `NONE`, with and without the lines, still flipped the pixel both ways. OptiX's compiler
+  reads the IR's line metadata at every debug level.
+- The CUDA units keep `-lineinfo`, which compute-sanitizer and `scraps/_ncu_lines.py` use. Across the
+  same shift, check_bitid's CUDA-kernel cases came out identical (every motion case, at `-rtcores off`,
+  among them), and so did the GPU M and S cases, within their floors.
+
+The change itself moves shapes_D_gpu's (24,34) back to 0.474.7's value. Anything compiled into the modules
+can still move such a pixel, as a real change to device code should.
 
 ## DECLINED (2026-12-12): HASH-UNIFY — three content hashes for one job
 

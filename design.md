@@ -14086,7 +14086,12 @@ GPU-RT-CORES).
 OptiX traces only from its own programs, so the RT cores serve a render only if its device code runs as
 OptiX programs. `optix_render_dev.cu` is the renderer's device code (`render_cuda_dev.cuh`) compiled a
 second time, under `FT_OPTIX`, by nvcc to OptiX-IR (relocatable), embedded in the executable and compiled
-by the driver's OptiX the first time a render needs it -- about two minutes and a 9 GB peak over 32 threads
+by the driver's OptiX the first time a render needs it. The OptiX programs, these and the tracer's, carry no
+line info (`-lineinfo`) unless the CMake option `FTRACE_OPTIX_LINEINFO` asks: OptiX's compiler reads it at
+every debug level, so with it a line moved in any header they include moved the last bits of some results
+and now and then a sample's path (known-issues OPTIX-LINEINFO), where without it such an edit leaves every
+module byte-identical; ftrace's CUDA units keep theirs, whose code did not move. The compile takes about
+two minutes and a 9 GB peak over 32 threads
 (`optixModuleCreateWithTasks`, whose tasks `optix_render.cpp` runs on every core the free memory allows, at
 400 MB a thread, saying so once it runs past three seconds, and once more on one thread if a compile on many
 fails), once a build, since the driver caches it; that first launch's render time holds it. Mode R's
