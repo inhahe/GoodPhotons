@@ -106,7 +106,7 @@ class PreviewServer:
         self.proc = subprocess.Popen(
             cmd, cwd=str(repo_root()),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            text=True, bufsize=1)
+            text=True, encoding="utf-8", errors="replace", bufsize=1)   # ftrace's UTF-8, its paths' too
         self._wait_for("[serve] ready")
         # The initial -in frame renders immediately; consume its done marker.
         self._wait_for("[serve] done")

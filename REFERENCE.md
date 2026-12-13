@@ -6199,7 +6199,7 @@ in the `-raster` preview, so preview and final agree):
   -exposure-anchor <value>` re-tones it at a shared gain in milliseconds, exactly, with the
   compensation, knee and absolute flag its tone note records, and writes the note again to
   record that level (the PFM itself is not rewritten). loom's `loom.stabilize_exposure(pngs)`
-  automates exactly that — it meters each frame's PFM once, into a scratch PNG, by ftrace's own
+  automates exactly that — it meters each frame's PFM once, into a scratch image, by ftrace's own
   auto-exposure (`-exposure-anchor <scratch file>` saves the level the frame *would* have chosen,
   at full precision; the frame's own PNG is not touched until the shared level is known), takes
   the **median** across the sequence (not the first frame, which on `pastel_jack_ring` sat at the
@@ -6208,11 +6208,15 @@ in the `-raster` preview, so preview and final agree):
   float precision the PFM keeps (the render tones doubles, so now and then a channel lands a level
   apart: none in `tools/check_shoulder.py`'s sequence, one in 2073600 in a 960x720 mode-B frame) --
   and its note says so, so a later `-topng` of the PFM, `-denoise-shot` or
-  `tools/grade_hdr.py` with no flags develops the frame as it now is. A frame without a PFM keeps
-  its own exposure; a sequence at absolute exposure (lights rated in watts or lumens) shares one
-  fixed gain already and has nothing to stabilize, which it says. `-topng`'s warnings are printed,
-  each once. `render_range(..., stabilize=True)` (the default) renders the frames with `-hdr` and
-  runs it after the last frame. *(Before 0.477.0 it re-developed each frame's `.ftbuf`
+  `tools/grade_hdr.py` with no flags develops the frame as it now is. A sequence is stabilized
+  **whole or not at all** (since 0.478.0): if any frame lacks the PFM its PNG was developed from --
+  none, a note before 0.478.0 that names no image, or a PNG a later render wrote without `-hdr` --
+  no frame is re-toned, and the frames and why are printed, `quiet` or not; so is a frame that cannot
+  be metered. A frame at a fixed exposure (its note says absolute exposure, or a gain) keeps it,
+  and a sequence of only those, or of frames too dark to meter, has nothing to share, which it says.
+  `-topng`'s warnings are printed, each once. `render_range(..., stabilize=True)` (the default)
+  renders the frames with `-hdr` and runs it after the last frame; with `skip_existing=True` it
+  renders again a finished frame that lacks its PFM. *(Before 0.477.0 it re-developed each frame's `.ftbuf`
   checkpoint, whose record had to repeat the render's denoisers, guides and sky to come out the
   same; the PFM already is the result.)*
 

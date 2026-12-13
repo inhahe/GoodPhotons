@@ -795,7 +795,14 @@ whole-file `scene { … }` → live `Scene` builder is likewise still FUTURE (§
   level (`-topng <pfm> <png> -exposure-anchor <median>`, which also rewrites the frame's tone
   note to record it, not the PFM). ftrace does the arithmetic, so a frame comes out as a render of
   it at that level would. (Until ftrace 0.477.0 it re-developed each frame's `.ftbuf` checkpoint,
-  which had to repeat the render's denoisers, guides and sky.)
+  which had to repeat the render's denoisers, guides and sky.) Since ftrace 0.478.0 a PFM is used
+  only when its tone note's `image` line is the SHA-256 of the PNG beside it (`_hdr_source`), the
+  sequence is stabilized whole or not at all (a frame without its PFM, or one that cannot be
+  metered, and none is re-toned, said whatever `quiet` says), and `skip_existing` takes a finished
+  frame without its PFM for not done when stabilizing. A fixed-exposure frame is told from its
+  note (`absolute 1`, `gain`), not from what `-topng` prints; the meter writes a scratch `.ppm`,
+  half the time of a PNG; every path is absolute before ftrace (which runs in the repo root) sees
+  it, and its output is read as UTF-8.
 - **Live viewer** (cheap GUI value): emit → raster preview so you can watch loops
   while tuning. Passive; no editing.
 - **Assembly**: `assemble_gif` (Pillow, no external dep), `assemble_gif_ffmpeg`

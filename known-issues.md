@@ -85,6 +85,50 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## DONE (2026-12-13, 0.478.0): REVIEW-B18 — what the Opus and Fable (xhigh) reviews of 2b02c41..0634a93 (the simplified develop record) found
+
+The reviews (`scraps/_review_batch18_opus.txt`, 14 findings, `_fable.txt`, 13; many the same) and the user's
+decisions on them. Every one is fixed:
+
+- **`-topng` wrote over its own input** (Opus 1): `-topng f.pfm f.pfm` destroyed the render's final image. An output
+  that is the input is refused, for every input type.
+- **`-topng <checkpoint> <its image> -hdr` replaced the render's final PFM with the raw film and wrote `aovs 0`**
+  (Opus 4, Fable 2): `-hdr` never writes over a PFM already there (refused, naming another `-o`, before anything is
+  written), and a note it writes from a checkpoint says nothing of the AOVs (no `aovs` line) instead of that none
+  are the render's.
+- **loom re-toned any `<frame>.pfm` beside a PNG, a stale one too** (Opus 2, Fable 5): the tone note records the
+  SHA-256 of the image file it describes (`image`, `sha256.h`); the render and `-denoise-shot` write it, `-topng` of
+  a PFM into its own image refuses one that is not that image and records the new one; `stabilize_exposure` uses a
+  PFM only when its note names the PNG on disk, and says which frames it passed over and why.
+- **Frames without a PFM stayed at their own exposure while the rest moved** (Opus 5, Fable 1): a sequence is
+  stabilized whole or not at all, said loudly under `quiet` too, with the remedy; `render_range`'s `skip_existing`
+  renders again a finished frame without its PFM when it stabilizes.
+- **grade_hdr.py held note-less frames at a black first frame's exposure 1** (Opus 3, Fable 3): a frame under 1 %
+  lit sets no held level (as ftrace's lock passes over it), in the hold and `--anchor 0`; the docstring's claim that
+  a flagless run reproduces self-metered note-less frames (Opus 11) says what it does now.
+- **`-stereo -hdr` deleted every eye's PFM** (Opus 6): with `-hdr` each eye's PFM, note and AOVs stay, and their
+  paths are printed.
+- **loom told a fixed exposure from a dark frame by scraping stdout, and a failed level save read as dark** (Opus 7,
+  Fable 6): the note says (`absolute`, `gain`), and `-topng` fails (exit 1) when it cannot save the level.
+- **loom read ftrace's UTF-8 as cp1252** (Fable 7): every ftrace call in loom (drive.py, preview.py) reads UTF-8.
+- **stabilize tested relative paths against Python's cwd but ran ftrace in the repo root** (Fable 9): absolute first.
+- **`-oidn-noguides` silently discarded `-oidn-guides <stem>`** (Opus 9, Fable 8): the pair is an error, and the
+  guides named are read before anything else, so a bad path is always reported.
+- **A note rewritten in place lost a later build's keys** (Opus 10): kept verbatim (`ToneNote::unknown`).
+- **The `.pfm` path built a dummy `Film`** (Opus 12): `linearToRgb8` and `writeLinear` take `(W, H, lin)`;
+  `filmToRgb8` and `writeFilm` call them after reducing a film.
+- **loom's meter pass PNG-encoded a scratch image** (Opus 13): a `.ppm` scratch, 0.13 s against 0.25 s a 1080p
+  frame. (A meter-only mode would take it to about 0.05 s; not built: a new command for ~10 s on a 120-frame shot.)
+- **parse_all_scenes' solo retry hid concurrency regressions** (Opus 14): a scene that fails in the parallel pass
+  and loads alone is its own category, with its first error, in the output and `--against`.
+- **clean_outputs.py imported numpy through tools/pfm.py** (Fable 4): the names are in `tools/sidecars.py`,
+  standard library only. **Its `+ (".pfm",)` was dead** (Fable 12): removed.
+- **check_bitid dropped a case whose tag did not end in its device** (Fable 11): selected by the case's `-device`,
+  every case required to name one.
+- **`.guides-noisy.txt` was spelled in four places** (Fable 13): `noisyGuidesMarker` / `guidesClean`.
+- **VERSION** (Opus 8, Fable 10): 12b9369 and aac39a1 should each have bumped; this round is 0.478.0. Removing
+  `-no-denoise` breaks no user: it came in 0.475.4 and the last release is v0.467.4.
+
 ## DONE (2026-12-13, 0.477.0): REVIEW-B17 — what the Opus and Fable (xhigh) reviews of 21ee8be..2b02c41 found, after the user's decision to simplify the develop record
 
 The reviews (`scraps/_review_batch17_opus.txt`, `_fable.txt`) found some thirty issues, most of them in the machinery

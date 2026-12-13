@@ -150,7 +150,11 @@ auto-exposes on its own, which flickers where a bright highlight moves, so it re
 `-hdr` and afterwards re-tones every frame's PNG from its PFM at the median of the frames' own
 auto-exposure levels (`stabilize_exposure`, through `ftrace -topng <frame>.pfm <frame>.png
 -exposure-anchor <median>`; each frame's tone note then records that level). No photon is traced
-again. `stabilize_exposure(pngs)` does the same for any `-hdr` sequence already rendered.
+again. `stabilize_exposure(pngs)` does the same for any `-hdr` sequence already rendered by ftrace
+0.478.0 or later, whose tone notes name the PNG each PFM was developed into. A sequence is stabilized
+whole or not at all: if any frame lacks its own PFM (rendered without `-hdr`, by an older ftrace, or
+its PNG written since by a render without `-hdr`), no frame is re-toned and the frames are listed;
+`render_range(..., skip_existing=True)` renders those again, with `-hdr`.
 
 Two things to know if the loop must be **seamless**:
 

@@ -188,28 +188,42 @@ def test_a_shot_servers_own_status_file_wins_over_the_shots_flags(monkeypatch):
         server.status.unlink()
 
 
-def _fake_sequence(tmp_path, n=3, pfm=True):
-    """`n` frames, each with a -hdr PFM beside it when `pfm`, and a stand-in ftrace.exe; returns (pngs, ftrace)."""
+def _note(png, *, absolute=False, image=True, extra=""):
+    """The tone note ftrace writes beside `png`'s PFM: the default tone (absolute exposure if `absolute`), naming the
+    PNG on disk by its SHA-256 when `image` (False: a note before 0.478.0; a string: that key)."""
+    import hashlib
+    key = image if isinstance(image, str) else hashlib.sha256(png.read_bytes()).hexdigest()
+    png.with_suffix(".tone.txt").write_text(
+        "exposure 0\nshoulder 0.9\nabsolute %d\n%saovs 0\n%s" % (
+            1 if absolute else 0, ("image %s\n" % key) if image else "", extra), encoding="utf-8")
+
+
+def _fake_sequence(tmp_path, n=3, pfm=True, absolute=False):
+    """`n` frames, each with a -hdr PFM and its tone note beside it when `pfm` (absolute exposure if `absolute`),
+    and a stand-in ftrace.exe; returns (pngs, ftrace)."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     pngs = []
     for i in range(n):
         p = tmp_path / f"f{i}.png"
-        p.write_bytes(b"rendered")
+        p.write_bytes(b"rendered %d" % i)
         if pfm:
             p.with_suffix(".pfm").write_bytes(b"PF")
+            _note(p, absolute=absolute)
         pngs.append(p)
     exe = tmp_path / "ftrace.exe"
     exe.write_bytes(b"")
     return pngs, exe
 
 
-def _fake_topng(levels, *, retone=None, metered=None, stderr=""):
-    """A stand-in for `ftrace -topng <pfm> <png> -exposure-anchor <file|value>`: metering (a path) saves the
-    frame's level from `levels` (by its PFM; None: a fixed exposure, which saves none and says so) to the file at
-    full precision, as ExposureAnchorFile::save does; re-toning (a number) is recorded in `retone` as
-    (png name, value). `metered` collects the meter pass's output paths; `stderr` (with `{stem}` for the frame's
-    stem) is what every run says there."""
+def _fake_topng(levels, *, retone=None, metered=None, stderr="", seen=None):
+    """A stand-in for `ftrace -topng <pfm> <out> -exposure-anchor <file|value>`: metering (a path) saves the frame's
+    level from `levels` (by its PFM; None: a frame too dark to meter, which saves none) to the file at full
+    precision, as ExposureAnchorFile::save does; re-toning (a number) is recorded in `retone` as (png name, value).
+    `metered` collects the meter pass's output paths; `stderr` (with `{stem}` for the frame's stem) is what every
+    run says there; `seen` collects each call's (command, keyword arguments)."""
     def run(cmd, **kw):
+        if seen is not None:
+            seen.append((cmd, kw))
         pfm, out, arg = Path(cmd[2]), Path(cmd[3]), cmd[cmd.index("-exposure-anchor") + 1]
         err = stderr.format(stem=str(pfm.with_suffix("")))
         try:
@@ -224,10 +238,8 @@ def _fake_topng(levels, *, retone=None, metered=None, stderr=""):
             metered.append(out)
         out.write_bytes(b"metered")
         level = levels[pfm.stem]
-        if level is None:
-            return subprocess.CompletedProcess(cmd, 0, "[topng] -exposure-anchor is not used: the render's "
-                                                        "exposure is absolute, a fixed gain\n", err)
-        Path(arg).write_text("%.17g\n" % level, encoding="utf-8")
+        if level is not None:
+            Path(arg).write_text("%.17g\n" % level, encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, "", err)
     return run
 
@@ -247,9 +259,9 @@ def test_stabilize_exposure_retones_every_frame_from_its_pfm_at_the_median(tmp_p
     assert float((tmp_path / "anchor.txt").read_text(encoding="utf-8")) == shared
 
 
-def test_stabilize_meters_into_a_scratch_png_never_the_frames_own(tmp_path, monkeypatch):
-    """The meter pass develops each frame at its own level into a scratch PNG, deleted at once: a re-tone that then
-    fails leaves the frame's PNG as its render wrote it."""
+def test_stabilize_meters_into_a_scratch_ppm_never_the_frames_own(tmp_path, monkeypatch):
+    """The meter pass develops each frame at its own level into a scratch PPM (no PNG compression for an image no one
+    looks at), deleted at once: a re-tone that then fails leaves the frame's PNG as its render wrote it."""
     from loom import drive
     pngs, exe = _fake_sequence(tmp_path)
     metered = []
@@ -263,38 +275,135 @@ def test_stabilize_meters_into_a_scratch_png_never_the_frames_own(tmp_path, monk
 
     monkeypatch.setattr(drive.subprocess, "run", run)
     drive.stabilize_exposure(pngs, quiet=True, ftrace=exe)
-    assert len(metered) == 3
+    assert len(metered) == 3 and all(m.suffix == ".ppm" for m in metered)
     assert all(m not in pngs and not m.exists() for m in metered)
-    assert all(p.read_bytes() == b"rendered" for p in pngs)
+    assert all(p.read_bytes() == b"rendered %d" % i for i, p in enumerate(pngs))
 
 
-def test_frames_without_a_pfm_keep_their_own_exposure(tmp_path, monkeypatch, capsys):
+def test_a_sequence_with_a_frame_without_its_pfm_is_not_stabilized_at_all(tmp_path, monkeypatch, capsys):
+    """Stabilized whole or not at all (batch 18's Opus 5 / Fable 1): when any frame lacks its PFM -- rendered before
+    -hdr was added, say -- no frame is re-toned, and the frames and the remedy are said, loudly, under `quiet` too."""
     from loom import drive
-    pngs, exe = _fake_sequence(tmp_path / "none", pfm=False)
-    monkeypatch.setattr(drive.subprocess, "run", lambda *a, **k: pytest.fail("nothing to run"))
-    assert drive.stabilize_exposure(pngs, ftrace=exe) is None
-    assert "no -hdr PFMs" in capsys.readouterr().out
     pngs, exe = _fake_sequence(tmp_path / "some")
     pngs[1].with_suffix(".pfm").unlink()
-    retone = []
-    monkeypatch.setattr(drive.subprocess, "run", _fake_topng({"f0": 0.01, "f2": 0.02}, retone=retone))
-    drive.stabilize_exposure(pngs, ftrace=exe)
-    assert "1 of 3 frames have no -hdr PFM" in capsys.readouterr().out
-    assert sorted(n for n, _ in retone) == ["f0.png", "f2.png"]
+    pngs[1].with_suffix(".tone.txt").unlink()
+    monkeypatch.setattr(drive.subprocess, "run", lambda *a, **k: pytest.fail("nothing is metered or re-toned"))
+    assert drive.stabilize_exposure(pngs, ftrace=exe, quiet=True) is None
+    out = capsys.readouterr().out
+    assert "WARNING not stabilizing: 1 of 3 frame(s)" in out and "f1.png: no -hdr PFM beside it" in out
+    assert "render_range" in out and "skip_existing" in out
+    pngs, exe = _fake_sequence(tmp_path / "none", pfm=False)
+    assert drive.stabilize_exposure(pngs, ftrace=exe, quiet=True) is None
+    assert "3 of 3 frame(s)" in capsys.readouterr().out
 
 
-def test_an_absolute_exposure_sequence_has_nothing_to_stabilize(tmp_path, monkeypatch, capsys):
-    """Absolute exposure reads no level: its frames share one fixed gain already. That is said, not warned of, and
-    under `quiet` not at all; nothing is re-toned."""
+def test_a_pfm_its_png_was_not_developed_from_is_not_used(tmp_path, monkeypatch, capsys):
+    """A PFM belongs to its PNG only when its tone note names that very PNG by its SHA-256 (batch 18's Opus 2 /
+    Fable 5): a PNG a later render without -hdr wrote beside an earlier render's PFM, and a note from before 0.478.0,
+    which names none, are passed over -- and so, the sequence being whole or nothing, is every frame."""
+    from loom import drive
+    pngs, exe = _fake_sequence(tmp_path)
+    pngs[0].write_bytes(b"a later render, without -hdr")        # its PFM and note are the earlier render's
+    _note(pngs[2], image=False)                                 # a 0.477.0 note
+    monkeypatch.setattr(drive.subprocess, "run", lambda *a, **k: pytest.fail("nothing is metered or re-toned"))
+    assert drive.stabilize_exposure(pngs, ftrace=exe, quiet=True) is None
+    out = capsys.readouterr().out
+    assert "f0.png: it is not the image its PFM's tone note describes" in out
+    assert "f2.png: its PFM's tone note does not say which image it describes (a render before 0.478.0)" in out
+    assert pngs[0].read_bytes() == b"a later render, without -hdr"
+
+
+def test_render_range_renders_again_a_finished_frame_without_its_pfm_when_it_stabilizes(tmp_path, monkeypatch):
+    """skip_existing takes a frame for done only with the PFM its PNG was developed from, when render_range is to
+    stabilize (batch 18's Opus 5 / Fable 1): a sequence resumed across the change to -hdr PFMs renders what it lacks.
+    Without stabilizing, the frame is done."""
+    from loom import drive
+    rendered = []
+
+    class Runner:
+        def __init__(self, ftrace, common):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def describe(self, args):
+            return " ".join(str(a) for a in args)
+
+        def frame(self, args, stop):
+            png = Path(args[args.index("-o") + 1])
+            rendered.append(png.name)
+            png.write_bytes(b"rendered")
+            png.with_suffix(".pfm").write_bytes(b"PF")
+            _note(png)
+            Path(str(png) + ".ftbuf").write_bytes(drive._FTBUF_MAGIC + b"\0" * 12 + (1).to_bytes(8, "little"))
+            return 0, False
+
+        def failed(self):
+            pass
+
+    monkeypatch.setattr(drive, "_ShotServer", Runner)
+    monkeypatch.setattr(drive, "stabilize_exposure", lambda *a, **k: None)
+    out = tmp_path / "shot"
+    kw = dict(outdir=out, ftrace=tmp_path / "f.exe", window=False, extra_args=["-spp", "1"])
+    drive.render_range(_scene(), 2, **kw)
+    assert rendered == ["loom000.png", "loom001.png"]
+    # Frame 1 as a loom before 0.478.0 left it: finished (its checkpoint holds 1 spp), its PFM's note naming no image.
+    _note(out / "loom001.png", image=False)
+    rendered.clear()
+    drive.render_range(_scene(), 2, skip_existing=True, stabilize=False, **kw)
+    assert rendered == []
+    drive.render_range(_scene(), 2, skip_existing=True, **kw)
+    assert rendered == ["loom001.png"]
+
+
+def test_a_fixed_exposure_is_read_from_the_note_and_not_metered(tmp_path, monkeypatch, capsys):
+    """Absolute exposure (or a fixed gain) reads no level: its frames share one fixed gain already. The tone note says
+    so (`absolute 1`), so they are not run through -topng at all (batch 18's Opus 7 / Fable 6: not told by what
+    ftrace prints). That is said, not warned of, and under `quiet` not at all; nothing is re-toned."""
+    from loom import drive
+    pngs, exe = _fake_sequence(tmp_path, absolute=True)
+    monkeypatch.setattr(drive.subprocess, "run", lambda *a, **k: pytest.fail("a fixed exposure is not metered"))
+    assert drive.stabilize_exposure(pngs, ftrace=exe) is None
+    out = capsys.readouterr().out
+    assert "nothing to stabilize" in out and "WARNING" not in out
+    assert drive.stabilize_exposure(pngs, ftrace=exe, quiet=True) is None
+    assert capsys.readouterr().out == ""
+
+
+def test_an_all_dark_sequence_is_said_to_be_dark(tmp_path, monkeypatch, capsys):
+    """Frames too dark to meter (ftrace saves no level, and exits 0): said as that, not as a failure to meter."""
     from loom import drive
     pngs, exe = _fake_sequence(tmp_path)
     retone = []
     monkeypatch.setattr(drive.subprocess, "run", _fake_topng({"f0": None, "f1": None, "f2": None}, retone=retone))
     assert drive.stabilize_exposure(pngs, ftrace=exe) is None
     out = capsys.readouterr().out
-    assert "nothing to stabilize" in out and "WARNING" not in out and not retone
+    assert "f0.png, f1.png, f2.png: too dark to meter" in out and "could not meter" not in out and not retone
+
+
+def test_a_level_that_could_not_be_saved_is_a_failure_not_a_dark_frame(tmp_path, monkeypatch, capsys):
+    """-topng that cannot save the level it metered fails (0.478.0); stabilize takes that as a frame it could not
+    meter -- and so re-tones none -- not as a dark one, which would be re-toned (batch 18's Opus 7)."""
+    from loom import drive
+    pngs, exe = _fake_sequence(tmp_path)
+    fake = _fake_topng({"f0": 0.01, "f1": 0.02, "f2": 0.03})
+    retone = []
+
+    def run(cmd, **kw):
+        if Path(cmd[2]).stem == "f1" and not cmd[-1][0].isdigit():
+            return subprocess.CompletedProcess(cmd, 1, "", "error: could not write exposure anchor to x\n")
+        if cmd[-1][0].isdigit():
+            retone.append(Path(cmd[3]).name)
+        return fake(cmd, **kw)
+
+    monkeypatch.setattr(drive.subprocess, "run", run)
     assert drive.stabilize_exposure(pngs, ftrace=exe, quiet=True) is None
-    assert capsys.readouterr().out == ""
+    out = capsys.readouterr().out
+    assert "WARNING could not meter f1.png" in out and not retone
 
 
 def test_stabilize_warns_when_no_frame_could_be_metered(tmp_path, monkeypatch, capsys):
@@ -304,7 +413,7 @@ def test_stabilize_warns_when_no_frame_could_be_metered(tmp_path, monkeypatch, c
         cmd, 1, "", "error: -topng converts .ppm and .ftbuf inputs; got 'x.pfm'.\n"))
     assert drive.stabilize_exposure(pngs, quiet=True, ftrace=exe) is None
     out = capsys.readouterr().out
-    assert "WARNING could not meter any frame" in out and out.count("-topng converts") == 2   # and summed up
+    assert "WARNING could not meter f0.png, f1.png, f2.png" in out and out.count("-topng converts") == 2
     assert "2 more frame(s) said the same" in out
 
 
@@ -319,6 +428,33 @@ def test_stabilize_prints_what_topng_says_once_with_the_frames_that_said_it(tmp_
     out = capsys.readouterr().out
     assert out.count("unknown key 'future'") == 2                    # once, and once summed up
     assert "2 more frame(s) said the same" in out
+
+
+def test_stabilize_hands_ftrace_absolute_paths_and_reads_it_as_utf8(tmp_path, monkeypatch):
+    """ftrace runs in the repo root, so a relative frame path from another working directory would name another file
+    there (batch 18's Fable 9): every path it is given is absolute. Its output is UTF-8, which every run reads as
+    such, a byte that is not replaced rather than an error (Fable 7)."""
+    from loom import drive
+    pngs, exe = _fake_sequence(tmp_path / "seq")
+    seen = []
+    monkeypatch.setattr(drive.subprocess, "run", _fake_topng({"f0": 0.01, "f1": 0.02, "f2": 0.03}, seen=seen))
+    monkeypatch.chdir(tmp_path)
+    shared = drive.stabilize_exposure([os.path.join("seq", p.name) for p in pngs], quiet=True, ftrace=exe)
+    assert shared == 0.02 and len(seen) == 6
+    for cmd, kw in seen:
+        assert all(Path(cmd[i]).is_absolute() for i in (2, 3))
+        assert kw.get("cwd") == str(drive.repo_root())
+        assert kw.get("encoding") == "utf-8" and kw.get("errors") == "replace"
+
+
+def test_ftrace_output_that_is_not_cp1252_is_read(tmp_path):
+    """What ftrace prints is UTF-8: a path under `guïdes` or with an `Á` (0xC3 0x81, a byte cp1252 leaves undefined)
+    comes back as written, and stray bytes are replaced, not raised on (batch 18's Fable 7)."""
+    from loom import drive
+    said = "warning: C:/guïdes/Á/漢字/f.tone.txt"
+    code = "import sys; sys.stderr.buffer.write(%r.encode('utf-8') + bytes([0xff]))" % said
+    r = drive._run_ftrace([sys.executable, "-c", code])
+    assert r.returncode == 0 and r.stderr.startswith(said)
 
 
 def test_render_range_renders_the_frames_with_hdr_when_it_stabilizes(tmp_path, monkeypatch):

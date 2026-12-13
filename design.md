@@ -8320,9 +8320,20 @@ as the one at fault.
   **Repair path for already-rendered sequences** — `loom.stabilize_exposure(pngs)`
   (`tools/loom/loom/drive.py`) works off each frame's `-hdr` PFM, which is the render's final linear
   image (post-denoise, the seen sky in it, pre-exposure), so re-toning it is exact with no denoiser
-  run again. It meters each PFM once through ftrace (`_frame_level`: `-topng <pfm> <scratch png>
-  -exposure-anchor <scratch file>`, whose `ExposureAnchorFile` saves the level `filmToRgb8`'s
-  `autoExposureOf` chose at `%.17g` -- ftrace's arithmetic, at full precision), takes the **median**
+  run again. A PFM is the frame's only when its tone note's `image` line is the SHA-256 of the PNG on
+  disk (`_hdr_source`, 0.478.0): a PNG a later render wrote without `-hdr` beside an earlier render's
+  PFM is not, and neither is one whose note predates the key. The sequence is stabilized **whole or
+  not at all**: one frame without its PFM, or one that cannot be metered, and no frame is re-toned,
+  the frames and the reason printed whatever `quiet` says -- part of a sequence moved to the shared
+  level beside the rest at its own flickers where they meet, which is the artifact this removes; and
+  `render_range`'s `skip_existing` takes a finished frame without its PFM for not done when it is to
+  stabilize. A frame its note says is at a fixed exposure (`absolute 1`, a `gain`) is not metered.
+  The rest are metered once each through ftrace (`_frame_level`: `-topng <pfm> <scratch ppm>
+  -exposure-anchor <scratch file>`, whose `ExposureAnchorFile` saves the level `linearToRgb8`'s
+  `autoExposureOf` chose at `%.17g` -- ftrace's arithmetic, at full precision; a PPM because its
+  bytes go out as they are, where a PNG's compression was half the pass's time, 0.25 s against
+  0.13 s a 1080p frame; a level it cannot save fails the run, so a frame that exits 0 with none is
+  one under 1 % lit), takes the **median**
   across the sequence, and re-tones every frame at it (`-topng <pfm> <png> -exposure-anchor
   <repr(median)>`), each keeping its note's compensation, knee and absolute flag. `-topng` of a PFM
   into the PNG beside it writes the note again, with the level and the note's AOV record, and not the
@@ -8336,8 +8347,10 @@ as the one at fault.
   PFMs (milliseconds a frame, no photons re-flown), and `render_range(..., stabilize=True)`
   (the default) renders the frames with `-hdr` and runs it after the last frame. A frame at a fixed
   exposure (absolute, or a gain) reads no level and keeps it; a sequence of only those has nothing to
-  stabilize, which is said, not warned of. `-topng`'s stderr is printed, each warning once with the
-  number of other frames that said it (`_Warnings`), quiet or not. *(Before 0.477.0 it re-developed
+  stabilize, and so has one too dark to meter, which is said, not warned of. Every path is made
+  absolute first (ftrace runs in the repo root), and ftrace's output is read as UTF-8. `-topng`'s
+  stderr is printed, each warning once with the number of other frames that said it (`_Warnings`),
+  quiet or not. *(Before 0.477.0 it re-developed
   each frame's checkpoint, which then had to record and repeat the render's denoisers, guides and
   sky, and asked the binary its version to know which it could; see the checkpoint format above.)*
 - **The tone map's highlight shoulder (0.475.0).** The 8-bit tone map is exposure → shoulder →

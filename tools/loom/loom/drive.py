@@ -19,6 +19,7 @@ Design notes:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import shutil
@@ -214,6 +215,11 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
     kept.  When the budget is not spp-based there is no completeness test available,
     so existence is all we have and the fact is logged rather than hidden.
 
+    With ``stabilize``, a finished frame is done only with the ``-hdr`` PFM its PNG was
+    developed from beside it (:func:`_hdr_source`): one rendered without it (with an
+    ftrace before 0.478.0, or with ``stabilize=False``) is rendered again, since a sequence
+    is stabilized whole or not at all.
+
     ``skip_existing`` still cannot tell a *stale* frame from a fresh one — clear the
     directory when the scene changes.
 
@@ -287,15 +293,23 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
             # one has nothing else to go by.
             stopped_mark = Path(str(png) + ".stopped")
             if skip_existing and png.is_file() and png.stat().st_size > 0:
-                if (have is not None and have >= want) if want is not None else not stopped_mark.exists():
+                finished = (have is not None and have >= want) if want is not None else not stopped_mark.exists()
+                # A finished frame without the PFM its PNG was developed from cannot be stabilized, and a sequence
+                # is stabilized whole or not at all: rendered again, with -hdr.
+                lacks = _hdr_source(png)[1] if finished and stabilize else ""
+                if finished and not lacks:
                     if stopped_mark.exists():
                         stopped_mark.unlink()
                     print(f"{tag}: {png.name} done, skipping", flush=True)
                     pngs.append(png)
                     continue
-                print(f"{tag}: {png.name} is INCOMPLETE "
-                      f"({'no checkpoint' if have is None else f'{have}/{want} spp'}), "
-                      f"re-rendering", flush=True)
+                if lacks:
+                    print(f"{tag}: {png.name} is finished, but stabilizing needs its -hdr PFM ({lacks}): "
+                          f"re-rendering", flush=True)
+                else:
+                    print(f"{tag}: {png.name} is INCOMPLETE "
+                          f"({'no checkpoint' if have is None else f'{have}/{want} spp'}), "
+                          f"re-rendering", flush=True)
             own0 = ["-in", str(fp), "-o", str(png), "-frame-label", f"frame {k + 1}/{frames}"]
             for attempt in range(retries + 1):
                 # Continue from whatever the sidecar holds rather than discarding it.  A
@@ -438,7 +452,8 @@ class _ShotServer:
         self.read_to = 0
         self.p = subprocess.Popen([str(self.ftrace), "-serve", *self.common, "-serve-status", str(self.status),
                                    "-stop-exit", str(_STOPPED)],
-                                  cwd=str(repo_root()), stdin=subprocess.PIPE, text=True, encoding="utf-8")
+                                  cwd=str(repo_root()), stdin=subprocess.PIPE, text=True, encoding="utf-8",
+                                  errors="replace")
 
     def _ended(self) -> int:
         """The server, which has ended, let go: its exit code."""
@@ -607,20 +622,101 @@ class _Warnings:
                 print(f"[loom] exposure: ... and {len(said) - 1} more frame(s) said the same: {key}", flush=True)
 
 
+def _run_ftrace(cmd: Sequence[str]) -> subprocess.CompletedProcess:
+    """Run an ftrace utility command (a ``-topng``) to its end in the repo root, its output captured and read as the
+    UTF-8 ftrace writes it -- a byte that is not UTF-8 replaced, never an error that ends the caller."""
+    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          cwd=str(repo_root()))
+
+
+def _tone_note(pfm: os.PathLike) -> Optional[dict]:
+    """The tone note ftrace writes beside a ``-hdr`` PFM (``<stem>.tone.txt``; main.cpp writeToneNote), as a dict of
+    its ``key value`` lines (strings, ``#`` starting a comment), or ``None`` when there is none. Among its keys:
+    ``absolute`` (1: a fixed sensor gain, no auto-exposure), ``gain`` (a fixed multiplier), ``anchor`` (the level a
+    lock developed the image at) and ``image`` (0.478.0: the SHA-256 of the image file it was developed into)."""
+    try:
+        text = Path(pfm).with_suffix(".tone.txt").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    note = {}
+    for line in text.splitlines():
+        words = line.split("#", 1)[0].split()
+        if len(words) >= 2:
+            note[words[0]] = words[1]
+    return note
+
+
+def _note_number(note: dict, key: str) -> float:
+    """``key``'s number in a tone note, 0 when it has none (ftrace writes a default key only where it is not 0)."""
+    try:
+        return float(note.get(key, 0))
+    except ValueError:
+        return 0.0
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _hdr_source(png: os.PathLike) -> Tuple[Optional[Path], str]:
+    """The ``-hdr`` PFM a frame's image was developed from: ``(its path, "")`` when the PFM beside ``png`` belongs to
+    it -- the tone note beside the PFM records the SHA-256 of the very image file on disk (0.478.0) -- else
+    ``(None, why not)``. A PFM that does not belong is an earlier render's: a later render without ``-hdr`` (or
+    ``-topng`` of a checkpoint) wrote the image and left the PFM, and re-toning it would put that older image in the
+    frame's place."""
+    png = Path(png)
+    pfm = png.with_suffix(".pfm")
+    if not pfm.is_file():
+        return None, "no -hdr PFM beside it"
+    try:
+        note = _tone_note(pfm)
+    except OSError as e:
+        return None, f"its PFM's tone note cannot be read ({e})"
+    if note is None:
+        return None, "its PFM has no tone note (a render before 0.477.0)"
+    if "image" not in note:
+        return None, "its PFM's tone note does not say which image it describes (a render before 0.478.0)"
+    try:
+        have = _sha256(png)
+    except FileNotFoundError:
+        return None, "the frame's image is missing"
+    except OSError as e:
+        return None, f"its image cannot be read ({e})"
+    if have != note["image"].lower():
+        return None, ("it is not the image its PFM's tone note describes: something wrote it since (a render "
+                      "without -hdr, say), so the PFM is an older image")
+    return pfm, ""
+
+
+def _frame_list(pngs: Sequence[Path], most: int = 6) -> str:
+    """Frames by name, the first ``most`` of them and how many more."""
+    names = [p.name for p in pngs]
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
+
+
 def _frame_level(ftrace: Path, pfm: Path, png: Path, warnings: _Warnings) -> Tuple[str, Optional[float]]:
     """Meter one frame from its ``-hdr`` PFM: the auto-exposure level its image asks for, by ftrace's own
-    auto-exposure (``-topng <pfm> <scratch png> -exposure-anchor <scratch file>``, which meters the image and saves
-    the level it chose, at full precision, to the file). Into a scratch PNG in a temporary directory, deleted at
-    once: the frame's own PNG and note are not touched until the shared level is known.
+    auto-exposure (``-topng <pfm> <scratch ppm> -exposure-anchor <scratch file>``, which meters the image and saves
+    the level it chose, at full precision, to the file, and fails when it cannot save it). Into a scratch image in a
+    temporary directory, deleted at once: the frame's own PNG and note are not touched until the shared level is
+    known. A PPM, which is written as it is: the image is not looked at, and a PNG's compression would cost the pass
+    half its time (0.25 s against 0.13 s a 1080p frame, measured).
 
-    Returns ``("level", v)``; ``("fixed", None)`` for a frame developed at a fixed exposure -- absolute exposure (the
-    scene rates its lights in watts or lumens) or a fixed gain -- which reads no level; ``("dark", None)`` for one
-    with too little of it lit to ask for a level (ftrace shows such a frame at exposure 1); ``("failed", None)``
-    when ``-topng`` failed (its say is in ``warnings``)."""
+    Returns ``("level", v)``; ``("fixed", None)`` for a frame its tone note says was developed at a fixed exposure --
+    absolute exposure (the scene rates its lights in watts or lumens) or a fixed gain -- which reads no level, and is
+    not metered; ``("dark", None)`` for one with too little of it lit to ask for a level (under 1 %: ftrace shows such
+    a frame at exposure 1 and saves none); ``("failed", None)`` when ``-topng`` failed (its say is in ``warnings``)."""
+    note = _tone_note(pfm) or {}
+    if _note_number(note, "gain") > 0 or _note_number(note, "absolute") != 0:
+        return "fixed", None
     with tempfile.TemporaryDirectory(prefix="loom_meter_") as tmp:
-        scratch, level = Path(tmp) / png.name, Path(tmp) / "level.txt"
-        r = subprocess.run([str(ftrace), "-topng", str(pfm), str(scratch), "-exposure-anchor", str(level)],
-                           capture_output=True, text=True, cwd=str(repo_root()))
+        scratch, level = Path(tmp) / (png.stem + ".ppm"), Path(tmp) / "level.txt"
+        r = _run_ftrace([ftrace, "-topng", pfm, scratch, "-exposure-anchor", level])
         text = level.read_text(encoding="utf-8") if level.is_file() else ""
         warnings.add(png, r.stderr, (scratch, level, tmp))
     if r.returncode != 0:
@@ -631,7 +727,7 @@ def _frame_level(ftrace: Path, pfm: Path, png: Path, warnings: _Warnings) -> Tup
         v = 0.0
     if v > 0.0 and math.isfinite(v):
         return "level", v
-    return ("fixed" if "is not used:" in (r.stdout or "") else "dark"), None
+    return "dark", None
 
 
 def stabilize_exposure(pngs: Sequence[os.PathLike], *,
@@ -670,27 +766,44 @@ def stabilize_exposure(pngs: Sequence[os.PathLike], *,
     dark.  The median leaves the typical frame's exposure exactly where it already was
     and pulls only the outliers into line.
 
-    A frame with no PFM (rendered without ``-hdr``) keeps its own exposure, and so does one
-    developed at a fixed exposure (absolute exposure, or a fixed gain); a sequence of those
-    alone has nothing to stabilize, which is said, not warned of. ``ftrace`` is the binary
-    to develop with (default :func:`find_ftrace`): one from 0.477.0 on, which develops a PFM.
-    What ``-topng`` says on stderr is printed, each warning once (``_Warnings``), ``quiet``
-    or not.
+    A sequence is stabilized whole or not at all: part of it moved to the shared level beside
+    the rest at its own would flicker where they meet, which is what this is for. So every frame
+    needs the PFM its PNG was developed from (:func:`_hdr_source`: the PFM's tone note names the
+    very PNG on disk), and when one has none -- rendered without ``-hdr``, by a build before
+    0.478.0, or its PNG written since by a render without ``-hdr`` -- nothing is re-toned, and
+    the frames and the reason are printed, ``quiet`` or not; so is a frame that cannot be
+    metered. ``render_range`` renders with ``-hdr`` when it stabilizes, and with
+    ``skip_existing=True`` renders again just the frames that lack their PFM. A frame developed
+    at a fixed exposure (absolute exposure, or a fixed gain; its note says) keeps it, and a
+    frame too dark to meter takes the shared level; a sequence of those alone has nothing to
+    share, which is said, not warned of. ``ftrace`` is the binary to develop with (default
+    :func:`find_ftrace`): one from 0.478.0 on. The paths are made absolute first: ftrace runs
+    in the repo root. What ``-topng`` says on stderr is printed, each warning once
+    (``_Warnings``), ``quiet`` or not.
 
     Returns the shared anchor, or ``None`` if there was none to share.
     """
     ftrace = Path(ftrace) if ftrace is not None else find_ftrace()
     warn = _Warnings()
-    frames = [Path(p) for p in pngs]
-    usable = [(p, p.with_suffix(".pfm")) for p in frames if p.with_suffix(".pfm").is_file()]
-    if not usable:
-        if not quiet:
-            print("[loom] exposure: no -hdr PFMs beside the frames, leaving them as rendered "
-                  "(render with -hdr to enable this)", flush=True)
+    frames = [Path(os.path.abspath(p)) for p in pngs]
+    usable, lacking = [], {}
+    for png in frames:
+        pfm, why = _hdr_source(png)
+        if pfm is None:
+            lacking.setdefault(why, []).append(png)
+        else:
+            usable.append((png, pfm))
+    if lacking:
+        n = sum(len(v) for v in lacking.values())
+        print(f"[loom] exposure: WARNING not stabilizing: {n} of {len(frames)} frame(s) have no -hdr PFM of their "
+              f"own to re-tone from, and a sequence is stabilized whole or not at all (part of it at the shared "
+              f"level beside the rest at its own would flicker where they meet). Every frame is left as rendered.",
+              flush=True)
+        for why, which in lacking.items():
+            print(f"[loom] exposure:   {_frame_list(which)}: {why}", flush=True)
+        print("[loom] exposure:   render_range renders a frame with -hdr when it stabilizes, and with "
+              "skip_existing=True renders again just the frames without their PFM", flush=True)
         return None
-    if len(usable) < len(frames) and not quiet:
-        print(f"[loom] exposure: {len(frames) - len(usable)} of {len(frames)} frames have no -hdr PFM "
-              f"and keep their own exposure", flush=True)
 
     if not quiet:
         print(f"[loom] exposure: metering {len(usable)} frames…", flush=True)
@@ -698,16 +811,23 @@ def stabilize_exposure(pngs: Sequence[os.PathLike], *,
     for png, pfm in usable:
         kind, v = _frame_level(ftrace, pfm, png, warn)
         kinds[kind].append((png, pfm, v))
+    if kinds["failed"]:
+        warn.close()
+        print(f"[loom] exposure: WARNING could not meter {_frame_list([p for p, _, _ in kinds['failed']])} "
+              f"(ftrace's say above), and a sequence is stabilized whole or not at all: every frame is left as "
+              f"rendered", flush=True)
+        return None
     if not kinds["level"]:
         warn.close()
-        if kinds["fixed"] and not kinds["failed"]:
-            if not quiet:
+        if not quiet:
+            if kinds["dark"]:
+                print(f"[loom] exposure: {_frame_list([p for p, _, _ in kinds['dark']])}: too dark to meter (under 1 % "
+                      f"of the image lit){', the rest at a fixed exposure' if kinds['fixed'] else ''}, so there is no "
+                      f"level to share: the frames are left as rendered", flush=True)
+            else:
                 print("[loom] exposure: the frames are developed at a fixed exposure (absolute exposure: the "
                       "scene rates its lights in watts or lumens), which they share already: nothing to "
                       "stabilize", flush=True)
-        else:
-            print("[loom] exposure: WARNING could not meter any frame (ftrace's say above), so the frames are "
-                  "left as rendered, each at its own exposure", flush=True)
         return None
     if kinds["fixed"] and not quiet:
         print(f"[loom] exposure: {len(kinds['fixed'])} frame(s) are developed at a fixed exposure and keep it",
@@ -727,8 +847,7 @@ def stabilize_exposure(pngs: Sequence[os.PathLike], *,
     # PFM's floats are what the others are made from), and a dark one too, which then shows at the shared level.
     n_re = 0
     for png, pfm, _ in kinds["level"] + kinds["dark"]:
-        r = subprocess.run([str(ftrace), "-topng", str(pfm), str(png), "-exposure-anchor", repr(shared)],
-                           capture_output=True, text=True, cwd=str(repo_root()))
+        r = _run_ftrace([ftrace, "-topng", pfm, png, "-exposure-anchor", repr(shared)])
         warn.add(png, r.stderr)
         if r.returncode != 0:
             print(f"[loom] exposure: WARNING re-tone failed for {png.name} "

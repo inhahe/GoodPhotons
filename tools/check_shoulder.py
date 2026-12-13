@@ -83,8 +83,8 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      input (a PFM's, a checkpoint's); -hdr writes no PFM over one already there -- so -topng of a
      checkpoint over the render's own image with -hdr is refused, its PNG, PFM and note untouched --
      and where none is, a checkpoint's note says nothing of the AOVs; a render's note names its PNG by
-     the file's SHA-256, a PFM is not re-toned over a PNG a later render wrote without -hdr, and
-     -denoise-shot's note names its PNG;
+     the file's SHA-256, a PFM is not re-toned over a PNG a later render wrote without -hdr (and loom's
+     stabilize_exposure re-tones no frame of such a sequence), and -denoise-shot's note names its PNG;
      a later build's note keys survive -topng's rewrite verbatim, an unknown aov line counted; a level
      -topng cannot save fails it; -oidn-guides with -oidn-noguides is an error, and guides that cannot
      be read are, whatever the input; -stereo -hdr keeps each eye's PFM, note and AOVs, and without
@@ -783,6 +783,23 @@ def section5_0478(a, d, ck, four, modeR):
     rc, _ = run(a.exe, ["-denoise-shot", "none", ds + "/i%d.pfm", ds + "/o%d.png", "0", "0"], out=ds + "/o0")
     ck.say(rc == 0 and note_keys(ds + "/o0.png").get("image") == sha256_of(ds + "/o0.png"),
            "-denoise-shot's output note names its output PNG (exit %d)" % rc)
+    # loom's stabilize_exposure passes over a sequence one of whose PNGs its PFM does not describe, re-toning none.
+    sys.path.insert(0, os.path.join(ROOT, "tools", "loom"))
+    from loom import drive
+    st = sd + "/stab"
+    os.makedirs(st)
+    for k in range(2):
+        copy_set(f, "%s/s%d" % (st, k), (".png", ".pfm", ".tone.txt"))
+    with open(st + "/s1.png", "wb") as fh:
+        fh.write(later)                              # a later render's PNG beside s1's PFM
+
+    def stab_pngs():
+        return [open(p, "rb").read() if os.path.exists(p) else None for p in ("%s/s%d.png" % (st, k) for k in range(2))]
+    pngs0 = stab_pngs()
+    shared = drive.stabilize_exposure(["%s/s%d.png" % (st, k) for k in range(2)], quiet=True, ftrace=a.exe)
+    ck.say(shared is None and None not in pngs0 and stab_pngs() == pngs0,
+           "loom's stabilize_exposure with a frame whose PNG its PFM's note does not name: no frame re-toned")
+
     # The rest from a frame of their own, so that each check stands whatever the ones above did to `f`.
     f = sd + "/k"
     render(a.exe, four, f + ".png", ["-camera", "plain", "-checkpoint", "-hdr", "-write-aovs"] + modeR)
