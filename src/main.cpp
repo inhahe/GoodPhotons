@@ -24533,8 +24533,8 @@ static void printHelp(const char* prog) {
 "                        frame<TAB>arg<TAB>... renders with these args after the command line's\n"
 "                        (its -in dropped), and -serve-status <file> appends each such frame's\n"
 "                        exit code, stopped flag and -in to that file; a frame's load takes the\n"
-"                        last frame's include parses, world BVH and near data where their inputs\n"
-"                        are the same, unless -frame-cache off\n"
+"                        frame cache's include parses, world BVH, near data and glTF image\n"
+"                        decodes where their inputs are the same, unless -frame-cache off\n"
 "  -shot <scene.py>      render a loom file as a shot, every frame (loom.shot runs it):\n"
 "                        -frames A B, -shot-length N, -fps F, -open|-loop, -shutter O C,\n"
 "                        -motion A B KEYS, -no-motion, -name, -outdir, -mp4, -func, -no-window\n"
@@ -24554,7 +24554,8 @@ static void printHelp(const char* prog) {
         prog, prog, prog, prog, prog, prog);
 }
 
-// The flags of a -serve server's whole life, given on its command line and nowhere else: run() passes over them,
+// The flags of a -serve server's whole life, each followed by a value, given on its command line and nowhere else
+// (an entry here must take one: run() passes over the flag and the word after it): run() passes over them,
 // a frame request's own are refused, and so is a run that is no -serve with any. loom's drive.SERVER_FLAGS
 // mirrors this.
 static const char* const kServeOnlyFlags[] = {"-frame-cache", "-serve-status"};
@@ -25926,10 +25927,10 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-checkpoint")) wantCheckpointFlag = true;
         else if (!std::strcmp(argv[i], "-in") && i + 1 < argc) ++i; // handled in pre-scan
         else if (!std::strcmp(argv[i], "-serve") || serveOnlyFlag(argv[i])) {
-            // The resident loop, its status file and its frame cache: driven by main() and runServe, ignored here.
-            // (One branch, and no statement nested in it: this chain is at MSVC's nesting limit, C1061.) Each
-            // but -serve takes a value.
-            i += (argv[i][6] != '\0' && i + 1 < argc) ? 1 : 0;
+            // The resident loop and the server's own flags (kServeOnlyFlags, each with a value): driven by main()
+            // and runServe, passed over here. (One branch, and no statement nested in it: this chain is at MSVC's
+            // nesting limit, C1061.)
+            i += (serveOnlyFlag(argv[i]) && i + 1 < argc) ? 1 : 0;
         }
         // Retired in 0.79.0 along with the hand-written parser they selected. Accepted so
         // an existing script does not hit the unknown-flag error, but SAID OUT LOUD — a
@@ -32416,8 +32417,8 @@ static ServeWait serveNextLine(std::string& line) {
 // Every rendered scene reuses the *same* CLI flags (-mode/-n/-r/-window/-o/…) given
 // on the -serve command line; only the -in path is swapped per frame. Each frame is a full
 // independent render, its load made afresh but for what the frame cache (framecache.h;
-// -frame-cache on|off) holds from the last frame's, made from the same inputs: an included
-// file's parse, the world BVH, the near data. The live window is created lazily on the
+// -frame-cache on|off) holds from earlier frames', made from the same inputs: an included
+// file's parse, the world BVH, the near data, a glTF image's decode. The live window is created lazily on the
 // first frame and keeps that first frame's resolution for the session.
 //
 // A SHOT's frames (loom.shot, a process a shot): a request line `frame<TAB>arg<TAB>arg…`

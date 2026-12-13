@@ -326,7 +326,6 @@ struct ParseNode : gpda_pool::Refcounted<ParseNode> {
     // instead of forcing callers to re-derive them from the token stream.
     std::uint32_t line = 0;
     std::uint32_t col  = 0;
-    std::vector<gpda_pool::IntrusivePtr<ParseNode>> children;
     // A rule node's children as the parse collected them (a persistent list, newest first), until
     // materialize() makes them `children`: the parse completes rules on paths that die at the next token,
     // and copying each completion's children into a vector cost more than the rest of the walk. Only the
@@ -398,6 +397,12 @@ struct ParseNode : gpda_pool::Refcounted<ParseNode> {
     }
 
     std::string pretty(int indent = 0) const;
+
+private:
+    // Read through kids(); written by materialize() and by the Parser's reconstruct_lr, which builds the result.
+    std::vector<gpda_pool::IntrusivePtr<ParseNode>> children;
+    friend class Parser;
+    friend void materialize(const gpda_pool::IntrusivePtr<ParseNode>& root);
 };
 using ParseNodePtr = gpda_pool::IntrusivePtr<ParseNode>;
 

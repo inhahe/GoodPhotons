@@ -688,6 +688,7 @@ inline bool lexerSelfTest(const std::vector<LexRule>& rules) {
     }
     std::printf("[checklexer] %zu non-literal rule(s), %d pattern(s) compiled of %zu, %lld cases, %lld past the step "
                 "budget, %d differing\n", ruleCount, compiled, pats.size(), cases, budget, failures);
+    if (budget) std::printf("[checklexer] FAIL -- %lld match(es) ran past the step budget\n", budget);
     if (failures || budget) ok = false;
     if (!ok) return false;
     std::printf("[checklexer] PASS\n");
