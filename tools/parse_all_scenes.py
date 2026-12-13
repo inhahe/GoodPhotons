@@ -5,7 +5,8 @@ hold a parser change to (no scene that loaded stops loading, and what changed in
     D:/python314/python.exe -u tools/parse_all_scenes.py --out scraps/_parse_after.json --against scraps/_parse_before.json
 
 With --against, prints every scene whose outcome (loaded or not) or whose warnings and errors differ, and exits
-1 if a scene that loaded no longer does.
+1 if a scene that loaded no longer does. The scenes load six at a time; one that fails is loaded again alone, so
+the machine's memory at the time (the heaviest take gigabytes) does not decide whether it loads.
 """
 import argparse
 import glob
@@ -38,9 +39,16 @@ def main():
     ap.add_argument("--against", default="")
     a = ap.parse_args()
     scenes = sorted(glob.glob(os.path.join(ROOT, "scenes", "*.ftsl")))
+    exe = os.path.abspath(a.exe)
+    keys = [os.path.relpath(s, ROOT).replace(chr(92), "/") for s in scenes]
     with ThreadPoolExecutor(max_workers=6) as pool:
-        res = dict(zip((os.path.relpath(s, ROOT).replace(chr(92), "/") for s in scenes),
-                       pool.map(lambda s: parse(os.path.abspath(a.exe), s), scenes)))
+        res = dict(zip(keys, pool.map(lambda s: parse(exe, s), scenes)))
+    # Six loads at once can run the machine out of memory on the heaviest scenes (gallery_rain's variants take
+    # gigabytes each, beside whatever else is running), which reads as a scene that does not load -- in either run
+    # of a comparison. So each scene that failed is loaded again alone, and that result stands.
+    for k, s in zip(keys, scenes):
+        if not res[k]["ok"]:
+            res[k] = parse(exe, s)
     json.dump(res, open(a.out, "w", encoding="utf-8"), indent=1)
     print("%d scenes, %d load" % (len(res), sum(v["ok"] for v in res.values())))
     if not a.against:
