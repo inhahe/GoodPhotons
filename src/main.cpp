@@ -21757,7 +21757,10 @@ struct BatchCache {
     // grid (SurfMap::radiusOnly), so a camera that fell back to the CPU mid-batch would gather
     // nothing from it. The rest of its inputs are command-line globals, fixed for the process, so
     // they cannot vary between two cameras of one batch and are deliberately not copied here.
+    // The scene by its address AND its generation: a scene that reads `t` gets a new generation at
+    // each time (Scene::setTime), and a light side built at one time serves no camera at another.
     const Scene* scene = nullptr;
+    uint64_t     sceneGen = 0;
     long long    N = 0, spp = 0;
     int          res = 0, resY = 0, maxDepth = 0, nThreads = 0;
     bool         diffraction = false, wantBeams = false, wantSurf = false, gpu = false;
@@ -21790,14 +21793,14 @@ struct BatchCache {
 
     bool matches(const Scene* sc, long long n, long long sp, int rx, int ry, int md, int nt,
                  bool diff, bool wb, bool ws, double sr, bool g) const {
-        return valid && scene == sc && N == n && spp == sp && res == rx && resY == ry &&
-               maxDepth == md && nThreads == nt && diffraction == diff &&
+        return valid && scene == sc && sc && sceneGen == sc->generation && N == n && spp == sp && res == rx &&
+               resY == ry && maxDepth == md && nThreads == nt && diffraction == diff &&
                wantBeams == wb && wantSurf == ws && surfRadius == sr && gpu == g;
     }
     void stamp(const Scene* sc, long long n, long long sp, int rx, int ry, int md, int nt,
                bool diff, bool wb, bool ws, double sr, bool g) {
         if (!matches(sc, n, sp, rx, ry, md, nt, diff, wb, ws, sr, g)) dropEpochs();
-        scene = sc; N = n; spp = sp; res = rx; resY = ry; maxDepth = md; nThreads = nt;
+        scene = sc; sceneGen = sc ? sc->generation : 0; N = n; spp = sp; res = rx; resY = ry; maxDepth = md; nThreads = nt;
         diffraction = diff; wantBeams = wb; wantSurf = ws; surfRadius = sr; gpu = g;
         valid = true;
     }
@@ -22126,8 +22129,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         int on = 0, def = ROUTE_J, anyMedJ = 0;
         if ((anyD || anyJ) && g_noObjectModes) {
             static uint64_t saidFor = 0;   // once per scene, as every note in this block
-            if (saidFor != scene.generation) {
-                saidFor = scene.generation;
+            if (saidFor != scene.loadGeneration) {
+                saidFor = scene.loadGeneration;
                 std::printf("[ignore] per-object modes (-no-modes): mode %c renders the whole frame\n", mode);
             }
         } else if (anyD || anyJ) {
@@ -22139,8 +22142,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             const bool toJ = cameraRunsOnJ(scene, mode, cam.projection, &jCannot);
             if (jCannot) {
                 static uint64_t saidFor = 0;   // once per scene, as the banner below
-                if (saidFor != scene.generation) {
-                    saidFor = scene.generation;
+                if (saidFor != scene.loadGeneration) {
+                    saidFor = scene.loadGeneration;
                     std::printf("[mode] per-object `mode J` tags set aside: mode J cannot render this "
                                 "scene's %s, so the mode-D camera renders the whole frame in mode D\n",
                                 jCannot);
@@ -22153,8 +22156,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                     if ((md.route >= 0 ? md.route : def) == ROUTE_J) anyMedJ = 1;
                 // Once per scene, not per frame: a flyby would print it at every frame.
                 static uint64_t saidFor = 0;
-                if (on && saidFor != scene.generation) {
-                    saidFor = scene.generation;
+                if (on && saidFor != scene.loadGeneration) {
+                    saidFor = scene.loadGeneration;
                     int nm = 0, nmd = 0;
                     const int other = (def == ROUTE_J) ? ROUTE_D : ROUTE_J;
                     for (const Material& m : scene.mats) nm += (m.route == other);
@@ -22170,8 +22173,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 }
             } else {
                 static uint64_t warnedFor = 0;
-                if (warnedFor != scene.generation) {
-                    warnedFor = scene.generation;
+                if (warnedFor != scene.loadGeneration) {
+                    warnedFor = scene.loadGeneration;
                     std::fprintf(stderr, "[mode] this scene tags objects with `mode D` / `mode J`, which "
                                          "only modes D and J honour; this render is mode %c, so the "
                                          "tags are ignored.\n", mode);
@@ -28301,8 +28304,8 @@ static int run(int argc, char** argv) {
             // frame's instant, its shutter closed here.
             if (c.seesMotion(scene) && !modeSeesMotion(cmode)) {
                 static uint64_t saidFor = 0;   // once per scene, not per frame of a path
-                if (saidFor != scene.generation) {
-                    saidFor = scene.generation;
+                if (saidFor != scene.loadGeneration) {
+                    saidFor = scene.loadGeneration;
                     std::printf("[motion] camera '%s': mode %c renders the frame's instant -- only "
                                 "every mode but V sees motion so far\n", cs->name.c_str(), cmode);
                 }
@@ -28664,7 +28667,8 @@ static int run(int argc, char** argv) {
     // anchor is to be measured over frames of one locked path (lockPathGroup, below).
     // `shoulder`: its tone-map knee, for the raster meter's frames in the live window.
     struct MeterCam { Camera cam; char mode; int res; int resY; std::string name;
-                      double shoulder = kToneShoulderDefault; };
+                      double shoulder = kToneShoulderDefault;
+                      double time = 0.0; };   // its scene time (camTimeOf), at which it is metered
     std::map<int, std::vector<MeterCam>> meterPlan;   // group -> metering camera(s) (>1 = average)
     std::set<int> meterAdaptive;                      // groups whose plan is metered ADAPTIVELY
 
@@ -28791,6 +28795,8 @@ static int run(int argc, char** argv) {
             m.cam.enclosure = scene.eyeStack(m.cam.eye);   // as the frames' cameras start (below)
             m.name = cs.name;
             m.shoulder = shoulderFor(&cs);
+            // A path with no fps in a scene reading `t` has already failed the camera list.
+            if (camTimeOf) (void)camTimeOf(cs, m.time);
             return m;
         };
         // Which locked groups are actually in the render set?
@@ -31810,6 +31816,13 @@ static int run(int argc, char** argv) {
         if (mGpuOk) {
                 volCacheHostGather() = true;    // 0.310.0: the device gather marches the cache too
             bool allM = true, allPinhole = true;
+            // One map serves every frame it meters, so in a scene that reads `t` they must share
+            // one time; frames at several are metered a frame at a time below, each at its own.
+            bool oneTime = true;
+            for (int i = 0; i < kmx; ++i)
+                if (scene.readsTime() && cams[(size_t)i].time != cams[0].time) oneTime = false;
+            if (!oneTime) allM = false;
+            else scene.setTime(cams[0].time);
             for (const auto& mc : cams) {
                 if (mc.mode != 'M')    allM = false;
                 if (mc.cam.hasLens()) allPinhole = false;
@@ -31893,7 +31906,14 @@ static int run(int argc, char** argv) {
                 liveWindowPlaceholder(cams[mi].res, cams[mi].resY,
                                       "metering exposure " + std::to_string(mi + 1) + "/" +
                                       std::to_string(cams.size()) + "\xE2\x80\xA6");
-                if (conv.add(meterAnchor(cams[mi]))) break;   // adaptive early-stop once converged
+                // Each frame is metered at its own time (FTSL-TIME 36a), its camera starting in the
+                // solids around it then.
+                MeterCam mc = cams[mi];
+                if (scene.readsTime()) {
+                    scene.setTime(mc.time);
+                    mc.cam.enclosure = scene.eyeStack(mc.cam.eye);
+                }
+                if (conv.add(meterAnchor(mc))) break;   // adaptive early-stop once converged
             }
         // A stop cuts the meter short: an average of its first few frames is not the group's anchor, and an
         // -exposure-anchor file would keep it for every later invocation. Nothing is stored; the run is
@@ -32024,9 +32044,53 @@ static int run(int argc, char** argv) {
             if (rc.mode == 'M' && (rc.cam.hasLens() || (rc.cam.seesMotion(scene) && !gpuBlurM)))
                 budgetedGpuM = false;
 #endif
+    // THE FRAME'S TIME (FTSL-TIME 36a). A scene that reads `t` is put at each camera's time before
+    // it renders (Scene::setTime: the time programs' values and what was made from the fields and
+    // patterns that read them), and anything rendered once for several cameras -- mode M's photon
+    // map, an A/B flight, mode J's realizations -- serves only cameras at one time: the groups
+    // below split by time, and BatchCache keys on the scene's generation, which a time change
+    // renews. Its walks start in the solids around its eye at that time.
+    const bool sceneReadsTime = scene.readsTime();
+    auto toCamTime = [&](int i) {
+        if (!sceneReadsTime) return;
+        RenderCam& rc = toRender[(size_t)i];
+        scene.setTime(rc.time);
+        rc.cam.enclosure = scene.eyeStack(rc.cam.eye);
+    };
+    {
+        std::set<double> times;
+        bool anyPath = false;
+        for (const RenderCam& rc : toRender) { times.insert(rc.time); anyPath = anyPath || rc.flightIdx >= 0; }
+        if (sceneReadsTime) {
+            std::printf("[time] the scene reads `t`: %s. Each camera renders at its own time (%zu time%s, "
+                        "%.6g..%.6g s: a still at -at, a path's frame i at i / fps); what that list makes is "
+                        "remade at each, the rest kept.\n",
+                        scene.timeReport().c_str(), times.size(), times.size() == 1 ? "" : "s",
+                        *times.begin(), *times.rbegin());
+            if (times.size() > 1)
+                std::printf("[time] the light side is not shared across frames at different times: mode M's "
+                            "photon map, an A/B flight and mode J's realizations are made for each time "
+                            "(until FTSL-TIME stage d keys them by what moved).\n");
+            if (atGiven && anyPath)
+                std::printf("[time] -at %.6g s times the still cameras only: a path's frame i is at i / its "
+                            "fps.\n", atTime);
+        } else if (anyPath && toRender.size() > 1) {
+            std::printf("[time] the scene reads no `t`: nothing is remade per frame, and the frames share "
+                        "what they shared before.\n");
+        }
+        // -savemap / -loadmap keep ONE photon map, which a scene reading `t` cannot share across frames at
+        // different times: refused rather than storing one frame's map for all, or loading it into all.
+        if (sceneReadsTime && times.size() > 1 && (!g_pmapLoad.empty() || !g_pmapSave.empty()) &&
+            std::any_of(toRender.begin(), toRender.end(), [](const RenderCam& rc) { return rc.mode == 'M'; })) {
+            std::fprintf(stderr, "error: -savemap / -loadmap keep one photon map, and this scene reads `t`: its "
+                                 "frames at %zu different times need one each. Render one time a run "
+                                 "(-camera <one frame>, or stills at -at)\n", times.size());
+            return 1;
+        }
+    }
     // Shared forward flights, mode B's and mode A's. A flight draws one shutter time per photon for
     // all its cameras, so cameras share one only when they share a shutter, or when neither sees
-    // anything move: one flight per shutter.
+    // anything move: one flight per shutter -- and, in a scene that reads `t`, per scene time.
     std::vector<std::vector<int>> groupsB, groupsA;
     auto joinFlight = [&](std::vector<std::vector<int>>& flights, int i) {
         const Camera& c = toRender[(size_t)i].cam;
@@ -32036,6 +32100,7 @@ static int run(int argc, char** argv) {
                 const Camera& m = toRender[(size_t)j].cam;
                 fits = fits && ((c.shutterOpen == m.shutterOpen && c.shutterClose == m.shutterClose) ||
                                 (!c.seesMotion(scene) && !m.seesMotion(scene)));
+                fits = fits && (!sceneReadsTime || toRender[(size_t)i].time == toRender[(size_t)j].time);
             }
             if (fits) { f.push_back(i); return; }
         }
@@ -32168,14 +32233,29 @@ static int run(int argc, char** argv) {
     // CPU gather off a map that is redrawn between epochs. That is strictly worse on both axes,
     // so fold it back. `-savemap` / `-loadmap` pin it here regardless: they are implemented
     // only on this path, and a LOADED map is a stored realization with no trace to refresh.
-    if (groupM.size() == 1 && !g_beamFreeze && g_pmapLoad.empty() && g_pmapSave.empty()) {
-        bool gpuRoute = false;
-#ifdef HAVE_CUDA
-        // Mirrors runSharedPhotonMap's own gate exactly; if that changes, this must too.
-        gpuRoute = mGpuOk && !toRender[groupM[0]].cam.hasLens();
-#endif
-        if (!gpuRoute) { restIdx.push_back(groupM[0]); groupM.clear(); }
+    // In a scene that reads `t` a map serves only the cameras at its time: one group a time
+    // (FTSL-TIME 36a), each built and gathered at its own -- and a group of one is a lone camera,
+    // folded back by the rule above.
+    std::vector<std::vector<int>> groupsM;
+    for (int i : groupM) {
+        bool placed = false;
+        for (std::vector<int>& g : groupsM)
+            if (!sceneReadsTime || toRender[(size_t)g[0]].time == toRender[(size_t)i].time) {
+                g.push_back(i); placed = true; break;
+            }
+        if (!placed) groupsM.push_back({i});
     }
+    for (std::vector<int>& g : groupsM)
+        if (g.size() == 1 && !g_beamFreeze && g_pmapLoad.empty() && g_pmapSave.empty()) {
+            bool gpuRoute = false;
+#ifdef HAVE_CUDA
+            // Mirrors runSharedPhotonMap's own gate exactly; if that changes, this must too.
+            gpuRoute = mGpuOk && !toRender[(size_t)g[0]].cam.hasLens();
+#endif
+            if (!gpuRoute) { restIdx.push_back(g[0]); g.clear(); }
+        }
+    groupsM.erase(std::remove_if(groupsM.begin(), groupsM.end(),
+                                 [](const std::vector<int>& g) { return g.empty(); }), groupsM.end());
     std::sort(restIdx.begin(), restIdx.end());
 
     bool sharedWriteFail = false;
@@ -32188,6 +32268,7 @@ static int run(int argc, char** argv) {
     // A/B/C loop in runRender, generalised to N cameras riding one shared flight.
     auto runSharedGroup = [&](const std::vector<int>& idx, char groupMode) {
         if (idx.empty() || g_stopRequested) return;
+        for (int i : idx) toCamTime(i);        // the flight's one time (joinFlight)
         g_windowMode = modeLabel(groupMode);   // title bar shows this shared group's mode
         const int nc = (int)idx.size();
         std::vector<Camera> cams; std::vector<int> rxs, rys;
@@ -32588,6 +32669,12 @@ static int run(int argc, char** argv) {
 #endif
     auto runSharedPhotonMap = [&](const std::vector<int>& idx, int apartNo = 0, int apartOf = 0) {
         if (idx.empty() || g_stopRequested) return;
+        for (int i : idx) toCamTime(i);   // the map's one time (groupsM)
+#ifdef HAVE_CUDA
+        // A device copy of the scene at another time is not this one's (Scene::setTime renews the
+        // generation it is held by).
+        if (refreshHold && !cudaSceneHoldFits(refreshHold.get(), scene)) refreshHold.reset();
+#endif
         const bool firstCall = apartNo <= 1;
         g_windowMode = modeLabel('M');   // title bar shows the shared photon-map mode
         // Device: CPU until the GPU branch below claims it. This path never reaches
@@ -33319,7 +33406,9 @@ static int run(int argc, char** argv) {
         // no cost) unless the variable is set.
         gaDiagReport(scene);
     };
-    runSharedPhotonMap(groupM);
+    for (size_t k = 0; k < groupsM.size(); ++k)
+        if (groupsM.size() == 1) runSharedPhotonMap(groupsM[k]);
+        else runSharedPhotonMap(groupsM[k], (int)k + 1, (int)groupsM.size());
     for (size_t k = 0; k < groupMApart.size(); ++k)
         runSharedPhotonMap(std::vector<int>{groupMApart[k]}, (int)k + 1, (int)groupMApart.size());
 #ifdef HAVE_CUDA
@@ -33349,6 +33438,7 @@ static int run(int argc, char** argv) {
                             left, restIdx.size(), restIdx.size() == 1 ? "" : "s");
             break;
         }
+        toCamTime(i);   // its own time (FTSL-TIME 36a)
         const RenderCam& rc = toRender[i];
         batchCache.flightN      = rc.flightN;
         batchCache.framesLeftDJ = djLeft;

@@ -596,11 +596,16 @@ struct Key { const BeamMap* p = nullptr; size_t n = 0; long long emitted = -1;
              // producing EMPTY caches and silently discarding the energy the split just routed
              // into them. That is what v0.300.0's first build did, and it read as a 62 %
              // speedup because the march was contributing nothing at all.
-             bool fromSplit = false; };
+             bool fromSplit = false;
+             // The scene's generation: a scene reading `t` has a new one at each time (Scene::setTime),
+             // and its media's extinction with it, which every cache is built over.
+             uint64_t gen = 0; };
 inline Key& builtFor() { static Key k; return k; }
-inline Key keyOf(const BeamMap& bm) { return Key{&bm, bm.beams.size(), (long long)bm.nEmitted}; }
+inline Key keyOf(const Scene& sc, const BeamMap& bm) {
+    return Key{&bm, bm.beams.size(), (long long)bm.nEmitted, false, sc.generation};
+}
 inline bool same(const Key& a, const Key& b) {
-    return a.p == b.p && a.n == b.n && a.emitted == b.emitted;
+    return a.p == b.p && a.n == b.n && a.emitted == b.emitted && a.gen == b.gen;
 }
 }  // namespace vcstate
 
@@ -708,10 +713,12 @@ inline void volCacheBuildAll(const Scene& sc, const BeamMap& bm) {
 
 inline const std::vector<VolCache>& volCacheAll(const Scene& sc, const BeamMap& bm) {
     std::lock_guard<std::mutex> lk(vcstate::mtx());
-    const vcstate::Key k = vcstate::keyOf(bm);
+    const vcstate::Key k = vcstate::keyOf(sc, bm);
     // The split is authoritative when it ran: never second-guess it from the map's contents,
-    // because after BeamMap::build those contents no longer describe what the caches hold.
-    if (!vcstate::builtFor().fromSplit && !vcstate::same(vcstate::builtFor(), k)) {
+    // because after BeamMap::build those contents no longer describe what the caches hold --
+    // unless it ran on the scene at another time (gen), whose media were not this one's.
+    const bool splitOwns = vcstate::builtFor().fromSplit && vcstate::builtFor().gen == k.gen;
+    if (!splitOwns && !vcstate::same(vcstate::builtFor(), k)) {
         volCacheBuildAll(sc, bm);
         vcstate::builtFor() = k;
     }
@@ -881,7 +888,7 @@ inline size_t volCacheSplit(const Scene& sc, BeamMap& bm) {
     }
     std::lock_guard<std::mutex> lk(vcstate::mtx());
     volCacheBuildAll(sc, bm);
-    vcstate::builtFor() = vcstate::keyOf(bm);
+    vcstate::builtFor() = vcstate::keyOf(sc, bm);
     const std::vector<VolCache>& cs = vcstate::caches();
     bool anyReady = false;
     for (const VolCache& c : cs) if (c.ready) anyReady = true;
@@ -900,7 +907,7 @@ inline size_t volCacheSplit(const Scene& sc, BeamMap& bm) {
     bm.beams.resize(w);
     // Re-taken AFTER the erase, then claimed, or the gather's content key rebuilds from the
     // remainder and replaces the caches with empty ones.
-    vcstate::builtFor() = vcstate::keyOf(bm);
+    vcstate::builtFor() = vcstate::keyOf(sc, bm);
     vcstate::builtFor().fromSplit = true;
     return before - w;
 }

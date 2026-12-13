@@ -453,15 +453,19 @@ def export_isosurface_meshes(scene_path, res, use_cache=True):
     # the NAME too, so prune_cache can tell an entry no run will hit again.
     stamp = f'{os.path.getmtime(exe):.0f}'
     prune_cache(stamp)
+    # A field may read the scene time `t` (FTSL-TIME): the pieces are settled as they stand at t = 0,
+    # which the command says outright and the key holds, so no polygonisation at one time is reused
+    # for another.
+    at = 0.0
     key = hashlib.sha1()
     with open(scene_path, 'rb') as fh:
         key.update(fh.read())
-    key.update(f'|{res}'.encode())
+    key.update(f'|{res}|at={at!r}'.encode())
     tmp = os.path.join(cache_dir(), f'iso_{stamp}_' + key.hexdigest()[:16] + '.obj')
     if use_cache and _cache_hit(tmp):
         print(f'[settle_scene] reusing cached polygonisation {os.path.basename(tmp)}')
         return parse_obj_groups(tmp)
-    cmd = [exe, '-in', scene_path, '-export-mesh', tmp, '-mesh-res', str(res)]
+    cmd = [exe, '-in', scene_path, '-export-mesh', tmp, '-mesh-res', str(res), '-at', repr(at)]
     print('[settle_scene] polygonising isosurfaces:', ' '.join(cmd))
     r = subprocess.run(cmd, capture_output=True, text=True)
     if not os.path.exists(tmp):

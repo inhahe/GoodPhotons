@@ -594,8 +594,8 @@ inline void reportSpecCells(const Scene& scene) {
     static uint64_t saidGen = 0, saidBuild = 0;
     {
         std::lock_guard<std::mutex> lk(m);
-        if (said == &scene && saidGen == scene.generation && saidBuild == scene.buildCount) return;
-        said = &scene; saidGen = scene.generation; saidBuild = scene.buildCount;
+        if (said == &scene && saidGen == scene.loadGeneration && saidBuild == scene.buildCount) return;
+        said = &scene; saidGen = scene.loadGeneration; saidBuild = scene.buildCount;
     }
     std::string at;
     char buf[32];
