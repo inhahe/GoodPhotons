@@ -2543,10 +2543,11 @@ def test_oscillate_bloom_dims_rate_stored():
     assert v.bloom_rates.get("dims") == 2.0
 
 
-def test_oscillate_swinger_noninteger_rate_warns(capsys):
-    # a non-integer rate pulses faster but breaks the seamless loop: main() must warn
+def test_oscillate_swinger_noninteger_rate_warns(capsys, tmp_path):
+    # a non-integer rate pulses faster but breaks the seamless loop: main() must warn. Into tmp_path: without --out,
+    # main writes a fresh png/gyroid_nd/runNNN, which every run of the suite left behind.
     g.main(["--dims", "6", "--oscillate", "freq", "rate", "2.5",
-            "--no-video", "--count", "1"])
+            "--no-video", "--count", "1", "--out", str(tmp_path)])
     out = capsys.readouterr().out
     assert "won't loop seamlessly" in out
     assert "freq" in out
