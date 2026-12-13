@@ -2096,6 +2096,9 @@ machine varied 18.5 s / 25.8 s / 27.2 s.
   43.5 % on `gallery_rain`, 68.9 / 81.0 / 83.2 % across a σ_t 2 / 6 / 20 sweep, tracking the
   scattering-order histogram on the beam-map line to within ~3 points. See known-issues.md →
   VOLCACHE, which also explains why `-beams-order 1` cannot be used to measure this.
+  Since 0.480.0 it also times, on stdout, the order a GPU mode-M beam pass puts its chords in, which
+  `-beamcount`'s trim walks (`[beams] ordered N chords in X ms, then trimmed them to K`, or `kept all
+  N` where nothing is trimmed).
   Both are off unless set, and cost nothing when off. This pair is what found the
   `sceneRadius` beam-truncation bug — see known-issues.md → J-SCENERADIUS.
 
@@ -6244,14 +6247,31 @@ ftrace -in scenes/turning_gem.ftsl -camera cam -at 2.5 -mode R -o png/gem_2p5.pn
 - **Exactly the literal.** A frame renders, byte for byte in its HDR output, what the same scene
   with `t` written in as that frame's time renders (`tools/check_ftsl_time.py`; GPU modes M and J
   to their atomic sums' last bits, as any two of their renders). A scene that reads no `t`
-  renders exactly as before.
+  renders exactly as before on the CPU, and on the GPU to the last bits its recompiled kernels
+  move (against 0.478.0, check_bitid saw one pixel of 6912 change, at a curve's silhouette, in
+  modes D and J).
+- **What reads `t`** is what is rendered: an isosurface, a medium, a pattern or record that a
+  material a surface shows takes, a light's emission pattern. A pattern, record or material nothing
+  rendered uses leaves the scene still (it needs no fps, and its flyby shares its light side).
 - **Per frame.** What the load made from a field or pattern that reads `t` is made again at each
   frame's time — an isosurface's estimated Lipschitz bound (`max_gradient` skips it), a medium's
-  estimated majorant and majorant grid, a light's selection weight when its emission pattern or
-  glowing field reads `t` — and the rest is kept. The light side is not shared across frames at
-  different times: mode M's photon map, the A/B shared flight and mode J's realizations are made
-  for each frame. The log's `[time]` lines say what reads `t` and what is remade. `-savemap` /
-  `-loadmap` over frames at several times are refused (one map cannot serve them).
+  estimated majorant and majorant grid where its density or bound reads `t` (an `ior` reading `t`
+  remakes nothing, and one that reads no point, `"1.33 + 0.05*sin(t)"`, bends nothing), a light's
+  selection weight when its emission pattern or glowing field reads `t` — and the rest is kept. The
+  light side is not shared across frames at different times: mode M's photon map, the A/B shared
+  flight (so `-beams`, which needs one of several cameras, is dropped, with a warning saying the
+  scene reads `t`), mode J's realizations (whose automatic count, `-beamepochs spp`, is priced by
+  the frames that keep one), `-radcache`'s table and the exposure meter's map are made for each
+  frame's time; the meter meters each frame at its own (`[meter] metered '<frame>' at t = … s:
+  anchor …`), on the GPU one batched call a time. The log's `[time]` lines say what reads `t` and,
+  a frame, what it remade (`[time] t = 0.333 s: remade …`). `-savemap` / `-loadmap` over frames at
+  several times are refused before the meter runs (one map cannot serve them), and a map or a
+  `-checkpoint` saved at one time is refused at another (`[loadmap] … built for a different
+  scene`, `[resume] … does not match`).
+- **Previews and reports.** `-raster` draws each frame at its own time (its isosurfaces polygonised
+  again where `t` moves them). `-explore` shows the scene at its first frame's time: its timeline
+  moves the camera, not `t`, and says so. `-roiboxes`, `-roi-audit`, `-roi-mask`, `-gafootprint`,
+  `-gafparea` and `-rtbench` read the scene at their camera's time, and print it.
 - `t` in a number (a transform, a light's power, a camera value) is the next step (TODO.md 36b);
   out of scope it is a load error that says so. A `camera_curve` record-track driver reads the
   path's position as `progress` (it was `t` before 0.479.0; an old driver writing `t` is refused
@@ -7004,6 +7024,7 @@ survive exactly.
 | `-checksunleg` | Self-test of HAZE-BLUR-DOMAIN's sun-leg factor where it inverts a transmittance (a blurred sun walk that began further out than the NEE leg reaches), then exit: in an in-memory haze whose density `0.5 + 0.5 sin(40x)` aliases a 32-step quadrature, the mean of 400 000 draws must match `exp(tau)` from 200 000 midpoints within four standard errors, the quadrature's own error printed alongside (0.436.4). A second haze of thin dense layers set between the quadrature's midpoints, about 0.8 of optical depth it cannot see, must also keep a draw's spread under 3x the mean (0.436.7). Exit code non-zero on a miss. |
 | `-checkboxquery` | Brute-force self-test of the BVH's box-overlap traversal (`Bvh::traverseBox`), then exit. Deterministic and needs no scene: 20000 random boxes, half of them long and thin like hair segments, and 2000 query boxes (a primitive's own, a point, one touching a primitive's face, an arbitrary one); checks that **every primitive whose own box meets the query box is reported**, the invariant the primitives' near data rests on, against a truth written out axis by axis, with `Aabb::overlaps` held to known answers (faces, edges and corners touching meet; a box 1e-12 past a face does not). Then 1000 primitives at x = -2^(500-k), over which SAH alone builds a tree 135 deep: the build must split its root by SAH and keep the tree within the 46 levels every traversal's stack holds, and a query over all of it must report every primitive. Exit code is non-zero on any failure. |
 | `-checkframecache` | Self-test of `-serve`'s frame cache, then exit. Needs no scene: a parse taken from the cache shares nothing with the frame that kept it or an earlier taker (their reads of it stay theirs), hits and misses follow the content (path and bytes, boxes, near-data inputs), a frame that rendered drops what it did not use, one that failed keeps the last good frame's and its own (dropping what an earlier failed frame left) and one that asked for nothing keeps everything, and `FTRACE_CACHE_VERIFY` reports a product that differs from the one held. Exit code is non-zero on any failure. |
+| `-checkbeamorder [n]` | Self-test of the order in which GPU mode M's `-beamcount` trim walks its deposited beams (`canonicalOrder`, since 0.480.0), then exit. Needs no scene: two shufflings of `n` synthetic beams (default 2 000 000; some exact duplicates, some one field apart) must come out in the same order, and their trims to half must keep the same beams in the same order -- where, its control, the trims walking the stored orders differ. It also times order-and-trim against 0.479.1's way (the records sorted whole under the field-by-field comparison, then trimmed), alternated, the first pair discarded. Exit 0 on success, 1 on any failure. |
 | `-checkrastertone` | Self-test of the tone map's highlight shoulder, then exit (since 0.475.0). Needs no scene: the curve leaves a pixel at or below the knee bit for bit, puts the brightest channel above it on `k + (1-k)(m-k)/((m-k)+(1-k))`, below the pixel's own value and below 1, rising with it, with the channels' ratios kept, and `off` leaves everything; the brightest channel is the one it takes, whichever it is, with ties, zero, negative, infinite and NaN channels (since 0.475.2); then the CUDA rasterizer's tone kernel and the CPU rasterizer's tone tail must write the same bytes from one HDR buffer (knees 0.6, 0.9, 0.95 and off, three exposures, the see-through composite on and off, infinite channels). Exit 0 on success, 1 on any failure, 2 when the first half passes and there is no CUDA device (or no CUDA in the build) for the second. |
 | `-checklexer` | Self-test of the .ftsl lexer's compiled patterns, then exit. Every rule that is not a plain string must compile (else it would run on `std::regex` without a word); each pattern that compiles -- FTSL's rules and patterns that tell an engine preferring the longest match from ECMAScript's order -- is run against `std::regex` (the matcher it stands in for) on 40,000 strings, half random bytes FTSL's rules care about and half runs of nested parentheses, and must match where it matches, as far, and fail where it fails; and what the machine must leave to `std::regex` (a `]` first in a class, a POSIX class, a quantifier over a body that can match nothing, `{n}`, `.`, anchors) must not compile. Exit code is non-zero on any failure. |
 | `-checkspherequery` | Brute-force self-test of the BVH's sphere-overlap traversal (`Bvh::traverseSphere`), then exit. Deterministic and needs no scene: builds 2000 random boxes, fires 500 random query balls (including a degenerate r = 0), and checks the one invariant a footprint measurement depends on — **every primitive whose own box meets the ball is reported**. Exit code is non-zero on any miss. |

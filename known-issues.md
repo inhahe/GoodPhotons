@@ -89,25 +89,31 @@ name files that no longer exist at all, all in closed entries.
 
 FTSL-TIME 36a remakes what a field or pattern reading `t` made (Scene::refreshTimeProducts) and keeps
 the rest of the Scene, but a frame whose time programs changed gives the scene a new `generation`
-(Scene::setTime), so every cache keyed on it is made again too, whether or not it reads `t`: the OptiX
-acceleration structures (`optixrender::traversable` -- AABBs only, an isosurface's is its container),
-the aimed sun's targets (`prepareSunAim`, bounds only), a held device copy (the whole upload, not just
-the time fold, the changed implicits' Lipschitz bounds and media), the radiance cache's cell stacks, a
-SkyView. Correct and conservative, so a cache added later is right for a moving scene without a thought,
-but a 1208-frame gallery_rain flyby rebuilds them 1208 times. The proper fix is ANIM-UNIFY stage c / FTSL-TIME
+(Scene::setTime), so every cache keyed on it is made again too, whether or not it reads `t`: a held
+device copy (the whole upload, not just the time fold, the changed implicits' Lipschitz bounds and
+media), the radiance cache's cell stacks, a SkyView. Correct and conservative, so a cache added later is
+right for a moving scene without a thought, but a 1208-frame gallery_rain flyby remakes them 1208 times.
+(The two that depend on the geometry alone, the OptiX acceleration structures and the aimed sun's
+targets, key on `loadGeneration` and `buildCount` since 0.480.0.) The proper fix is ANIM-UNIFY stage c / FTSL-TIME
 36b's dependency tracking: a product keyed by the time programs (or blocks) it reads, the generation
 renewed only for what changed. Needs that stage (TODO.md 33c, 36b).
 
-## OPEN (2026-12-13, 0.479.0): TIME-PREVIEW — the raster preview shows a scene reading `t` at one time
+## OPEN (2026-12-13, 0.479.0; `-raster` fixed 0.480.0): TIME-PREVIEW — `-explore`'s timeline does not move `t`
 
-`-raster` / `-explore` (and the loom viewer's reloads) preview a scene at `-at`'s time (0 without it), even
-a camera path's frame, whose render is at i / fps; the preview polygonises its isosurfaces once
-(raster.h, `isomesh::marchImplicit`) and the GPU raster reads the host's time-program values (its one
-fp64 VM; render_cuda.cu folds on the device for the renders' exactness, the preview needs none). The fix:
-put the scene at each previewed camera's time (`Scene::setTime`, as main.cpp's `toCamTime` does for
-renders) and polygonise again where an implicit reads a changed value; `-explore`'s timeline scrubbing a
-path should set `t` with the frame. Deferred from 36a (whose scope is the renders); small, and wanted
-before RAIN-GYROID-4D is previewed in the fly viewer.
+`-raster` previews each frame at its own time since 0.480.0 (main.cpp `rasterAt`: `Scene::setTime`, then
+the light probe and the preview lights, the isosurfaces' polygonisation and the GPU rasterizer's upload
+made again where the scene moved; check_ftsl_time 17). What is left is the interactive fly viewer: `-explore` shows the scene at its first
+frame's time, and scrubbing its timeline moves the camera along the path but not `t` (it says so: `[time]
+-explore shows the scene at its first frame's time ...`). The fix is not only plumbing: the viewer's
+timeline scrubs `pathPos` over `explorePath`, which is the authored frames only until the path editor
+touches it -- `rebuildPath` resamples the edited control points at its own density (`kPreviewPerSeg` a
+segment) and paints a speed track over them, so a scrub position then has no authored frame and no
+defined time. Deciding what `t` an edited path's position means (its arc time at the cam/sec box's
+rate? the authored frame it came from?) comes first; then the explore loop calls `rasterAt` with it before
+it draws, and caches the frame's polygonisation by time so a scrub back and forth does not
+re-tessellate each step. The loom viewer's reloads likewise. Needs that decision (the decision on the
+1ed27f2..095063f review was: fix `-raster`, log `-explore`); wanted before RAIN-GYROID-4D is previewed
+in the fly viewer.
 
 ## DONE (2026-12-13, 0.479.1; found by tools/check_ftsl_time.py): GPU-M-BEAMS-NONDET — GPU mode M with `-beams` was not deterministic
 
@@ -121,7 +127,64 @@ cursor, so their order changes from run to run, and `BeamMap::decimateTo` -- the
 chords. Fix: the download sorts the chords into an order of their own contents (`canonicalOrder`,
 photonbeams.h: lexicographic on the bits of every field a deposit sets) before the trim. Two runs now
 differ by 5e-6 of a pixel at most, the atomic sums' last bits, inside check_bitid's 1e-4 GPU mode-M floor
-(check_ftsl_time holds the case to it).
+(check_ftsl_time holds the case to it). Since 0.480.0 (review of 0.479.1) the order is an order of
+indices, not of the records: a radix sort of a 64-bit hash of each chord's fields, the fields themselves
+breaking a tie (so the order is still a function of the contents alone), which `decimateTo` walks,
+moving only the chords it keeps. The review asked for the order only where the trim follows; that was
+tried and is wrong -- untrimmed, the map's build reads the order as well (`probeGatherCount` counts a
+strided subsample by index, which sizes the kernels and the split), and check_ftsl_time 4's GPU `-beams`
+flight differed from its literal twin by up to 3.1 of a pixel -- so an untrimmed deposit is put in the
+order whole (`BeamMap::reorder`). `-checkbeamorder [n]` checks that two shufflings of one list come out
+alike and trim alike (and, as its control, that the trims walking the stored orders differ) and times
+order-and-trim against 0.479.1's sort of the records.
+
+## DONE (2026-12-13, 0.480.0): REVIEW-B19 — what the Opus and Fable (xhigh) reviews of 1ed27f2..095063f (FTSL-TIME 36a) found
+
+The reviews (`scraps/_review_batch19_opus.txt`, 15 findings, `_fable.txt`, 14; many the same) and the
+decisions on them. Every one is fixed, each with a check of `tools/check_ftsl_time.py` (7-21) that fails
+on 0.479.1:
+
+- **A light side, a cache or a meter shared across times.** `-radcache`'s table carried cells from one
+  frame's time into the next (it resets when the generation does; check 7). The exposure meter's CPU
+  mode-M map was traced once for frames at several times (traced again at each; check 8), and the
+  batched GPU meter, taken only for frames at one time, kept the enclosures found at the load's time
+  and sent frames at several times to the CPU: now runs of one time each, one batched call a run, each
+  camera's enclosure found at its run's time (check 8 on the GPU). Each metered frame's anchor is
+  printed. Mode J priced a realization as kept for the whole flight where the next time drops it (priced
+  by the cameras at its time that follow, `BatchCache::framesNowDJ`; check 20).
+- **Guards without the time.** A photon map (`photonMapGuard`) or a checkpoint (`checkpointGuard`) saved at
+  one time was taken at another (both mix in the time and time values of a scene that reads `t`;
+  checks 15, 14). `-savemap`/`-loadmap` over several times was refused only after the meter ran (before
+  it now; check 13). A meter frame whose path has no fps was metered at 0 after an error (the run is
+  refused; check 16).
+- **What reads `t`.** A pattern, record or material nothing rendered uses made the scene time-dependent
+  (`Scene::markTimeLive`: only rendered readers count; check 10); the log listed patterns by count and
+  missed record drivers, stops and `slot =` overrides (`timeReport` names each reader; check 11); an
+  index that reads `t` but no point was taken to bend rays (`Medium::bends` asks `patternIsUniform`;
+  check 12) and an index-only change rebuilt the majorant (check 12).
+- **Once a scene, not once a frame.** The aimed sun's targets (check 9) and the OptiX acceleration
+  structures (check 21, GPU) were rebuilt every frame: both key on `loadGeneration` and `buildCount`.
+- **Previews and reports.** `-raster` drew every frame at `-at`'s time (each at its own now; check 17);
+  `-roiboxes`, `-roi-audit`, `-roi-mask`, `-gafootprint`, `-gafparea`, `-rtbench` read the scene at the
+  load's time (at their camera's; check 18). `-explore`'s timeline is left: TIME-PREVIEW.
+- **`-beams` in a flight split by time** fell back to the analog volumetrics with a warning blaming
+  shutters; it now names the time (check 19). Keeping beams per time-flight is not possible: a flight of
+  one camera keeps the analog path by design (`render.h` and the device gate `-beams` on several
+  cameras), and frames at different times share no flight.
+- **`canonicalOrder`** sorted the records of every deposit under an eleven-field comparison: an order of
+  indices now, which the trim walks (2.4x faster at gallery_rain's 1.9 M chords). Every deposit is still
+  ordered, trimmed or not -- the review's "only before a trim" changes the image (see
+  GPU-M-BEAMS-NONDET).
+- **Found by the gates, not the reviews**: check_bitid on the GPU against 0.478.0 sees one pixel of
+  6912 change, at a curve's silhouette in its shapes scene, in modes D and J (0.0123 and 0.201 of the
+  pixel) -- in 0.479.1 too, so from 36a's device code (`DPatEnvT` grew, the VMs gained `TimeVal`), which
+  recompiled every kernel taking an env; no path a scene without time programs takes reads anything new.
+  A last-bit change at the silhouette flips one sample: the kind of change `--tol` allows a recompiled
+  kernel, only larger than 1e-3 where it lands on an edge. FTSL.md and REFERENCE.md no longer claim bit
+  identity on the GPU.
+- **check_ftsl_time** called frames 0 and 1 different while its camera moved (frame 1 is now held against
+  the scene at t = 0 through frame 1's camera) and copied check_bitid's floors (imported).
+- **VERSION**: 6f21ecd and d61ea2c changed behaviour without a bump (both built as 0.479.0); 0.480.0.
 
 ## DONE (2026-12-13, 0.478.0): REVIEW-B18 — what the Opus and Fable (xhigh) reviews of 2b02c41..0634a93 (the simplified develop record) found
 

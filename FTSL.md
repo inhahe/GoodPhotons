@@ -1279,10 +1279,18 @@ point in a volume:
 Out of scope, `t` is an error that says so. A record whose stops read `t` is not a constant, so a
 constant site that would sample it refuses it as it refuses one whose stops read `u`.
 
+**A scene reads `t` where something rendered does** (0.480.0): an isosurface, a medium, or a pattern,
+record binding or record's stops that a material a surface shows takes (a used mix's or layered
+stack's parts count), or a light's emission pattern. A `pattern` no slot takes, a record no material
+binds, a material no surface shows — a library's, `include`d whole — make no scene time-dependent: it
+renders as a still scene does, shares its light side across a flyby's frames, and needs no `fps`.
+
 **What it costs.** Each sub-expression of `t` alone — `2*pi*t/6`, `0.7*sin(t)`, `0.3*cos(1.3*t)`
 above — is evaluated **once a frame** and stands in the program as that frame's value (on the GPU,
 a launch constant), so a march step pays one load for it however long it is. A scene that reads
-no `t` compiles to exactly what it did before and renders bit for bit as before.
+no `t` compiles to exactly what it did before and renders bit for bit as before on the CPU; on the
+GPU, whose kernels the feature recompiled, to their last bits (`tools/check_bitid.py` against
+0.478.0: one pixel of 6912, at a curve's silhouette, in modes D and J).
 
 **A frame renders exactly as its time written in.** Frame *i* of the gyroid above renders the same
 image, byte for byte in its HDR output, as the scene with `t` replaced by the literal *i/fps* — on
@@ -1293,12 +1301,18 @@ same arithmetic, in the same precision, that would evaluate the literal.
 **What is remade a frame.** Whatever the load makes from a field or pattern that reads `t` is made
 again at each frame's time, and everything else is kept: an isosurface's Lipschitz bound where no
 `max_gradient` is given (give one that holds at every `t` and nothing is estimated), a medium's
-majorant (where no `density_max` is given), its majorant grid and an implicit bound's inside
-sign, and the selection weight of a light whose `emit_map` pattern, or whose glowing field,
-reads `t`. A sub-expression whose value has not changed since the last frame changes nothing.
+majorant (where no `density_max` is given) and its majorant grid where its density or bound reads
+`t`, an implicit bound's inside sign, and the selection weight of a light whose `emit_map`
+pattern, or whose glowing field, reads `t`. A medium's `ior` that reads `t` but no point (`ior
+"1.33 + 0.05*sin(t)"`: one index everywhere, a frame) remakes nothing and bends nothing, as a
+literal index does not. A sub-expression whose value has not changed since the last frame changes
+nothing; each frame's log line says what it remade (`[time] t = 0.333 s: remade …`).
 Anything rendered once for several cameras — mode M's photon map, a mode-A/B shared flight, mode
-J's light-side realizations — serves only cameras at one time: a flyby of a scene that reads `t`
-builds one per frame, and the log says so (`[time] …`).
+J's light-side realizations, the exposure meter's map, `-radcache`'s table — serves only cameras at
+one time: a flyby of a scene that reads `t` builds one per frame, and the log says so (`[time] …`).
+A mode-A/B `-beams` flight, which needs several cameras, is then a camera's own, without beams
+(a warning says the scene reads `t`). A photon map (`-savemap`) or a checkpoint saved at one time is
+refused at another.
 
 **loom's `t`.** loom's shots have a `t` of their own, a loop's phase in [0, 1), which loom bakes
 into the numbers of the file it writes a frame; it writes no `t` into FTSL, so nothing changes
