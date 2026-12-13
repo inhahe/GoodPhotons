@@ -152,12 +152,18 @@ which known answers now hold; `-bvhstats` reports the depth.
 ## OPEN (2026-12-12): PARSE-REST — the .ftsl parser still spends 3.1 s on gallery_rain's 8 MB of hair guides
 
 What PARSE-SLOW (below) left, by the samples of its parse of `meshes/alice2_gallery_guides.ftsl` (tools/ftslbench
-under tools/cdb_sample.py): the lexer's `std::regex` (0.45 s of the 8 MB, a sixth of the rest), and the parse
-nodes the closure builds for rules it completes on paths that then die. A `-serve` shot pays it once (the frame
-cache keeps an included file's parse by its bytes, 0.474.0); a lone render pays it every time. **The fix:** a
-matcher compiled from the grammar's lexer table in place of the regexes, and the reduction made lazy (a
-completed rule's node built when its path survives the next token, not when the closure first completes it).
-Proof as PARSE-SLOW's: every .ftsl under scenes/, meshes/, tools/ and scraps/ parses to the same tree digest.
+under tools/cdb_sample.py): the lexer's `std::regex`, and the parse nodes the closure builds for rules it
+completes on paths that then die. A `-serve` shot pays it once (the frame cache keeps an included file's parse
+by its bytes, 0.474.0); a lone render pays it every time. **The fix:** a matcher compiled from the grammar's
+lexer table in place of the regexes, and the reduction made lazy (a completed rule's node built when its path
+survives the next token, not when the closure first completes it). Proof as PARSE-SLOW's: every .ftsl under
+scenes/, meshes/, tools/ and scraps/ parses to the same tree (tools/ftslbench --dump, old build against new).
+- **The lexer, done (0.474.4):** every non-literal pattern runs on `detail::Program`, a backtracking machine
+  that prefers what ECMAScript prefers (`-checklexer`: 600,000 random cases against `std::regex`, none
+  differing; with the alternation's priority swapped, 79 differ). The guides tokenize in 256 ms against 532;
+  the 1,536 files dump the same trees. What is left there is each token's two strings (its type name and its
+  text, copied out), which the parser's token type would have to change to drop.
+- **Left:** the parse, 2.83 s of the guides' 3.08.
 
 ## DONE (2026-12-12, 0.473.9): PARSE-SLOW — the .ftsl parser read numeric data at about 1.4 MB/s
 

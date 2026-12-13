@@ -24798,6 +24798,7 @@ static int run(int argc, char** argv) {
     bool checkSphereQueryOnly = false;
     bool checkBoxQueryOnly = false;
     bool checkFrameCacheOnly = false;
+    bool checkLexerOnly = false;
     bool checkSunLegOnly = false;
     bool checkBvhParallelOnly = false;
     // -roiboxes and its gates. The defaults are deliberately strict: this tool's whole
@@ -25951,6 +25952,7 @@ static int run(int argc, char** argv) {
         if (!std::strcmp(argv[i], "-checkspherequery")) checkSphereQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checkboxquery")) checkBoxQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checkframecache")) checkFrameCacheOnly = true;
+        else if (!std::strcmp(argv[i], "-checklexer")) checkLexerOnly = true;
         else if (!std::strcmp(argv[i], "-checksunleg")) checkSunLegOnly = true;
         else if (!std::strcmp(argv[i], "-no-modes") || !std::strcmp(argv[i], "-nomodes")) g_noObjectModes = true;
         // Mode J's beam map (JBeams); here because segment 2 is full.
@@ -26287,6 +26289,7 @@ static int run(int argc, char** argv) {
     if (checkSphereQueryOnly) return bvhSphereQuerySelfTest() ? 0 : 1;  // ditto (Bvh::traverseSphere)
     if (checkBoxQueryOnly) return bvhBoxQuerySelfTest() ? 0 : 1;        // ditto (Bvh::traverseBox)
     if (checkFrameCacheOnly) return ftsl::FrameCache::selfTest() ? 0 : 1;   // ditto (-serve's frame cache)
+    if (checkLexerOnly) return gpda_lex::lexerSelfTest(ftsl_gen::ftsl_scene_lex_rules()) ? 0 : 1;   // the .ftsl lexer
     if (checkSunLegOnly)   return checkSunLeg();   // ditto (sunLegFactor's inverse, HAZE-BLUR-INVERSE-TR)
     if (checkBvhParallelOnly) return bvhParallelSelfTest() ? 0 : 1;     // parallel build == serial build
     if (checkMeshFormatsOnly) return checkMeshFormats(); // ditto (OBJ/PLY/STL agree on the same cube)

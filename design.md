@@ -3922,8 +3922,13 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   `loom.grammar.emit_cpp` compiles it to `ftsl_scene.gen.cpp` — a parser graph plus
   the lexer's rule table. `gpda_lexer.hpp` (hand-written, *not* generated) turns
   source text into tokens by longest match over those rules; it derives a first-byte
-  set from each rule's pattern and takes a literal fast path where it can, so a token
-  costs one or two `std::regex` calls rather than one per rule.
+  set from each rule's pattern and takes a literal fast path where it can, and runs
+  every other pattern on a small backtracking machine compiled from it
+  (`detail::Program`, 0.474.4) that prefers what ECMAScript prefers -- an alternation's
+  left branch, a greedy quantifier's next iteration -- so it finds `std::regex`'s match
+  without `std::regex`; a pattern it cannot model, or a match past its step budget, falls
+  back to `std::regex`. `-checklexer` holds it to `std::regex` over random strings, on
+  FTSL's rules and on patterns that tell leftmost-first from longest-match.
   `tokenized.{hpp,cpp}` + `pool.hpp` (verbatim vendored copies of the upstream GPDA
   parser in `D:\visual studio projects\GraphParser`) then walk the graph to a parse
   tree, which
