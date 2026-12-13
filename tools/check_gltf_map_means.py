@@ -14,10 +14,15 @@ metal. Rendered (mode R, CPU, fixed seed) against the same quad on a map of 0.2 
   - the importer's part-metal note (it prints one for a map that is part metal by its weighted
     texels) names neither the gutter map nor the uniform one.
 
-The means are each material's own: a trim and a fabric sharing one atlas, the trim on its metal
-part, render byte for byte as the two on maps of their own. And as exporters write them, each naming
-the atlas and the base colour through glTF texture objects of its own: byte for byte as with one
-shared object an image, and each image bound once (the import's texture count), not once an object. A map's sampler maps the UVs past its
+The means are each material's own: a trim and a fabric sharing one atlas, 70 % metal, the trim on its
+metal part, render byte for byte as the two on maps of their own (the atlas's means alone would type
+the fabric METAL). And as exporters write them, each naming the atlas and the base colour through glTF
+texture objects of its own: byte for byte as with one shared object an image, each image bound once
+(the import's texture count), not once an object; so too with an image entry of its own each, holding
+the atlas's bytes again. An image is bound once for each sampling: the two objects clamping and
+repeating the atlas bind it twice. Under `import_metal mix` the atlas, read as roughness and as
+metalness, is decoded once (the load stats' decoded-image count). An atlas whose bytes do not decode is
+reported once, not once for each object that names it. A map's sampler maps the UVs past its
 edge: under clamp, a quad's UVs out to 1.3 weigh the edge column, metal (the note says 23.8 %).
 And a surface tiled across many maps' worth of texels weighs the whole map alike rather than
 nothing: a floor tiled twenty times over the gutter map, beside a chart a hundredth its size, types
@@ -88,12 +93,16 @@ def write_glb(path, gutter, u_max):
         f.write(struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body)
 
 
-def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=False):
+def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=False, wraps=None,
+                    own_images=False, broken_maps=False):
     """Quads side by side along x (each 1 m by `w` m), each `(w, (u0, u1), (v0, v1), material)`;
     `maps` metallicRoughness maps, each a function x, y -> 8-bit metalness on a 100 px square
     (roughness 0.5 throughout); material k uses map `mat_map[k]` (map k by default); `wrap` the
     maps' sampler wrapS. `own_objects`: each material names its images through glTF texture objects
-    of its own, as exporters write them, rather than through one shared object an image."""
+    of its own, as exporters write them, rather than through one shared object an image; then
+    `wraps[k]`, where given, is material k's map object's wrapS (a sampler of its own), and
+    `own_images` gives each material's map object an image entry of its own, a copy of its map's
+    bytes. `broken_maps`: every map's bytes are not an image."""
     if mat_map is None:
         mat_map = list(range(len(maps)))
     from PIL import Image
@@ -115,7 +124,10 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
         for y in range(100):
             for x in range(100):
                 mr.putpixel((x, y), (0, 128, f(x, y)))
-        imgs.append(png(mr))
+        imgs.append(b"not an image at all" if broken_maps else png(mr))
+    nm = len(mat_map)
+    if own_objects and own_images:   # material k's map: image entry 1 + len(maps) + k, its map's bytes again
+        imgs += [imgs[1 + mat_map[k]] for k in range(nm)]
     parts = [struct.pack("<%df" % len(pos), *pos), struct.pack("<%df" % len(nrm), *nrm),
              struct.pack("<%df" % len(uv), *uv)]
     parts += [struct.pack("<6H", *idx[o:o + 6]) for o, _ in prims]
@@ -125,9 +137,13 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
         blob += p + b"\0" * (-len(p) % 4)
     nq, nv = len(prims), len(pos) // 3
-    nm = len(mat_map)
+    samplers = [{"wrapS": wrap, "wrapT": wrap}]
     if own_objects:   # material k: base colour object k, its map's object nm + k
-        textures = [{"source": 0} for _ in range(nm)] + [{"source": 1 + mat_map[k], "sampler": 0} for k in range(nm)]
+        src_of = [1 + len(maps) + k if own_images else 1 + mat_map[k] for k in range(nm)]
+        if wraps:
+            samplers = [{"wrapS": w, "wrapT": w} for w in wraps]
+        textures = ([{"source": 0} for _ in range(nm)] +
+                    [{"source": src_of[k], "sampler": k if wraps else 0} for k in range(nm)])
         base_of, mr_of = list(range(nm)), [nm + k for k in range(nm)]
     else:
         textures = [{"source": 0}] + [{"source": 1 + k, "sampler": 0} for k in range(len(maps))]
@@ -139,9 +155,9 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
         "materials": [{"name": "m%d" % k, "pbrMetallicRoughness": {
             "baseColorTexture": {"index": base_of[k]}, "metallicRoughnessTexture": {"index": mr_of[k]},
             "metallicFactor": 1.0, "roughnessFactor": 1.0}} for k in range(nm)],
-        "samplers": [{"wrapS": wrap, "wrapT": wrap}],
+        "samplers": samplers,
         "textures": textures,
-        "images": [{"bufferView": 3 + nq + k, "mimeType": "image/png"} for k in range(1 + len(maps))],
+        "images": [{"bufferView": 3 + nq + k, "mimeType": "image/png"} for k in range(len(imgs))],
         "accessors": [
             {"bufferView": 0, "componentType": 5126, "count": nv, "type": "VEC3",
              "min": [min(pos[0::3]), -0.5, 0], "max": [max(pos[0::3]), 0.5, 0]},
@@ -156,14 +172,14 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
         f.write(struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body)
 
 
-def scene(mesh_file):
+def scene(mesh_file, mesh_extra=""):
     return NL.join([
         'camera "c" { eye 0 -0.9 1.2  look_at 0 0 0  up 0 0 1  fov_y 45  film { res 48 48 } }',
         'material "grey" { type diffuse  reflect 0.5 }',
         'light area { origin -0.05 0.85 0.95  u 0.1 0 0  v 0 -0.1 0  normal 0 0 -1  power 40  '
         'spd preset:d65 }',
         'light area { origin -1 -1 2  u 2 0 0  v 0 2 0  normal 0 0 -1  power 20  spd preset:d65 }',
-        'mesh "t" { file "%s"  material grey }' % mesh_file]) + NL
+        'mesh "t" { file "%s"  material grey %s}' % (mesh_file, mesh_extra)]) + NL
 
 
 def main():
@@ -174,15 +190,17 @@ def main():
     exe, d = os.path.abspath(a.exe), os.path.abspath(a.out)
     os.makedirs(d, exist_ok=True)
 
-    def render(tag):
+    def render(tag, mesh_extra=""):
         with open(os.path.join(d, tag + ".ftsl"), "w", encoding="utf-8", newline="") as f:
-            f.write(scene(tag + ".glb"))
+            f.write(scene(tag + ".glb", mesh_extra))
         pfm = os.path.join(d, tag + ".pfm")
         if os.path.exists(pfm):
             os.remove(pfm)
         cmd = [exe, "-in", tag + ".ftsl", "-mode", "R", "-device", "cpu", "-spp", "16", "-seed", "1",
                "-hdr", "-no-meter", "-o", tag + ".png"]
-        p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        env = dict(os.environ, FTRACE_LOADSTATS="1")   # for each asset's decoded-image count
+        p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=env)
         if p.returncode != 0 or not os.path.exists(pfm):
             print((p.stdout + p.stderr)[-2000:])
             raise SystemExit("render failed: " + " ".join(cmd))
@@ -207,11 +225,12 @@ def main():
     check("  ... and no part-metal note for either", "part metal" not in glog and "part metal" not in ulog,
           glog.strip()[-300:] if "part metal" in glog else "")
 
-    # Two materials sharing one atlas: a trim on its metal 30 %, a fabric on the rest. Each is typed
-    # by its own part of it, as if each had a map of its own.
-    trim_fabric = [(0.5, (0.7, 1.0), (0.0, 1.0), 0), (0.5, (0.0, 0.7), (0.0, 1.0), 1)]
-    write_glb_quads(os.path.join(d, "shared.glb"), trim_fabric, [lambda x, y: 255 if x >= 70 else 0],
-                    mat_map=[0, 0])
+    # Two materials sharing one atlas: a trim on its metal 70 %, a fabric on the rest. Each is typed
+    # by its own part of it, as if each had a map of its own -- the fabric NON-METAL, where the
+    # whole atlas's means would type it METAL.
+    trim_fabric = [(0.5, (0.3, 1.0), (0.0, 1.0), 0), (0.5, (0.0, 0.3), (0.0, 1.0), 1)]
+    atlas = [lambda x, y: 255 if x >= 30 else 0]
+    write_glb_quads(os.path.join(d, "shared.glb"), trim_fabric, atlas, mat_map=[0, 0])
     write_glb_quads(os.path.join(d, "separate.glb"), trim_fabric, [lambda x, y: 255, lambda x, y: 0])
     sh, shlog = render("shared")
     se, _ = render("separate")
@@ -219,17 +238,42 @@ def main():
           "%d of %d bytes differ" % (sum(x != y for x, y in zip(sh, se)), len(sh)))
     # The same two materials naming the atlas and the base colour through texture objects of their
     # own: each image is one texture still (as with shared objects), each material typed by its part.
-    write_glb_quads(os.path.join(d, "objects.glb"), trim_fabric, [lambda x, y: 255 if x >= 70 else 0],
-                    mat_map=[0, 0], own_objects=True)
+    write_glb_quads(os.path.join(d, "objects.glb"), trim_fabric, atlas, mat_map=[0, 0], own_objects=True)
     ob, oblog = render("objects")
 
     def textures(log):
         m = re.search(r"\[glTF materials, (\d+) textures\]", log)
         return int(m.group(1)) if m else None
+
+    def decoded(log):
+        m = re.search(r"\[loadstats\] asset [^:]*: .*?(\d+) image\(s\) decoded", log)
+        return int(m.group(1)) if m else None
     check("texture objects of their own over one atlas import as one shared object", ob == sh,
           "%d of %d bytes differ" % (sum(x != y for x, y in zip(ob, sh)), len(sh)))
     check("  ... each image bound once, not once an object", textures(oblog) == textures(shlog) == 2,
           "%s textures against the shared objects' %s" % (textures(oblog), textures(shlog)))
+    # And through image entries of their own, each a copy of the atlas's bytes: an image is its bytes.
+    write_glb_quads(os.path.join(d, "images.glb"), trim_fabric, atlas, mat_map=[0, 0], own_objects=True,
+                    own_images=True)
+    im, imlog = render("images")
+    check("image entries of their own with one atlas's bytes import as one", im == sh and textures(imlog) == 2,
+          "%d of %d bytes differ, %s textures" % (sum(x != y for x, y in zip(im, sh)), len(sh), textures(imlog)))
+    # Its sampling is part of a texture: objects naming the atlas with other wrap modes bind apart.
+    write_glb_quads(os.path.join(d, "samplers.glb"), trim_fabric, atlas, mat_map=[0, 0], own_objects=True,
+                    wraps=[10497, 33071])
+    _, salog = render("samplers")
+    check("  ... but objects sampling it otherwise bind apart", textures(salog) == 3,
+          "%s textures (base colour, the atlas repeated, the atlas clamped)" % textures(salog))
+    # Under import_metal mix the atlas is read in two roles (roughness, metalness), and decoded once.
+    _, mixlog = render("objects", "import_metal mix ")
+    check("an image read in two roles is decoded once", decoded(mixlog) == 2,
+          "%s images decoded (base colour, the atlas)" % decoded(mixlog))
+    # An atlas that does not decode is said once, however many objects name it.
+    write_glb_quads(os.path.join(d, "broken.glb"), trim_fabric, atlas, mat_map=[0, 0], own_objects=True,
+                    broken_maps=True)
+    _, brlog = render("broken")
+    check("an image that does not decode is reported once", brlog.count("texture ignored") == 1,
+          "%d reports" % brlog.count("texture ignored"))
 
     def note(log):
         m = re.search(r"is part metal \(([0-9.]+)% of its texels.*?imported as (METAL|NON-METAL)", log, re.S)

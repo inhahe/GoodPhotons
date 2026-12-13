@@ -6,4 +6,5 @@
 struct ContentKey {
     std::uint64_t lo = 0, hi = 0;
     bool operator<(const ContentKey& o) const { return hi != o.hi ? hi < o.hi : lo < o.lo; }   // a map's order
+    bool operator==(const ContentKey& o) const { return lo == o.lo && hi == o.hi; }
 };

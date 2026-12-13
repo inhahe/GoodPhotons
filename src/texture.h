@@ -45,7 +45,7 @@ extern "C" {
     // glTF/GLB embed their images IN the file (a bufferView of the BIN chunk, or a
     // base64 data URI), so there is no path to hand stbi_load. Writing them out to
     // temporary files first would be both slower and observable; decoding in place is
-    // the only sane seam. See Texture::loadMemory and gltfimpl::decodeGltfImage.
+    // the only sane seam. See Texture::decode8 and gltfimpl::decodeGltfImage.
     unsigned char* stbi_load_from_memory(const unsigned char* buffer, int len,
                                          int* x, int* y, int* channels, int desired);
 }
@@ -103,8 +103,10 @@ struct Texture {
     // near-black. Built once by buildReflCoeff(), which every bound texture already calls.
     std::vector<Vec3> paletteRgb;
     TexEncoding encoding = TexEncoding::sRGB;
-    TexFilter   filter   = TexFilter::Bilinear;
-    TexWrap     wrap     = TexWrap::Repeat;
+    static constexpr TexFilter kDefaultFilter = TexFilter::Bilinear;   // where a source names no sampling
+    static constexpr TexWrap   kDefaultWrap   = TexWrap::Repeat;
+    TexFilter   filter   = kDefaultFilter;
+    TexWrap     wrap     = kDefaultWrap;
 
     // Histogram-preserving stochastic tiling (O7, `tiling stochastic`). See stochtile.h
     // for the operator. Enabling it adds TWO Gaussianized plane sets, one per space the
@@ -439,46 +441,30 @@ struct Texture {
         return loadSTB(path, err);   // PNG / JPG / BMP / TGA / HDR via stb_image
     }
 
-    // Decode an ALREADY-IN-MEMORY compressed image (PNG/JPEG/...). Used by the glTF
-    // loader for images embedded in a GLB's BIN chunk or in a base64 data URI, which
-    // have no filename to give `load` above. `what` only ever appears in the error
-    // message, so it can be any label the caller finds useful ("glTF image 0").
+    // Decode an ALREADY-IN-MEMORY compressed image (PNG/JPEG/...), apart from `encoding`: its 8-bit
+    // pixels (3 a texel, row-major, top-left first) into `px`, its size into `pw` x `ph`. Used by the
+    // glTF loader for images embedded in a GLB's BIN chunk or in a base64 data URI, which have no
+    // filename to give `load` above. `what` only ever appears in the error message, so it can be any
+    // label the caller finds useful ("glTF image 0"). What a store keeps of a decoded image
+    // (TextureStore): an eighth of `rgb`'s size, and the codec's work, where expand8 is a table lookup.
     //
     // LDR only, deliberately: glTF cannot reference a Radiance .hdr, and stb's HDR
     // decode returns floats through a different entry point that would need its own
     // branch here for a case that cannot occur.
-    bool loadMemory(const unsigned char* data, size_t n, const std::string& what,
-                    std::string& err) {
-        int pw = 0, ph = 0;
-        unsigned char* raw = stbDecode(data, n, what, pw, ph, err);
-        if (!raw) return false;
-        expand8(pw, ph, raw);
-        stbi_image_free(raw);
-        return true;
-    }
-
-    // The decode itself, apart from `encoding`: the image's 8-bit pixels (3 a texel, row-major, top-left first)
-    // into `px`, its size into `pw` x `ph`. What a store keeps of a decoded image (TextureStore): an eighth of
-    // `rgb`'s size, and the codec's work, where expand8 is a table lookup.
     static bool decode8(const unsigned char* data, size_t n, const std::string& what, int& pw, int& ph,
                         std::vector<unsigned char>& px, std::string& err) {
-        unsigned char* raw = stbDecode(data, n, what, pw, ph, err);
-        if (!raw) return false;
+        if (!data || n == 0) { err = "empty image payload (" + what + ")"; return false; }
+        if (n > (size_t)INT32_MAX) { err = "image too large to decode (" + what + ")"; return false; }
+        int nc = 0;
+        unsigned char* raw = stbi_load_from_memory(data, (int)n, &pw, &ph, &nc, 3);
+        if (!raw) {
+            err = "stb_image: " + std::string(stbi_failure_reason() ? stbi_failure_reason() : "decode failed") +
+                  " (" + what + ")";
+            return false;
+        }
         px.assign(raw, raw + (size_t)pw * ph * 3);
         stbi_image_free(raw);
         return true;
-    }
-    // stb's decode of `data` to 3 bytes a texel, which the caller frees (stbi_image_free); null, and `err`, on failure.
-    static unsigned char* stbDecode(const unsigned char* data, size_t n, const std::string& what, int& pw, int& ph,
-                                    std::string& err) {
-        if (!data || n == 0) { err = "empty image payload (" + what + ")"; return nullptr; }
-        if (n > (size_t)INT32_MAX) { err = "image too large to decode (" + what + ")"; return nullptr; }
-        int nc = 0;
-        unsigned char* raw = stbi_load_from_memory(data, (int)n, &pw, &ph, &nc, 3);
-        if (!raw)
-            err = "stb_image: " + std::string(stbi_failure_reason() ? stbi_failure_reason() : "decode failed") +
-                  " (" + what + ")";
-        return raw;
     }
 
     // `rgb` (and the size) from 8-bit pixels (decode8's), read under `encoding`.
@@ -607,10 +593,10 @@ struct Texture {
     }
 };
 
-// Decoded images kept from one load to another by their bytes (a -serve server's frame cache, ftsl::FrameCache):
-// a loader takes the 8-bit pixels of an image whose bytes are these where the store holds them, and decodes and
-// offers them otherwise. A decode is a pure function of the bytes, so a texture made from the store is the one
-// made afresh. The hashing is the store's.
+// Decoded images kept by their bytes: across a -serve server's frames (its frame cache, ftsl::FrameCache), or for
+// one glTF load (gltfimpl::LoadImageStore). A loader takes the 8-bit pixels of an image whose bytes are these where
+// the store holds them, and decodes and offers them otherwise. A decode is a pure function of the bytes, so a
+// texture made from the store is the one made afresh. The hashing is the store's.
 struct TextureStore {
     virtual ~TextureStore() = default;
     virtual ContentKey imageKey(const unsigned char* bytes, size_t n) = 0;
@@ -620,19 +606,3 @@ struct TextureStore {
     virtual void keepImage(const ContentKey& key, int pw, int ph, std::vector<unsigned char>&& px) = 0;
 };
 
-// Texture::loadMemory, through `store` where there is one (a decode it holds is taken, one it does not is offered).
-inline bool loadMemoryThrough(Texture& tex, const unsigned char* data, size_t n, const std::string& what,
-                              std::string& err, TextureStore* store) {
-    if (!store) return tex.loadMemory(data, n, what, err);
-    const ContentKey key = store->imageKey(data, n);
-    int pw = 0, ph = 0;
-    if (const std::vector<unsigned char>* held = store->findImage(key, pw, ph)) {
-        tex.expand8(pw, ph, held->data());
-        return true;
-    }
-    std::vector<unsigned char> px;
-    if (!Texture::decode8(data, n, what, pw, ph, px, err)) return false;
-    tex.expand8(pw, ph, px.data());
-    store->keepImage(key, pw, ph, std::move(px));
-    return true;
-}

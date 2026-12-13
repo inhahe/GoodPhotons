@@ -116,16 +116,31 @@ a texture: 100 MB of `rgb` doubles each, plus a 100 MB coefficient table for eac
 seven times. Found measuring the colour maps' spectral fit for ANIM-UNIFY stage b. Seven of the doll's
 colour fits each reported the same 79,914 distinct colours.
 
-**Fixed.** The memo is keyed by the texture's image and sampling (`TexSource`: image, wrap, filter), the role
-and the factors. A metallicRoughness map's per-material means gather every material whose map resolves to
-the same source. A bound texture is named by its image (`#img<n>`), not by the object.
-- rtbench_meshes: peak commit 5.41 -> 2.93 GB on the CPU and 14.17 -> 10.09 GB on the GPU.
-- gallery_rain: 20.44 -> 16.40 GB, and its load 22.3 -> 19.3-20.2 s warm.
-- The doll: 2.0-2.6 s -> 0.64-1.05 s (decode 1.1-1.5 s -> 0.19-0.29, fit 0.5-0.58 -> 0.09-0.11), with 24
-  textures -> 6 (27 -> 7 under `import_metal mix`).
-- Renders byte-identical: rtbench_meshes mode R on CPU and GPU, gallery_rain mode R on the GPU.
-- `tools/check_gltf_map_means.py` builds two materials naming one atlas and one base colour through
-  objects of their own. Without the fix it fails: 4 textures against the shared objects' 2.
+**Fixed.** An image is known by its bytes: `ImageRec` resolves an image entry's bytes and their content key
+once a load. Its decode, stb's 8-bit pixels, is kept by that key in a store: the -serve server's frame
+cache, or the load's own `gltfimpl::LoadImageStore` (0.474.13). So an image is decoded once however many
+texture objects, image entries and roles read it, and one that cannot be read or decoded is reported once.
+The binding memo is keyed by `TexSource` (the image's key, wrap and filter), the role and the factors. A
+metallicRoughness map's per-material means gather every material whose map resolves to the same source. A
+bound texture is named by its image (`#img<n>:<role>`, with `.k` for a k-th binding of one image in one role).
+
+Measured warm against 0.474.11; the renders are byte-identical (rtbench_meshes mode R on CPU and GPU,
+gallery_rain mode R on the GPU):
+- The doll: 2.05 -> 0.55-0.59 s in rtbench_meshes, and 2.65 -> 0.63-0.70 s in gallery_rain. Its decode
+  falls from 1.10-1.48 s to 0.19-0.27 s, its fit from 0.50-0.58 s to 0.08-0.09 s, and its textures from 24
+  to 6 (27 -> 7 under `import_metal mix`).
+- Peak commit: rtbench_meshes 5.41 -> 2.93-3.25 GB on the CPU and 14.17 -> 10.09-10.23 GB on the GPU;
+  gallery_rain 20.44 -> 16.40 GB.
+- gallery_rain's load: 22.3 -> 18.6-19.3 s.
+
+`tools/check_gltf_map_means.py` covers it. Two materials share an atlas that is 70 % metal, so either taking
+the whole atlas's means would change the render. It names the atlas through shared objects, through objects
+of their own, through image entries of their own over the same bytes, and through objects with different
+wrap modes. It also has the atlas read in two roles, and an atlas that does not decode.
+- 0.474.11 fails the objects case: 4 textures against 2.
+- 0.474.12 fails the image entries (3 textures), the two roles (no decode count) and the broken atlas
+  (reported twice).
+- A build whose means gathered only the requesting material fails the shared atlas: 6867 bytes differ.
 
 ## DONE (2026-12-12, 0.474.11): OPTIX-LINEINFO — a comment added to a device header changed what the RT cores render
 

@@ -286,13 +286,14 @@ Each names the section its line is in.
        blocks; a frame where anything moves misses the BVH and near data, which is stage c's.
        **Step 2a done (0.474.6):** a glTF image's decode by its bytes (TextureStore, texture.h), kept as stb's
        8-bit pixels: gallery_rain's doll decodes in 0.45 s rather than 1.35-1.6 in a second frame, and in 0.7 s
-       in the first (8 images for 27 textures). **0.474.12** binds a glTF texture by its image, not by the
-       texture object naming it: the doll's 24 objects over 6 images had decoded, fitted and held each body
-       image seven times. Its load is 0.64-0.76 s (decode 0.25-0.3, fit 0.09-0.11) in every frame, the
-       first included, against 2.6 s; gallery_rain's peak commit is 16.4 GB against 20.4, the render
-       byte-identical. So the colour maps' spectral fit is some 0.2 s a frame now (the doll 0.1, the gnome
-       0.1), and a cache of it ranks below the rest of step 2: the mesh files' geometry, FTSL texture
-       blocks (0.6 s), then the fit (its coefficients 24 bytes a texel, so held compact: a texel's index
+       in the first (8 images for 27 textures). **0.474.12-0.474.13** bind a glTF texture by its image's
+       bytes, not by the texture object naming it (known-issues GLTF-TEX-DUP): the doll's 24 objects over 6
+       images had decoded, fitted and held each body image seven times. Its load is 0.63-0.70 s in
+       gallery_rain (decode 0.24-0.27, fit 0.08-0.09) in every frame, the first included, against 2.65 s;
+       gallery_rain's peak commit is 16.40 GB against 20.44, the render byte-identical. So the colour maps'
+       spectral fit is some 0.2 s a frame now (the doll 0.1, the gnome 0.1), and a cache of it ranks below
+       the rest of step 2: the mesh files' geometry (some 1.4 s of a served frame's 5.9), FTSL texture
+       blocks (0.3 s), then the fit (its coefficients 24 bytes a texel, so held compact: a texel's index
        into its image's distinct colours' coefficients).
     c. **The still part built once**: a frame's scene split into what matches the last frame's and what does
        not, the still part's BVH, device upload and OptiX GAS kept and the rest rebuilt (rigid movers as

@@ -3853,9 +3853,11 @@ are worth knowing about:
 Only `TEXCOORD_0` is used (a map declared on texCoord 1 is sampled with set 0's UVs), there
 is no `KHR_texture_transform`, and occlusion/emissive maps are ignored. Sampler `wrapS` and
 `magFilter` are honoured; ftrace has one wrap mode per texture, so an S/T pair that
-disagrees collapses to S. An image is decoded and held once for each role and factor it is
-read with, however many of the file's texture objects name it (since 0.474.12). The load line
-reports what arrived —
+disagrees collapses to S. An image is known by its bytes: it is decoded once however many of
+the file's texture objects, image entries and roles read it, and held as a texture once for each
+role, factor and sampling (`wrapS`, `magFilter`) it is read with (since 0.474.13); one that does
+not decode is reported once and ignored. With `FTRACE_LOADSTATS=1` each asset's line says how many
+images it decoded. The load line reports what arrived —
 `loadGltf: alice.glb -> 407792 tris [glTF materials, 2 textures]`.
 `skip_material <substr>[,…]` (repeatable) drops glTF primitives whose material name
 matches — the way to strip the ground plane / studio backdrop that asset-store models
