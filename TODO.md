@@ -1032,8 +1032,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [x] **RASTER-GPU-ISO-FLAT** (0.449.9) — `-raster-gpu` resolves pattern-driven mixes and reflect patterns.
 - [ ] **"loom preview server (`-serve`) is resident-process only"**.
 - [ ] **"HIP alias block deliberately omits `__shfl_sync`"** (HIP is untested anyway).
-- [ ] **LOOM-FN-TABLES** — loom's two tables of FTSL's functions (textvalue's scalar one, spatial's numpy
-  twins) disagree at the edges (`sqrt(-4)`, `log(0)`, `smoothstep(e, e, x)`); known-issues.
+- [x] **LOOM-FN-TABLES** (de3b917) — loom's two tables of FTSL's functions (textvalue's scalar one, spatial's
+  numpy twins) disagreed at the edges (`sqrt(-4)`, `log(0)`, `smoothstep(e, e, x)`); one table now,
+  `loom/ftslmath.py`, both forms tested against each other edge by edge; known-issues.
 - [x] ~~**BUILD-GRAPH-PTX**~~ (known-issues, declined) — the OptiX call graphs compile each family's programs for
   motion a second time, to PTX. Modules built from PTX would make one compile of the two, but OptiX renders them
   wrong (the single-wavelength photon walk 40 % dark); the call graph from the OptiX-IR needs an undocumented

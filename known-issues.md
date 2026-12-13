@@ -85,25 +85,6 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-13): LOOM-FN-TABLES — loom has two tables of FTSL's functions, and they disagree at the edges
-
-**What.** loom evaluates FTSL's functions of numbers in two places, written separately:
-- `tools/loom/loom/textvalue.py`, `FUNCTIONS` (and `_div`, `_mod`, `_pow`): scalar Python, each function by
-  FTSL's definition in `src/pattern.h` (`evalPattern`), for the text entries of `Grid("...")`, `expr`, `arr`;
-- `tools/loom/loom/spatial.py`, the `_mk(...)` numpy twins (about lines 1146-1188: `sqrt`, `log`, `smoothstep`,
-  ...), for `SpatialExpr` fields evaluated on numpy arrays.
-
-Where FTSL's definition guards an edge, the numpy twins do not: `sqrt(-4)` is 0 in FTSL and textvalue, NaN in
-spatial (`np.sqrt`); `log(0)` is `log(1e-300)` (about -690.8) in FTSL and textvalue, -inf in spatial
-(`np.log`); `smoothstep(e, e, x)` is 0 in FTSL and textvalue, while spatial's `_np_smoothstep` divides by
-zero (1 for `x > e`, NaN at `x == e`, with numpy's warning). So one formula gives a different value through `Grid("...")` than through a spatial field
-(and the field's value differs from what ftrace renders from the emitted FTSL).
-
-**Proper fix.** One table of FTSL's definitions: a scalar table (textvalue's) that spatial's numpy twins
-derive from, or at least are tested against, edge by edge (negative `sqrt`, zero `log`, equal `smoothstep`
-edges, `x / 0`, `x % 0`, `pow(0, -1)`). Found by the Fable (xhigh) review of a767690..17dfff5; logged, not
-fixed, at the instruction of the session that handled that review.
-
 ## OPEN (2026-12-12): LOAD-OUTLIER — now and then a gallery_rain load spends 8-15 s more in its geometry pass
 
 **What.** gallery_rain's load is 19.8-21.5 s warm, with "other" 5.6-6.2 s (`FTRACE_LOADSTATS=1`). Three
@@ -124,6 +105,33 @@ scene. Then the pass's fresh pages may have to be zeroed on demand, rather than 
 **Next.** Measure gallery_rain loads at `FTRACE_LOADSTATS=2` right after a build. If one balloons, add
 per-block-type timers to the geometry loop (ftsl.h, the pass before `laps.mark("geometry")`) and read the
 process's page-fault count (GetProcessMemoryInfo's PageFaultCount) before and after the pass.
+
+## DONE (2026-12-13, de3b917): LOOM-FN-TABLES — loom had two tables of FTSL's functions, and they disagreed at the edges
+
+**What.** loom evaluates FTSL's functions of numbers in two places, written separately:
+- `tools/loom/loom/textvalue.py`, `FUNCTIONS` (and `_div`, `_mod`, `_pow`): scalar Python, each function by
+  FTSL's definition in `src/pattern.h` (`evalPattern`), for the text entries of `Grid("...")`, `expr`, `arr`;
+- `tools/loom/loom/spatial.py`, the `_mk(...)` numpy twins (about lines 1146-1188: `sqrt`, `log`, `smoothstep`,
+  ...), for `SpatialExpr` fields evaluated on numpy arrays.
+
+Where FTSL's definition guards an edge, the numpy twins do not: `sqrt(-4)` is 0 in FTSL and textvalue, NaN in
+spatial (`np.sqrt`); `log(0)` is `log(1e-300)` (about -690.8) in FTSL and textvalue, -inf in spatial
+(`np.log`); `smoothstep(e, e, x)` is 0 in FTSL and textvalue, while spatial's `_np_smoothstep` divides by
+zero (1 for `x > e`, NaN at `x == e`, with numpy's warning). So one formula gives a different value through `Grid("...")` than through a spatial field
+(and the field's value differs from what ftrace renders from the emitted FTSL).
+
+**Proper fix.** One table of FTSL's definitions: a scalar table (textvalue's) that spatial's numpy twins
+derive from, or at least are tested against, edge by edge (negative `sqrt`, zero `log`, equal `smoothstep`
+edges, `x / 0`, `x % 0`, `pow(0, -1)`). Found by the Fable (xhigh) review of a767690..17dfff5; logged, not
+fixed, at the instruction of the session that handled that review.
+
+**Fixed (de3b917).** `tools/loom/loom/ftslmath.py` holds each of FTSL's functions of numbers once, its scalar
+form (textvalue's) beside its numpy form (spatial's), both written from `evalPattern`; the operators `/ % ^`
+too. The numpy forms gained what they lacked: the `sqrt`, `log` and `smoothstep` guards, `x / 0` as 0, and C's
+`fmin`/`fmax` for `min`, `max`, `clamp` and `saturate`, which pass over a NaN (`sign(NaN)` is 0, as in C). The
+scalar forms return C's result where Python's `math` would raise (`sin(inf)` is NaN). A field takes `%` now.
+`tools/loom/tests/test_ftslmath.py` holds every numpy form to its scalar one over every combination of 16 edge
+values (infinities, NaN, signed zero, a subnormal, +-1e308); with spatial's former twins, 21 of its 48 fail.
 
 ## DONE (2026-12-12, 0.474.12-0.474.13): GLTF-TEX-DUP — a glTF image named by several texture objects was bound once an object
 
