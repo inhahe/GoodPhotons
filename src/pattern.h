@@ -1536,6 +1536,8 @@ namespace pattern_detail {
 // set, when the scope refuses a program.
 inline bool hoistTime(std::vector<PatNode>& prog, const std::vector<int>& arity,
                       const PatTimeScope& time, std::string& err) {
+    if (std::none_of(prog.begin(), prog.end(), [](const PatNode& nd) { return nd.op == PatOp::VarT; }))
+        return true;   // reads no `t`: nothing to hoist, and nothing to pay for
     const int n = (int)prog.size();
     std::vector<int> start(n), parent(n, -1);
     std::vector<char> timeOnly(n, 0), readsT(n, 0);
@@ -1574,7 +1576,7 @@ inline bool hoistTime(std::vector<PatNode>& prog, const std::vector<int>& arity,
         if (cover[i] < 0) { outp.push_back(prog[i]); continue; }
         if (cover[i] != i) continue;   // inside a hoisted subtree; its root emits it
         const int k = time.add ? time.add(time.self, prog.data() + start[i], i - start[i] + 1) : -1;
-        if (k < 0) { err = "the scene's table of sub-expressions of `t` is full"; return false; }
+        if (k < 0) { err = "a sub-expression of `t` alone cannot be evaluated here"; return false; }
         PatNode tv; tv.op = PatOp::TimeVal; tv.a = (double)k;
         outp.push_back(tv);
     }

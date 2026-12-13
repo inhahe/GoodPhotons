@@ -2083,7 +2083,13 @@ private:
     // light's power, a procedural texture's bake, an upsampler), which is FTSL-TIME 36b's.
     static int timeScopeThunk_(void* self, const PatNode* prog, int n) {
         Builder* bl = static_cast<Builder*>(self);
-        return bl->loadedRef_ ? bl->loadedRef_->scene.addTimeProgram(prog, n) : -1;
+        if (!bl->loadedRef_) return -1;
+        // A time program is valued the moment it is registered, mid-load: an `sdf` it sampled
+        // would not be baked yet (and its value would not be the device's, which folds later).
+        if (!bl->rejectUnbakedSdf(std::vector<PatNode>(prog, prog + n), "a sub-expression of `t`",
+                                  "a sub-expression of `t` alone"))
+            return -1;
+        return bl->loadedRef_->scene.addTimeProgram(prog, n);
     }
     PatTimeScope timeScope_{ this, &Builder::timeScopeThunk_ };
     std::unordered_map<std::string, int> recordIndex_;    // record name  -> Scene::records index
