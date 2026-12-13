@@ -812,6 +812,9 @@ struct CamSpec {
     double iso = 0.0, shutter = 0.0, exposure = 0.0;
     // Resolved exposure compensation (<= 0 => neutral auto-expose). Filled at load.
     double exposureMul = 0.0;
+    // The tone map's highlight knee, `film { shoulder <k|off> }` (color.h toneShoulder): 0 = not
+    // authored (the render's default, or `-shoulder`), 1 = `off`, else the knee in (0, 1).
+    double shoulder = 0.0;
     // Motion blur (ROADMAP 11): the span of the frame, in frames relative to its own instant,
     // that the shutter is open over; each path draws its time from it. open == close (the
     // default, both 0) is no blur: the frame's instant. Unrelated to `film { shutter }`, which
@@ -9959,6 +9962,21 @@ private:
             cs.iso      = dblOf(fb, "iso", 0.0);
             cs.shutter  = dblOf(fb, "shutter", 0.0);
             cs.exposure = dblOf(fb, "exposure", 0.0);
+            // The tone map's highlight shoulder: a knee in (0, 1), or `off` (1 is off too).
+            if (const Stmt* sh = find(fb, "shoulder")) {
+                const std::string w = sh->val.words.empty() ? std::string() : sh->val.words[0];
+                const double k = (w == "off") ? 1.0 : w.empty() ? 0.0 : num(*sh, 0);
+                if (!err.empty()) return false;
+                if (sh->val.words.size() != 1 || !toneShoulderKneeOk(k)) {
+                    std::string ws;
+                    for (const std::string& x : sh->val.words) ws += " " + x;
+                    fail("camera '" + cs.name + "': `film { shoulder" + ws + " }` on line " +
+                         std::to_string(sh->line) + ": the shoulder is a knee above 0 and below 1 "
+                         "(0.9 is the default), or `off`");
+                    return false;
+                }
+                cs.shoulder = k;
+            }
         }
         // Focal length. Photographers pick a lens (mm) far more often than a fov, so
         // `lens <mm>` is honoured first: fov_y = 2*atan(filmH/(2*focal)) (overrides any

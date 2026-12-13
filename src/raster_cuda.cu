@@ -52,8 +52,9 @@
 //                     bit patterns, so two 65536-bin histogram rounds (top 16 bits, then
 //                     low 16 bits within the winning bin) locate the same k-th order
 //                     statistic the host's nth_element selects. kToneMap then applies
-//                     the anchor in DOUBLE precision using explicit round-to-nearest
-//                     intrinsics (__dmul_rn/__dadd_rn/__dsub_rn — no FMA contraction)
+//                     the anchor and the highlight shoulder in DOUBLE precision using
+//                     explicit round-to-nearest intrinsics (__dmul_rn/__dadd_rn/__dsub_rn/
+//                     __ddiv_rn — no FMA contraction)
 //                     and encodes through the shared raster::srgbLut8() table, so the
 //                     IEEE operation sequence — and therefore every output byte — is
 //                     the host tail's. Only the finished W*H*3 RGB8 image is downloaded
@@ -1562,11 +1563,14 @@ __device__ inline unsigned char encodeSrgb(double c, const unsigned char* lut) {
 // Factored out of the kernel so the RGB8-buffer and D3D-surface writers below are the
 // SAME maths by construction — the zero-copy present path cannot drift from the download
 // path (or from the host tail) no matter what is done to either kernel's plumbing.
-__device__ inline uchar3 tonemapPixel(const float3* accum, const float* zbuf, size_t i,
-                                      double finalExp, int seeThrough,
-                                      const float* clearT, const float* milkT,
-                                      double milkX, double milkY, double milkZ,
-                                      const unsigned char* lut) {
+// `shoulder` is the highlight knee: the device twin of color.h's toneShoulder, applied last.
+// toneLinear is everything before the encode -- raster.h's toneLinearPixel, which
+// -checkrastertone compares it with bit for bit (toneProbe) -- and tonemapPixel encodes it.
+__device__ inline double3 toneLinear(const float3* accum, const float* zbuf, size_t i,
+                                     double finalExp, int seeThrough,
+                                     const float* clearT, const float* milkT,
+                                     double milkX, double milkY, double milkZ,
+                                     double shoulder) {
     float3 a = accum[i];
     double cx = (double)a.x, cy = (double)a.y, cz = (double)a.z;
     if (zbuf[i] > 0.0f) {                          // hit pixels get the exposure
@@ -1601,19 +1605,60 @@ __device__ inline uchar3 tonemapPixel(const float3* accum, const float* zbuf, si
             cz = __dadd_rn(__dmul_rn(cz, (double)Tb), __dmul_rn(hzZ, m));
         }
     }
-    return make_uchar3(encodeSrgb(cx, lut), encodeSrgb(cy, lut), encodeSrgb(cz, lut));
+    // The highlight shoulder: color.h toneShoulder, the same comparisons and the same
+    // operations in the same order, each an explicit round-to-nearest intrinsic.
+    if (shoulder < 1.0) {
+        double mx = cx;
+        if (cy > mx) mx = cy;
+        if (cz > mx) mx = cz;
+        if (mx > shoulder && !(mx > DBL_MAX)) {
+            const double d = __dsub_rn(mx, shoulder);
+            const double w = __dsub_rn(1.0, shoulder);
+            const double s = __ddiv_rn(__dadd_rn(shoulder, __ddiv_rn(__dmul_rn(w, d), __dadd_rn(d, w))), mx);
+            cx = __dmul_rn(cx, s);
+            cy = __dmul_rn(cy, s);
+            cz = __dmul_rn(cz, s);
+        }
+    }
+    return make_double3(cx, cy, cz);
+}
+
+__device__ inline uchar3 tonemapPixel(const float3* accum, const float* zbuf, size_t i,
+                                      double finalExp, int seeThrough,
+                                      const float* clearT, const float* milkT,
+                                      double milkX, double milkY, double milkZ,
+                                      double shoulder, const unsigned char* lut) {
+    const double3 c = toneLinear(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
+                                 milkX, milkY, milkZ, shoulder);
+    return make_uchar3(encodeSrgb(c.x, lut), encodeSrgb(c.y, lut), encodeSrgb(c.z, lut));
+}
+
+// -checkrastertone's probe: tonemapPixel's bytes AND toneLinear's doubles, one thread a pixel.
+__global__ void kToneProbe(const float3* accum, const float* zbuf, size_t n,
+                           double finalExp, int seeThrough,
+                           const float* clearT, const float* milkT,
+                           double milkX, double milkY, double milkZ, double shoulder,
+                           const unsigned char* lut, unsigned char* img, double* lin) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double3 c = toneLinear(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
+                                 milkX, milkY, milkZ, shoulder);
+    lin[i * 3 + 0] = c.x; lin[i * 3 + 1] = c.y; lin[i * 3 + 2] = c.z;
+    const uchar3 b = tonemapPixel(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
+                                  milkX, milkY, milkZ, shoulder, lut);
+    img[i * 3 + 0] = b.x; img[i * 3 + 1] = b.y; img[i * 3 + 2] = b.z;
 }
 
 // Tonemap + encode into the downloadable RGB8 frame, one thread per pixel.
 __global__ void kToneMap(const float3* accum, const float* zbuf, size_t n,
                          double finalExp, int seeThrough,
                          const float* clearT, const float* milkT,
-                         double milkX, double milkY, double milkZ,
+                         double milkX, double milkY, double milkZ, double shoulder,
                          const unsigned char* lut, unsigned char* img) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     uchar3 c = tonemapPixel(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
-                            milkX, milkY, milkZ, lut);
+                            milkX, milkY, milkZ, shoulder, lut);
     img[i * 3 + 0] = c.x;
     img[i * 3 + 1] = c.y;
     img[i * 3 + 2] = c.z;
@@ -1627,12 +1672,12 @@ __global__ void kToneMap(const float3* accum, const float* zbuf, size_t n,
 __global__ void kToneMapSurf(const float3* accum, const float* zbuf, size_t n, int W,
                              double finalExp, int seeThrough,
                              const float* clearT, const float* milkT,
-                             double milkX, double milkY, double milkZ,
+                             double milkX, double milkY, double milkZ, double shoulder,
                              const unsigned char* lut, cudaSurfaceObject_t surf) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     uchar3 c = tonemapPixel(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
-                            milkX, milkY, milkZ, lut);
+                            milkX, milkY, milkZ, shoulder, lut);
     int x = (int)(i % (size_t)W), y = (int)(i / (size_t)W);
     surf2Dwrite(make_uchar4(c.x, c.y, c.z, 255u), surf, x * (int)sizeof(uchar4), y);
 }
@@ -2280,7 +2325,8 @@ static bool renderCore(Scene* sc, const Camera& cam, int W, int H,
 
 std::vector<uint8_t> renderFrame(Scene* sc, const Camera& cam, int W, int H, int nThreads,
                                  double exposure, bool autoExpose, double* lockAnchor,
-                                 bool seeThrough, double glassClarity, double hazeCap) {
+                                 bool seeThrough, double glassClarity, double hazeCap,
+                                 double shoulder) {
     std::vector<uint8_t> empty;
     (void)nThreads;   // whole frame (incl. expose/tonemap) runs on the device now
     double finalExp = 1.0;
@@ -2291,7 +2337,7 @@ std::vector<uint8_t> renderFrame(Scene* sc, const Camera& cam, int W, int H, int
 
     kToneMap<<<gPix, TPB>>>(sc->accum, sc->zbuf, N, finalExp, seeThrough ? 1 : 0,
                             sc->clearRGB, sc->milkT, kMilkColor.x, kMilkColor.y, kMilkColor.z,
-                            sc->dlut, sc->dimg);
+                            shoulder, sc->dlut, sc->dimg);
     if (g_prof) cudaEventRecord(sc->ev[6], 0);
 
     // Download ONLY the finished RGB8 frame through the pinned staging buffer. This
@@ -2303,6 +2349,43 @@ std::vector<uint8_t> renderFrame(Scene* sc, const Camera& cam, int W, int H, int
     if (cudaGetLastError() != cudaSuccess) return empty;
     profResolve(sc);
     return std::vector<uint8_t>(sc->h_img, sc->h_img + N * 3);
+}
+
+bool toneProbe(const float* accum, const float* zbuf, const float* clearRGB, const float* milkT,
+               size_t n, double finalExp, bool seeThrough, double shoulder,
+               std::vector<uint8_t>& out, std::vector<double>& lin) {
+    if (!available() || n == 0) return false;
+    float3* dAccum = nullptr;
+    float *dZ = nullptr, *dClear = nullptr, *dMilk = nullptr;
+    unsigned char *dLut = nullptr, *dImg = nullptr;
+    double* dLin = nullptr;
+    const auto& lut = raster::srgbLut8();
+    bool ok = cudaMalloc((void**)&dAccum, n * sizeof(float3)) == cudaSuccess &&
+              cudaMalloc((void**)&dZ, n * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**)&dClear, n * 3 * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**)&dMilk, n * sizeof(float)) == cudaSuccess &&
+              cudaMalloc((void**)&dLut, lut.size()) == cudaSuccess &&
+              cudaMalloc((void**)&dImg, n * 3) == cudaSuccess &&
+              cudaMalloc((void**)&dLin, n * 3 * sizeof(double)) == cudaSuccess;
+    ok = ok && cudaMemcpy(dAccum, accum, n * sizeof(float3), cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(dZ, zbuf, n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(dClear, clearRGB, n * 3 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(dMilk, milkT, n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+         cudaMemcpy(dLut, lut.data(), lut.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        const int TPB = 256;
+        kToneProbe<<<(int)((n + TPB - 1) / TPB), TPB>>>(dAccum, dZ, n, finalExp, seeThrough ? 1 : 0,
+                                                        dClear, dMilk, kMilkColor.x, kMilkColor.y,
+                                                        kMilkColor.z, shoulder, dLut, dImg, dLin);
+        out.assign(n * 3, 0);
+        lin.assign(n * 3, 0.0);
+        ok = cudaMemcpy(out.data(), dImg, n * 3, cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(lin.data(), dLin, n * 3 * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaGetLastError() == cudaSuccess;
+    }
+    cudaFree(dAccum); cudaFree(dZ); cudaFree(dClear); cudaFree(dMilk); cudaFree(dLut); cudaFree(dImg);
+    cudaFree(dLin);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -2340,7 +2423,8 @@ bool bindPresentTarget(Scene* sc, void* d3d11Device, void* d3d11Texture, int W, 
 
 bool renderFrameToTarget(Scene* sc, const Camera& cam, int W, int H, int nThreads,
                          double exposure, bool autoExpose, double* lockAnchor,
-                         bool seeThrough, double glassClarity, double hazeCap) {
+                         bool seeThrough, double glassClarity, double hazeCap,
+                         double shoulder) {
     (void)nThreads;
     if (!sc || !sc->gfxRes || sc->gfxW != W || sc->gfxH != H) return false;
     double finalExp = 1.0;
@@ -2364,7 +2448,7 @@ bool renderFrameToTarget(Scene* sc, const Camera& cam, int W, int H, int nThread
             kToneMapSurf<<<gPix, TPB>>>(sc->accum, sc->zbuf, N, W, finalExp, seeThrough ? 1 : 0,
                                         sc->clearRGB, sc->milkT,
                                         kMilkColor.x, kMilkColor.y, kMilkColor.z,
-                                        sc->dlut, surf);
+                                        shoulder, sc->dlut, surf);
             if (g_prof) cudaEventRecord(sc->ev[6], 0);
             cudaDestroySurfaceObject(surf);
             okFrame = true;
@@ -2385,7 +2469,7 @@ bool renderFrameToTarget(Scene* sc, const Camera& cam, int W, int H, int nThread
 
 bool bindPresentTarget(Scene*, void*, void*, int, int) { return false; }
 bool renderFrameToTarget(Scene*, const Camera&, int, int, int, double, bool, double*,
-                         bool, double, double) { return false; }
+                         bool, double, double, double) { return false; }
 
 #endif
 

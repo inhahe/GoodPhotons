@@ -2020,6 +2020,69 @@ inline const std::array<uint8_t, 4097>& srgbLut8() {
     return t;
 }
 
+// One pixel of the tone tail before its sRGB encode: the exposure (hit pixels only; the
+// background keeps its unexposed tint), the see-through composite of clear glass, and the
+// highlight shoulder (color.h toneShoulder), in that order. `c` is the pixel's HDR colour, `hit`
+// whether a surface was drawn there, `i` its index into `clearT` (3 floats a pixel) and `milkT`.
+// raster_cuda.cu's toneLinear is its device twin, operation for operation, and -checkrastertone
+// compares the two bit for bit.
+inline Vec3 toneLinearPixel(Vec3 c, bool hit, double finalExp, bool seeThrough,
+                            const float* clearT, const float* milkT, size_t i,
+                            const Vec3& milkColor, double shoulder) {
+    if (hit) c = c * finalExp;                 // hit pixels get the exposure
+    if (seeThrough) {                          // composite clear glass (display-linear)
+        const float Tr = clearT[i * 3 + 0], Tg = clearT[i * 3 + 1], Tb = clearT[i * 3 + 2];
+        const float mt = milkT[i];
+        if (Tr < 1.0f || Tg < 1.0f || Tb < 1.0f || mt < 1.0f) {
+            const double m = 1.0 - (double)mt;
+            // TINT THE HAZE BY THE GLASS IT IS IN. The haze stands for light
+            // scattered inside the crossed surfaces, so it is seen through the
+            // same tint the background is — an untinted one is white light
+            // arriving from nowhere. On a single window this changes almost
+            // nothing (T is near white); on a deep pile of coloured glass it is
+            // the difference between reading the colours and reading a white
+            // veil, because the haze is what dominates there.
+            //
+            // The HUE of the accumulated transmittance, not its magnitude:
+            // scaling by T itself would multiply the haze by the same absorption
+            // twice, and dark glass would lose its frost entirely.
+            const double tmax = std::max({(double)Tr, (double)Tg, (double)Tb});
+            // When the stack is too DENSE to carry a hue, the haze must survive on its own.
+            // `hz` tints the frost by the HUE of the accumulated transmittance, which
+            // needs T normalized by its own max. Falling back to inv = 1 when tmax is
+            // ~0 does not do that -- it leaves hz = milkColor * T, i.e. ~0 -- so both
+            // terms of the composite vanish and the pixel comes out EXACTLY black.
+            // That is wrong in precisely the case the haze exists for: it stands for
+            // light scattered inside the glass, so it is what is left when you can no
+            // longer see through. A deep stack (an -nd extrude multiplies the crossed
+            // surfaces several-fold) turned the whole model into a black silhouette.
+            // With no hue to take, take none: untinted frost.
+            // The threshold is deliberately near the bottom of the double range, not a
+            // comfortable epsilon. `inv` only ever divides T by its own largest
+            // channel, so the result is a hue in [0,1] for ANY strictly positive
+            // tmax, and the division is done in double -- a tmax of 1e-30 is as
+            // safe as one of 0.5. Using 1e-6 threw the hue away far too early: a
+            // ruby glass crossed ~130 times has tmax ~ 0.9^130 = 1e-6, which is
+            // nothing unusual once an -nd extrude multiplies the crossed surfaces,
+            // and the model then jumped from ruby frost to a flat untinted white
+            // while less-crossed parts of the same image (the gems) stayed
+            // coloured. Only a genuine underflow to zero has no hue left to take.
+            const bool   hasHue = tmax > 1e-300;
+            const double inv = hasHue ? 1.0 / tmax : 1.0;
+            const Vec3 hz = hasHue
+                ? Vec3{milkColor.x * (double)Tr * inv,
+                       milkColor.y * (double)Tg * inv,
+                       milkColor.z * (double)Tb * inv}
+                : milkColor;
+            c = Vec3{c.x * (double)Tr + hz.x * m,
+                     c.y * (double)Tg + hz.y * m,
+                     c.z * (double)Tb + hz.z * m};
+        }
+    }
+    toneShoulder(c.x, c.y, c.z, shoulder);
+    return c;
+}
+
 // Shared exposure + tone-map tail (the back half of renderFrame). Given a per-pixel
 // HDR `accum` buffer that has already been shaded (background pixels hold the unlit bg
 // tint), a `zbuf` hit key (>0 where a surface was drawn), an `emis` mask, and the
@@ -2031,6 +2094,8 @@ inline const std::array<uint8_t, 4097>& srgbLut8() {
 // change here must be mirrored in raster_cuda.cu's expose kernels.
 // Template core: `pixel(i)` must return the exact double-precision Vec3 colour of
 // pixel i (kept templated so a non-Vec3 HDR buffer can be adapted without a copy).
+// `shoulder` is the highlight knee (color.h toneShoulder; >= 1 is none) the camera's film or
+// `-shoulder` asks for, applied to every pixel after exposure and the see-through composite.
 template <class FetchVec3>
 inline std::vector<uint8_t> exposeAndEncodeT(
         FetchVec3&& pixel, const float* zbuf, const uint8_t* emis,
@@ -2038,7 +2103,7 @@ inline std::vector<uint8_t> exposeAndEncodeT(
         double expComp, bool autoExpose, double* lockAnchor,
         // `clearT` is THREE floats per pixel (RGB transmittance product), `milkT` one.
         bool seeThrough, const float* clearT, const float* milkT,
-        const Vec3& milkColor, BandPool* pool = nullptr) {
+        const Vec3& milkColor, double shoulder, BandPool* pool = nullptr) {
     const size_t N = (size_t)W * H;
     if (nThreads < 1) nThreads = 1;
     if (pool && pool->size() != nThreads) pool = nullptr;   // stale pool: fall back to spawning
@@ -2161,57 +2226,8 @@ inline std::vector<uint8_t> exposeAndEncodeT(
     std::vector<uint8_t> img(N * 3);
     parallelFor(N, [&](size_t a, size_t b) {
         for (size_t i = a; i < b; ++i) {
-            Vec3 c = pixel(i);
-            if (zbuf[i] > 0.0f) c = c * finalExp;   // hit pixels get the exposure
-            if (seeThrough) {                          // composite clear glass (display-linear)
-                const float Tr = clearT[i * 3 + 0], Tg = clearT[i * 3 + 1], Tb = clearT[i * 3 + 2];
-                const float mt = milkT[i];
-                if (Tr < 1.0f || Tg < 1.0f || Tb < 1.0f || mt < 1.0f) {
-                    const double m = 1.0 - (double)mt;
-                    // TINT THE HAZE BY THE GLASS IT IS IN. The haze stands for light
-                    // scattered inside the crossed surfaces, so it is seen through the
-                    // same tint the background is — an untinted one is white light
-                    // arriving from nowhere. On a single window this changes almost
-                    // nothing (T is near white); on a deep pile of coloured glass it is
-                    // the difference between reading the colours and reading a white
-                    // veil, because the haze is what dominates there.
-                    //
-                    // The HUE of the accumulated transmittance, not its magnitude:
-                    // scaling by T itself would multiply the haze by the same absorption
-                    // twice, and dark glass would lose its frost entirely.
-                    const double tmax = std::max({(double)Tr, (double)Tg, (double)Tb});
-                    // When the stack is too DENSE to carry a hue, the haze must survive on its own.
-                    // `hz` tints the frost by the HUE of the accumulated transmittance, which
-                    // needs T normalized by its own max. Falling back to inv = 1 when tmax is
-                    // ~0 does not do that -- it leaves hz = milkColor * T, i.e. ~0 -- so both
-                    // terms of the composite vanish and the pixel comes out EXACTLY black.
-                    // That is wrong in precisely the case the haze exists for: it stands for
-                    // light scattered inside the glass, so it is what is left when you can no
-                    // longer see through. A deep stack (an -nd extrude multiplies the crossed
-                    // surfaces several-fold) turned the whole model into a black silhouette.
-                    // With no hue to take, take none: untinted frost.
-                    // The threshold is deliberately near the bottom of the double range, not a
-                    // comfortable epsilon. `inv` only ever divides T by its own largest
-                    // channel, so the result is a hue in [0,1] for ANY strictly positive
-                    // tmax, and the division is done in double -- a tmax of 1e-30 is as
-                    // safe as one of 0.5. Using 1e-6 threw the hue away far too early: a
-                    // ruby glass crossed ~130 times has tmax ~ 0.9^130 = 1e-6, which is
-                    // nothing unusual once an -nd extrude multiplies the crossed surfaces,
-                    // and the model then jumped from ruby frost to a flat untinted white
-                    // while less-crossed parts of the same image (the gems) stayed
-                    // coloured. Only a genuine underflow to zero has no hue left to take.
-                    const bool   hasHue = tmax > 1e-300;
-                    const double inv = hasHue ? 1.0 / tmax : 1.0;
-                    const Vec3 hz = hasHue
-                        ? Vec3{milkColor.x * (double)Tr * inv,
-                               milkColor.y * (double)Tg * inv,
-                               milkColor.z * (double)Tb * inv}
-                        : milkColor;
-                    c = Vec3{c.x * (double)Tr + hz.x * m,
-                             c.y * (double)Tg + hz.y * m,
-                             c.z * (double)Tb + hz.z * m};
-                }
-            }
+            const Vec3 c = toneLinearPixel(pixel(i), zbuf[i] > 0.0f, finalExp, seeThrough,
+                                           clearT, milkT, i, milkColor, shoulder);
             img[i * 3 + 0] = encode(c.x);
             img[i * 3 + 1] = encode(c.y);
             img[i * 3 + 2] = encode(c.z);
@@ -2227,14 +2243,14 @@ inline std::vector<uint8_t> exposeAndEncode(
         const std::vector<uint8_t>& emis, int W, int H, int nThreads,
         double expComp, bool autoExpose, double* lockAnchor,
         bool seeThrough, const std::vector<float>& clearT, const std::vector<float>& milkT,
-        const Vec3& milkColor, BandPool* pool = nullptr) {
+        const Vec3& milkColor, double shoulder, BandPool* pool = nullptr) {
     const Vec3* A = accum.data();
     return exposeAndEncodeT([A](size_t i) { return A[i]; },
                             zbuf.data(), emis.data(), W, H, nThreads,
                             expComp, autoExpose, lockAnchor, seeThrough,
                             clearT.empty() ? nullptr : clearT.data(),
                             milkT.empty()  ? nullptr : milkT.data(),
-                            milkColor, pool);
+                            milkColor, shoulder, pool);
 }
 
 // Render one camera to an 8-bit RGB image (row 0 = image top), multithreaded by
@@ -2255,14 +2271,16 @@ inline std::vector<uint8_t> exposeAndEncode(
 //   * `lockAnchor` (optional) shares one auto-exposure anchor across a camera_path's
 //     frames: >0 reuses the stored anchor (no flicker on a dolly), ==0 writes the
 //     freshly-computed one back for later frames, null => per-frame auto-exposure.
+//   * `shoulder` is the camera's highlight knee (color.h toneShoulder; >= 1 is none), as
+//     filmToRgb8 applies it to the real render's image.
 inline std::vector<uint8_t> renderFrame(const PreviewGeom& geom, const Camera& cam,
                                         int W, int H, const PreviewLight& light,
-                                        int nThreads, double exposure = 1.0,
-                                        bool autoExpose = true, double* lockAnchor = nullptr,
-                                        bool seeThrough = false, double glassClarity = 0.85,
-                                        const Scene* scenePtr = nullptr,
-                                        RasterScratch* scratch = nullptr,
-                                        double hazeCap = 1.0) {
+                                        int nThreads, double exposure,
+                                        bool autoExpose, double* lockAnchor,
+                                        bool seeThrough, double glassClarity,
+                                        const Scene* scenePtr,
+                                        RasterScratch* scratch,
+                                        double hazeCap, double shoulder) {
     // Geometry and its side tables arrive together (a PTri's `mix` index is only meaningful
     // against the mixes built alongside it), then are aliased for the passes below.
     const std::vector<PTri>& tris  = geom.tris;
@@ -2790,7 +2808,7 @@ inline std::vector<uint8_t> renderFrame(const PreviewGeom& geom, const Camera& c
     // !seeThrough and simply ignored by the helper in that case. Rides the same worker pool
     // as the passes above (its three scans used to spawn their own threads each).
     return exposeAndEncode(accum, g.zbuf, g.emis, W, H, nThreads, expComp, autoExpose,
-                           lockAnchor, seeThrough, clearRGB, milkT, kMilkColor, pool);
+                           lockAnchor, seeThrough, clearRGB, milkT, kMilkColor, shoulder, pool);
 }
 
 // Draw a red look-at crosshair at world point `target` onto an already-rendered RGB

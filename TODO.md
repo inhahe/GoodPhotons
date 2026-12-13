@@ -947,7 +947,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **"GRIN tech debt (Phase-1 semantics carried forward)"** — only primary rays bend, and the
   rest of that entry's list.
 - [ ] **"mode `W` picks a dielectric's dominant branch, it does not fork"**.
-- [ ] **"the tone map hard-clips with no shoulder"** — decided 2026-12-13 (QUESTIONS 2 (a)): the k = 0.90
+- [x] **"the tone map hard-clips with no shoulder"** — done in 0.475.0 (`-shoulder`, `film { shoulder }`,
+  tools/check_shoulder.py, -checkrastertone). Decided 2026-12-13 (QUESTIONS 2 (a)): the k = 0.90
   shoulder (the identity below k, a smooth rolloff above) becomes the default at all four tone sites (the PNG
   writer, the ANSI preview, both rasterizers), and both a scene and the command line can set another k or
   none: FTSL `film { shoulder <k|off> }` per camera, beside its `exposure`, and `-shoulder <k|off>`, which

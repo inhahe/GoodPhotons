@@ -101,6 +101,11 @@ def test_develop_args_reads_an_optional_denoise_amount_only_when_it_is_a_number(
     assert _develop_args(["-denoise-chroma"]) == []          # no value: not a flag pair
 
 
+def test_develop_args_keeps_the_tone_shoulder():
+    assert _develop_args(["-spp", "8", "-shoulder", "off", "-mode", "D"]) == ["-shoulder", "off"]
+    assert _develop_args(["--shoulder", "0.95"]) == ["-shoulder", "0.95"]
+
+
 # --- the concat script ------------------------------------------------------
 
 def test_stage_frames_renumbers_without_adding_or_dropping_any(tmp_path):

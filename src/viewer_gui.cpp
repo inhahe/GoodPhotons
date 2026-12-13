@@ -2961,8 +2961,10 @@ struct RenderPane {
         unsigned hw = std::thread::hardware_concurrency();
         int nThreads = hw ? (int)hw : 4;
         lastTiming = IsoPreviewTiming{};
+        // The pane's orbit camera is not one of the scene's, so it takes the default shoulder.
         std::vector<uint8_t> img =
-            renderIsoPreviewCuda(s, cam, W, H, nThreads, 1.0, true, nullptr, &lastTiming);
+            renderIsoPreviewCuda(s, cam, W, H, nThreads, 1.0, true, nullptr, &lastTiming,
+                                 nullptr, false, kToneShoulderDefault);
         if (img.empty()) { status = "raymarch unavailable (no CUDA device or unsupported scene)"; return; }
         if (upload(img, W, H, dev, ctx)) { status.clear(); dirty = false; }
         else status = "D3D11 texture upload failed";

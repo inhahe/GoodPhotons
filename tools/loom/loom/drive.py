@@ -127,10 +127,12 @@ def _target_spp(extra_args: Sequence[str]) -> Optional[int]:
 
 
 # The render flags that shape how a finished film is DEVELOPED into its PNG, and that a
-# re-develop (``-topng``) must therefore repeat: the denoiser's and the exposure
-# compensation. Each takes one value, except ``-denoise``, whose amount is optional.
+# re-develop (``-topng``) must therefore repeat: the denoiser's, the exposure compensation
+# and the tone map's highlight shoulder. Each takes one value, except ``-denoise``, whose
+# amount is optional. (A camera's own ``film { shoulder }`` is not in the checkpoint, so a
+# re-develop of such a scene's frames takes the default knee unless ``-shoulder`` is given.)
 _DEVELOP_FLAGS = {"-denoise-chroma", "-denoise-luma", "-denoise-levels", "-fireflies",
-                  "-ev", "-exposure"}
+                  "-ev", "-exposure", "-shoulder"}
 
 
 def _develop_args(extra_args: Sequence[str]) -> List[str]:

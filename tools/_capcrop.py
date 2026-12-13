@@ -6,7 +6,8 @@ the cap is ~380 px wide on screen and the caustic is a pair of thin cusps inside
 the colour is there but subtends a few pixels.  This crops the cap's screen footprint out of
 the FLOAT buffer and prints it three ways, stacked, upscaled:
 
-  1. AS SHIPPED      -- linear x GAIN, sRGB encode.  Exactly what the PNG shows.
+  1. AS SHIPPED      -- linear x GAIN, the highlight shoulder (knee 0.9, the default since
+                       0.475.0), sRGB encode.  Exactly what the PNG shows.
   2. UNDER-EXPOSED   -- gain chosen so the cap's PEAK lands just under white.  If row 1 is
                        white and row 2 is coloured, the colour is real and the tone map is
                        eating it; if row 2 is white too, there is no colour to eat.
@@ -31,6 +32,17 @@ SAT = float(os.environ.get('CAPSAT', '3.0'))     # chromaticity-row saturation s
 def srgb(v):
     v = max(0.0, min(1.0, v))
     return int(255 * (1.055 * v ** (1 / 2.4) - 0.055 if v > 0.0031308 else 12.92 * v) + 0.5)
+
+
+def shoulder(p, k=0.9):
+    """color.h toneShoulder: above the knee k the pixel is scaled so its brightest channel m
+    lands on k + (1-k)(m-k)/((m-k)+(1-k)); at or below it, left alone."""
+    m = max(p)
+    if not m > k:
+        return p
+    d, w = m - k, 1.0 - k
+    s = (k + w * d / (d + w)) / m
+    return [c * s for c in p]
 
 
 def footprint(name, w, h):
@@ -72,10 +84,10 @@ def rows(im, name):
                                  for j in (0, 1) for i in (0, 1)) / 4.0)
 
     out = []
-    for label, gain in (('as shipped (gain 1.5)', C.GAIN),
-                        (f'under-exposed (gain {0.95/peak:.2f})', 0.95 / peak)):
+    for label, gain, knee in (('as shipped (gain 1.5)', C.GAIN, 0.9),
+                              (f'under-exposed (gain {0.95/peak:.2f})', 0.95 / peak, 1.0)):
         img = Image.new('RGB', (cw, ch))
-        img.putdata([tuple(srgb(c * gain) for c in px[y][x])
+        img.putdata([tuple(srgb(c) for c in shoulder([c * gain for c in px[y][x]], knee))
                      for y in range(ch) for x in range(cw)])
         out.append((label, img))
 

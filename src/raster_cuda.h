@@ -60,13 +60,23 @@ void destroy(Scene* sc);
 // are image skins and (when `seeThrough`) clear-glass compositing. `exposure`, `autoExpose`,
 // `lockAnchor`, `seeThrough` and `glassClarity` have the same meaning as in
 // raster::renderFrame (exposure/tonemap runs on the device, byte-identical to the host
-// tail). Returns an EMPTY vector on any device failure so the caller can fall back to the
-// CPU rasterizer.
+// tail), and so does `shoulder`, the highlight knee (color.h toneShoulder; >= 1 is none).
+// Returns an EMPTY vector on any device failure so the caller can fall back to the CPU
+// rasterizer.
 std::vector<uint8_t> renderFrame(Scene* sc, const Camera& cam, int W, int H, int nThreads,
-                                 double exposure = 1.0, bool autoExpose = true,
-                                 double* lockAnchor = nullptr,
-                                 bool seeThrough = false, double glassClarity = 0.85,
-                                 double hazeCap = 1.0);
+                                 double exposure, bool autoExpose, double* lockAnchor,
+                                 bool seeThrough, double glassClarity, double hazeCap,
+                                 double shoulder);
+
+// Self-test hook (-checkrastertone): run the device exposure/tonemap kernel alone on `n` given
+// pixels -- `accum` 3 floats a pixel, `zbuf` (> 0: a hit, exposed), `clearRGB` 3 floats and
+// `milkT` one (read only when `seeThrough`) -- at a fixed `finalExp` and `shoulder`, and hand back
+// its RGB8 bytes in `out` and the linear values it encoded (3 doubles a pixel) in `lin`, for
+// comparison with raster::exposeAndEncodeT and raster::toneLinearPixel on the same input. False
+// when there is no usable device or a CUDA call fails.
+bool toneProbe(const float* accum, const float* zbuf, const float* clearRGB, const float* milkT,
+               size_t n, double finalExp, bool seeThrough, double shoulder,
+               std::vector<uint8_t>& out, std::vector<double>& lin);
 
 // ---- Resident N-D complex (GPU-side re-projection) --------------------------------
 // The N-D warp's topology does not depend on the rotation: buildComplex reads only the
@@ -126,10 +136,9 @@ bool ndProbe(NdResident* nd, const double* R3n, double cx, double cy, double cz,
 // D3D must not touch the texture between map and unmap.
 bool bindPresentTarget(Scene* sc, void* d3d11Device, void* d3d11Texture, int W, int H);
 bool renderFrameToTarget(Scene* sc, const Camera& cam, int W, int H, int nThreads,
-                         double exposure = 1.0, bool autoExpose = true,
-                         double* lockAnchor = nullptr,
-                         bool seeThrough = false, double glassClarity = 0.85,
-                         double hazeCap = 1.0);
+                         double exposure, bool autoExpose, double* lockAnchor,
+                         bool seeThrough, double glassClarity, double hazeCap,
+                         double shoulder);
 
 // Optional per-pass profiling (used by -raster-bench). While enabled, renderFrame
 // records CUDA events into the stream between passes and accumulates each pass's

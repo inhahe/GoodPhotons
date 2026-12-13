@@ -3350,7 +3350,7 @@ camera "cam" {
     mode R              # A|B|C|R|D — per-camera measurement model
     lens 50  fstop 2.8  zoom 1    # photographic authoring (overrides fov_y/aperture)
     projection rectilinear        # or `fisheye [type]` (§14.4)
-    film { res 1200 800  format full-frame  iso 100 shutter 1 exposure 1 }
+    film { res 1200 800  format full-frame  iso 100 shutter 1 exposure 1  shoulder 0.9 }
     lens { … }          # optional physical multi-element lens (§14.5)
 }
 ```
@@ -3376,6 +3376,7 @@ camera "cam" {
 | `format <name>` | named sensor → physical mm (see §14.3); `size` overrides it |
 | `size <Wmm> <Hmm>` | explicit physical sensor in millimetres |
 | `iso` / `shutter` / `exposure` | exposure *compensation* on top of auto-exposure: `comp = exposure·(iso/100)·shutter` |
+| `shoulder <k\|off>` | the tone map's highlight knee (since 0.475.0): above `k` a pixel's brightest exposed channel rolls off toward white, the whole pixel scaled so it keeps its hue, instead of clipping; at or below it nothing changes. `k` is above 0 and below 1; `off` (or `1`) is the plain clip. Default 0.9. The command line's `-shoulder` wins over every camera's. Only the 8-bit image sees it, not `-hdr`'s PFM (REFERENCE.md, *Output*) |
 
 ### 14.3 Film formats
 `full-frame`/`35mm`/`135`/`ff`, `half-frame`, `super35`/`s35`, `academy`,

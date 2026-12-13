@@ -8283,8 +8283,8 @@ as the one at fault.
   gated regulariser is unavailable too. The needed information is temporal, not spatial.
   The narrow residual: a single **still** can still anchor on an atypical glint. See
   `known-issues.md` for all tables, plus a separate, genuinely fixable defect found the
-  same way — the tone map hard-clips with no shoulder, which is *why* the anchor is forced
-  to track the moving top of the histogram.
+  same way — the tone map hard-clipped with no shoulder, which is *why* the anchor is forced
+  to track the moving top of the histogram (fixed in 0.475.0: the highlight shoulder, below).
   **Repair path for already-rendered sequences** — `loom.stabilize_exposure(pngs)`
   (`tools/loom/loom/drive.py`) develops each `<frame>.png.ftbuf` once with `-topng` to
   read back the anchor that frame *would* have chosen (scraped from the
@@ -8294,8 +8294,47 @@ as the one at fault.
   the obvious rule would have darkened the whole movie. It is a pure post-pass over
   checkpoints (milliseconds a frame, no photons re-flown), and `render_range(...,
   stabilize=True)` (the default) runs it after the last frame. Every re-develop passes the
-  render's own develop flags (`_develop_args`: `-denoise` and its knobs, `-ev`), so a
+  render's own develop flags (`_develop_args`: `-denoise` and its knobs, `-ev`, `-shoulder`), so a
   denoised sequence is not overwritten by undenoised frames.
+- **The tone map's highlight shoulder (0.475.0).** The 8-bit tone map is exposure → shoulder →
+  `srgbGamma` → round/clamp. The shoulder, `toneShoulder(r, g, b, k)` in `color.h` beside
+  `srgbGamma`, is a knee `k` on the exposed pixel's brightest channel `m`: at or below `k` the
+  pixel is returned untouched (so ~99 % of a frame encodes exactly as before at the default 0.9,
+  the level the auto-exposure gives the 99th percentile); above it all three channels are scaled
+  by one factor `s = (k + (1-k)(m-k)/((m-k)+(1-k))) / m` — slope 1 at the knee, asymptote 1, hue
+  kept. `k >= 1` is no shoulder (the plain per-channel clip); an infinite `m` is left alone to
+  clip. It is the curve `scraps/anchor_study9.py` measured. **Four sites** call it:
+  `filmToRgb8`'s `quantise` (`main.cpp`: every written image, the live window, `-topng`,
+  `-denoise-shot`), the ANSI `-preview`'s `px`, the CPU rasterizer's `raster::toneLinearPixel`
+  (`raster.h`, the per-pixel body of `exposeAndEncodeT`: exposure, see-through composite,
+  shoulder), and its CUDA twin `toneLinear` (`raster_cuda.cu`), the same comparisons and
+  operations in the same order through `__dsub_rn`/`__dmul_rn`/`__dadd_rn`/`__ddiv_rn` so nvcc
+  cannot contract them. `-checkrastertone` checks the curve and runs the twin and the host on one
+  HDR buffer through `raster_cuda::toneProbe`, comparing the encoded doubles bit for bit as well
+  as the bytes (one ulp rarely moves a byte, so the doubles are what catch a drifted operation).
+  Whole raster frames from the two backends stay as byte-identical as they were before, which is
+  not quite (float vs double geometry: the 0.98.x crack entry in known-issues).
+  **Where the knee comes from.** `film { shoulder <k|off> }` → `CamSpec::shoulder` (0 = not
+  authored, 1 = off; read in `readFilmExposure`, so every camera kind has it); `-shoulder <k|off>`
+  → `shoulderCli`; `shoulderFor(cs)` resolves command line → film → `kToneShoulderDefault` (0.9)
+  into `RenderCam::shoulder` (and `MeterCam::shoulder`, for the raster meter's frames on screen).
+  Both parsers share `toneShoulderKneeOk` (`(0, 1]`). **How it reaches the sites.** The rasterizer
+  takes it as an explicit last parameter of `raster::renderFrame`, `exposeAndEncode(T)`,
+  `raster_cuda::renderFrame` / `renderFrameToTarget` and `renderIsoPreviewCuda` (their defaults
+  were removed, so no caller can leave it out); `main`'s `rasterOne` / `rasterPresent` pass the
+  RenderCam's. The film path reads the global `g_toneShoulder`, as it reads the rest of a
+  render's state: it is set to the camera's knee before `runRender` (the per-camera loop), per
+  camera inside `runSharedGroup`'s `writeOut` and back to camera 0's after it (the camera the
+  window and `-preview` show), per gathered frame in `runSharedPhotonMap` (the next frame's as
+  soon as one is written, so its first StageProgress repaint has its curve), and to the seed
+  camera's for the interactive explorer's traced previews. `run()` resets it (`-serve` reruns it
+  per frame); `-topng` and `-denoise-shot` set it from their own `-shoulder`. **Invariants.** The
+  auto-exposure anchor, the meter and `AbsDark` read the linear buffer or the bottom of the byte
+  range, so none of them moves; the `-hdr` PFM and the `.ftbuf` are scene-linear and unchanged;
+  `-shoulder off` reproduces the binary before byte for byte (`tools/check_shoulder.py`). A
+  `.ftbuf` records no film, so a re-develop of a camera whose film set a knee must be given it
+  (`-topng -shoulder`; loom's `_develop_args` carries a render's `-shoulder`).
+  `tools/grade_hdr.py --shoulder` reproduces the curve for PFM sequences.
 - **`-hdr` (a 32-bit float PFM beside `-o`)** — the escape hatch from the tone map, added
   because *measuring* off a PNG had quietly been wrong all along. An 8-bit sRGB image clamps
   at white, and a caustic is by definition the brightest thing in frame, so its core prints

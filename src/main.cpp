@@ -5040,6 +5040,115 @@ static int checkDenoise() {
     return pass ? 0 : 1;
 }
 
+// -checkrastertone: the tone map's highlight shoulder (color.h toneShoulder) and the CUDA
+// rasterizer's twin of the tone tail.
+//   (a) The curve: below or at the knee a pixel is left bit for bit; above it the brightest
+//       channel lands on k + (1-k)(m-k)/((m-k)+(1-k)), below m and below 1, rising with m, with
+//       the channels' ratios kept; `off` (k = 1) leaves everything.
+//   (b) raster_cuda's tone kernel against raster::exposeAndEncodeT on the SAME HDR buffer, byte
+//       for byte, and its linear values (toneLinear) against raster::toneLinearPixel's bit for
+//       bit -- one ulp of drift rarely moves a byte, so the doubles are what catch a reordered
+//       or contracted operation -- over knees, exposures and the see-through composite. Whole frames from the two
+//       rasterizers are not byte-identical (their geometry runs in float and double, known-issues
+//       0.98.x), so this is where the twin's exactness is checked: the input is shared.
+// Exit 0 when both hold, 1 when either does not, 2 when there is no CUDA device to run (b) on.
+static int checkRasterTone() {
+    bool pass = true;
+    Pcg32 rng; rng.seed(0x5800DE2u, 0x7A1Eu);
+    {
+        long long bad = 0, n = 0;
+        for (double k : {0.6, 0.9, 0.95}) {
+            const double w = 1.0 - k;
+            double prevM = 0.0, prevY = 0.0;
+            for (int i = 0; i < 200000; ++i) {
+                const double m = (i < 100000) ? k * rng.uniform() : k + std::pow(10.0, 6.0 * rng.uniform() - 4.0);
+                const double hr = rng.uniform(), hg = rng.uniform();
+                double r = m, g = m * hr, b = m * hg;      // brightest channel m
+                toneShoulder(r, g, b, k);
+                ++n;
+                if (m <= k) { bad += (r != m || g != m * hr || b != m * hg); continue; }
+                const double y = k + w * (m - k) / ((m - k) + w);
+                const bool ok = std::fabs(r - y) <= 4e-16 * y && r < m && r < 1.0 &&
+                                std::fabs(g / r - hr) <= 1e-12 && std::fabs(b / r - hg) <= 1e-12;
+                bad += !ok;
+                if (i > 100000 && m > prevM) bad += (y < prevY);
+                prevM = m; prevY = y;
+            }
+            double r = 7.0, g = 3.0, b = 0.5;               // `off`
+            toneShoulder(r, g, b, 1.0);
+            bad += (r != 7.0 || g != 3.0 || b != 0.5);
+        }
+        pass = pass && bad == 0;
+        std::printf("[checkrastertone] the curve: %lld of %lld cases wrong  (%s)\n", bad, n,
+                    bad == 0 ? "ok" : "BAD");
+    }
+#ifdef HAVE_CUDA
+    if (!raster_cuda::available()) {
+        std::printf("[checkrastertone] no CUDA device: the GPU twin cannot be checked\n");
+        return 2;
+    }
+    const size_t N = 1u << 16;
+    std::vector<float> accum(N * 3), zbuf(N), clearT(N * 3), milkT(N);
+    std::vector<uint8_t> emis(N, 0);
+    for (size_t i = 0; i < N; ++i) {
+        const double bright = std::pow(10.0, 5.0 * rng.uniform() - 3.0);
+        for (int c = 0; c < 3; ++c) accum[i * 3 + c] = (float)(bright * rng.uniform());
+        zbuf[i] = rng.uniform() < 0.2 ? 0.0f : 1.0f + (float)rng.uniform();
+        const bool clear = rng.uniform() < 0.3;              // no glass crossed: the composite is skipped
+        for (int c = 0; c < 3; ++c) clearT[i * 3 + c] = clear ? 1.0f : (float)rng.uniform();
+        milkT[i] = clear ? 1.0f : (float)rng.uniform();
+    }
+    for (int c = 0; c < 3; ++c) { accum[c] = 0.0f; accum[3 + c] = 1e30f; accum[6 + c] = 0.9f; }
+    const Vec3 milkColor{0.52, 0.55, 0.60};                  // raster.h / raster_cuda.cu kMilkColor
+    long long cases = 0, failed = 0;
+    for (int see = 0; see < 2; ++see)
+        for (double k : {0.6, 0.9, 0.95, 1.0})
+            for (double e : {0.31, 1.0, 3.7}) {
+                const float* A = accum.data();
+                std::vector<uint8_t> host = raster::exposeAndEncodeT(
+                    [A](size_t i) { return Vec3{(double)A[i * 3], (double)A[i * 3 + 1], (double)A[i * 3 + 2]}; },
+                    zbuf.data(), emis.data(), (int)N, 1, 1, e, /*autoExpose*/false, nullptr,
+                    see != 0, clearT.data(), milkT.data(), milkColor, k);
+                std::vector<uint8_t> dev;
+                std::vector<double> devLin;
+                ++cases;
+                if (!raster_cuda::toneProbe(accum.data(), zbuf.data(), clearT.data(), milkT.data(), N, e,
+                                            see != 0, k, dev, devLin)) {
+                    std::printf("[checkrastertone] the device probe failed\n");
+                    return 1;
+                }
+                // The bytes, and -- since one ulp rarely moves a byte -- the linear values they
+                // encode, bit for bit: a reordered or contracted operation shows there first.
+                size_t differ = 0, differLin = 0;
+                for (size_t i = 0; i < N; ++i) {
+                    differ += (host[i * 3] != dev[i * 3] || host[i * 3 + 1] != dev[i * 3 + 1] ||
+                               host[i * 3 + 2] != dev[i * 3 + 2]);
+                    const Vec3 c = raster::toneLinearPixel(
+                        Vec3{(double)A[i * 3], (double)A[i * 3 + 1], (double)A[i * 3 + 2]}, zbuf[i] > 0.0f,
+                        e, see != 0, clearT.data(), milkT.data(), i, milkColor, k);
+                    differLin += std::memcmp(&c.x, &devLin[i * 3], sizeof(double)) != 0 ||
+                                 std::memcmp(&c.y, &devLin[i * 3 + 1], sizeof(double)) != 0 ||
+                                 std::memcmp(&c.z, &devLin[i * 3 + 2], sizeof(double)) != 0;
+                }
+                if (differ || differLin) {
+                    ++failed;
+                    std::printf("[checkrastertone] knee %.2f, exposure %.2f, see-through %s: %zu of %zu "
+                                "pixels' bytes differ, %zu pixels' linear values\n", k, e,
+                                see ? "on" : "off", differ, N, differLin);
+                }
+            }
+    pass = pass && failed == 0;
+    std::printf("[checkrastertone] GPU tone tail against the host's (bytes and the linear values "
+                "encoded): %lld of %lld settings differ (%zu pixels each)  (%s)\n", failed, cases, N,
+                failed == 0 ? "ok" : "BAD");
+#else
+    std::printf("[checkrastertone] built without CUDA: the GPU twin cannot be checked\n");
+    return 2;
+#endif
+    std::printf("[checkrastertone] %s\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 // Deterministic thin-film / iridescence self-test. Validates the interference
 // reflectance against closed-form expectations, each independent of the renderer:
 //   (a) R stays physically bounded in [0,1] across a wide angle/wavelength sweep;
@@ -14070,6 +14179,32 @@ struct AbsDark {
     double evUnder  = 0.0;     // out: stops below the auto-exposure level
 };
 static constexpr int kAbsDarkByte = 8;
+// The highlight shoulder's knee (color.h toneShoulder) that filmToRgb8 and ansiPreview apply: the
+// knee of the camera whose image is being made. A render sets it from its RenderCam (`-shoulder`,
+// else the film's `shoulder`, else kToneShoulderDefault) before each camera renders and before each
+// of a shared pass's per-camera writes; -topng and -denoise-shot set it from their own flag. run()
+// resets it, as -serve runs it again per frame. The rasterizer takes its knee as a parameter instead.
+static double g_toneShoulder = kToneShoulderDefault;
+// A `-shoulder` value (the render's, -topng's, -denoise-shot's), into `k`: `off`, or a knee
+// in (0, 1), 1 being off as well -- the film block's own rule. Anything else is an error, said
+// here under the name `flag`, and false.
+static bool parseShoulderArg(const char* flag, const char* s, double& k) {
+    double v = -1.0;
+    if (!std::strcmp(s, "off")) {
+        v = 1.0;
+    } else {
+        char* end = nullptr;
+        const double x = std::strtod(s, &end);
+        if (end != s && *end == '\0') v = x;
+    }
+    if (!toneShoulderKneeOk(v)) {
+        std::fprintf(stderr, "error: %s takes a knee above 0 and below 1 (0.9 is the default), "
+                             "or `off` -- not '%s'\n", flag, s);
+        return false;
+    }
+    k = v;
+    return true;
+}
 // `outLin`, if given, receives the scene-linear buffer the bytes were made from (filmToLinear's,
 // denoised) -- so a caller that also wants it, the -hdr sidecar, does not reduce and denoise the
 // film a second time. `inLin`, if given, IS that buffer for this film and N, already made (by a
@@ -14118,15 +14253,16 @@ static std::vector<uint8_t> filmToRgb8(const Film& f, double N, double expComp,
     exposure = eAuto * (expComp > 0.0 ? expComp : 1.0);
     }
 
+    const double knee = g_toneShoulder;
     auto quantise = [&](double e) {
         std::vector<uint8_t> out((size_t)W * H * 3);
         for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
             size_t src = (size_t)(H - 1 - y) * W + x;       // flip so +y is image-top
             size_t dst = ((size_t)y * W + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                double v = (&lin[src].x)[c] * e;
-                out[dst + c] = (uint8_t)std::clamp(srgbGamma(v) * 255.0 + 0.5, 0.0, 255.0);
-            }
+            double v[3] = {lin[src].x * e, lin[src].y * e, lin[src].z * e};
+            toneShoulder(v[0], v[1], v[2], knee);
+            for (int c = 0; c < 3; ++c)
+                out[dst + c] = (uint8_t)std::clamp(srgbGamma(v[c]) * 255.0 + 0.5, 0.0, 255.0);
         }
         return out;
     };
@@ -16664,12 +16800,15 @@ static void ansiPreview(const Film& f, double N, double expComp, const char* sta
     double eAuto = (p99 > 0) ? 0.9 / p99 : 1.0;
     double exposure = eAuto * (expComp > 0.0 ? expComp : 1.0);
 
+    const double knee = g_toneShoulder;
     auto px = [&](int gx, int gy, int& r, int& g, int& b) {
         // Flip vertically so +y is image-top, matching writeFilm.
         const Vec3& c = grid[(size_t)(gh - 1 - gy) * gw + gx];
-        r = (int)std::clamp(srgbGamma(c.x * exposure) * 255.0 + 0.5, 0.0, 255.0);
-        g = (int)std::clamp(srgbGamma(c.y * exposure) * 255.0 + 0.5, 0.0, 255.0);
-        b = (int)std::clamp(srgbGamma(c.z * exposure) * 255.0 + 0.5, 0.0, 255.0);
+        double vr = c.x * exposure, vg = c.y * exposure, vb = c.z * exposure;
+        toneShoulder(vr, vg, vb, knee);
+        r = (int)std::clamp(srgbGamma(vr) * 255.0 + 0.5, 0.0, 255.0);
+        g = (int)std::clamp(srgbGamma(vg) * 255.0 + 0.5, 0.0, 255.0);
+        b = (int)std::clamp(srgbGamma(vb) * 255.0 + 0.5, 0.0, 255.0);
     };
 
     std::string out;
@@ -24135,6 +24274,9 @@ static void printHelp(const char* prog) {
 "                        for a flight); for tools that render a sequence one process per frame\n"
 "  -view EX,EY,EZ/LX,LY,LZ[/FOV]   ad-hoc eye/look-at[/fovY] camera; renders just it\n"
 "  -exposure|-ev <c>     override every camera's exposure compensation\n"
+"  -shoulder <k|off>     the tone map's highlight knee for every camera (default 0.9, or\n"
+"                        the film's `shoulder`): above k a pixel rolls off toward white\n"
+"                        keeping its hue; off = hard clip. Also accepted by -topng\n"
 "  -exposure-lock        one shared auto-exposure anchor across all rendered cameras\n"
 "                        (frames of one path with exposure_lock: metered by its selector)\n"
 "  -exposure-anchor <v|file>  share ONE auto-exposure anchor across separate ftrace\n"
@@ -24450,6 +24592,7 @@ static void printHelp(const char* prog) {
 "  -oidn-noguides        denoise the colour alone (implies -oidn)\n"
 "  -oidn-guide-spp <n>   guide rays per pixel, rounded to a square (default 16)\n"
 "  -denoise-shot <svgf|optix|oidn|none> <in%%04d.pfm> <out%%04d.png> <first> <last> [-exposure <e>]\n"
+"                        [-shoulder <k|off>]\n"
 "                        denoise a shot rendered with -hdr -write-aovs, frame by frame in order;\n"
 "                        svgf: [-passes <n>] (3) [-alpha <a>] (0.2) [-clamp <g>] (0.75, 0 off)\n"
 "  -write-aovs           write the guide pass's images beside -o, denoised or not: <out>.albedo,\n"
@@ -24580,6 +24723,8 @@ static int run(int argc, char** argv) {
     g_modeSppD = 1.0; g_modeSppJ = 1.0; g_modeSppCli = false;
     // And a flag a shot's frame passes for itself (runServe's `frame` requests): the next frame's own, or none.
     g_frameLabelCli.clear();
+    // The tone shoulder each camera sets before it renders; -topng sets its own below.
+    g_toneShoulder = kToneShoulderDefault;
     // Normalize GNU-style double-dash options to the single-dash spellings the parser
     // uses, so EVERY flag accepts either form (`--window` == `-window`, `--beams` ==
     // `-beams`, etc.). We simply advance the pointer past one leading dash for any token
@@ -24619,8 +24764,8 @@ static int run(int argc, char** argv) {
     if (argc >= 2 && (!std::strcmp(argv[1], "-topng") || !std::strcmp(argv[1], "-convert"))) {
         if (argc < 4) {
             std::fprintf(stderr, "usage: %s -topng <input.ppm|input.ftbuf> <output.png> [-ev <c>] "
-                                 "[-exposure-anchor <val|file>] [-hdr] [-denoise [amount] ...] "
-                                 "[-oidn ... [-oidn-guides <stem>]]\n", argv[0]);
+                                 "[-shoulder <k|off>] [-exposure-anchor <val|file>] [-hdr] "
+                                 "[-denoise [amount] ...] [-oidn ... [-oidn-guides <stem>]]\n", argv[0]);
             return 2;
         }
         // This branch runs before the main parse loop, so -exposure/-ev has to be picked
@@ -24636,9 +24781,16 @@ static int run(int argc, char** argv) {
         // -oidn-guides <stem>: the guides a render saved with -oidn-write-guides
         // (<stem>.albedo.pfm, <stem>.normal.pfm). There is no camera here to render them from.
         std::string convGuideStem;
+        // -shoulder: the highlight knee to develop with. A .ftbuf records no camera's film, so a
+        // scene's `film { shoulder }` is the caller's to repeat here; without it, the default.
+        bool convShoulderGiven = false;
         for (int i = 4; i < argc; ++i) {
             if ((!std::strcmp(argv[i], "-exposure") || !std::strcmp(argv[i], "-ev")) && i + 1 < argc)
                 convExp = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "-shoulder") && i + 1 < argc) {
+                if (!parseShoulderArg("-topng: -shoulder", argv[++i], g_toneShoulder)) return 2;
+                convShoulderGiven = true;
+            }
             else if (!std::strcmp(argv[i], "-exposure-anchor") && i + 1 < argc)
                 convAnchorArg = argv[++i];
             else if (!std::strcmp(argv[i], "-oidn-guides") && i + 1 < argc) {
@@ -24651,8 +24803,9 @@ static int run(int argc, char** argv) {
             else if (const int ro = parseOidnFlag(argc, argv, i); ro != 0) { if (ro < 0) return 2; }
             else {
                 std::fprintf(stderr, "error: -topng: '%s' is not one of its flags, or its value is "
-                                     "missing (it takes -ev <c>, -exposure-anchor <v|file>, -hdr, the "
-                                     "-denoise flags, and the -oidn flags with -oidn-guides <stem>)\n",
+                                     "missing (it takes -ev <c>, -shoulder <k|off>, -exposure-anchor "
+                                     "<v|file>, -hdr, the -denoise flags, and the -oidn flags with "
+                                     "-oidn-guides <stem>)\n",
                              argv[i]);
                 return 2;
             }
@@ -24693,6 +24846,9 @@ static int run(int argc, char** argv) {
         }
         if (convExp > 0.0 && isPpm)
             std::fprintf(stderr, "warning: -ev ignored for a .ppm input (already 8-bit sRGB); "
+                                 "it only applies to a .ftbuf's linear film\n");
+        if (convShoulderGiven && isPpm)
+            std::fprintf(stderr, "warning: -shoulder ignored for a .ppm input (already 8-bit sRGB); "
                                  "it only applies to a .ftbuf's linear film\n");
         if (!convAnchorArg.empty() && isPpm)
             std::fprintf(stderr, "warning: -exposure-anchor ignored for a .ppm input (already "
@@ -24778,6 +24934,7 @@ static int run(int argc, char** argv) {
     bool fogRayleigh = false; // wavelength-dependent scattering ~1/lambda^4
     bool checkFogOnly = false;
     bool checkDenoiseOnly = false;
+    bool checkRasterToneOnly = false;   // -checkrastertone: the tone shoulder and the GPU raster's tone tail
     double filmThickness = 300.0; // thin-film coating thickness (nm) for -scene iridescent
     double filmIor = 1.30;        // thin-film coating refractive index
     bool checkThinFilmOnly = false;
@@ -24875,6 +25032,7 @@ static int run(int argc, char** argv) {
     // legibility choice and therefore opt-in rather than a new default.
     double rasterHaze     = 1.0;
     double exposureCli = -1.0;    // -exposure/-ev <comp>: override every camera's exposure compensation (>0; <=0 = use authored)
+    double shoulderCli = 0.0;     // -shoulder <k|off>: every camera's tone-map knee (0 = not given; 1 = off)
     // --- N-dimensional rotation (-nd; see ndwarp.h) ---
     ndwarp::Config ndCfg;         // n == 3 means the warp is off
     std::string    ndExportPath;  // -nd-export <file.obj|.ftmesh>
@@ -25956,6 +26114,11 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-checkframecache")) checkFrameCacheOnly = true;
         else if (!std::strcmp(argv[i], "-checklexer")) checkLexerOnly = true;
         else if (!std::strcmp(argv[i], "-checksunleg")) checkSunLegOnly = true;
+        else if (!std::strcmp(argv[i], "-checkrastertone")) checkRasterToneOnly = true;
+        // The tone map's highlight knee for every camera (here because segment 2 is full).
+        else if (!std::strcmp(argv[i], "-shoulder") && i + 1 < argc) {
+            if (!parseShoulderArg("-shoulder", argv[++i], shoulderCli)) return 1;
+        }
         else if (!std::strcmp(argv[i], "-no-modes") || !std::strcmp(argv[i], "-nomodes")) g_noObjectModes = true;
         // Mode J's beam map (JBeams); here because segment 2 is full.
         else if (!std::strcmp(argv[i], "-jbeams") && i + 1 < argc) {
@@ -26271,6 +26434,7 @@ static int run(int argc, char** argv) {
     if (checkDevHitsOnly)  return checkDevHits();  // deterministic, builds its own scene
     if (checkFogOnly)      return checkFog();      // deterministic, no scene needed
     if (checkDenoiseOnly)  return checkDenoise();  // deterministic, no scene needed
+    if (checkRasterToneOnly) return checkRasterTone();   // ditto (the GPU half needs a device)
     if (checkThinFilmOnly) return checkThinFilm(); // deterministic, no scene needed
     if (checkMultilayerOnly) return checkMultilayer(); // deterministic, no scene needed
     if (thinFilmSwatchOnly) { thinFilmSwatch(filmIor, 1.5); return 0; } // visual diagnostic
@@ -26960,8 +27124,17 @@ static int run(int argc, char** argv) {
                        Vec3 lookAt{0,0,0}; Vec3 up{0,1,0}; double fovY = 40.0;   // lookAt/up/fovY: for the interactive raster viewer
                        std::string pathBase;     // owning camera_path/orbit/curve base name ("" = standalone camera)
                        int flightIdx = -1;       // this frame's 0-based index in its whole flight (-1 = standalone)
-                       int flightN   = 0; };     // that flight's frame count, whatever -frames selected
+                       int flightN   = 0;        // that flight's frame count, whatever -frames selected
+                       // The tone map's highlight knee (color.h toneShoulder): -shoulder, else the
+                       // film's `shoulder`, else the default (shoulderFor). >= 1 is none.
+                       double shoulder = kToneShoulderDefault; };
     std::vector<RenderCam> toRender;
+    // A camera's tone-map knee: -shoulder for every camera, else its film's `shoulder`, else the
+    // default. `cs` is null for the built-in scene's camera, which has no film block.
+    auto shoulderFor = [&](const ftsl::CamSpec* cs) {
+        if (shoulderCli > 0.0) return shoulderCli;
+        return (cs && cs->shoulder > 0.0) ? cs->shoulder : kToneShoulderDefault;
+    };
     // `-camera <path base>` (with or without -frames) picked a path's frames -- frames of a
     // camera_path/curve/orbit, not stills whose names merely share the prefix. Each frame
     // is then written under its own name in the path's directory (outFor) even when only ONE is
@@ -27315,6 +27488,7 @@ static int run(int argc, char** argv) {
             }
             toRender.push_back({cs->name, c, cmode, cresX, cresY, cexp, eg, cs->look, cs->up, cs->fov,
                                 cs->pathBase});
+            toRender.back().shoulder = shoulderFor(cs);
             if (cs->pathGroup >= 0 && cs->pathGroup < (int)flightLen.size()) {
                 toRender.back().flightIdx = (int)(cs - ftslScene.cameras.data()) - cs->pathGroup;
                 toRender.back().flightN   = flightLen[(size_t)cs->pathGroup];
@@ -27341,6 +27515,7 @@ static int run(int argc, char** argv) {
             c.setFocus(focusDist);   // thin lens for the finite-aperture modes A/C (0 = camera obscura)
         }
         toRender.push_back({"", c, mode, fresX, fresY, (exposureCli > 0.0 ? exposureCli : 0.0), forceExposureLock ? 0 : -1, cLook, cUp, cFov});
+        toRender.back().shoulder = shoulderFor(nullptr);
     }
 
     // Mode W's default spp (kWhittedSpp, above) is one run-wide value: a camera in another mode
@@ -27619,7 +27794,9 @@ static int run(int argc, char** argv) {
     // group's shared anchor up front. Skipped for absolute-EV scenes (fixed sensor gain,
     // no auto-exposure to lock) and when a global -exposure-lock is forcing one anchor -- unless that
     // anchor is to be measured over frames of one locked path (lockPathGroup, below).
-    struct MeterCam { Camera cam; char mode; int res; int resY; std::string name; };
+    // `shoulder`: its tone-map knee, for the raster meter's frames in the live window.
+    struct MeterCam { Camera cam; char mode; int res; int resY; std::string name;
+                      double shoulder = kToneShoulderDefault; };
     std::map<int, std::vector<MeterCam>> meterPlan;   // group -> metering camera(s) (>1 = average)
     std::set<int> meterAdaptive;                      // groups whose plan is metered ADAPTIVELY
 
@@ -27745,6 +27922,7 @@ static int run(int argc, char** argv) {
             if (cs.lens) { m.cam.lens = cs.lens; m.cam.prepareLensPupil(); }
             m.cam.enclosure = scene.eyeStack(m.cam.eye);   // as the frames' cameras start (below)
             m.name = cs.name;
+            m.shoulder = shoulderFor(&cs);
             return m;
         };
         // Which locked groups are actually in the render set?
@@ -27992,8 +28170,9 @@ static int run(int argc, char** argv) {
         // the rasterization itself.
         raster::RasterScratch rasterScratch;
         bool isoFrameFailSaid = false, rasterFrameFailSaid = false;   // each fallback said once, not per frame
+        // `shoulder`: the camera's tone-map knee (RenderCam::shoulder).
         auto rasterOne = [&](const Camera& cam, int W, int H, double ev, bool autoExp,
-                             double* lock) -> std::vector<uint8_t> {
+                             double* lock, double shoulder) -> std::vector<uint8_t> {
 #ifdef HAVE_CUDA
             auto sayGpuFrameFailed = [&](bool& said, const char* fallback) {
                 if (said) return;
@@ -28006,14 +28185,14 @@ static int run(int argc, char** argv) {
             if (useGpuIso && !cam.hasLens()) {
                 std::vector<uint8_t> img =
                     renderIsoPreviewCuda(scene, cam, W, H, nThreads, ev, autoExp, lock,
-                                         nullptr, &plight, rasterShowHidden);
+                                         nullptr, &plight, rasterShowHidden, shoulder);
                 if (!img.empty()) return img;
                 sayGpuFrameFailed(isoFrameFailSaid, gpuRaster ? "tessellating it instead" : "rendering on the CPU");
             }
             if (gpuRaster) {
                 std::vector<uint8_t> img =
                     raster_cuda::renderFrame(gpuRaster, cam, W, H, nThreads, ev, autoExp, lock,
-                                             rasterSeeThrough, rasterClarity, rasterHaze);
+                                             rasterSeeThrough, rasterClarity, rasterHaze, shoulder);
                 if (!img.empty()) return img;
                 sayGpuFrameFailed(rasterFrameFailSaid, "rendering on the CPU");
             }
@@ -28021,7 +28200,7 @@ static int run(int argc, char** argv) {
             ensurePrims();   // lazy fallback (also the sole path when the GPU is unavailable)
             return raster::renderFrame(prims, cam, W, H, plight, nThreads, ev, autoExp, lock,
                                        rasterSeeThrough, rasterClarity, &scene, &rasterScratch,
-                                       rasterHaze);
+                                       rasterHaze, shoulder);
         };
 
         // Exposure-lock meter pre-pass: for each locked group, raster its selected metering
@@ -28048,7 +28227,8 @@ static int run(int argc, char** argv) {
                 if (g_liveWin && g_liveWin->closed()) { raiseStop(); break; }
                 double a = 0.0;
                 std::vector<uint8_t> mimg =
-                    rasterOne(mc.cam, mc.res, mc.resY, /*exposure*/1.0, /*autoExpose*/true, &a);
+                    rasterOne(mc.cam, mc.res, mc.resY, /*exposure*/1.0, /*autoExpose*/true, &a,
+                              mc.shoulder);
                 bool stop = conv.add(a);
                 ++meterDone;
                 // Show the metering pass converging + a throttled running count so the
@@ -28101,7 +28281,7 @@ static int run(int argc, char** argv) {
             }
             const bool autoExp = !scene.absolute;
             // Warmup frame (not timed): first-frame scratch allocs, GPU clock ramp.
-            std::vector<uint8_t> img = rasterOne(rc.cam, W, H, ev, autoExp, nullptr);
+            std::vector<uint8_t> img = rasterOne(rc.cam, W, H, ev, autoExp, nullptr, rc.shoulder);
 #ifdef HAVE_CUDA
             raster_cuda::profEnable(true);
             (void)raster_cuda::profTake();
@@ -28112,7 +28292,7 @@ static int run(int argc, char** argv) {
             tail.reserve(rasterBench);
             for (int it = 0; it < rasterBench && !g_stopRequested; ++it) {
                 auto t0 = std::chrono::steady_clock::now();
-                img = rasterOne(rc.cam, W, H, ev, autoExp, nullptr);
+                img = rasterOne(rc.cam, W, H, ev, autoExp, nullptr, rc.shoulder);
                 ms.push_back(std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - t0).count());
                 if (g_showWindow) {
@@ -28147,7 +28327,7 @@ static int run(int argc, char** argv) {
                         return raster_cuda::renderFrameToTarget(gpuRaster, rc.cam, W, H, nThreads,
                                                                 ev, autoExp, nullptr,
                                                                 rasterSeeThrough, rasterClarity,
-                                                                rasterHaze);
+                                                                rasterHaze, rc.shoulder);
                     });
                     if (!ok) { zc.clear(); break; }   // no interop here: report it, don't fake it
                     zc.push_back(std::chrono::duration<double, std::milli>(
@@ -28248,7 +28428,7 @@ static int run(int argc, char** argv) {
             // flicker frame-to-frame (shared anchor per group; per-frame when expGroup<0).
             const bool autoExp = !scene.absolute;
             double* lockAnchor = (autoExp && rc.expGroup >= 0) ? &expAnchors[rc.expGroup] : nullptr;
-            std::vector<uint8_t> img = rasterOne(rc.cam, W, H, ev, autoExp, lockAnchor);
+            std::vector<uint8_t> img = rasterOne(rc.cam, W, H, ev, autoExp, lockAnchor, rc.shoulder);
             std::string path = outFor(rc.name);
             if (!writeImage(path, W, H, img)) {
                 std::fprintf(stderr, "[raster] failed to write %s\n", path.c_str());
@@ -28301,6 +28481,10 @@ static int run(int argc, char** argv) {
                 if (R > 0.0) ev *= (R * R) / (Rref * Rref);
             }
             const bool autoExp = !scene.absolute;   // per-frame auto-exposure while navigating
+            // The seed camera's tone-map knee, for every frame of the session: the raster frames
+            // take it as a parameter, the traced ones (mode W, path-trace) through filmToRgb8.
+            const double shoulder = rc0.shoulder;
+            g_toneShoulder = shoulder;
             // Unified fly-camera state: an eye position and a normalized look direction
             // `fwd` (no separate orientation target — you always travel where you look).
             // The world up is fixed (no roll), so mouse-look is a yaw about worldUp plus a
@@ -28943,7 +29127,7 @@ static int run(int argc, char** argv) {
                     return raster_cuda::renderFrameToTarget(gpuRaster, c, w, h, nThreads, expo,
                                                             autoExp_, nullptr,
                                                             rasterSeeThrough, rasterClarity,
-                                                            rasterHaze);
+                                                            rasterHaze, shoulder);
                 });
                 // Say which way the pixels are actually flowing — whether the interop engaged
                 // is invisible otherwise (both paths show the same image), and it can legitimately
@@ -30130,7 +30314,7 @@ static int run(int argc, char** argv) {
                     if (changed) {
                         // Camera moved: show the responsive raster and drop the stale rows.
                         if (!rasterPresent(c, VW, VH, ev, autoExp)) {
-                            std::vector<uint8_t> img = rasterOne(c, VW, VH, ev, autoExp, nullptr);
+                            std::vector<uint8_t> img = rasterOne(c, VW, VH, ev, autoExp, nullptr, shoulder);
                             drawOverlay(c, VW, VH, img);
                             g_liveWin->update(VW, VH, img);
                         }
@@ -30256,7 +30440,7 @@ static int run(int argc, char** argv) {
                     if (changed) {
                         // Camera moved: show the responsive raster and mark the trace stale.
                         if (!rasterPresent(c, VW, VH, ev, autoExp)) {
-                            std::vector<uint8_t> img = rasterOne(c, VW, VH, ev, autoExp, nullptr);
+                            std::vector<uint8_t> img = rasterOne(c, VW, VH, ev, autoExp, nullptr, shoulder);
                             drawOverlay(c, VW, VH, img);
                             g_liveWin->update(VW, VH, img);
                         }
@@ -30301,7 +30485,7 @@ static int run(int argc, char** argv) {
                                             ")  dir(" + fmt3(fwd) + ")");
                     } else {
                         std::vector<uint8_t> img =
-                            rasterOne(c, VW, VH, ev, autoExp, nullptr);
+                            rasterOne(c, VW, VH, ev, autoExp, nullptr, shoulder);
                         if (changed) {   // only a real change repaints the window
                             drawOverlay(c, VW, VH, img);   // control-point markers + live spline polyline
                             g_liveWin->update(VW, VH, img);
@@ -31250,6 +31434,7 @@ static int run(int argc, char** argv) {
             : frameLabel(toRender[idx[0]], 1, idx.size()) + " shown; all " + std::to_string(nc) +
               " render at once";
         g_windowFrame = sharedFrame;
+        g_toneShoulder = toRender[idx[0]].shoulder;   // ... and its tone curve (writeOut sets each camera's)
 
 #ifdef HAVE_CUDA
         bool accFresh = true;   // do host acc[]/accE match the device accumulators?
@@ -31346,6 +31531,7 @@ static int run(int argc, char** argv) {
                 std::unique_ptr<GuideScope> guides;
                 if (final && (g_oidn || g_writeAovs))
                     guides = std::make_unique<GuideScope>(scene, rc.cam, rc.res, rc.resY, groupMode, op);
+                g_toneShoulder = rc.shoulder;
                 if (!writeFilm(op.c_str(), disp, (double)accN, rc.exposure, quiet, nullptr, scene.absolute))
                     sharedWriteFail = true;
                 if (wantCheckpoint) {
@@ -31354,6 +31540,7 @@ static int run(int argc, char** argv) {
                         std::fprintf(stderr, "[checkpoint] could not write %s\n", checkpointPath(op).c_str());
                 }
             }
+            g_toneShoulder = toRender[idx[0]].shoulder;   // the window and -preview show camera 0
         };
 
         using clk = std::chrono::steady_clock;
@@ -31542,6 +31729,9 @@ static int run(int argc, char** argv) {
         // serve every frame; each gathered frame stamps its own label.
         g_windowFrame   = (idx.size() == 1) ? frameLabel(toRender[idx[0]], std::max(1, apartNo), std::max(1, apartOf))
                                             : std::string();
+        // The tone curve of the frame being gathered: the first now, each next one as the one
+        // before it is written (both branches below).
+        g_toneShoulder  = toRender[idx[0]].shoulder;
         double radius = (g_pmRadiusAbs > 0.0) ? g_pmRadiusAbs
                                               : scene.sceneRadius * g_pmRadiusFactor;
         // Photon beams (the view-independent volume cache). Decided — and warned about —
@@ -31657,6 +31847,7 @@ static int run(int argc, char** argv) {
                         const std::string st = pmGatherStatus(
                             f, sppDone, spp, frameLabel(toRender[idx[gf]], gf + 1, idx.size()), N, el,
                             gMeter->add(el, (double)sppDone));
+                        g_toneShoulder = toRender[idx[gf]].shoulder;   // the frame on screen's curve
                         if (g_showWindow)
                             liveWindowUpdate(f, (double)sppDone, liveExp, scene.absolute, st.c_str(), fin);
                         if (preview) ansiPreview(f, (double)sppDone, liveExp, st.c_str());
@@ -31734,16 +31925,20 @@ static int run(int argc, char** argv) {
                         if (sppDone < spp && !midEpoch)
                             std::printf("[camera] '%s' stopped at %lld / %lld spp — writing "
                                         "what gathered.\n", rc.name.c_str(), sppDone, spp);
+                        g_toneShoulder = rc.shoulder;
                         if (!writeFilm(op.c_str(), f, (double)sppDone, rc.exposure, false, anchor, scene.absolute))
                             sharedWriteFail = true;
                         if (!midEpoch) {
                             guidesFor((size_t)k + 1);
                             gatherFrame = (size_t)k + 1;
                             // Label the next frame now: the device draws its first spp through
-                            // StageProgress, which reads the frame field but never stamps it.
-                            if (gatherFrame < idx.size())
+                            // StageProgress, which reads the frame field but never stamps it --
+                            // and tone-maps it, so it takes the next frame's curve too.
+                            if (gatherFrame < idx.size()) {
                                 g_windowFrame = frameLabel(toRender[idx[gatherFrame]],
                                                            gatherFrame + 1, idx.size());
+                                g_toneShoulder = toRender[idx[gatherFrame]].shoulder;
+                            }
                         }
                         return g_stopRequested != 0;   // window closed / Ctrl-C -> stop after this frame
                     };
@@ -32194,6 +32389,7 @@ static int run(int argc, char** argv) {
             // the whole flythrough or abruptly terminating a live render mid-gather.
             if (g_stopRequested) break;
             const RenderCam& rc = toRender[idx[k]];
+            g_toneShoulder = rc.shoulder;   // its live repaints and its write
             // -oidn: this frame's guides, for its live repaints and its write (as runRender's).
             const GuideScope guideScope(scene, rc.cam, rc.res, rc.resY, 'M', outFor(rc.name));
             // Drive the live window, exactly as the GPU branch above does with its own
@@ -32300,6 +32496,7 @@ static int run(int argc, char** argv) {
         // Name the frame in the title bar (frameLabel). runRender stamps the mode itself; the
         // frame is the flight loop's to know.
         g_windowFrame = frameLabel(rc, ri + 1, restIdx.size());
+        g_toneShoulder = rc.shoulder;   // every image runRender makes of this camera: writes, window, -preview
         double* anchor = (rc.expGroup >= 0) ? &expAnchors[rc.expGroup] : nullptr;
         int rv = runRender(scene, rc.cam, rc.mode, N, rc.res, rc.resY, spp, nThreads,
                            device, diffraction, lightLabel, outFor(rc.name), rc.exposure,
@@ -32794,7 +32991,8 @@ static bool shotFramePath(const std::string& pat, long long k, std::string& out,
 static int runDenoiseShot(int argc, char** argv, int at) {
     if (at + 5 >= argc) {
         std::fprintf(stderr, "error: -denoise-shot <svgf|optix|oidn|none> <in%%04d.pfm> <out%%04d.png> "
-                             "<first> <last> [-exposure <e>] [-passes <n>] [-alpha <a>] [-clamp <g>]\n");
+                             "<first> <last> [-exposure <e>] [-shoulder <k|off>] [-passes <n>] [-alpha <a>] "
+                             "[-clamp <g>]\n");
         return 2;
     }
     if (at != 1) {
@@ -32827,6 +33025,12 @@ static int runDenoiseShot(int argc, char** argv, int at) {
         double v = 0.0;
         if (!std::strcmp(argv[i], "-exposure")) {
             if (!num(1e-30, 1e30, exposure)) return 2;
+        } else if (!std::strcmp(argv[i], "-shoulder")) {   // the PNGs' tone-map knee (filmToRgb8)
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "error: -denoise-shot: -shoulder takes a knee in (0, 1), or `off`\n");
+                return 2;
+            }
+            if (!parseShoulderArg("-denoise-shot: -shoulder", argv[++i], g_toneShoulder)) return 2;
         } else if (!std::strcmp(argv[i], "-passes")) {
             if (!num(0, 10, v)) return 2;
             so.iterations = (int)v;

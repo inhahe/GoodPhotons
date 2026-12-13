@@ -6971,7 +6971,8 @@ std::vector<uint8_t> renderIsoPreviewCuda(const Scene& scene, const Camera& cam,
                                           int W, int H, int nThreads, double exposure,
                                           bool autoExpose, double* lockAnchor,
                                           IsoPreviewTiming* timing,
-                                          const raster::PreviewLight* light, bool showHidden) {
+                                          const raster::PreviewLight* light, bool showHidden,
+                                          double shoulder) {
     using namespace gpu;
     if (!cudaIsoPreviewSupported(scene, cam)) return {};   // caller falls back to CPU raster
     if (W <= 0 || H <= 0) return {};
@@ -7102,7 +7103,7 @@ std::vector<uint8_t> renderIsoPreviewCuda(const Scene& scene, const Camera& cam,
     const Vec3 kMilkColor{0.52, 0.55, 0.60};             // unused (seeThrough=false)
     std::vector<uint8_t> out =
         raster::exposeAndEncode(accum, zf, emis, W, H, nThreads, expComp, autoExpose,
-                                lockAnchor, /*seeThrough=*/false, {}, {}, kMilkColor);
+                                lockAnchor, /*seeThrough=*/false, {}, {}, kMilkColor, shoulder);
     // D2H copies + the host tone map. Named into a local first so this lap covers
     // exposeAndEncode -- returning its result directly would leave that cost untimed
     // and silently inflate whatever the caller measures around this function.

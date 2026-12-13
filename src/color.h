@@ -2,6 +2,7 @@
 // (Wyman, Sloan, Shirley, JCGT 2013) — accurate and compact, no big data table.
 #pragma once
 #include <cmath>
+#include <cfloat>
 #include <algorithm>
 #include "linalg.h"
 
@@ -51,6 +52,37 @@ inline double srgbGamma(double c) {
     c = std::max(0.0, c);
     return (c <= 0.0031308) ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
 }
+
+// The tone map's highlight shoulder: a knee `k` on a pixel's brightest channel m, applied to the
+// EXPOSED linear colour just before srgbGamma and the 8-bit clamp. At or below the knee the pixel
+// is left exactly as it is; above it, all three channels are scaled by one factor -- so the hue is
+// kept -- that brings m down the curve
+//     y = k + (1-k)(m-k) / ((m-k) + (1-k))
+// which leaves the knee with slope 1 and approaches 1 as m grows. Highlights that a hard clip
+// flattened to #FFFFFF therefore roll off and keep their colour, while everything below the knee
+// encodes to the same bytes as without it. k >= 1 is no shoulder (a plain per-channel clip). An
+// infinite m is left alone, to clip to white as it would with no shoulder.
+//
+// The four tone sites call this: filmToRgb8 and the ANSI -preview (main.cpp) and the rasterizer's
+// toneLinearPixel (raster.h). raster_cuda.cu's toneLinear is its device twin, the same
+// operations in the same order through explicit round-to-nearest intrinsics so the GPU preview
+// stays byte-identical to the CPU one: change one, change the other (-checkrastertone compares
+// them bit for bit).
+constexpr double kToneShoulderDefault = 0.90;
+inline void toneShoulder(double& r, double& g, double& b, double k) {
+    if (k >= 1.0) return;
+    double m = r;                           // comparisons, not std::max: the device twin's NaN
+    if (g > m) m = g;                       // handling must be the same, and fmax's is not
+    if (b > m) m = b;
+    if (!(m > k) || m > DBL_MAX) return;
+    const double d = m - k;
+    const double w = 1.0 - k;
+    const double s = (k + w * d / (d + w)) / m;
+    r *= s; g *= s; b *= s;
+}
+// Whether `k` is a knee a scene or the command line may ask for: in (0, 1), or 1, which is no
+// shoulder. (`off` is spelled as a word and stored as 1.)
+inline bool toneShoulderKneeOk(double k) { return k > 0.0 && k <= 1.0; }
 
 // Inverse of srgbGamma: decode a display-encoded sRGB channel to linear.
 inline double srgbToLinear(double c) {

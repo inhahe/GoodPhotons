@@ -20,10 +20,13 @@ IT MATCHES THE RENDERER'S DEVELOPMENT EXACTLY, which is the whole point of it li
 `tools/` rather than being a scratch script. main.cpp's film->image path is:
 
     v   = linear * exposure                       # exposure = gain * expComp
+    v   = toneShoulder(v, k)                      # the highlight knee (default 0.9)
     out = clamp(srgbGamma(v) * 255 + 0.5, 0, 255) # TRUE sRGB, not a 2.2 power
 
-with `srgbGamma` from color.h (12.92*c below 0.0031308, else 1.055*c^(1/2.4) - 0.055), and
-two exposure modes:
+with `srgbGamma` from color.h (12.92*c below 0.0031308, else 1.055*c^(1/2.4) - 0.055), the
+shoulder `toneShoulder` from color.h too (a pixel whose brightest channel m exceeds the knee k
+is scaled, all three channels alike, to bring m to k + (1-k)(m-k)/((m-k)+(1-k)); `--shoulder
+off` is the plain clip), and two exposure modes:
 
   * absolute  -- exposure = ABS_EXPOSURE_GAIN (6.0) * expComp. Scene power flows straight
                  through; the anchor and the path lock are bypassed. `gallery_rain` is this.
@@ -72,6 +75,32 @@ def srgb_gamma(c):
     """color.h srgbGamma, vectorised. NOT a 2.2 power."""
     c = np.maximum(c, 0.0)
     return np.where(c <= 0.0031308, 12.92 * c, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+
+
+def tone_shoulder(v, k):
+    """color.h toneShoulder, vectorised over an h x w x 3 exposed image. k >= 1 is none."""
+    if k >= 1.0:
+        return v
+    m = v.max(axis=2, keepdims=True)
+    hit = (m > k) & np.isfinite(m)
+    d = m - k
+    w = 1.0 - k
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        s = (k + w * d / (d + w)) / m        # NaN where m is 0: not used there
+        return np.where(hit, v * s, v)
+
+
+def shoulder_arg(s):
+    """`--shoulder`: `off`, or a knee in (0, 1) (1 is off too) -- ftrace's own rule."""
+    if s == "off":
+        return 1.0
+    try:
+        k = float(s)
+    except ValueError:
+        k = -1.0
+    if not (0.0 < k <= 1.0):
+        raise argparse.ArgumentTypeError("a knee above 0 and below 1, or `off`, not %r" % s)
+    return k
 
 
 def write_png(path, rgb8):
@@ -140,6 +169,9 @@ def main(argv=None):
                     help="auto mode: re-derive the anchor per frame. Flickers; for stills.")
     ap.add_argument("--ev", nargs="*", default=[], metavar="FRAME:STOPS",
                     help="keyframed EV offsets, e.g. 0:0 280:-4.5 370:0")
+    ap.add_argument("--shoulder", type=shoulder_arg, default=0.9, metavar="K|off",
+                    help="the tone map's highlight knee, as ftrace's -shoulder / film `shoulder` "
+                         "(default 0.9; off = the plain clip)")
     args = ap.parse_args(argv)
 
     keys = []
@@ -177,7 +209,8 @@ def main(argv=None):
             base = e_auto * (args.exp_comp if args.exp_comp > 0 else 1.0)
         ev = ev_at(idx, keys)
         exposure = base * (2.0 ** ev)
-        rgb8 = np.clip(srgb_gamma(lin * exposure) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        rgb8 = np.clip(srgb_gamma(tone_shoulder(lin * exposure, args.shoulder)) * 255.0 + 0.5,
+                       0, 255).astype(np.uint8)
         out = os.path.join(args.out,
                            os.path.splitext(os.path.basename(path))[0] + ".png")
         write_png(out, rgb8)

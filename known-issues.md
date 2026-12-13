@@ -28052,7 +28052,7 @@ Endemic check: across every multi-frame sequence in the repo, p99's max step is 
 (pastel_jack_ring), 33.45% (pastel_jack_ring_halfspeed) and 5.42% (scribble_loop) — so this
 is a scene property of rotating speculars, not a defect that afflicts renders generally.
 
-### DEBT (2026-08-08, v0.157.0): the tone map hard-clips with no shoulder, so the anchor is forced to double as a clipping control
+### DEBT — DONE (2026-12-13, v0.475.0; found 2026-08-08, v0.157.0): the tone map hard-clips with no shoulder, so the anchor is forced to double as a clipping control
 
 Found while investigating the entry above, and **independent of it** — this is a real,
 fixable defect that the six anchor studies all missed because they assumed the tone curve.
@@ -28099,12 +28099,35 @@ improves another 9% on top of the shared anchor. `k ≤ 0.80` is unusable (some 
 `-hdr` rationale — "596 of the 22639 pixels of one cap were pure white… its colour read as
 white no matter what the optics did" — by giving highlights somewhere to go.
 
-Not implemented yet because it is a genuine (if small) look change and must land at **all
-four** anchor/tone sites consistently, including the deliberately bit-exact GPU twin:
-`main.cpp:4101` (`filmToRgb8`), `main.cpp:~4597` (ANSI `-preview`), `raster.h:1210`
-(CPU raster / `-explore`), `raster_cuda.cu:1685` (GPU raster). Regression suite is free —
-the `pastel_jack_ring` `.ftbuf` checkpoints are on disk and `-topng` develops one in
-milliseconds; `scraps/anchor_study9.py` already implements the exact curve and both metrics.
+**Done in 0.475.0** (the user's call, QUESTIONS 2 (a), with an override): the k = 0.90 shoulder
+is the default at all four tone sites — `filmToRgb8` (every written image, the live window,
+`-topng`), the ANSI `-preview`, the CPU rasterizer (`raster::toneLinearPixel`) and its CUDA twin
+(`toneLinear`, explicit round-to-nearest intrinsics in the host's order). One scalar function,
+`toneShoulder` in `color.h`. A camera's film sets another knee with `shoulder <k|off>`, and
+`-shoulder <k|off>` overrides every camera's (`-topng` and `-denoise-shot` take it too); `off` is
+the old hard clip. design.md has the plumbing. Measured on the shipped binary:
+
+- **109 checkpoints on disk** (`ppm/`, `png/`), developed by `-topng` at the default and at
+  `off`: **99.35 %** of values bit-identical (worst render 98.90 %, median 99.32 %), pure white
+  0.310 % of pixels (59 renders with any) → under 0.001 % (2 renders) — the study's 99.40 % /
+  98.999 % on its 167, through the C++ this time. No channel of any pixel got brighter.
+- `tools/check_shoulder.py` (its own scene, modes R and D on the CPU and the GPU, B on the CPU,
+  the raster preview on both): `-shoulder off` reproduces 0.474.18's PNGs byte for byte; with the
+  default, 99.0 % of pixels are unchanged at the scene's own exposure and 98.5 % two stops over,
+  every pixel whose exposed brightest channel is at or below the knee is unchanged, the `-hdr` PFMs
+  are byte-identical, and pure white falls from 0.94-1.41 % to 0 (raster: 3.8 % to 0). Per-camera
+  knees in one scene, and `-shoulder` over them, verified through the per-camera loop (R), the
+  shared flight's write loop (B, CPU and GPU) and the raster preview.
+- `-checkrastertone` (new): the GPU tone tail against the host's on one HDR buffer, the encoded
+  doubles bit for bit as well as the bytes — a deliberately reordered device operation (one ulp)
+  moved **no** byte in 1.5 M pixels but showed in 7000-12000 pixels' doubles per setting, which is
+  why the doubles are compared. Whole raster frames from the two backends differ exactly as they
+  did before (the 0.98.x float-vs-double edge pixels: 52 / 92 / 8412 on three scenes with the
+  shoulder off, 52 / 92 / 8357 with it on).
+
+Not measured again here: the flicker rows above (pastel_jack_ring's checkpoints are no longer on
+disk). A `.ftbuf` records no film, so a re-develop of a camera whose film sets a knee needs
+`-topng -shoulder` to match it; loom's `_develop_args` carries a render's own `-shoulder`.
 
 ### DEBT (2026-08-08, v0.156.0): the loom viewer's prebake cache costs ~6.4 MB per frame, which caps a long clock well short of what "1024 MB" suggests
 
