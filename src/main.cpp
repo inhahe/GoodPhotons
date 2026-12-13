@@ -32054,7 +32054,12 @@ static int run(int argc, char** argv) {
     auto toCamTime = [&](int i) {
         if (!sceneReadsTime) return;
         RenderCam& rc = toRender[(size_t)i];
-        scene.setTime(rc.time);
+        if (scene.setTime(rc.time)) {
+            const std::string what = scene.lastTimeRemade.empty()
+                ? "nothing to remake (what reads `t` reads its new values as it renders)"
+                : "remade " + scene.lastTimeRemade;
+            std::printf("[time] t = %.6g s: %s\n", rc.time, what.c_str());
+        }
         rc.cam.enclosure = scene.eyeStack(rc.cam.eye);
     };
     {

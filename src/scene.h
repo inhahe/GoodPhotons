@@ -1105,10 +1105,12 @@ struct Medium {
 
     // --- Gradient-index (GRIN) helpers ---------------------------------------
     bool grin() const { return !ior.empty(); }
-    // Whether the region bends a ray: a GRIN field that is not one constant (a constant index has no
+    // Whether the region bends a ray: a GRIN field that is not uniform (a uniform index has no
     // gradient, and the region's boundary refracts nothing -- grin.h), so a straight segment through
-    // one is still a path.
-    bool bends() const { return grin() && !(ior.size() == 1 && ior[0].op == PatOp::Const); }
+    // one is still a path. Uniform: the program reads no variable of the point (patternIsUniform) --
+    // a literal, an expression of literals, or one of the frame's time `t`, which is one value a
+    // frame -- not only a lone literal.
+    bool bends() const { return grin() && !patternIsUniform(ior); }
 
     // Local refractive index n at a world point (>= a small floor). 1 when this
     // is not a GRIN medium. Evaluated by the shared pattern VM (x y z r live).
@@ -2552,7 +2554,22 @@ struct Scene {
     std::vector<PatNode> timePool;     // the time programs, back to back
     std::vector<int> timeOff, timeLen; // each one's run in timePool
     std::vector<double> timeVals;      // each one's value at `time`
-    bool readsTime() const { return !timeOff.empty(); }
+    // Which time programs something RENDERED reads (markTimeLive, at every build: an isosurface's
+    // field, a medium's programs, and the patterns, record drivers and stops of the materials a
+    // surface shows). A pattern block nothing uses, or a record no material binds -- a library's,
+    // `include`d whole -- registers programs but makes the scene no less still.
+    std::vector<char> timeLive;
+    bool timeLiveAny = false;
+    bool hasTimePrograms() const { return !timeOff.empty(); }
+    // Whether the scene reads `t`: some rendered expression reads a time program. What every
+    // decision about time asks (the frames' grouping, the guards, the log), never hasTimePrograms.
+    bool readsTime() const { return timeLiveAny; }
+    void markTimeLive();
+    // Every rendered expression that reads `t`, as (what, program): the visitor markTimeLive and
+    // timeReport share, so what makes the scene time-dependent and what the log names are one list.
+    void forEachTimeReader(const std::function<void(const std::string&, const std::vector<PatNode>&)>& fn) const;
+    // What the last setTime that changed anything remade (refreshTimeProducts), for the log.
+    std::string lastTimeRemade;
     // Register a time program -- the same one twice is one -- and take its value at `time`; its
     // index, which the TimeVal nodes that stand for it name. Defined after bindPatScene.
     int addTimeProgram(const PatNode* p, int n);
@@ -2565,10 +2582,11 @@ struct Scene {
     bool setTime(double t);
     // Remake, at `time`, what was made from a field or pattern reading a time program whose value
     // `changed` (a flag per time program): an isosurface's estimated Lipschitz bound, a medium's
-    // estimated majorant, inside sign and majorant grid, the emitters' selection weights where an
-    // emitter's pattern or glowing field reads one, and the lights' enclosing solids where a
-    // field does. Everything else is kept.
-    void refreshTimeProducts(const std::vector<char>& changed);
+    // estimated majorant and majorant grid (where its density or bound changed) and inside sign
+    // (where its bound did), the emitters' selection weights where an emitter's pattern or glowing
+    // field reads one, and the lights' enclosing solids where a field does. Everything else is
+    // kept. Returns what it remade, for the log ("" for nothing).
+    std::string refreshTimeProducts(const std::vector<char>& changed);
     // What reads `t` and what refreshTimeProducts remakes, for the log: "" when nothing does.
     std::string timeReport() const;
 
@@ -5801,6 +5819,7 @@ struct Scene {
         const int nm = (int)(LAMBDA_MAX - LAMBDA_MIN);
         for (auto& m : mats) m.absorbChroma = variesOverBand([&](double L) { return m.absorb(L); }, nm);
         matOnSurface = surfaceMaterials();   // after the coats, which append materials
+        markTimeLive();                      // what reads `t` of what is rendered: after matOnSurface
         buildTimes.total = msSince(tBuild);
     }
     // Per material: whether a surface shows it -- a triangle, a sphere, an isosurface, a curve segment, an
@@ -7041,24 +7060,28 @@ inline double Scene::evalTimeProgram(size_t k) const {
 }
 
 inline bool Scene::setTime(double t) {
-    if (!readsTime() || t == time) { time = t; return false; }
+    if (!hasTimePrograms() || t == time) { time = t; return false; }
     time = t;
-    // A time program whose value is the last frame's bit for bit changed nothing: what reads only
-    // such programs is kept, and a frame on which none changed is the last frame's scene.
+    // Every time program takes the new time's value. One whose value is the last frame's bit for bit
+    // changed nothing, and nor does one nothing rendered reads (markTimeLive): what reads only such
+    // programs is kept, and a frame on which no rendered value changed is the last frame's scene.
     std::vector<char> changed(timeVals.size(), 0);
     bool any = false;
     for (size_t k = 0; k < timeOff.size(); ++k) {
         const double v = evalTimeProgram(k);
-        if (std::memcmp(&v, &timeVals[k], sizeof v) != 0) { changed[k] = 1; any = true; }
+        if (std::memcmp(&v, &timeVals[k], sizeof v) != 0 && k < timeLive.size() && timeLive[k]) {
+            changed[k] = 1;
+            any = true;
+        }
         timeVals[k] = v;
     }
     if (!any) return false;
-    refreshTimeProducts(changed);
+    lastTimeRemade = refreshTimeProducts(changed);
     generation = newGeneration();
     return true;
 }
 
-inline void Scene::refreshTimeProducts(const std::vector<char>& changed) {
+inline std::string Scene::refreshTimeProducts(const std::vector<char>& changed) {
     const auto readsChanged = [&](const std::vector<PatNode>& prog) {
         for (const PatNode& nd : prog)
             if (nd.op == PatOp::TimeVal) {
@@ -7067,67 +7090,151 @@ inline void Scene::refreshTimeProducts(const std::vector<char>& changed) {
             }
         return false;
     };
+    std::string said;
+    const auto say = [&](const std::string& part) { said += (said.empty() ? "" : "; ") + part; };
     const PatTables tabs = patTables();
     bool fieldChanged = false;
-    for (Implicit& im : implicits) {
+    for (size_t i = 0; i < implicits.size(); ++i) {
+        Implicit& im = implicits[i];
         if (!readsChanged(im.exprNodes)) continue;
         fieldChanged = true;
-        if (im.lipEstimated) im.lipschitz = im.estimateLipschitz(&tabs);
+        if (!im.lipEstimated) continue;
+        im.lipschitz = im.estimateLipschitz(&tabs);
+        say((im.name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + im.name + "'") +
+            "'s Lipschitz bound");
     }
-    for (Medium& m : media) {
+    for (size_t i = 0; i < media.size(); ++i) {
+        Medium& m = media[i];
+        // The majorant and its grid are made from the carved density -- the density field and the
+        // bound's -- and the inside sign from the bound's field alone; a changed index (`ior`) is
+        // read where it is evaluated and makes nothing.
         const bool bound = readsChanged(m.boundFieldExpr);
-        if (!bound && !readsChanged(m.density) && !readsChanged(m.ior)) continue;
-        if (bound && m.boundSignFromField) m.boundInsideNeg = m.fieldInsideNegAtCentre(&tabs);
-        if (m.densityMaxEstimated) m.densityMax = m.estimateDensityMax(&tabs);
-        if (m.heterogeneous() && m.bounded && m.densityMax > 0.0 && !m.buildMajorant(&tabs, /*log=*/false))
-            return;   // stopped: the render it was for is stopping too
+        const bool dens = readsChanged(m.density);
+        if (!bound && !dens) continue;
+        std::string what;
+        if (bound && m.boundSignFromField) {
+            m.boundInsideNeg = m.fieldInsideNegAtCentre(&tabs);
+            what += "inside sign, ";
+        }
+        if (m.densityMaxEstimated) {
+            m.densityMax = m.estimateDensityMax(&tabs);
+            what += "majorant, ";
+        }
+        if (m.heterogeneous() && m.bounded && m.densityMax > 0.0) {
+            if (!m.buildMajorant(&tabs, /*log=*/false))
+                return said;   // stopped: the render it was for is stopping too
+            what += "majorant grid, ";
+        }
+        if (!what.empty()) say("medium #" + std::to_string(i) + "'s " + what.substr(0, what.size() - 2));
     }
     // A light chosen by the light it emits (Emitter::selW) where its emission pattern, or the field
     // a Glow glows on, reads `t`: finalizeEmitters measures them again, and remakes what follows
     // from their weights (the selection CDF, the wavelength samplers, the light tree).
-    bool lights = false;
-    for (const Emitter& e : emitters) {
-        if (e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && readsChanged(patterns[(size_t)e.emitPat].nodes))
-            lights = true;
-        if (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
-            (size_t)e.glowPrim < implicits.size() && readsChanged(implicits[(size_t)e.glowPrim].exprNodes))
-            lights = true;
+    size_t lights = 0;
+    for (const Emitter& e : emitters)
+        if ((e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && readsChanged(patterns[(size_t)e.emitPat].nodes)) ||
+            (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
+             (size_t)e.glowPrim < implicits.size() && readsChanged(implicits[(size_t)e.glowPrim].exprNodes)))
+            ++lights;
+    if (lights) {
+        finalizeEmitters();
+        say(std::to_string(lights) + " light" + (lights == 1 ? "'s" : "s'") + " selection weight" +
+            (lights == 1 ? "" : "s") + " (and the light tree)");
     }
-    if (lights) finalizeEmitters();
     // The solids around each light's births, where a solid's field moved (buildEnclosures).
-    if (fieldChanged && anyEnterable) buildEnclosures();
+    if (fieldChanged && anyEnterable) {
+        buildEnclosures();
+        say("the lights' enclosing solids");
+    }
+    return said;
+}
+
+inline void Scene::forEachTimeReader(
+    const std::function<void(const std::string&, const std::vector<PatNode>&)>& fn) const {
+    for (size_t i = 0; i < implicits.size(); ++i)
+        fn(implicits[i].name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + implicits[i].name + "'",
+           implicits[i].exprNodes);
+    for (size_t i = 0; i < media.size(); ++i) {
+        const std::string m = "medium #" + std::to_string(i);
+        fn(m + "'s density", media[i].density);
+        fn(m + "'s index", media[i].ior);
+        fn(m + "'s bound", media[i].boundFieldExpr);
+    }
+    // The materials a surface shows (build's record: a used mix's children and a layered stack's parts
+    // too): their pattern slots, and their record bindings -- each driver or `slot =` expression, and
+    // the stops of the channel it samples.
+    static const char* const kSlot[Material::kPatSlots] = {"roughness", "film thickness", "mix weight", "reflect",
+                                                           "transmit", "emission", "hair opacity", "hair specular"};
+    const std::vector<char> shown = materialsShown();
+    for (size_t mi = 0; mi < mats.size() && mi < shown.size(); ++mi) {
+        if (!shown[mi]) continue;
+        const Material& mat = mats[mi];
+        const char* nm = matNameFor((int)mi);
+        const std::string who = nm ? "material '" + std::string(nm) + "'" : "material #" + std::to_string(mi);
+        const auto slots = mat.patSlotValues();
+        for (size_t k = 0; k < slots.size(); ++k)
+            if (slots[k] >= 0 && (size_t)slots[k] < patterns.size())
+                fn(who + "'s " + kSlot[k] + " pattern", patterns[(size_t)slots[k]].nodes);
+        for (const RecBinding& rb : mat.recBindings) {
+            const char* slot = rb.slot == REC_SLOT_REFLECT ? "reflect" : rb.slot == REC_SLOT_ROUGHNESS ? "roughness" : "slot";
+            fn(who + "'s " + slot + (rb.recordIndex >= 0 ? " record driver" : " expression"), rb.driver);
+            if (rb.recordIndex < 0 || (size_t)rb.recordIndex >= records.size()) continue;
+            const Record& rec = records[(size_t)rb.recordIndex];
+            if (rb.channel < 0 || (size_t)rb.channel >= rec.channels.size()) continue;
+            for (const RecStop& st : rec.channels[(size_t)rb.channel].stops)
+                fn(who + "'s " + slot + " record '" + rec.name + "' stops", st.expr);
+        }
+    }
+    // A light's emission profile (finalizeEmitters adopts it from its material) is read where the light
+    // is drawn and in its selection weight, whether or not a surface shows that material: the profiles
+    // of the lights whose material none shows (one that does was named above).
+    for (size_t i = 0; i < emitters.size(); ++i) {
+        const Emitter& e = emitters[i];
+        if (e.emitPat < 0 || (size_t)e.emitPat >= patterns.size()) continue;
+        if (e.matId >= 0 && (size_t)e.matId < shown.size() && shown[(size_t)e.matId]) continue;
+        fn("light #" + std::to_string(i) + "'s emission pattern", patterns[(size_t)e.emitPat].nodes);
+    }
+}
+
+inline void Scene::markTimeLive() {
+    timeLive.assign(timeOff.size(), 0);
+    timeLiveAny = false;
+    if (timeOff.empty()) return;
+    forEachTimeReader([&](const std::string&, const std::vector<PatNode>& prog) {
+        for (const PatNode& nd : prog)
+            if (nd.op == PatOp::TimeVal && (size_t)nd.a < timeLive.size()) {
+                timeLive[(size_t)nd.a] = 1;
+                timeLiveAny = true;
+            }
+    });
 }
 
 inline std::string Scene::timeReport() const {
     if (!readsTime()) return "";
     std::string s;
-    const auto add = [&](const std::string& part) { s += (s.empty() ? "" : "; ") + part; };
-    for (size_t i = 0; i < implicits.size(); ++i) {
-        const Implicit& im = implicits[i];
-        if (!im.readsTime()) continue;
-        const std::string nm = im.name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + im.name + "'";
-        add(nm + (im.lipEstimated ? " (its field, and the Lipschitz bound estimated from it)" : " (its field)"));
-    }
-    for (size_t i = 0; i < media.size(); ++i) {
-        const Medium& m = media[i];
-        if (!m.readsTime()) continue;
-        std::string what;
-        if (m.densityMaxEstimated) what += "its estimated majorant, ";
-        if (m.majorant) what += "its majorant grid, ";
-        if (m.boundSignFromField && patternReadsTime(m.boundFieldExpr)) what += "its bound's inside sign, ";
-        add("medium #" + std::to_string(i) + (what.empty() ? "" : " (" + what.substr(0, what.size() - 2) + ")"));
-    }
-    size_t pats = 0;
-    for (const Pattern& p : patterns) pats += patternReadsTime(p.nodes) ? 1 : 0;
-    if (pats) add(std::to_string(pats) + " pattern" + (pats == 1 ? "" : "s"));
+    std::vector<std::string> seen;   // a record's stops, once however many bindings sample them
+    forEachTimeReader([&](const std::string& who, const std::vector<PatNode>& prog) {
+        if (!patternReadsTime(prog)) return;
+        if (std::find(seen.begin(), seen.end(), who) != seen.end()) return;
+        seen.push_back(who);
+        std::string part = who;
+        for (size_t i = 0; i < implicits.size(); ++i)
+            if (&prog == &implicits[i].exprNodes && implicits[i].lipEstimated)
+                part += " (and the Lipschitz bound estimated from it)";
+        for (size_t i = 0; i < media.size(); ++i)
+            if ((&prog == &media[i].density || &prog == &media[i].boundFieldExpr) &&
+                (media[i].densityMaxEstimated || media[i].majorant))
+                part += " (and the majorant made from it)";
+        s += (s.empty() ? "" : "; ") + part;
+    });
     size_t lights = 0;
     for (const Emitter& e : emitters)
         if ((e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && patternReadsTime(patterns[(size_t)e.emitPat].nodes)) ||
             (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
              (size_t)e.glowPrim < implicits.size() && implicits[(size_t)e.glowPrim].readsTime()))
             ++lights;
-    if (lights) add(std::to_string(lights) + " light" + (lights == 1 ? "'s" : "s'") + " selection weight" +
-                    (lights == 1 ? "" : "s"));
+    if (lights) s += "; " + std::to_string(lights) + " light" + (lights == 1 ? "'s" : "s'") + " selection weight" +
+                     (lights == 1 ? "" : "s");
     return s;
 }
 

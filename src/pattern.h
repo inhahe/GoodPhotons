@@ -1726,6 +1726,20 @@ inline bool patternReadsTime(const std::vector<PatNode>& prog) {
     return false;
 }
 
+// True if a compiled program has the same value at every point: it reads none of the point's
+// variables -- its leaves are literals and the frame's time (`t`, a TimeVal: one value a frame) --
+// so whatever its ops compute, they compute everywhere alike. (A table sample of constant
+// coordinates is constant too: Tex, Grid and Scatter are ops of their operands, not leaves.)
+inline bool patternIsUniform(const std::vector<PatNode>& prog) {
+    for (const PatNode& nd : prog) {
+        const PatOp op = nd.op;
+        if ((op >= PatOp::VarX && op <= PatOp::VarV) || op == PatOp::VarCurv || op == PatOp::VarCavity ||
+            op == PatOp::VarFootprint || op == PatOp::VarA || op == PatOp::VarProgress)
+            return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Common-subexpression elimination over a compiled postfix program.
 //

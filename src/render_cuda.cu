@@ -1849,7 +1849,9 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
     // a frame at another time is another upload (Scene::setTime gives the scene a new generation).
     sc.patEnv.time = scene.time;
     sc.patEnv.tv = nullptr; sc.patEnv.tvF = nullptr; sc.patEnv.nTv = 0;
-    if (scene.readsTime()) {
+    // Every time program, rendered or not (Scene::timeLive): a program the render reads must never
+    // read a value the device did not fold, and the rest cost a thread each.
+    if (scene.hasTimePrograms()) {
         const int n = (int)scene.timeOff.size();
         std::vector<PatNodeF> progF(scene.timePool.size());
         for (size_t i = 0; i < progF.size(); ++i) {
