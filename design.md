@@ -1170,19 +1170,20 @@ sliver across the map) is sampled on a coarser lattice of its texel centres, eve
 so it costs a few maps' worth. Only a binding that asks for the means computes them, for its
 material and for those on the same map whose factors (as the file gives them) are its own -- the
 ones that will find it in the cache -- so materials sharing an atlas each rasterise once. "The same
-map" is the same image bytes and sampling (`TexSource`: the image's content key, wrap and filter),
+map" is the same image bytes and sampling (`TexSource::sameMap`: one image, wrap and filter),
 whichever glTF texture object or image entry names it: the cache is keyed by those, the role and the
 factors. Exporters give each material texture objects of its own over shared images (the Meshy
 doll's 24 over 6, which keyed by object decoded, fitted and held each of its three body images seven
-times), and some an image entry an object. An image entry's bytes and their key are resolved once a
-load (`ImageRec`), and its decode, stb's 8-bit pixels, is kept by that key in a store (the -serve
-server's frame cache, or the load's own `gltfimpl::LoadImageStore`), so an image read in two roles
-(a metallicRoughness map's roughness and metalness, under `import_metal mix`) is decoded once and
-expanded twice; one that cannot be read or decoded is reported once (known-issues GLTF-TEX-DUP: the
-doll's load 2.65 -> 0.63-0.70 s in gallery_rain, its peak commit 20.44 -> 16.40 GB, the render
-byte-identical). A
-material no placed surface uses falls back to equal weights. The UVs are released once the
-materials are built.
+times), and some an image entry an object. Each image entry's bytes are resolved once a load
+(`ImageEntry`) and keyed by their content (contentkey.h `imageContentKey`); the entries holding the
+same bytes share one `ImageOfBytes`, named by the entry first resolved with them, which also marks
+bytes that did not decode, so a failure is reported once. An image's decode, stb's 8-bit pixels
+(`Image8`), is kept by that key in a store (the -serve server's frame cache, or the load's own
+`gltfimpl::LoadImageStore`), so an image read in two roles (a part-metal metallicRoughness map's
+roughness and metalness, under `import_metal mix`) is decoded once and expanded twice (known-issues
+GLTF-TEX-DUP: the doll's load 2.65 -> 0.63-0.70 s in gallery_rain, its peak commit 20.44 -> 16.40 GB,
+the render byte-identical). A material no placed surface uses falls back to equal weights. The UVs,
+the load's own store and the image files read are released once the materials are built.
 `tools/downscale_glb.py` reports the same weighted means. Every consumer that thresholds `roughness` sees the
 converted value. One consequence: an imported surface counts as caustic glossy below
 `kCausticGlossRoughness` 0.15, which is glTF 0.31. Before the conversion the cut sat at glTF 0.15.

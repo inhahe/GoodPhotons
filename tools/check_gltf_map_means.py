@@ -20,9 +20,10 @@ the fabric METAL). And as exporters write them, each naming the atlas and the ba
 texture objects of its own: byte for byte as with one shared object an image, each image bound once
 (the import's texture count), not once an object; so too with an image entry of its own each, holding
 the atlas's bytes again. An image is bound once for each sampling: the two objects clamping and
-repeating the atlas bind it twice. Under `import_metal mix` the atlas, read as roughness and as
-metalness, is decoded once (the load stats' decoded-image count). An atlas whose bytes do not decode is
-reported once, not once for each object that names it. A map's sampler maps the UVs past its
+repeating the atlas bind it twice. A part-metal map, read under `import_metal mix` as roughness and
+as metalness, is decoded once (the load stats' decoded-image count). Bytes that do not decode are
+reported once: not once for each object naming the atlas, nor for each image entry holding the base
+colour's. A map's sampler maps the UVs past its
 edge: under clamp, a quad's UVs out to 1.3 weigh the edge column, metal (the note says 23.8 %).
 And a surface tiled across many maps' worth of texels weighs the whole map alike rather than
 nothing: a floor tiled twenty times over the gutter map, beside a chart a hundredth its size, types
@@ -94,15 +95,16 @@ def write_glb(path, gutter, u_max):
 
 
 def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=False, wraps=None,
-                    own_images=False, broken_maps=False):
+                    own_images=False, broken_maps=False, broken_base=False):
     """Quads side by side along x (each 1 m by `w` m), each `(w, (u0, u1), (v0, v1), material)`;
     `maps` metallicRoughness maps, each a function x, y -> 8-bit metalness on a 100 px square
     (roughness 0.5 throughout); material k uses map `mat_map[k]` (map k by default); `wrap` the
     maps' sampler wrapS. `own_objects`: each material names its images through glTF texture objects
     of its own, as exporters write them, rather than through one shared object an image; then
     `wraps[k]`, where given, is material k's map object's wrapS (a sampler of its own), and
-    `own_images` gives each material's map object an image entry of its own, a copy of its map's
-    bytes. `broken_maps`: every map's bytes are not an image."""
+    `own_images` gives each material's objects image entries of their own, copies of its base
+    colour's and its map's bytes. `broken_maps`, `broken_base`: every map's, or the base colour's,
+    bytes are not an image."""
     if mat_map is None:
         mat_map = list(range(len(maps)))
     from PIL import Image
@@ -118,7 +120,7 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
         prims.append((len(idx), mat))
         idx += [b, b + 1, b + 2, b, b + 2, b + 3]
         x0 += w
-    imgs = [png(base)]
+    imgs = [b"not an image either" if broken_base else png(base)]
     for f in maps:
         mr = Image.new("RGB", (100, 100))
         for y in range(100):
@@ -126,8 +128,9 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
                 mr.putpixel((x, y), (0, 128, f(x, y)))
         imgs.append(b"not an image at all" if broken_maps else png(mr))
     nm = len(mat_map)
-    if own_objects and own_images:   # material k's map: image entry 1 + len(maps) + k, its map's bytes again
-        imgs += [imgs[1 + mat_map[k]] for k in range(nm)]
+    if own_objects and own_images:   # material k: its map's bytes again as entry 1 + len(maps) + k, its base
+        imgs += [imgs[1 + mat_map[k]] for k in range(nm)]   # colour's as entry 1 + len(maps) + nm + k
+        imgs += [imgs[0] for _ in range(nm)]
     parts = [struct.pack("<%df" % len(pos), *pos), struct.pack("<%df" % len(nrm), *nrm),
              struct.pack("<%df" % len(uv), *uv)]
     parts += [struct.pack("<6H", *idx[o:o + 6]) for o, _ in prims]
@@ -140,9 +143,10 @@ def write_glb_quads(path, quads, maps, wrap=10497, mat_map=None, own_objects=Fal
     samplers = [{"wrapS": wrap, "wrapT": wrap}]
     if own_objects:   # material k: base colour object k, its map's object nm + k
         src_of = [1 + len(maps) + k if own_images else 1 + mat_map[k] for k in range(nm)]
+        base_src = [1 + len(maps) + nm + k if own_images else 0 for k in range(nm)]
         if wraps:
             samplers = [{"wrapS": w, "wrapT": w} for w in wraps]
-        textures = ([{"source": 0} for _ in range(nm)] +
+        textures = ([{"source": base_src[k]} for k in range(nm)] +
                     [{"source": src_of[k], "sampler": k if wraps else 0} for k in range(nm)])
         base_of, mr_of = list(range(nm)), [nm + k for k in range(nm)]
     else:
@@ -264,16 +268,26 @@ def main():
     _, salog = render("samplers")
     check("  ... but objects sampling it otherwise bind apart", textures(salog) == 3,
           "%s textures (base colour, the atlas repeated, the atlas clamped)" % textures(salog))
-    # Under import_metal mix the atlas is read in two roles (roughness, metalness), and decoded once.
-    _, mixlog = render("objects", "import_metal mix ")
-    check("an image read in two roles is decoded once", decoded(mixlog) == 2,
-          "%s images decoded (base colour, the atlas)" % decoded(mixlog))
-    # An atlas that does not decode is said once, however many objects name it.
+    # Under import_metal mix a part-metal map is read in two roles, roughness and metalness (three
+    # textures: base colour, the two), and decoded once: two images decoded, not three.
+    write_glb_quads(os.path.join(d, "mixed.glb"), [(1.0, (0.0, 1.0), (0.0, 1.0), 0)],
+                    [lambda x, y: 255 if x >= 50 else 0])
+    _, mixlog = render("mixed", "import_metal mix ")
+    check("a part-metal map under import_metal mix is read in two roles", textures(mixlog) == 3,
+          "%s textures (base colour, roughness, metalness)" % textures(mixlog))
+    check("  ... and decoded once", decoded(mixlog) == 2, "%s images decoded (base colour, the map)" % decoded(mixlog))
+    # Bytes that do not decode are said once, however many objects and image entries name them: the
+    # atlas through two objects, the base colour through two entries.
     write_glb_quads(os.path.join(d, "broken.glb"), trim_fabric, atlas, mat_map=[0, 0], own_objects=True,
                     broken_maps=True)
     _, brlog = render("broken")
     check("an image that does not decode is reported once", brlog.count("texture ignored") == 1,
           "%d reports" % brlog.count("texture ignored"))
+    write_glb_quads(os.path.join(d, "brokenbase.glb"), trim_fabric, atlas, mat_map=[0, 0], own_objects=True,
+                    own_images=True, broken_base=True)
+    _, bblog = render("brokenbase")
+    check("  ... and so are bytes two image entries hold", bblog.count("texture ignored") == 1,
+          "%d reports" % bblog.count("texture ignored"))
 
     def note(log):
         m = re.search(r"is part metal \(([0-9.]+)% of its texels.*?imported as (METAL|NON-METAL)", log, re.S)

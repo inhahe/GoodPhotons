@@ -475,46 +475,38 @@ inline bool gltfImageBytes(const Doc& doc, const minijson::Value* imagesArr, int
 }
 
 // The images one glTF load decodes, by their bytes, where no -serve server's store holds them across loads: each
-// is decoded once however many of the file's texture objects, image entries and roles read it.
+// is decoded once however many of the file's texture objects, image entries and roles read it. `clear` lets them
+// go once the materials are bound.
 class LoadImageStore final : public TextureStore {
 public:
-    ContentKey imageKey(const unsigned char* bytes, size_t n) override {
-        return ContentHasher("image/1").span(bytes, n).key();
-    }
-    const std::vector<unsigned char>* findImage(const ContentKey& key, int& pw, int& ph) override {
+    const Image8* findImage(const ContentKey& key) override {
         const auto it = held_.find(key);
-        if (it == held_.end()) return nullptr;
-        pw = it->second.w;
-        ph = it->second.h;
-        return &it->second.px;
+        return it == held_.end() ? nullptr : &it->second;
     }
-    void keepImage(const ContentKey& key, int pw, int ph, std::vector<unsigned char>&& px) override {
-        held_[key] = Held{pw, ph, std::move(px)};
-    }
+    void keepImage(const ContentKey& key, Image8&& img) override { held_[key] = std::move(img); }
+    void clear() { held_.clear(); }
 
 private:
-    struct Held { int w = 0, h = 0; std::vector<unsigned char> px; };
-    std::map<ContentKey, Held> held_;
+    std::map<ContentKey, Image8> held_;
 };
 
-// Image `bytes`, keyed `key` by `store`, into `out` under encoding `enc`: the decode `store` holds is taken, and one
-// it does not is made (counted in g_texDecodes) and offered. `what` names the image in an error.
+// Image `bytes`, keyed `key` (imageContentKey), into `out` under encoding `enc`: the decode `store` holds is taken,
+// and one it does not is made (counted in g_texDecodes) and offered. `what` names the image in an error.
 inline bool decodeGltfImage(const ImageBytes& bytes, const ContentKey& key, const std::string& what,
                             TexEncoding enc, Texture& out, std::string& err, TextureStore& store) {
     const DecodeTimer timer;
     // Set BEFORE expanding: Texture::expand8 reads each texel under `encoding`, so a colour map must already be
     // marked sRGB when its bytes are de-gamma'd, and a data map (roughness, normals) Linear so its bytes are NOT.
     out.encoding = enc;
-    int pw = 0, ph = 0;
-    if (const std::vector<unsigned char>* held = store.findImage(key, pw, ph)) {
-        out.expand8(pw, ph, held->data());
+    if (const Image8* held = store.findImage(key)) {
+        out.expand8(held->w, held->h, held->px.data());
         return true;
     }
-    std::vector<unsigned char> px;
-    if (!Texture::decode8(bytes.data(), bytes.n, what, pw, ph, px, err)) return false;
+    Image8 img;
+    if (!Texture::decode8(bytes.data(), bytes.n, what, img.w, img.h, img.px, err)) return false;
     ++g_texDecodes;
-    out.expand8(pw, ph, px.data());
-    store.keepImage(key, pw, ph, std::move(px));
+    out.expand8(img.w, img.h, img.px.data());
+    store.keepImage(key, std::move(img));
     return true;
 }
 
@@ -691,7 +683,7 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
     // --- image textures --------------------------------------------------------------
     // Decoded lazily and memoised, because one atlas is routinely referenced by several
     // materials and an 8192^2 JPEG costs seconds to decode. An image is known by its bytes
-    // (ImageRec's key): exporters give each material texture objects of its own over shared
+    // (ImageOfBytes): exporters give each material texture objects of its own over shared
     // images (the Meshy doll: 24 objects over 6 images), and some write an image entry an object.
     // Its decode is kept by those bytes in `imageStore` (the -serve server's frame cache, or this
     // load's own), so each is decoded once whatever reads it. A bound texture is a function of
@@ -706,57 +698,60 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
     const minijson::Value* samplersArr = doc.root.find("samplers");
     gltfimpl::LoadImageStore loadImages;
     TextureStore& imageStore = texStore ? *texStore : loadImages;
-    // Each image entry's bytes and their key, resolved once: `ok` false where they cannot be had or do not decode,
-    // which is said once.
-    struct ImageRec { bool tried = false, ok = false; gltfimpl::ImageBytes bytes; ContentKey key; };
-    std::vector<ImageRec> imageRecs(imagesArr && imagesArr->isArray() ? imagesArr->arr.size() : 0);
-    std::vector<int> badImagesSaid;   // image indices out of range, already reported
-    const auto imageOf = [&](int src) -> ImageRec* {
-        std::string err;
-        if (src < 0 || src >= (int)imageRecs.size()) {
-            if (std::find(badImagesSaid.begin(), badImagesSaid.end(), src) == badImagesSaid.end()) {
-                badImagesSaid.push_back(src);
-                gltfimpl::ImageBytes none;
-                (void)gltfimpl::gltfImageBytes(doc, imagesArr, src, baseDir, none, err);
-                std::fprintf(stderr, "[gltf] %s: %s (texture ignored)\n", authored.c_str(), err.c_str());
-            }
+    // An image, by its bytes: `src` the image entry first resolved with them, which names it; the bytes, that
+    // entry's; `failed` once they did not decode, which was said once.
+    struct ImageOfBytes { ContentKey key; int src = -1; const gltfimpl::ImageBytes* bytes = nullptr; bool failed = false; };
+    std::map<ContentKey, ImageOfBytes> images;   // node-stable: entries and sources point into it
+    // Each image entry's bytes, resolved once (`tried`), and the image they are (null where they cannot be had,
+    // which was said once).
+    struct ImageEntry { bool tried = false; gltfimpl::ImageBytes bytes; ImageOfBytes* image = nullptr; };
+    std::vector<ImageEntry> imageEntries(imagesArr && imagesArr->isArray() ? imagesArr->arr.size() : 0);
+    std::vector<int> saidNoImage;   // texture objects whose image index is none or out of range, already reported
+    const auto sayNoImage = [&](int ti, const std::string& why) {
+        if (std::find(saidNoImage.begin(), saidNoImage.end(), ti) != saidNoImage.end()) return;
+        saidNoImage.push_back(ti);
+        std::fprintf(stderr, "[gltf] %s: texture %d %s (texture ignored)\n", authored.c_str(), ti, why.c_str());
+    };
+    // Image entry `src`'s image, or null: no such entry (said for texture object `ti`), bytes that cannot be had,
+    // or bytes that did not decode.
+    const auto imageOf = [&](int ti, int src) -> ImageOfBytes* {
+        if (src < 0 || src >= (int)imageEntries.size()) {
+            sayNoImage(ti, src < 0 ? "names no image ftrace reads (no `source`: an extension's image alone, such as "
+                                     "EXT_texture_webp or KHR_texture_basisu, is not read)"
+                                   : "names image " + std::to_string(src) + ", which the file does not have");
             return nullptr;
         }
-        ImageRec& r = imageRecs[(size_t)src];
-        if (!r.tried) {
-            r.tried = true;
+        ImageEntry& e = imageEntries[(size_t)src];
+        if (!e.tried) {
+            e.tried = true;
             const gltfimpl::DecodeTimer timer;   // reading an image's file is its decode's
-            if (gltfimpl::gltfImageBytes(doc, imagesArr, src, baseDir, r.bytes, err)) {
-                r.key = imageStore.imageKey(r.bytes.data(), r.bytes.n);
-                r.ok = true;
+            std::string err;
+            if (gltfimpl::gltfImageBytes(doc, imagesArr, src, baseDir, e.bytes, err)) {
+                const ContentKey key = imageContentKey(e.bytes.data(), e.bytes.n);
+                e.image = &images.try_emplace(key, ImageOfBytes{key, src, &e.bytes}).first->second;
             } else {
                 std::fprintf(stderr, "[gltf] %s: %s (texture ignored)\n", authored.c_str(), err.c_str());
             }
         }
-        return r.ok ? &r : nullptr;
+        return e.image && !e.image->failed ? e.image : nullptr;
     };
-    // glTF texture `ti`'s image (`src` the first entry of the file with its bytes, -1 where there is none) and its
-    // sampler's GL enums as ftrace reads them, the texture's defaults where it names no sampler. Equal for two
-    // objects naming one image (whichever entry) with one sampling.
+    // glTF texture `ti`'s image (null where it has none that decodes) and its sampler's GL enums as ftrace reads
+    // them, the texture's defaults where it names no sampler.
     struct TexSource {
-        int src = -1;
-        ContentKey image;
+        ImageOfBytes* image = nullptr;
         TexWrap wrap = Texture::kDefaultWrap;
         TexFilter filter = Texture::kDefaultFilter;
-        bool operator==(const TexSource& o) const {
-            return src >= 0 && o.src >= 0 && image == o.image && wrap == o.wrap && filter == o.filter;
+        // One map: one image, sampled alike, whichever texture object and image entry name it.
+        bool sameMap(const TexSource& o) const {
+            return image && image == o.image && wrap == o.wrap && filter == o.filter;
         }
     };
     const auto sourceOf = [&](int ti) {
         TexSource ts;
         if (!texturesArr || !texturesArr->isArray() || ti < 0 || ti >= (int)texturesArr->arr.size()) return ts;
         const minijson::Value& tj = texturesArr->arr[(size_t)ti];
-        const ImageRec* r = imageOf(tj.intAt("source", -1));
-        if (!r) return ts;
-        ts.image = r->key;
-        ts.src = (int)(r - imageRecs.data());
-        for (size_t i = 0; i < imageRecs.size(); ++i)   // the first entry with these bytes names it
-            if (imageRecs[i].ok && imageRecs[i].key == r->key) { ts.src = (int)i; break; }
+        ts.image = imageOf(ti, tj.intAt("source", -1));
+        if (!ts.image) return ts;
         if (const int si = tj.intAt("sampler", -1);
             si >= 0 && samplersArr && samplersArr->isArray() && si < (int)samplersArr->arr.size()) {
             const minijson::Value& sm = samplersArr->arr[(size_t)si];
@@ -854,7 +849,7 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             if (!prims || !prims->isArray()) return;
             for (const minijson::Value& prim : prims->arr) {
                 const int m = prim.intAt("material", -1);
-                if (prim.intAt("mode", 4) != 4 || m < 0 || m >= (int)mrSrcOfMat.size() || mrSrcOfMat[(size_t)m].src < 0)
+                if (prim.intAt("mode", 4) != 4 || m < 0 || m >= (int)mrSrcOfMat.size() || !mrSrcOfMat[(size_t)m].image)
                     continue;
                 if (m < (int)matSkip.size() && matSkip[(size_t)m]) continue;
                 const minijson::Value* attrs = prim.find("attributes");
@@ -909,9 +904,9 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             if (outMurkyFrac) *outMurkyFrac = mm->murkyFrac;
         };
         const TexSource ts = sourceOf(ti);
-        if (ts.src < 0) return -1;
+        if (!ts.image) return -1;
         for (const TexCacheEnt& e : texCache)
-            if (e.source == ts && e.role == (int)role &&
+            if (e.source.sameMap(ts) && e.role == (int)role &&
                 e.p0 == p0 && e.p1 == p1 && e.p2 == p2) {
                 give(e);
                 return e.sceneTex;
@@ -920,12 +915,10 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
         Texture tex;
         const TexEncoding enc = (role == TexRole::Color) ? TexEncoding::sRGB : TexEncoding::Linear;
         std::string terr;
-        ImageRec& rec = imageRecs[(size_t)ts.src];
-        if (!gltfimpl::decodeGltfImage(rec.bytes, rec.key, "glTF image " + std::to_string(ts.src), enc, tex, terr,
-                                       imageStore)) {
+        if (!gltfimpl::decodeGltfImage(*ts.image->bytes, ts.image->key, "glTF image " + std::to_string(ts.image->src),
+                                       enc, tex, terr, imageStore)) {
             std::fprintf(stderr, "[gltf] %s: %s (texture ignored)\n", authored.c_str(), terr.c_str());
-            for (ImageRec& r : imageRecs)   // these bytes do not decode, whichever entry names them
-                if (r.ok && r.key == rec.key) r.ok = false;
+            ts.image->failed = true;   // these bytes do not decode, whichever entry names them
             return -1;
         }
         downscaleTexture(tex, kGltfMaxTexDim);
@@ -976,7 +969,7 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             // other factors binds, and weighs, on its own.
             const bool rough = role == TexRole::Roughness;
             for (size_t m = 0; wantMeans && m < mrSrcOfMat.size() && m < mrArea.size() && n > 0; ++m) {
-                if (mrArea[m].empty() || !(mrSrcOfMat[m] == ts)) continue;
+                if (mrArea[m].empty() || !mrSrcOfMat[m].sameMap(ts)) continue;
                 const bool same = rough ? (mrRoughF[m] == p0 && mrMetalF[m] == p1) : (mrMetalF[m] == p0);
                 if ((int)m != mat && !same) continue;
                 Acc a;
@@ -1013,7 +1006,7 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
         int boundBefore = 0;
         for (const TexCacheEnt& e : texCache)
             if (e.source.image == ts.image && e.role == (int)role) ++boundBefore;
-        tex.name = authored + "#img" + std::to_string(ts.src) +
+        tex.name = authored + "#img" + std::to_string(ts.image->src) +
                    (role == TexRole::Color ? ":color"
                     : role == TexRole::Roughness ? ":rough"
                     : role == TexRole::Metalness ? ":metal" : ":normal") +
@@ -1069,10 +1062,10 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
                           "import_metal mix (or -import-metal mix)", 100.0 * murky);
         return b;
     };
-    std::vector<std::pair<ContentKey, double>> metalHinted;   // (image, metallicFactor) already reported
+    std::vector<std::pair<const ImageOfBytes*, double>> metalHinted;   // (image, metallicFactor) already reported
     auto firstHint = [&](int ti, double factor) {
         const TexSource ts = sourceOf(ti);
-        if (ts.src < 0) return false;   // no image, so no map to report on
+        if (!ts.image) return false;   // no image, so no map to report on
         for (const auto& h : metalHinted) if (h.first == ts.image && h.second == factor) return false;
         metalHinted.push_back({ts.image, factor});
         return true;
@@ -1411,9 +1404,12 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             }
         }
     }
-    // The maps' means are taken: their surfaces' UVs are not needed past the materials.
+    // The maps' means are taken: their surfaces' UVs are not needed past the materials, nor are the images bound,
+    // their decodes (this load's own store; a -serve server's keeps its) and the files read for them.
     std::vector<std::vector<float>>().swap(mrUV);
     std::vector<std::vector<float>>().swap(mrArea);
+    loadImages.clear();
+    for (ImageEntry& e : imageEntries) std::vector<uint8_t>().swap(e.bytes.owned);
     auto resolveMat = [&](int gltfMatIdx) -> int {
         if (importMaterials && gltfMatIdx >= 0 && gltfMatIdx < (int)matMap.size())
             return matMap[gltfMatIdx];

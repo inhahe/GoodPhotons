@@ -116,18 +116,9 @@ public:
         put(nears_, key, nearData, "the near data");
     }
 
-    ContentKey imageKey(const unsigned char* bytes, size_t n) override {
-        return ContentHasher("image/1").span(bytes, n).key();
-    }
-    const std::vector<unsigned char>* findImage(const ContentKey& key, int& pw, int& ph) override {
-        const Image8* im = find(images_, key);
-        if (!im) return nullptr;
-        pw = im->w;
-        ph = im->h;
-        return &im->px;
-    }
-    void keepImage(const ContentKey& key, int pw, int ph, std::vector<unsigned char>&& px) override {
-        put(images_, key, Image8{pw, ph, std::move(px)}, "an image's decode");
+    const Image8* findImage(const ContentKey& key) override { return find(images_, key); }
+    void keepImage(const ContentKey& key, Image8&& img) override {
+        put(images_, key, std::move(img), "an image's decode");
     }
 
     // For FTRACE_LOADSTATS: this frame's hits and misses, and what the cache holds.
@@ -157,10 +148,6 @@ private:
     };
     template <class T>
     using Store = std::map<ContentKey, Entry<T>>;
-    struct Image8 {   // Texture::decode8's
-        int w = 0, h = 0;
-        std::vector<unsigned char> px;
-    };
 
     // The key of a product read as `head` and then `chunks` runs, run `i` written to a sink by `chunk(i, sink)`: each
     // run hashed on its own thread, then the head and the runs' hashes in order. None where a stop cut it short.
@@ -440,12 +427,11 @@ inline bool FrameCache::selfTest() {
     expect(!fc.takePrimNear(*fc.nearKey(inputsOf(nearMoved)), nearTook), "near data is taken for other inputs");
     const ContentKey nearK = *fc.nearKey(inputsOf(nearIn));
     const std::vector<unsigned char> imgBytes = {1, 2, 3, 4, 5}, imgPx = {9, 8, 7, 6, 5, 4};
-    const ContentKey imgK = fc.imageKey(imgBytes.data(), imgBytes.size());
-    fc.keepImage(imgK, 2, 1, std::vector<unsigned char>(imgPx));
-    int imW = 0, imH = 0;
-    const std::vector<unsigned char>* imPx = fc.findImage(imgK, imW, imH);
-    expect(imPx && imW == 2 && imH == 1 && *imPx == imgPx, "an image's decode kept is not found as kept");
-    expect(!fc.findImage(fc.imageKey(imgBytes.data(), imgBytes.size() - 1), imW, imH),
+    const ContentKey imgK = imageContentKey(imgBytes.data(), imgBytes.size());
+    fc.keepImage(imgK, Image8{2, 1, imgPx});
+    const Image8* im = fc.findImage(imgK);
+    expect(im && im->w == 2 && im->h == 1 && im->px == imgPx, "an image's decode kept is not found as kept");
+    expect(!fc.findImage(imageContentKey(imgBytes.data(), imgBytes.size() - 1)),
            "an image's decode is found for other bytes");
 
     // Eviction. A rendered frame keeps what it used; a failed one keeps that and its own, and drops what an earlier
@@ -471,7 +457,7 @@ inline bool FrameCache::selfTest() {
     fc.endFrame(true);   // frame 5 rendered, using the parse and the near data, not the BVH
     fc.beginFrame();
     expect(!fc.takeBvh(bk, bvhTook), "a rendered frame kept a BVH it did not use");
-    expect(!fc.findImage(imgK, imW, imH), "a rendered frame kept an image's decode it did not use");
+    expect(!fc.findImage(imgK), "a rendered frame kept an image's decode it did not use");
     fc.endFrame(true);   // asked for the BVH alone, and missed
     fc.beginFrame();
     expect(!fc.takeInclude(inc, other), "a rendered frame kept a parse it did not use");
@@ -481,9 +467,9 @@ inline bool FrameCache::selfTest() {
     fc.endFrame(false);   // asked for nothing (failed before its load)
     fc.beginFrame();
     expect(fc.takeInclude(inc, other), "a frame that asked for nothing dropped what the cache held");
-    fc.keepImage(imgK, 2, 1, std::vector<unsigned char>(imgPx));
+    fc.keepImage(imgK, Image8{2, 1, imgPx});
     fc.clear();
-    expect(!fc.takeInclude(inc, other) && !fc.findImage(imgK, imW, imH), "clear() left something held");
+    expect(!fc.takeInclude(inc, other) && !fc.findImage(imgK), "clear() left something held");
 
     // FTRACE_CACHE_VERIFY: a hit is made afresh, and a product that differs from the one held is reported.
     FrameCache vc(true);

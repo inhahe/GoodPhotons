@@ -593,16 +593,20 @@ struct Texture {
     }
 };
 
-// Decoded images kept by their bytes: across a -serve server's frames (its frame cache, ftsl::FrameCache), or for
-// one glTF load (gltfimpl::LoadImageStore). A loader takes the 8-bit pixels of an image whose bytes are these where
-// the store holds them, and decodes and offers them otherwise. A decode is a pure function of the bytes, so a
-// texture made from the store is the one made afresh. The hashing is the store's.
+// An image's 8-bit pixels (Texture::decode8's) and their size: what a TextureStore keeps of a decode.
+struct Image8 {
+    int w = 0, h = 0;
+    std::vector<unsigned char> px;
+};
+
+// Decoded images kept by the key of their encoded bytes (contentkey.h imageContentKey): across a -serve server's
+// frames (its frame cache, ftsl::FrameCache), or for one glTF load (gltfimpl::LoadImageStore). A loader takes the
+// decode of an image whose bytes are these where the store holds it, and decodes and offers it otherwise. A decode
+// is a pure function of the bytes, so a texture made from the store is the one made afresh.
 struct TextureStore {
     virtual ~TextureStore() = default;
-    virtual ContentKey imageKey(const unsigned char* bytes, size_t n) = 0;
-    // The pixels held under `key` (Texture::decode8's), and their size into `pw` x `ph`; null where none are. Read
-    // them before the store is used again.
-    virtual const std::vector<unsigned char>* findImage(const ContentKey& key, int& pw, int& ph) = 0;
-    virtual void keepImage(const ContentKey& key, int pw, int ph, std::vector<unsigned char>&& px) = 0;
+    // The decode held under `key`, or null. Read it before the store is used again.
+    virtual const Image8* findImage(const ContentKey& key) = 0;
+    virtual void keepImage(const ContentKey& key, Image8&& img) = 0;
 };
 

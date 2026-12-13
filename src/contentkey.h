@@ -57,3 +57,8 @@ public:
 private:
     XXH3_state_t st_;
 };
+
+// An image's key by its encoded bytes (a PNG's, a JPEG's): the one every TextureStore keeps the image's decode under.
+inline ContentKey imageContentKey(const unsigned char* bytes, std::size_t n) {
+    return ContentHasher("image/1").span(bytes, n).key();
+}
