@@ -1719,6 +1719,7 @@ struct Scene {
     DPrevEnv penv{};                // the calibrated environment (host twin: PreviewLight)
     float3*  denvSpec = nullptr;    // penv.spec's storage
     float3*  denvBg   = nullptr;    // penv.bg's storage
+    size_t   nEnvSpec = 0, nEnvBg = 0;   // their lengths, for refresh()
     // Image-skin textures (flattened): per-texture metadata + one shared texel array.
     DTex*    dtexMeta = nullptr;
     float3*  dtexels  = nullptr;
@@ -1797,6 +1798,33 @@ static DPatEnv patEnvOf(const Scene& sc) {
 }
 
 static float3 toF3(const Vec3& v) { return make_float3((float)v.x, (float)v.y, (float)v.z); }
+
+// The preview lights as the device keeps them: `light`'s lights as DLight records, its environment's
+// scalars in `penv` (whose spec and bg pointers are the caller's to set), and its two tables.
+static void bakeLight(const raster::PreviewLight& light, std::vector<DLight>& hl, DPrevEnv& penv,
+                      std::vector<float3>& henv, std::vector<float3>& hbg) {
+    hl.assign(light.lights.size(), DLight{});
+    for (size_t i = 0; i < light.lights.size(); ++i) {
+        const raster::PLight& p = light.lights[i];
+        DLight& d = hl[i];
+        d.pos = toF3(p.pos); d.dir = toF3(p.dir); d.kind = p.kind;
+        d.cosInner = (float)p.cosInner; d.cosOuter = (float)p.cosOuter;
+        d.rgb = toF3(p.rgb); d.size = (float)p.size; d.face = toF3(p.face);
+    }
+    static_assert(kPrevEnvW == raster::kEnvW && kPrevEnvH == raster::kEnvH &&
+                  kPrevEnvLevels == raster::kEnvLevels, "device/host preview env layout");
+    for (int k = 0; k < 9; ++k) penv.sh[k] = toF3(light.sh[k]);
+    penv.fill = (float)light.fill;
+    penv.boxProj = light.boxProj ? 1 : 0;
+    penv.boxLo = toF3(light.boxLo); penv.boxHi = toF3(light.boxHi);
+    penv.probePos = toF3(light.probePos);
+    for (int k = 0; k < kPrevEnvLevels; ++k) penv.lvRough[k] = (float)raster::kEnvRough[k];
+    henv.resize(light.envSpec.size());
+    for (size_t k = 0; k < henv.size(); ++k) henv[k] = toF3(light.envSpec[k]);
+    static_assert(kPrevBgW == raster::kBgW && kPrevBgH == raster::kBgH, "device/host preview bg layout");
+    hbg.resize(light.envBg.size());
+    for (size_t k = 0; k < hbg.size(); ++k) hbg[k] = toF3(light.envBg[k]);
+}
 
 // Non-aborting device alloc: returns false on failure (the rasterizer falls back to CPU
 // rather than killing the process, unlike the transport CUDA path's CUDA_CHECK).
@@ -1998,28 +2026,12 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
     }
     sc->nPatterns = (int)hpat.size();
     // Bake lights.
-    std::vector<DLight> hl(light.lights.size());
-    for (size_t i = 0; i < light.lights.size(); ++i) {
-        const raster::PLight& p = light.lights[i];
-        DLight& d = hl[i];
-        d.pos = toF3(p.pos); d.dir = toF3(p.dir); d.kind = p.kind;
-        d.cosInner = (float)p.cosInner; d.cosOuter = (float)p.cosOuter;
-        d.rgb = toF3(p.rgb); d.size = (float)p.size; d.face = toF3(p.face);
-    }
+    std::vector<DLight> hl;
+    std::vector<float3> henv, hbg;
+    bakeLight(light, hl, sc->penv, henv, hbg);
     sc->nLights  = (int)hl.size();
-    static_assert(kPrevEnvW == raster::kEnvW && kPrevEnvH == raster::kEnvH &&
-                  kPrevEnvLevels == raster::kEnvLevels, "device/host preview env layout");
-    for (int k = 0; k < 9; ++k) sc->penv.sh[k] = toF3(light.sh[k]);
-    sc->penv.fill = (float)light.fill;
-    sc->penv.boxProj = light.boxProj ? 1 : 0;
-    sc->penv.boxLo = toF3(light.boxLo); sc->penv.boxHi = toF3(light.boxHi);
-    sc->penv.probePos = toF3(light.probePos);
-    for (int k = 0; k < kPrevEnvLevels; ++k) sc->penv.lvRough[k] = (float)raster::kEnvRough[k];
-    std::vector<float3> henv(light.envSpec.size());
-    for (size_t k = 0; k < henv.size(); ++k) henv[k] = toF3(light.envSpec[k]);
-    static_assert(kPrevBgW == raster::kBgW && kPrevBgH == raster::kBgH, "device/host preview bg layout");
-    std::vector<float3> hbg(light.envBg.size());
-    for (size_t k = 0; k < hbg.size(); ++k) hbg[k] = toF3(light.envBg[k]);
+    sc->nEnvSpec = henv.size();
+    sc->nEnvBg   = hbg.size();
 
     bool ok = tryMalloc((void**)&sc->dtris,  sizeof(DPTri) * tris.size())
            && tryMalloc((void**)&sc->dgeos,  sizeof(DGeo)  * 2 * tris.size())
@@ -2133,6 +2145,33 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
     if (cudaMemcpy(sc->dlut, raster::srgbLut8().data(), raster::srgbLut8().size(),
                    cudaMemcpyHostToDevice) != cudaSuccess) { destroy(sc); return nullptr; }
     return sc;
+}
+
+bool refresh(Scene* sc, const raster::PreviewLight& light, const ::Scene* scene) {
+    if (!sc) return false;
+    std::vector<DLight> hl;
+    std::vector<float3> henv, hbg;
+    DPrevEnv penv = sc->penv;
+    bakeLight(light, hl, penv, henv, hbg);
+    const size_t nTv = scene ? scene->timeVals.size() : 0;
+    if ((int)hl.size() != sc->nLights || henv.size() != sc->nEnvSpec || hbg.size() != sc->nEnvBg ||
+        (int)nTv != sc->nTimeVals)
+        return false;
+    if (!hl.empty() &&
+        cudaMemcpy(sc->dlights, hl.data(), sizeof(DLight) * hl.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (!henv.empty() &&
+        cudaMemcpy(sc->denvSpec, henv.data(), sizeof(float3) * henv.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (!hbg.empty() &&
+        cudaMemcpy(sc->denvBg, hbg.data(), sizeof(float3) * hbg.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    if (nTv > 0 &&
+        cudaMemcpy(sc->dtimeVals, scene->timeVals.data(), sizeof(double) * nTv, cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+    sc->penv = penv;
+    if (scene) sc->time = scene->time;
+    return true;
 }
 
 // Grow the cached per-pixel scratch to hold N pixels (freeing + reallocating on growth).

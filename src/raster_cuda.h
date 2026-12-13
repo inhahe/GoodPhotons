@@ -55,6 +55,11 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
 // Free a scene created by upload() (safe on nullptr).
 void destroy(Scene* sc);
 
+// Make again, in place, what a frame at another time changes when no geometry moves (FTSL-TIME 36a):
+// the preview lights, and `scene`'s time and time programs' values, which the patterns read. False --
+// nothing to rely on, upload anew -- where the counts differ from the upload's or a copy fails.
+bool refresh(Scene* sc, const raster::PreviewLight& light, const ::Scene* scene);
+
 // Render one camera to W*H*3 RGB8 (row 0 = image top), matching raster::renderFrame's
 // format and exposure. Any projection (rectilinear or fisheye/panoramic) is supported, as
 // are image skins and (when `seeThrough`) clear-glass compositing. `exposure`, `autoExpose`,

@@ -29224,16 +29224,19 @@ static int run(int argc, char** argv) {
         // rasterizer's upload, its time-program values among them -- is made again. The GPU iso
         // preview uploads the scene per frame already.
         auto rasterAt = [&](double t) {
-            if (!scene.readsTime() || !scene.setTime(t)) return;
+            if (!scene.setTime(t)) return;   // nothing rendered moved (always so in a scene that reads no `t`)
             placePreviewProbe();
             plight = derivePreviewLight();
-            if (tessellated) {
+            // Polygons only where a field moved (Scene::lastTimeMovedGeometry); a pattern reading `t`
+            // reads the scene's values as a pixel shades, the GPU rasterizer's copy of them refreshed.
+            const bool moved = scene.lastTimeMovedGeometry;
+            if (moved && tessellated) {
                 tessellated = false;
                 prims = raster::PreviewGeom{};
                 if (!useGpuIso) ensurePrims();
             }
 #ifdef HAVE_CUDA
-            if (gpuRaster) {
+            if (gpuRaster && (moved || !raster_cuda::refresh(gpuRaster, plight, &scene))) {
                 raster_cuda::destroy(gpuRaster);
                 gpuRaster = raster_cuda::upload(prims, plight, &scene);
                 if (!gpuRaster) std::fprintf(stderr, "[raster] GPU upload failed at t = %.6g s; using CPU\n", t);
@@ -29242,7 +29245,8 @@ static int run(int argc, char** argv) {
         };
         if (scene.readsTime())
             std::printf("[time] the scene reads `t`: each preview frame is drawn at its own time (a path's "
-                        "frame i at i / fps), its isosurfaces tessellated again where `t` moves them\n");
+                        "frame i at i / fps); where `t` moves an isosurface it is polygonised again, and "
+                        "what else reads `t` takes the frame's values as it shades\n");
         // Render one preview frame: GPU when it's baked (any projection / skins / see-through),
         // else the CPU rasterizer. A GPU device failure returns empty -> CPU fallback too.
         // The CPU path reuses one RasterScratch across every frame of the session (meter
