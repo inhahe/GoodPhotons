@@ -21890,6 +21890,12 @@ static long long jAutoEpochs(long long T, double tSetup, double tBuild, double t
 //
 // And for every GPU mode-D/J render of the batch, one device copy of the scene (`sceneHold`),
 // uploaded once instead of once per frame (and, in mode J, once per epoch).
+// The scene time a camera's light side belongs to (FTSL-TIME 36a): its own time in a scene that reads
+// `t`, one for every camera of a scene that does not. What is drawn once for several cameras -- a mode-M
+// map, an A/B flight, mode J's realizations, the exposure meter's map -- serves cameras of one key
+// only, so each place that shares one compares keys, and none asks for itself whether the scene moves.
+static double lightKey(const Scene& scene, double time) { return scene.readsTime() ? time : 0.0; }
+
 struct BatchCache {
     BeamMap              bmap;
     bdpt::SurfMap        smap;
@@ -21924,13 +21930,13 @@ struct BatchCache {
     // takes epoch 0 from it re-traces an epoch the batch could not keep as epoch 0 traced it.
     long long nAll0 = -1, beamPaths0 = -1, surfStore0 = -1, surfDev0 = 0, surfCap0 = 0;
     bool epochsSaid = false;     // the batch's epoch note is out
-    size_t framesDJ = 0;         // cameras of this batch that render in mode D or J
-    size_t framesLeftDJ = 0;     // of them, still to render, the current one included
+    // The mode-D/J cameras a light side the current camera draws can serve: those of its run -- the
+    // cameras of the batch, one after another, of its light key (lightKey; the next key renews the
+    // generation, and the key above drops the light side) -- and, of them, the current one and those
+    // still to render.
+    size_t shareDJ = 0, shareLeftDJ = 0;
     int    flightN = 0;          // the current camera's flight length (0: a standalone camera)
-    // Of framesLeftDJ, those at the current camera's scene time that render before any camera at
-    // another: in a scene that reads `t` the only ones a light side drawn now can serve, as the next
-    // time renews the generation and the key above drops it.
-    size_t framesNowDJ = 0;
+    int    flightShare = 0;      // of its flight, the frames of its light key, itself included
 #ifdef HAVE_CUDA
     CudaSceneHold* held = nullptr;
 #endif
@@ -22994,7 +23000,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             camEpochJ = cam;
             if (cam.moves()) cam.poseAt(t, camEpochJ);
         };
-        const bool othersWouldShare = batch && (batch->framesDJ > 1 || g_beamFreeze);
+        const bool othersWouldShare = batch && (batch->shareDJ > 1 || g_beamFreeze);
         if (blurEpochsJ && (g_beamFreeze || othersWouldShare))
             std::printf("mode J: under a blur each light side is one time in the shutter, so it is "
                         "redrawn every epoch%s%s\n",
@@ -23006,11 +23012,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         const bool epochsWanted = ((epochsAsked && !g_beamFreeze) || blurEpochsJ) && !budgetedJ &&
                                   (wantBeams || wantSurf);
         const bool shareFrozen = batch && g_beamFreeze && !blurEpochsJ;
-        // Kept only where another camera of the batch will render them -- in a scene that reads `t`,
-        // one at this camera's time before any at another (BatchCache drops them with the
-        // generation, which the next time renews).
-        const bool shareEpochs = batch && epochsWanted && !blurEpochsJ &&
-                                 (scene.readsTime() ? batch->framesNowDJ > 1 : batch->framesDJ > 1);
+        // Kept only where another camera of this camera's run will render them (BatchCache::shareDJ).
+        const bool shareEpochs = batch && epochsWanted && !blurEpochsJ && batch->shareDJ > 1;
         BatchCache jlocal;
         BatchCache& jlc = (shareFrozen || shareEpochs) ? *batch : jlocal;
         BeamMap&       bmap = jlc.bmap;
@@ -23781,19 +23784,15 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 const double tSpp = std::max((double)cam, 1.0) / (double)spp;
                 const double tBuild = std::max(
                     (double)build0WorkJ - (useGpu ? (double)bdpt::kJWorkDeviceCall : 0.0), 0.0);
-                // Weighed over the whole flight when this is one of its frames -- as a batch of
-                // it would keep each realization for all of them -- so a frame re-rendered alone
-                // settles on the K its neighbours did; otherwise over the frames this batch
-                // shares them with.
-                // In a scene that reads `t` a realization serves only the frames at its time that
-                // render before the next time drops it (BatchCache::framesNowDJ): a flight's frame,
-                // each at its own time, keeps it for itself alone, so that is what it is priced at.
+                // Weighed over the frames that keep each realization: the frames of its flight
+                // of its light key when this is one of them -- as a batch of the flight would keep
+                // it for all of them, so a frame re-rendered alone settles on the K its neighbours
+                // did -- otherwise those of its run still to render (BatchCache).
                 const size_t bytes = BatchCache::realizationBytes(*curB, *curS);
-                const double frames = scene.readsTime() ? (shareEpochs ? (double)batch->framesNowDJ : 1.0)
-                                    : inFlight ? (double)batch->flightN
-                                    : shareEpochs ? (double)jlc.framesLeftDJ : 1.0;
-                const long long keepable = (scene.readsTime() ? shareEpochs : (inFlight || shareEpochs))
-                                               ? jlc.keepable(bytes) : 0;
+                const bool flightShares = inFlight && batch->flightShare > 1;
+                const double frames = flightShares ? (double)batch->flightShare
+                                    : shareEpochs ? (double)batch->shareLeftDJ : 1.0;
+                const long long keepable = (flightShares || shareEpochs) ? jlc.keepable(bytes) : 0;
                 long long K = jAutoEpochs(total, tSetup, tBuild, tSpp, frames, keepable,
                                           g_beamRefreshFrac);
                 K = wholeEpochs(total, K);
@@ -28909,9 +28908,9 @@ static int run(int argc, char** argv) {
     // different times: refused, before anything is metered or traced, rather than storing one frame's
     // map for all or loading it into all. (A map saved at one time and loaded at another, one time a
     // run, is refused by photonMapGuard, which mixes the time in.)
-    if (scene.readsTime() && (!g_pmapLoad.empty() || !g_pmapSave.empty())) {
-        std::set<double> mTimes;
-        for (const RenderCam& rc : toRender) if (rc.mode == 'M') mTimes.insert(rc.time);
+    if (!g_pmapLoad.empty() || !g_pmapSave.empty()) {
+        std::set<double> mTimes;   // the mode-M frames' light keys: one in a scene that reads no `t`
+        for (const RenderCam& rc : toRender) if (rc.mode == 'M') mTimes.insert(lightKey(scene, rc.time));
         if (mTimes.size() > 1) {
             std::fprintf(stderr, "error: -savemap / -loadmap keep one photon map, and this scene reads `t`: its "
                                  "mode-M frames at %zu different times need one each. Render one time a run "
@@ -32080,18 +32079,18 @@ static int run(int argc, char** argv) {
                 // around them then. The convergence test runs on across the runs.
                 std::vector<std::pair<int, int>> runs;   // [first, end) of each run within cams
                 for (int i = 0; i < kmx; ++i)
-                    if (i == 0 || (scene.readsTime() && cams[(size_t)i].time != cams[(size_t)i - 1].time))
+                    if (i == 0 || lightKey(scene, cams[(size_t)i].time) != lightKey(scene, cams[(size_t)i - 1].time))
                         runs.push_back({i, i + 1});
                     else
                         runs.back().second = i + 1;
                 bool meterDone = false;
                 for (const auto& [r0, r1] : runs) {
                     if (meterDone || g_stopRequested) break;
-                    if (scene.readsTime()) scene.setTime(cams[(size_t)r0].time);
+                    scene.setTime(cams[(size_t)r0].time);
                     std::vector<Camera> mcams; std::vector<int> rxs, rys;
                     for (int i = r0; i < r1; ++i) {
                         mcams.push_back(cams[i].cam);
-                        if (scene.readsTime()) mcams.back().enclosure = scene.eyeStack(mcams.back().eye);
+                        mcams.back().enclosure = scene.eyeStack(mcams.back().eye);
                         rxs.push_back(cams[i].res); rys.push_back(cams[i].resY);
                     }
                     const long long meterN = std::clamp((long long)cams[0].res * cams[0].resY * 40LL,
@@ -32174,10 +32173,8 @@ static int run(int argc, char** argv) {
                 // Each frame is metered at its own time (FTSL-TIME 36a), its camera starting in the
                 // solids around it then.
                 MeterCam mc = cams[mi];
-                if (scene.readsTime()) {
-                    scene.setTime(mc.time);
-                    mc.cam.enclosure = scene.eyeStack(mc.cam.eye);
-                }
+                scene.setTime(mc.time);
+                mc.cam.enclosure = scene.eyeStack(mc.cam.eye);
                 const double a = meterAnchor(mc);
                 sayMeterFrame(mc, a);
                 if (conv.add(a)) break;   // adaptive early-stop once converged
@@ -32311,15 +32308,15 @@ static int run(int argc, char** argv) {
             if (rc.mode == 'M' && (rc.cam.hasLens() || (rc.cam.seesMotion(scene) && !gpuBlurM)))
                 budgetedGpuM = false;
 #endif
-    // THE FRAME'S TIME (FTSL-TIME 36a). A scene that reads `t` is put at each camera's time before
-    // it renders (Scene::setTime: the time programs' values and what was made from the fields and
-    // patterns that read them), and anything rendered once for several cameras -- mode M's photon
-    // map, an A/B flight, mode J's realizations -- serves only cameras at one time: the groups
-    // below split by time, and BatchCache keys on the scene's generation, which a time change
-    // renews. Its walks start in the solids around its eye at that time.
+    // THE FRAME'S TIME (FTSL-TIME 36a). The scene is put at each camera's time before it renders
+    // (Scene::setTime: in a scene that reads `t`, the time programs' values and what was made from
+    // the fields and patterns that read them; in one that does not, nothing), and anything rendered
+    // once for several cameras -- mode M's photon map, an A/B flight, mode J's realizations -- serves
+    // only cameras of one light key (lightKey): the groups below split by it, and BatchCache keys on
+    // the scene's generation, which a time change renews. Its walks start in the solids around its
+    // eye at that time.
     const bool sceneReadsTime = scene.readsTime();
     auto toCamTime = [&](int i) {
-        if (!sceneReadsTime) return;
         RenderCam& rc = toRender[(size_t)i];
         if (scene.setTime(rc.time)) {
             const std::string what = scene.lastTimeRemade.empty()
@@ -32363,7 +32360,7 @@ static int run(int argc, char** argv) {
                 const Camera& m = toRender[(size_t)j].cam;
                 fits = fits && ((c.shutterOpen == m.shutterOpen && c.shutterClose == m.shutterClose) ||
                                 (!c.seesMotion(scene) && !m.seesMotion(scene)));
-                fits = fits && (!sceneReadsTime || toRender[(size_t)i].time == toRender[(size_t)j].time);
+                fits = fits && lightKey(scene, toRender[(size_t)i].time) == lightKey(scene, toRender[(size_t)j].time);
             }
             if (fits) { f.push_back(i); return; }
         }
@@ -32473,20 +32470,22 @@ static int run(int argc, char** argv) {
     // no-op silently (see warnBeamsNeedsCameras).
     for (auto* flights : {&groupsB, &groupsA}) {
         const char m = (flights == &groupsB) ? 'B' : 'A';
-        // A lone camera is apart for its shutter, or -- in a scene that reads `t` -- only for its
-        // time: some camera of another flight shares its shutter rule but not its time.
+        // A lone camera is apart for its time when no other camera has its light key (lightKey) and
+        // some other one would have shared its flight by the shutter rule; otherwise for its shutter.
+        // (In a scene that reads no `t` every camera has one key.)
         const auto apartByTime = [&](int i) {
-            if (!sceneReadsTime) return false;
             const Camera& c = toRender[(size_t)i].cam;
+            const double key = lightKey(scene, toRender[(size_t)i].time);
+            bool shutterMate = false;
             for (const std::vector<int>& g : *flights)
                 for (int j : g) {
                     if (j == i) continue;
+                    if (lightKey(scene, toRender[(size_t)j].time) == key) return false;
                     const Camera& o = toRender[(size_t)j].cam;
-                    if ((c.shutterOpen == o.shutterOpen && c.shutterClose == o.shutterClose) ||
-                        (!c.seesMotion(scene) && !o.seesMotion(scene)))
-                        return true;
+                    shutterMate = shutterMate || (c.shutterOpen == o.shutterOpen && c.shutterClose == o.shutterClose) ||
+                                  (!c.seesMotion(scene) && !o.seesMotion(scene));
                 }
-            return false;
+            return shutterMate;
         };
         size_t total = 0, apart = 0, apartTime = 0;
         for (const std::vector<int>& f : *flights) {
@@ -32526,7 +32525,7 @@ static int run(int argc, char** argv) {
     for (int i : groupM) {
         bool placed = false;
         for (std::vector<int>& g : groupsM)
-            if (!sceneReadsTime || toRender[(size_t)g[0]].time == toRender[(size_t)i].time) {
+            if (lightKey(scene, toRender[(size_t)g[0]].time) == lightKey(scene, toRender[(size_t)i].time)) {
                 g.push_back(i); placed = true; break;
             }
         if (!placed) groupsM.push_back({i});
@@ -33706,8 +33705,20 @@ static int run(int argc, char** argv) {
     // static inside runRender so its (large) maps are released when the batch ends, not at exit.
     BatchCache batchCache;
     auto rendersDJ = [&](int i) { return toRender[i].mode == 'D' || toRender[i].mode == 'J'; };
-    for (int i : restIdx) batchCache.framesDJ += rendersDJ(i);
-    size_t djLeft = batchCache.framesDJ;
+    // Each camera's run -- the cameras of the batch, one after another, of its light key -- and its
+    // mode-D/J cameras: all of them, and those from this camera on (BatchCache::shareDJ, shareLeftDJ).
+    std::vector<size_t> shareDJ(restIdx.size()), shareLeftDJ(restIdx.size());
+    {
+        const auto keyAt = [&](size_t r) { return lightKey(scene, toRender[(size_t)restIdx[r]].time); };
+        for (size_t r0 = 0; r0 < restIdx.size();) {
+            size_t r1 = r0 + 1;
+            while (r1 < restIdx.size() && keyAt(r1) == keyAt(r0)) ++r1;
+            size_t left = 0;
+            for (size_t r = r1; r-- > r0;) { left += rendersDJ(restIdx[r]) ? 1 : 0; shareLeftDJ[r] = left; }
+            for (size_t r = r0; r < r1; ++r) shareDJ[r] = left;
+            r0 = r1;
+        }
+    }
     for (size_t ri = 0; ri < restIdx.size(); ++ri) {
         const int i = restIdx[ri];
         // Poll the interrupt BETWEEN frames, exactly as the mode-M loop above does. A stop
@@ -33726,12 +33737,12 @@ static int run(int argc, char** argv) {
         }
         toCamTime(i);   // its own time (FTSL-TIME 36a)
         const RenderCam& rc = toRender[i];
-        batchCache.flightN      = rc.flightN;
-        batchCache.framesLeftDJ = djLeft;
-        batchCache.framesNowDJ  = 0;
-        for (size_t rj = ri; rj < restIdx.size() && toRender[(size_t)restIdx[rj]].time == rc.time; ++rj)
-            batchCache.framesNowDJ += rendersDJ(restIdx[rj]);
-        if (rendersDJ(i)) --djLeft;
+        batchCache.flightN     = rc.flightN;
+        // A path's frames are each at their own time, so they share one light key only in a scene
+        // that reads no `t`.
+        batchCache.flightShare = scene.readsTime() ? 1 : rc.flightN;
+        batchCache.shareDJ     = shareDJ[ri];
+        batchCache.shareLeftDJ = shareLeftDJ[ri];
         if (toRender.size() > 1)
             std::printf("[camera] rendering '%s' (mode %c, %dx%d) -> %s  [%zu/%zu]\n",
                         rc.name.c_str(), rc.mode, rc.res, rc.resY, outFor(rc.name).c_str(),
