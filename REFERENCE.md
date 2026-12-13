@@ -6193,25 +6193,28 @@ in the `-raster` preview, so preview and final agree):
   an atypical glint, with no neighbour to reveal it — use `-ev` or `-exposure-anchor
   <value>` if it does. See `known-issues.md` for the full measurements.
 
-  **Repairing an already-rendered sequence.** If the frames were rendered with
-  `-checkpoint`, no re-render is needed: each `<frame>.png.ftbuf` still holds the raw
-  linear film (for a week, or until the sequence's video is made: see **How long output
-  is kept** under **Output**), so `ftrace -topng <ftbuf> <png> -exposure-anchor <value>` re-develops it
-  at a shared gain in milliseconds. loom's `loom.stabilize_exposure(pngs)` automates
-  exactly that — it develops each checkpoint once into a scratch PNG (`-remeter`, so a frame
-  a lock exposed is metered on its own too; the frame's own PNG is not touched until the
-  shared gain is known) to read back the anchor it *would* have chosen, takes the
-  **median** across the sequence (not the first frame, which on
-  `pastel_jack_ring` sat at the 93rd percentile — a full stop off), then re-develops
-  every frame at that median, over its own PNG, which since 0.476.0 rewrites the frame's
-  checkpoint record and `-hdr` tone note to match: a later `-topng`, `-denoise-shot` or
-  `tools/grade_hdr.py` with no flags develops the frame as it now is. It asks the binary its
-  version first and says what an older one cannot do (before 0.475.4, `-remeter`, which such a
-  checkpoint needs no more than it has; before 0.476.0, the record kept in line), and it prints
-  `-topng`'s warnings, each once. `render_range(..., stabilize=True)` (the default) runs it
-  automatically after the last frame, and makes a render that denoises with OIDN guided by the
-  camera's albedo and normal save those guides beside each frame (`-oidn-write-guides`), which
-  the re-develop needs to repeat that denoise.
+  **Repairing an already-rendered sequence.** If the frames were rendered with `-hdr`, no
+  re-render is needed: each frame's `.pfm` is its final linear image -- denoised, its directly
+  seen sky in it, before any exposure -- so `ftrace -topng <frame>.pfm <frame>.png
+  -exposure-anchor <value>` re-tones it at a shared gain in milliseconds, exactly, with the
+  compensation, knee and absolute flag its tone note records, and writes the note again to
+  record that level (the PFM itself is not rewritten). loom's `loom.stabilize_exposure(pngs)`
+  automates exactly that — it meters each frame's PFM once, into a scratch PNG, by ftrace's own
+  auto-exposure (`-exposure-anchor <scratch file>` saves the level the frame *would* have chosen,
+  at full precision; the frame's own PNG is not touched until the shared level is known), takes
+  the **median** across the sequence (not the first frame, which on `pastel_jack_ring` sat at the
+  93rd percentile — a full stop off), then re-tones every frame at that median over its own PNG.
+  Each frame is then what a render of it with `-exposure-anchor <the median>` writes -- to the
+  float precision the PFM keeps (the render tones doubles, so now and then a channel lands a level
+  apart: none in `tools/check_shoulder.py`'s sequence, one in 2073600 in a 960x720 mode-B frame) --
+  and its note says so, so a later `-topng` of the PFM, `-denoise-shot` or
+  `tools/grade_hdr.py` with no flags develops the frame as it now is. A frame without a PFM keeps
+  its own exposure; a sequence at absolute exposure (lights rated in watts or lumens) shares one
+  fixed gain already and has nothing to stabilize, which it says. `-topng`'s warnings are printed,
+  each once. `render_range(..., stabilize=True)` (the default) renders the frames with `-hdr` and
+  runs it after the last frame. *(Before 0.477.0 it re-developed each frame's `.ftbuf`
+  checkpoint, whose record had to repeat the render's denoisers, guides and sky to come out the
+  same; the PFM already is the result.)*
 
 ### Multi-camera shared photon pass (modes `A`, `B`, and `M`)
 
@@ -6864,7 +6867,7 @@ survive exactly.
 | `-n <photons>` | Trace exactly this many photons/samples. In mode `J`, the light subpaths of a light-side realization: it selects the `-jbeams auto` rule and turns its budget off, unless an explicit `-jbeams <N>` is given, whose pass it then only caps (0.435.0) |
 | `-r <res>` / `-r <W> <H>` | Output resolution (overrides scene default); one value = square, two = non-square film |
 | `-o <path>` | Output image (`.png` / `.jpg` / `.ppm` by extension). Missing parent directories are created before the render starts (reported as `[out] created output directory …`), so a render aimed at a fresh `png/<series>/` subdir can't be traced to completion and then lost at write time. Mode `V` produces a *pair* of images (the two independent estimates it cross-checks) and writes them as `<out>_forward` / `<out>_backward` beside the given path |
-| `-topng <in> <out.png> [-ev <c>] [-shoulder <k\|off>] [-exposure-anchor <v\|file>] [-remeter] [-hdr] [-denoise …] [-oidn … [-oidn-guides <stem>]]` | Convert an existing `.ppm` or `.ftbuf` to a 24-bit PNG (no rendering); a `.ftbuf`'s raw film is developed with the tone it records (the exposure compensation, highlight knee and absolute exposure, since 0.475.2; the aperture factor and a lock's auto-exposure level, since 0.475.4), `-ev` replaces that compensation to re-develop it brighter/darker (`0` or below keeps it) and `-shoulder` its knee, `-exposure-anchor` develops it at a **shared** gain, `-remeter` at the frame's own auto-exposure instead of a recorded lock's. A denoiser runs only when asked (`-denoise` / `-oidn`, OIDN guided only by `-oidn-guides`' guides; see **Learned denoising**), and the sky a mode A/B/C camera saw is not in a checkpoint, which `-topng` says. `-hdr` writes the developed linear image as a PFM, with its tone note; without it no PFM or note is written. Any other flag is an error. See **Output** |
+| `-topng <in> <out.png> [-ev <c>] [-shoulder <k\|off>] [-exposure-anchor <v\|file>] [-remeter] [-hdr] [-denoise …] [-oidn … [-oidn-guides <stem>]]` | Convert an existing `.ppm`, `.ftbuf` or `-hdr` `.pfm` to a 24-bit PNG (no rendering); a `.ftbuf`'s raw film is developed with the tone it records (the exposure compensation, highlight knee and absolute exposure, since 0.475.2; the aperture factor and a lock's auto-exposure level, since 0.475.4), `-ev` replaces that compensation to re-develop it brighter/darker (`0` or below keeps it) and `-shoulder` its knee, `-exposure-anchor` develops it at a **shared** gain, `-remeter` at the frame's own auto-exposure instead of a recorded lock's. A denoiser runs only when asked (`-denoise` / `-oidn`, OIDN guided only by `-oidn-guides`' guides; see **Learned denoising**), and the sky a mode A/B/C camera saw is not in a checkpoint, which `-topng` says. `-hdr` writes the developed linear image as a PFM, with its tone note; without it no PFM or note is written. A `.pfm` is the render's final image, developed with its tone note, which follows the PNG beside it when `-topng` writes over it (0.477.0: how loom's `stabilize_exposure` re-tones a sequence). Any other flag is an error. See **Output** |
 | `-bake-elastic <scene%04d.ftsl> <first> <last>` | Simulate a shot's dynamic elastics (`deform elastic { dynamic { … } }`) in frame order, writing each frame's cache record; no rendering. See **Deforming a mesh** under **Geometry** |
 | `-export-tris <file.obj>` (and `-export-tris-at <frames>`) | Write the scene's triangles as loaded — every transform and deformer applied — as an OBJ, at the frame's instant or at a time in frames from it, then exit (no render). Instanced assets' triangles are not included |
 | `-denoise-shot <svgf\|optix\|oidn\|none> <in%04d.pfm> <out%04d.png> <first> <last> [-exposure <e>] [-shoulder <k\|off>] [-passes <n>] [-alpha <a>] [-clamp <g>] [-unrecorded-aovs]` | Denoise a shot's frames in order, each against the history of those before it (no rendering): frames rendered with `-hdr -write-aovs`, whose notes name the guides and AOVs that are theirs (`-unrecorded-aovs` uses the ones beside a frame whose note names none, as before 0.476.1). See **Temporal denoising of a shot** under **Output** |
@@ -7247,8 +7250,8 @@ alone can't restore, so they are not disk-resumable.
 | `-stop [<pid>\|all]` | **Stop a running render cleanly, from another shell.** `ftrace -stop <pid>` asks that render to do exactly what Ctrl-C does — end the current chunk (cut short and dropped where the mode can: modes D, J and M on the GPU and the CPU's sample-per-pixel modes, so the image holds only whole samples), write the final image **and** `.ftbuf` checkpoint, release the CUDA context through the graceful-shutdown path — then waits for it to actually exit, so it's safe to script a rebuild right after. `-stop all` targets every running render; a bare `-stop` just **lists** them (pid + scene → output). This exists because a render launched detached has no console to Ctrl-C into, and **force-killing ftrace mid-CUDA is a known way to wedge the NVIDIA driver into a TDR/bugcheck** — so never `taskkill /F` a render, use this. It also releases a window being held open by `-keepwindow`. Implemented as a sentinel file under `<temp>/ftrace/` (a `<pid>.run` entry per live render, a `<pid>.stop` to signal it, and a `<pid>.ack` the target writes back), which — unlike a named kernel event — crosses the session / window-station boundary between a detached render and the shell signalling it. Stale channel files are reaped by the next `-stop`: a `<pid>.run` left by a hard kill, a `<pid>.stop` nobody was left to consume, and an orphaned `<pid>.ack`, in each case only once the owning pid is gone.<br><br>**The wait is two-phase (since 0.205.1), because "nothing is listening" and "listening but busy" need different budgets.** The target writes `<pid>.ack` the moment its watcher consumes the sentinel — before it reaches a seam — so `-stop` allows **120 s to be acknowledged**, then **900 s** once it has been, printing `[stop] pid N acknowledged — finishing its current chunk…` and a 30 s heartbeat listing who it is still waiting on (unacknowledged pids are marked `?`). Before this, a mode-`M` GPU render was routinely reported as a *failed* stop while stopping perfectly correctly: its shortest seam was a whole frame's gather, which at delivery resolution with `-beams` runs for minutes. That is fixed at the root as well — the gather is now cut into ~0.25 s sub-launches that poll the stop flag between them (the sampling is unchanged; seeds depend only on the global sample index), and a chunk abandoned part-way is discarded whole rather than committed half-done, so a mid-gather stop writes exactly the image a stop at the previous chunk boundary would have. **The bidirectional camera pass (modes `D` and `J`) got the same treatment in 0.241.0**, and for the same reason: it polled the stop flag nowhere at all, so a stop could only land *between* spp chunks — fine while chunks are short, but mode `J`'s first 1-spp chunk on a scene whose beam map is large runs for tens of minutes, and such a render ignored three separate `-stop` invocations across half an hour and could not be ended without the force-kill this whole mechanism exists to avoid. It now polls per pixel, and (as with the mode-`M` gather) a chunk cut short is discarded rather than merged half-done — merging it while crediting a full spp would have baked a permanent dark band into the image. If the stop lands before the very first sample completes there is no image at all, and ftrace now says so (`[stop] interrupted before the first sample completed — nothing was written.`) instead of claiming one was saved. A stop that arrives while the process is still **loading the scene** aborts the load rather than being waited out: it prints `[stop] scene load stopped before rendering — nothing was rendered or written.` and exits **1** (no scene was built, so nothing could be rendered — the non-zero exit is the correct outcome, not an error in your `.ftsl`). Since **0.182.0** it covers every long-lived ftrace process, not just renders: a `-viewer` (loom native viewer) or `-explore` GUI is listed by a bare `-stop` and shuts down cleanly when targeted, its event loop polling the same flag a render polls and then leaving through its normal teardown (D3D11, the loom python child, the window). Also since 0.182.0 the **exit code is honest**: `0` only when every target is genuinely gone (a pid that was already dead counts, and reports `nothing to stop`), and `2` with `[stop] FAILED — still running after <n>s: <pids>` when one outlives the wait — previously it printed `stopped cleanly` and exited 0 regardless, so a stop that did nothing looked like a success. The failure text now distinguishes the two cases it used to conflate: an *acknowledged* pid is reported as having heard the request and still winding down (re-run `-stop` to keep waiting), while an unacknowledged one gets the old list of explanations. Nothing is ever force-killed either way. |
 | `-stop-exit <code>` | Exit with `<code>` instead of 0 when `-stop` or Ctrl-C ends this render before its budget, so a driver can tell a part-rendered image from a finished one. loom's `render_range` passes `-stop-exit 75` to every frame and treats a frame that exits so as stopped (it leaves `<png>.stopped`, and a rerun resumes the frame). Separately, a mode J or M render whose light-side refresh traced nothing (something broke: an empty map from a pass that traced subpaths is an ordinary realization) stops there, writes the samples it has, says `stopped short: a light-side refresh traced nothing`, and exits **1** (since 0.434.31), so a batch does not take its frame for a finished one. |
 | `-exposure-lock` | Share one auto-exposure anchor across all rendered cameras (no `camera_path` flicker); a per-path `exposure_lock [selector]` keyword instead locks just that path, metered from a chosen viewpoint (default the path `average`; also `first`/`index i`/`near x y z`/`camera "name"`). When every rendered camera is a frame of one path with an `exposure_lock`, the shared anchor is metered by that path's selector (since 0.474.18); otherwise it comes from the first frame rendered. **Process-local** — it can only share an anchor between frames rendered by *this* invocation; for a frame-per-invocation sequence use `-exposure-anchor` |
-| `-exposure-anchor <v\|file>` | **Share one auto-exposure anchor across separate `ftrace` invocations** — the missing piece for a sequence whose frames are each rendered by their own process (loom's `render_range`, a batch script, a re-render of one frame). Implies `-exposure-lock`. With a **number** the anchor is used directly (no metering). With a **path**: if the file exists and holds a number that anchor is loaded and reused; otherwise this run meters and **writes** its resolved anchor there, so every later frame pointed at the same file develops at the identical gain. A run whose cameras are all frames of one path with an `exposure_lock` (one frame of a flyby, `-camera fly0042`) meters by that path's selector -- the average over its frames by default -- so the anchor is the one a render of the whole path in one process would lock to (since 0.474.16), with or without `-exposure-lock` given too; a run over cameras of no single locked path meters its first frame, as `-exposure-lock` does. A stop during that meter writes no anchor (since 0.474.17), so the next run meters afresh; once the meter has the anchor it is written at once, before the frames render (since 0.474.18). A raster preview (`-raster`, `-explore`) neither reads nor writes the file (since 0.474.18): its shading is not on the film's radiance scale. Also accepted by **`-topng`**, which is how a *finished* sequence is repaired from its `.ftbuf` checkpoints with no re-render (see **Output**). Without it, per-frame metering can jump — the p99 anchor solves `area(L) = 1%` for a level, and on a scene with a bright compact highlight population the tail density is so thin (~0.25% of frame per octave) that the inversion is ill-conditioned, so a rotating highlight swings the anchor by a third of an octave (measured on `pastel_jack_ring`: 36% single-frame anchor step while every honest brightness measure moved ≤ 2.3%). This is not fixable in the statistic — see the `exposure_lock` notes and `known-issues.md` |
-| `-hdr` | Also write a **32-bit float PFM** beside `-o` (`<out>.pfm`) holding the **scene-linear** image — the exact buffer the tone map consumes, with no exposure, no gamma and **no clamp**. Written on every periodic in-progress write too, so a still-converging render can be metered. Use it whenever you intend to *measure* rather than look: an 8-bit PNG tops out at white, and a caustic is by definition the brightest thing in frame — the highlight shoulder (see **Output**) keeps its hue a few times over white, but its core still saturates toward `#FFFFFF` and its peak-to-screen ratio is compressed away before any analysis can see it. (With `-shoulder off` the core prints as `#FFFFFF` with all three channels **equal**.) (Values are radiance in the film's own scale; peak/median ratios and chromaticity are exposure-invariant, so two renders shot at different stops stay comparable.) PFM is a 3-line ASCII header + raw little-endian `float32` RGB triples, raster order left-to-right **bottom-to-top**. A camera whose image is developed with anything but the defaults (an exposure compensation, a knee other than 0.9, absolute exposure, an aperture factor, a lock's auto-exposure level) also gets `<out>.tone.txt` beside it, saying so, which `-denoise-shot` and `tools/grade_hdr.py` read (since 0.475.2); a default render gets none unless it wrote guides or AOVs, which the note then names (since 0.476.1), and a stale one is removed; a PFM that could not be written leaves its note as it was. **`-o out.pfm` is not a way to get one** — `.pfm` is not a recognised output extension, so that writes a tone-mapped 8-bit PPM under a `.pfm` name, which looks like a PFM to everything except a reader that checks the header. `-hdr` is the only way. Develop a rendered PFM sequence with `tools/grade_hdr.py`, which reproduces this table's own exposure, highlight shoulder (`--shoulder`) and sRGB transfer exactly (verified pixel-identical to 1 level), develops each frame as its tone note says unless a flag replaces that part (`--absolute`/`--no-absolute`, `--exp-comp`, `--anchor`, `--per-frame-auto`, `--shoulder`; `--no-note` reads none; since 0.475.4) -- a frame whose note records no lock's level at its own level, as its render metered it, so a flagless run reproduces a locked sequence, one metered frame by frame, or a directory of both (since 0.476.0; before, every such frame took the first frame's level) -- skips the guide and AOV PFMs beside the frames, and adds a keyframed EV ramp -- so a flythrough whose shots differ by several stops can be graded after the render instead of being locked to frame 0's anchor. **ftrace warns when you do it** (since 0.300.0) — the failure is otherwise silent and the file looks right, and it has already cost a measurement in this repo: an A/B scored on auto-exposed 8-bit, where the exposure normalises away the very mean-radiance difference being measured. |
+| `-exposure-anchor <v\|file>` | **Share one auto-exposure anchor across separate `ftrace` invocations** — the missing piece for a sequence whose frames are each rendered by their own process (loom's `render_range`, a batch script, a re-render of one frame). Implies `-exposure-lock`. With a **number** the anchor is used directly (no metering). With a **path**: if the file exists and holds a number that anchor is loaded and reused; otherwise this run meters and **writes** its resolved anchor there, so every later frame pointed at the same file develops at the identical gain. A run whose cameras are all frames of one path with an `exposure_lock` (one frame of a flyby, `-camera fly0042`) meters by that path's selector -- the average over its frames by default -- so the anchor is the one a render of the whole path in one process would lock to (since 0.474.16), with or without `-exposure-lock` given too; a run over cameras of no single locked path meters its first frame, as `-exposure-lock` does. A stop during that meter writes no anchor (since 0.474.17), so the next run meters afresh; once the meter has the anchor it is written at once, before the frames render (since 0.474.18). A raster preview (`-raster`, `-explore`) neither reads nor writes the file (since 0.474.18): its shading is not on the film's radiance scale. Also accepted by **`-topng`**, which is how a *finished* sequence is repaired from its `-hdr` PFMs with no re-render (see **Output**). Without it, per-frame metering can jump — the p99 anchor solves `area(L) = 1%` for a level, and on a scene with a bright compact highlight population the tail density is so thin (~0.25% of frame per octave) that the inversion is ill-conditioned, so a rotating highlight swings the anchor by a third of an octave (measured on `pastel_jack_ring`: 36% single-frame anchor step while every honest brightness measure moved ≤ 2.3%). This is not fixable in the statistic — see the `exposure_lock` notes and `known-issues.md` |
+| `-hdr` | Also write a **32-bit float PFM** beside `-o` (`<out>.pfm`) holding the **scene-linear** image — the exact buffer the tone map consumes, with no exposure, no gamma and **no clamp**. Written on every periodic in-progress write too, so a still-converging render can be metered. Use it whenever you intend to *measure* rather than look: an 8-bit PNG tops out at white, and a caustic is by definition the brightest thing in frame — the highlight shoulder (see **Output**) keeps its hue a few times over white, but its core still saturates toward `#FFFFFF` and its peak-to-screen ratio is compressed away before any analysis can see it. (With `-shoulder off` the core prints as `#FFFFFF` with all three channels **equal**.) (Values are radiance in the film's own scale; peak/median ratios and chromaticity are exposure-invariant, so two renders shot at different stops stay comparable.) PFM is a 3-line ASCII header + raw little-endian `float32` RGB triples, raster order left-to-right **bottom-to-top**. Beside it goes `<out>.tone.txt`, a note of how the image was developed from it (the exposure compensation, the knee, absolute exposure, an aperture factor, a lock's auto-exposure level) and which guide and AOV PFMs beside it are the render's (since 0.476.1), which `-topng`, `-denoise-shot` and `tools/grade_hdr.py` read: since 0.477.0 with every PFM, the default tone's too (0.475.2 to 0.476.1 wrote it only for another tone or for guides and AOVs, so a PFM with no note is an older build's); a PFM that could not be written leaves its note as it was. **`-o out.pfm` is not a way to get one** — `.pfm` is not a recognised output extension, so that writes a tone-mapped 8-bit PPM under a `.pfm` name, which looks like a PFM to everything except a reader that checks the header. `-hdr` is the only way. Develop a rendered PFM sequence with `tools/grade_hdr.py`, which reproduces this table's own exposure, highlight shoulder (`--shoulder`) and sRGB transfer exactly (verified pixel-identical to 1 level), develops each frame as its tone note says unless a flag replaces that part (`--absolute`/`--no-absolute`, `--exp-comp`, `--anchor`, `--per-frame-auto`, `--shoulder`; `--no-note` reads none; since 0.475.4) -- a frame whose note records no lock's level at its own level, as its render metered it, so a flagless run reproduces a locked sequence, one metered frame by frame, or a directory of both (since 0.476.0), and frames with no note (before 0.477.0, whose lock nothing records) at the first one's level, which it says -- skips the guide and AOV PFMs beside the frames, and adds a keyframed EV ramp -- so a flythrough whose shots differ by several stops can be graded after the render instead of being locked to frame 0's anchor. **ftrace warns when you do it** (since 0.300.0) — the failure is otherwise silent and the file looks right, and it has already cost a measurement in this repo: an A/B scored on auto-exposed 8-bit, where the exposure normalises away the very mean-radiance difference being measured. |
 | `-oidn` (and `-oidn-noguides`, `-oidn-guide-spp <n>`, `-oidn-write-guides`, `-oidn-quality <q>`, `-oidn-device <d>`) | Denoise every written image and the live window with Intel Open Image Denoise, guided by albedo and normal images ftrace traces for each camera. Needs OIDN's DLLs (not bundled); see **Learned denoising (`-oidn`)** under **Output** |
 | `-exposure <c>` / `-ev <c>` | Override the exposure **compensation** for every rendered camera (a relative stop multiplied on top of the p99 auto-exposure; `1.0` = neutral), replacing the per-camera film `exposure`; `0` or below leaves each camera its own. Applies to both the real render and the `-raster` preview — handy when a scene's authored `exposure` (tuned for the physical integrator's bright highlights/caustics) blows out the flat-shaded raster. Its value must be one number: `-ev 2,5` is an error, not `2` (since 0.476.0; `-topng -ev` reads it the same way) |
 | `-shoulder <k\|off>` | The tone map's **highlight shoulder** for every rendered camera, replacing each film's `shoulder` (since 0.475.0). Above the knee `k` a pixel's brightest exposed channel rolls off smoothly toward white instead of clipping, the whole pixel scaled so it keeps its hue; at or below it nothing changes. `k` is above 0 and below 1 (the default, when neither the film nor this flag says, is **0.9**: where the auto-exposure puts the 99th percentile, so ~99 % of an image's pixels are untouched); `off` (or `1`) is the plain per-channel clip of the versions before. Applies to the written image, the live window, `-preview` and the `-raster` preview alike; the `-hdr` PFM and the `.ftbuf` are scene-linear and never see it, but record it (the `.ftbuf` in itself, the PFM in a `.tone.txt` note beside it), so `-topng` and `-denoise-shot` develop them with it. Also accepted by `-topng` and `-denoise-shot`, where it replaces the recorded knee. See **Output** |
@@ -7509,13 +7512,14 @@ wins; `off` is the plain per-channel clip of the versions before, byte for byte.
 written image. The `-hdr` PFM and the `.ftbuf` checkpoint are scene-linear and never see it, but
 they record it, with the camera's exposure compensation and whether its exposure is absolute (since
 0.475.2), and the auto-exposure level a lock developed the image at (since 0.475.4): the checkpoint in
-itself, the PFM in a `<out>.tone.txt` note beside it (written for a tone other than the defaults, and, since
-0.476.1, for a render that wrote guides or AOVs beside the image; `exposure`, `shoulder` and `absolute`
-lines, `aperture`, `anchor` and `gain` ones where they are not the default, and, from 0.476.1, `aovs <n>`
-with an `aov.<name> <content key>` line for each guide or AOV PFM beside the image that is the
-render's own, `aovs 0` saying none is). So `-topng` develops a checkpoint, and `-denoise-shot` and
-`tools/grade_hdr.py` a PFM, the way the render developed it. A note line or a checkpoint field from a
-later build is passed over, with a warning, and the rest still read.
+itself, the PFM in a `<out>.tone.txt` note beside it -- written with every PFM since 0.477.0, the
+default tone's too (before, only for another tone or, from 0.476.1, a render that wrote guides or
+AOVs), so a PFM with no note is one an older build wrote. The note's lines are `exposure`,
+`shoulder` and `absolute`, `aperture`, `anchor` and `gain` where they are not the default, and (from
+0.476.1) `aovs <n>` with an `aov.<name> <content key>` line for each guide or AOV PFM beside the image
+that is the render's own, `aovs 0` saying none is. So `-topng` develops a checkpoint or a PFM, and
+`-denoise-shot` and `tools/grade_hdr.py` a PFM, the way the render developed it. A note line or a
+checkpoint field from a later build is passed over, with a warning, and the rest still read.
 
 The files a render writes and rewrites -- the image (the periodic writes included), the `-hdr`
 PFM, the `.ftbuf` checkpoint, the `-savemap` photon map and the `-exposure-anchor` file -- go to
@@ -7552,8 +7556,19 @@ an artifact to a 24-bit PNG *without re-rendering*:
   and repeated them unasked, rewriting the record when `-topng` wrote over the render's image; this
   build passes over those entries, and a `<out>.png.ftbuf.sky` sidecar 0.476.x wrote is dead,
   removed by `tools/clean_outputs.py`.)*
+- a **`.pfm`** a render wrote with `-hdr` (since 0.477.0) is its **final linear image** -- denoised,
+  the directly seen sky in it, before any exposure -- developed with the tone note beside it (one
+  written before 0.477.0 at the default tone has none, and develops at the defaults), the flags below
+  replacing their part; so with no flags the PNG is the render's own, to the PFM's float precision (now
+  and then a channel a level apart: the render tones doubles). Developed **into the PNG beside
+  it** (`-topng x.pfm x.png ...`), the note is written again to describe that PNG -- its level, its
+  compensation, its knee, and the record of the AOVs beside it as it was -- and the PFM, which is the
+  image and has not changed, is not; a later `-topng`, `-denoise-shot` or `tools/grade_hdr.py` with no
+  flags develops that PNG again. This is how loom's `stabilize_exposure` re-tones a sequence. The
+  denoiser flags are ignored for a PFM, with a warning: its render's denoisers ran already
+  (`-denoise-shot` denoises a shot's PFMs).
 - **`-hdr`** writes the developed linear image as a PFM beside the PNG, with its tone note
-  (below); without it `-topng` writes no PFM and no note. Written over the render's own image
+  (above); without it `-topng` writes no PFM and no note. Written over the render's own image
   (`-topng x.png.ftbuf x.png ...`), the PNG changes and the render's PFM and note stay as they were,
   describing the render's image.
 
@@ -7569,12 +7584,12 @@ and leaves the rest of the frame too dark:
 ftrace -topng out.png.ftbuf out_bright.png -ev 3
 ```
 
-`-ev` applies only to a `.ftbuf` (which still holds linear film); on a `.ppm` input it
-warns and is ignored, since that file is already 8-bit sRGB. *(Before 0.102.1 `-ev` was
+`-ev` applies only to a `.ftbuf` or a `.pfm` (which still hold linear images); on a `.ppm`
+input it warns and is ignored, since that file is already 8-bit sRGB. *(Before 0.102.1 `-ev` was
 silently dropped on this path — `-topng` runs before the main argument loop.)*
 
 A trailing **`-shoulder <k|off>`** develops it with another highlight knee than the one it records
-(see **The tone map** above). Like `-ev`, it applies only to a `.ftbuf`.
+(see **The tone map** above). Like `-ev`, it applies only to a `.ftbuf` or a `.pfm`.
 
 A trailing **`-exposure-anchor <value|file>`** instead replaces the per-image p99
 auto-exposure with a **shared** anchor, which is how a finished *sequence* is repaired
@@ -7587,14 +7602,14 @@ ftrace -topng frame001.png.ftbuf frame001.png -exposure-anchor anchor.txt   # lo
 ```
 
 Like the render-side flag, a bare number is used as-is and a path is
-load-if-present / meter-and-save otherwise; it replaces a level the checkpoint records.
-`-exposure-anchor` also applies only to a `.ftbuf`. See **`exposure_lock`** under
+load-if-present / meter-and-save otherwise; it replaces a level the checkpoint or note records.
+`-exposure-anchor` also applies only to a `.ftbuf` or a `.pfm`. See **`exposure_lock`** under
 **Cameras** for why per-frame metering jumps and for loom's `stabilize_exposure()`, which
 repairs a whole sequence this way from its frames' `-hdr` PFMs.
 
-A trailing **`-remeter`** develops a checkpoint at the frame's *own* auto-exposure instead
-of the level a lock exposed it at (a locked frame's checkpoint records that level, and with
-no flags `-topng` develops at it). Under absolute exposure, which reads no level, it and
+A trailing **`-remeter`** develops a checkpoint or a PFM at the frame's *own* auto-exposure
+instead of the level a lock exposed it at (a locked frame's checkpoint and note record that level,
+and with no flags `-topng` develops at it). Under absolute exposure, which reads no level, it and
 `-exposure-anchor` are said to be unused.
 
 The **denoiser's flags** (`-denoise [amount]` and its knobs, `-oidn` and its, see
@@ -7618,7 +7633,7 @@ OIDN 2.5.1 here gave the same bytes on every repeat on the CPU and on the GPU (C
 640x640 and 1600x1600, but the CPU and the GPU disagree with each other (83600 of 409600 pixels by
 one level at 640x640), and OIDN's own documentation promises no determinism.
 
-Like `-ev`, they apply only to a `.ftbuf`. Any other flag is refused with an error.
+They apply only to a `.ftbuf`. Any other flag is refused with an error.
 *(Before 0.374.4 `-topng` ignored every flag but `-ev` and `-exposure-anchor` without a
 word.)*
 
@@ -7658,8 +7673,8 @@ is new whatever date it carries. What stays, whatever its age:
   citation matches whatever its case;
 - everything under the output directory of a live render;
 - a numbered sequence's checkpoints and HDR frames, until its video is made: loom resumes a
-  sequence by its checkpoints (`render_range(skip_existing=True)`) and re-develops its exposure
-  from them, and `tools/grade_hdr.py` grades it from its `.pfm`s;
+  sequence by its checkpoints (`render_range(skip_existing=True)`) and re-tones its exposure
+  from its `.pfm`s, from which `tools/grade_hdr.py` grades it too;
 - a `.pfm` with no image of the same name beside it — an input, such as an environment map;
 - a `.tone.txt` note whose `.pfm` stays, for any of these reasons: a note goes only with its PFM;
 - a sequence's per-frame scenes, its logs and its unnumbered stills (`_cam`, `_meter`);
@@ -7831,16 +7846,16 @@ its PNG was developed: the input's, with `-exposure`'s fixed gain beside it (a `
 0.475.4), or with the shot's one level where it was not the frame's own, so developing the output
 again with no `-exposure` writes the same PNG.
 
-**Only a frame's own guides and AOVs** (since 0.476.1). A render that writes them beside its image
-records each in its note by content (`aov.<name>` lines; the note is written for them even at the
-default tone), and `-denoise-shot` uses a guide or AOV beside a frame only when the frame's note
-names it with that content. One it does not name, or whose content differs -- an earlier render's,
-left beside a later one's frame that wrote none or other ones -- is said and taken as missing, which
-stops the shot as a missing one does. Beside a frame whose note names no guides at all -- a render
-before 0.476.1, or a default-tone render that wrote none, so it has no note -- nothing says whose they
-are: they are not used either, said once a shot, unless **`-unrecorded-aovs`** asks to use them as
-before. A note that records them (`aovs`) is never overridden. `-topng` written over a checkpoint's
-own image keeps its note's record.
+**Only a frame's own guides and AOVs** (since 0.476.1). A render records in its note, by content,
+each guide and AOV it writes beside its image (`aov.<name>` lines), or that it wrote none (`aovs 0`),
+and `-denoise-shot` uses a guide or AOV beside a frame only when the frame's note names it with that
+content. One it does not name, or whose content differs -- an earlier render's, left beside a later
+one's frame that wrote none or other ones -- is said and taken as missing, which stops the shot as a
+missing one does. Beside a frame with no record -- no note (a render before 0.477.0 at the default
+tone, which wrote none), or one from before 0.476.1 -- nothing says whose they are: they are not used
+either, said once a shot, unless **`-unrecorded-aovs`** asks to use them as before. A note that
+records them (`aovs`) is never overridden. `-topng` of a checkpoint leaves the note alone, and
+`-topng` of the PFM into its own PNG keeps the note's record.
 
 `svgf` takes three more options, for a shot unlike the one it was tuned on:
 

@@ -8316,24 +8316,28 @@ as the one at fault.
   same way — the tone map hard-clipped with no shoulder, which is *why* the anchor is forced
   to track the moving top of the histogram (fixed in 0.475.0: the highlight shoulder, below).
   **Repair path for already-rendered sequences** — `loom.stabilize_exposure(pngs)`
-  (`tools/loom/loom/drive.py`) develops each `<frame>.png.ftbuf` once with `-topng -remeter`, into
-  a scratch PNG it deletes (the frame's own is not touched until the shared level is known), to
-  read back the anchor that frame *would* have chosen (scraped from the
-  `auto-exposure=<v>` line; `-remeter` because a locked frame's checkpoint records the lock's
-  level, which `-topng` otherwise develops at), takes the **median** across the sequence, and re-develops
-  every frame at it, over its own PNG -- which since 0.476.0 rewrites the frame's checkpoint record
-  and `-hdr` note too, so they describe the stabilized image. Median rather than "first frame wins" because on `pastel_jack_ring`
+  (`tools/loom/loom/drive.py`) works off each frame's `-hdr` PFM, which is the render's final linear
+  image (post-denoise, the seen sky in it, pre-exposure), so re-toning it is exact with no denoiser
+  run again. It meters each PFM once through ftrace (`_frame_level`: `-topng <pfm> <scratch png>
+  -exposure-anchor <scratch file>`, whose `ExposureAnchorFile` saves the level `filmToRgb8`'s
+  `autoExposureOf` chose at `%.17g` -- ftrace's arithmetic, at full precision), takes the **median**
+  across the sequence, and re-tones every frame at it (`-topng <pfm> <png> -exposure-anchor
+  <repr(median)>`), each keeping its note's compensation, knee and absolute flag. `-topng` of a PFM
+  into the PNG beside it writes the note again, with the level and the note's AOV record, and not the
+  PFM, so the note describes the PNG on disk; each frame is then what a render of it at that level
+  writes, to the PFM's float precision: the render tones the film's doubles and the PFM keeps floats,
+  so a channel can land a level apart where the two straddle a quantisation step (none in
+  `tools/check_shoulder.py` section 5's sequence, which renders the frames again with
+  `-exposure-anchor` and compares byte for byte; one channel in 2073600 on a 960x720 mode-B frame). Median rather than "first frame wins" because on `pastel_jack_ring`
   frame 0's anchor sat at the **93rd percentile** — 0.502× the median, a full stop — so
-  the obvious rule would have darkened the whole movie. It is a pure post-pass over
-  checkpoints (milliseconds a frame, no photons re-flown), and `render_range(...,
-  stabilize=True)` (the default) runs it after the last frame, having had a guided-OIDN render
-  save its guides (`-oidn-write-guides`), which the re-develop needs to repeat that denoise. It asks
-  the binary its version (`ftrace_version`) and adapts: `-remeter` only from 0.475.4 (an older
-  checkpoint records no lock's level), and the render's own develop flags (`_develop_args`:
-  `-denoise` and its knobs, `-ev`, `-shoulder`) only before 0.475.4, whose checkpoints do not
-  record the denoisers -- a later `-topng` applies flags on top of the record, where `-denoise 2`
-  would double a chroma the render's `-denoise 2` already doubled. `-topng`'s stderr is printed,
-  each warning once (`_Warnings`), quiet or not.
+  the obvious rule would have darkened the whole movie. It is a pure post-pass over the
+  PFMs (milliseconds a frame, no photons re-flown), and `render_range(..., stabilize=True)`
+  (the default) renders the frames with `-hdr` and runs it after the last frame. A frame at a fixed
+  exposure (absolute, or a gain) reads no level and keeps it; a sequence of only those has nothing to
+  stabilize, which is said, not warned of. `-topng`'s stderr is printed, each warning once with the
+  number of other frames that said it (`_Warnings`), quiet or not. *(Before 0.477.0 it re-developed
+  each frame's checkpoint, which then had to record and repeat the render's denoisers, guides and
+  sky, and asked the binary its version to know which it could; see the checkpoint format above.)*
 - **The tone map's highlight shoulder (0.475.0).** The 8-bit tone map is exposure → shoulder →
   `srgbGamma` → round/clamp. The shoulder, `toneShoulder(r, g, b, k)` in `color.h` beside
   `srgbGamma`, is a knee `k` on the exposed pixel's brightest channel `m`: at or below `k` the
@@ -8399,16 +8403,20 @@ as the one at fault.
   says (`main` sets `g_denoise*` / `g_oidn*` from the flags, as a render's parse does), with guides
   only from `-oidn-guides`, which a mode A or C film takes as given, said; and it warns when the
   checkpoint's camera saw a sky (`SKY_SEEN`, which `addEnvBackground`'s draw decides). It writes
-  a PFM and note only under `-hdr`, as a render does. A checkpoint from before 0.475.2
+  a PFM and note only under `-hdr`, as a render does. A `.pfm` input (0.477.0), the render's final
+  image, is developed with its note (`readToneNote`; none, the defaults) through `writeFilm`'s
+  `inLin`, the denoiser flags ignored; into the PNG beside it (`samePath`) the note is written again
+  from `writeFilm`'s `recorded` tone and the note's own AOV record, and the PFM is not -- the
+  re-tone loom's `stabilize_exposure` runs. A checkpoint from before 0.475.2
   develops at the defaults, one from 0.475.2-3 with its tone alone. `-ev`, the render's and
   `-topng`'s, is read by one parser (`parseCompArg` over `parseFiniteNumber`, which
   `ExposureAnchorFile::asNumber` and `parseShoulderArg` use too) with one meaning: 0 or below is
   the camera's own compensation, the authored one in a render, the recorded one in `-topng`. A `-hdr` PFM has nowhere to
   say, so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: `key value` lines,
   `exposure`, `shoulder`, `absolute` always and `aperture`, `anchor`, `gain` where not the
-  default, so an older build can still read a common note) when the tone is not
-  `FilmTone::plain()` or guides or AOVs were written beside the image, and removes a stale one
-  otherwise -- the rule GuideScope's `.guides-noisy.txt` keeps -- and only once the PFM itself is
+  default, so an older build can still read a common note) -- with every PFM since 0.477.0, the
+  default tone's too (before, only for another tone or guides and AOVs: a PFM with no note is an
+  older build's, whose lock and AOVs nothing says) -- and only once the PFM itself is
   written, so a failed write leaves the old PFM and its note together. **Which guides and AOVs are
   the frame's** (0.476.1, DSHOT-STALE-AOVS): `AovRecord`, an `aovs <n>` line and an `aov.<name> <32
   hex digits>` line for each guide or AOV PFM the render wrote beside the image, by content

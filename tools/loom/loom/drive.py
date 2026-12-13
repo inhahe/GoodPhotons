@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -126,71 +125,9 @@ def _target_spp(extra_args: Sequence[str]) -> Optional[int]:
         return None
 
 
-# The render flags that shape how a finished film is DEVELOPED into its PNG, and that a
-# re-develop (``-topng``) by a build older than 0.475.4 must therefore repeat: the
-# denoiser's, the exposure compensation and the tone map's highlight shoulder. Each takes one
-# value, except ``-denoise``, whose amount is optional. Since 0.475.2 a checkpoint records the
-# compensation and the knee its render developed with, and since 0.475.4 its denoisers too,
-# so ``-topng`` repeats them unasked, and :func:`stabilize_exposure` passes these only to an
-# older build (``_RECORDS_DENOISERS``). To a newer one they would be worse than redundant:
-# ``-topng`` applies each on top of the record, and ``-denoise 2`` there doubles the recorded
-# chroma, which a render's ``-denoise 2`` has doubled already.
-_DEVELOP_FLAGS = {"-denoise-chroma", "-denoise-luma", "-denoise-levels", "-fireflies",
-                  "-ev", "-exposure", "-shoulder"}
-
-# What the ftrace a sequence is stabilized with can do, by its version (``ftrace -version``):
-_RECORDS_DENOISERS = (0, 475, 4)   # -remeter; a checkpoint records the lock's level and the denoisers
-_KEEPS_RECORD = (0, 476, 0)        # -topng over a frame's own image rewrites its record and -hdr note
-
-# The -oidn flags that turn OIDN on in a render (ftrace's parseOidnFlag), and the one that saves its
-# guides beside each frame, which -topng needs to repeat a guided denoise (``render_range``).
-_OIDN_FLAGS = {"-oidn", "-oidn-quality", "-oidn-device", "-oidn-guide-spp", "-oidn-write-guides"}
-
-
 def _flag(a: str) -> str:
     """A command-line token as ftrace reads it: ``--x`` is ``-x``."""
     return a[1:] if a.startswith("--") and len(a) > 2 else a
-
-
-def _with_oidn_guides(extra_args: Sequence[str]) -> List[str]:
-    """``extra_args``, with ``-oidn-write-guides`` added when they denoise with OIDN guided by the
-    camera's albedo and normal and do not save those guides already.
-
-    A re-develop (``-topng``, :func:`stabilize_exposure`) has no camera to trace guides from: it
-    repeats a guided denoise only with the guides the render saved beside the frame, and without
-    them overwrites each frame with a colour-only denoise."""
-    a = [_flag(str(t)) for t in extra_args]
-    if (not any(t in _OIDN_FLAGS for t in a) or "-oidn-noguides" in a or "-oidn-write-guides" in a
-            or "-write-aovs" in a):        # -write-aovs saves them too
-        return list(extra_args)
-    return [*extra_args, "-oidn-write-guides"]
-
-
-def _develop_args(extra_args: Sequence[str]) -> List[str]:
-    """The develop flags (see ``_DEVELOP_FLAGS``) out of a render's own arguments, in order.
-
-    ``stabilize_exposure`` re-develops every frame from its checkpoint; without these a
-    sequence rendered with ``-denoise`` would be overwritten by undenoised frames.
-    """
-    a = list(extra_args)
-    out: List[str] = []
-    i = 0
-    while i < len(a):
-        t = _flag(a[i])   # ftrace takes both
-        if t == "-denoise":
-            out.append(t)
-            if i + 1 < len(a) and not a[i + 1].startswith("-"):
-                try:
-                    float(a[i + 1])
-                    out.append(a[i + 1])
-                    i += 1
-                except ValueError:
-                    pass
-        elif t in _DEVELOP_FLAGS and i + 1 < len(a):
-            out += [t, a[i + 1]]
-            i += 1
-        i += 1
-    return out
 
 
 def emit_frames(scene: Scene, frames: int, outdir: os.PathLike, name: str,
@@ -261,14 +198,12 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
     ``noise``/``time_s``/``n`` pick the per-frame stop budget (default: 3% noise).
 
     ``stabilize=True`` (default) runs :func:`stabilize_exposure` at the end, which
-    re-develops the finished frames through one shared auto-exposure anchor.  Without
+    re-tones the finished frames through one shared auto-exposure anchor.  Without
     it every frame auto-exposes independently and a scene with a moving specular
     highlight flickers — see that function for the measurement.  It costs no
-    re-rendering (it works off the ``-checkpoint`` sidecars), so it is on by default.
-    With it, a render denoised by OIDN guided by the camera's albedo and normal also
-    saves those guides beside each frame (``-oidn-write-guides``, added to ``extra_args``
-    when they have no ``-oidn-noguides`` or ``-write-aovs``): the re-develop has no camera to
-    trace them from, and without them would overwrite every frame with a colour-only denoise.
+    re-rendering -- it works off each frame's ``-hdr`` PFM, its final linear image, which
+    ``-hdr`` (added to ``extra_args`` when they lack it) writes beside the frame -- so it is
+    on by default.
 
     ``skip_existing=True`` resumes a long sequence that was interrupted by a crash
     or a Ctrl-C instead of starting over.  A frame counts as done only when its
@@ -334,7 +269,9 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
     common = ["-interval", f"{interval:g}", "-checkpoint", *budget, "-stop-exit", str(_STOPPED)]
     if window:
         common.append("-window")
-    common.extend(_with_oidn_guides(extra_args) if stabilize else extra_args)
+    common.extend(extra_args)
+    if stabilize and "-hdr" not in (_flag(str(t)) for t in extra_args):
+        common.append("-hdr")      # the frames' final linear images, which stabilize_exposure re-tones
     pngs: List[Path] = []
     with (_ShotServer(ftrace, common) if one_process else _FrameProcesses(ftrace, common)) as runner:
         for i, fp in enumerate(ftsl_paths):
@@ -404,8 +341,7 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
             pngs.append(png)
     # After the renderer has ended: it would hold its device memory and window beside the re-develops.
     if stabilize:
-        stabilize_exposure(pngs, anchor_file=outdir / f"{name}_exposure_anchor.txt",
-                           develop_args=_develop_args(extra_args), ftrace=ftrace)
+        stabilize_exposure(pngs, anchor_file=outdir / f"{name}_exposure_anchor.txt", ftrace=ftrace)
     return pngs
 
 
@@ -639,102 +575,70 @@ def _run_frame(cmd: Sequence[str], ftrace: Path,
         raise
 
 
-# ftrace prints exactly one of these per image write; the number is the auto-exposure
-# gain it chose for that film: "auto-exposure=<gain>", or, with an exposure compensation
-# (``-ev``, or since 0.475.2 the one a checkpoint records), "(auto <gain> x <comp>EV-comp)".
-# An absolute-exposure film has none, and is not metered.
-_ANCHOR_RE = re.compile(r"auto-exposure=([0-9.eE+-]+)|\(auto ([0-9.eE+-]+) x ")
-
-
-def _anchor_of(stdout: str) -> Optional[float]:
-    """The auto-exposure gain an image write's line reports (``_ANCHOR_RE``), or None."""
-    m = _ANCHOR_RE.search(stdout)
-    return float(m.group(1) or m.group(2)) if m else None
-
-
-_VERSION_RE = re.compile(r"ftrace (\d+)\.(\d+)\.(\d+)")
-_versions: dict = {}
-
-
-def ftrace_version(ftrace: os.PathLike) -> Optional[Tuple[int, int, int]]:
-    """``ftrace -version`` as ``(major, minor, patch)``, or None when it cannot be read; asked once a
-    binary (by its path, size and modification time)."""
-    p = Path(ftrace)
-    try:
-        st = p.stat()
-        key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
-    except OSError:
-        return None
-    if key not in _versions:
-        try:
-            r = subprocess.run([str(p), "-version"], capture_output=True, text=True, timeout=60)
-            m = _VERSION_RE.search(r.stdout or "")
-            _versions[key] = tuple(int(x) for x in m.groups()) if m else None
-        except (OSError, subprocess.SubprocessError):
-            _versions[key] = None
-    return _versions[key]
-
-
 class _Warnings:
-    """What the ``-topng`` runs of :func:`stabilize_exposure` say on stderr -- ftrace's warnings (a frame
-    developed without its guides, so not as rendered; a record entry passed over) -- printed as they come,
-    each once: a line that differs between frames only by the frame's own paths is the same warning, whose
-    repeats are counted and summed up at the end (:meth:`close`). Printed even under ``quiet``: they say
-    a frame on disk is not what the caller expects."""
+    """What the ``-topng`` runs of :func:`stabilize_exposure` say on stderr -- ftrace's warnings and errors (a tone
+    note it cannot read, say) -- printed as they come, each once: a line that differs between frames only by the
+    frame's own paths is the same warning, and the frames that said it are counted and summed up at the end
+    (:meth:`close`). Printed even under ``quiet``: they say a frame on disk is not what the caller expects."""
 
     def __init__(self) -> None:
-        self.seen: dict = {}
+        self.frames: dict = {}       # a warning, its frame paths masked -> the frames that said it
 
-    def add(self, png: Path, ftbuf: Path, stderr: str) -> None:
+    def add(self, png: Path, stderr: str, paths: Sequence[os.PathLike] = ()) -> None:
+        """``stderr`` of a ``-topng`` of the frame ``png``; ``paths``, the run's other paths of its own (a scratch
+        image) to mask beside the frame's."""
+        own = sorted({str(p) for p in (*paths, png.with_suffix(".pfm"), png, png.with_suffix(""))},
+                     key=len, reverse=True)      # the longest first: a frame's stem is a prefix of its paths
         for line in (stderr or "").splitlines():
             line = line.rstrip()
             if not line:
                 continue
             key = line
-            for p in (str(ftbuf), str(png), str(png.with_suffix(""))):
+            for p in own:
                 key = key.replace(p, "<frame>")
-            if key in self.seen:
-                self.seen[key] += 1
-                continue
-            self.seen[key] = 1
-            print(f"[loom] exposure: {png.name}: {line}", flush=True)
+            said = self.frames.setdefault(key, set())
+            if not said:
+                print(f"[loom] exposure: {png.name}: {line}", flush=True)
+            said.add(png)
 
     def close(self) -> None:
-        for key, n in self.seen.items():
-            if n > 1:
-                print(f"[loom] exposure: ... and {n - 1} more frame(s) said the same: {key}", flush=True)
+        for key, said in self.frames.items():
+            if len(said) > 1:
+                print(f"[loom] exposure: ... and {len(said) - 1} more frame(s) said the same: {key}", flush=True)
 
 
-def _frame_anchor(ftrace: Path, ftbuf: Path, png: Path,
-                  develop_args: Sequence[str] = (), *, remeter: bool = True,
-                  warnings: Optional[_Warnings] = None) -> Optional[float]:
-    """Develop one checkpoint with its OWN auto-exposure and report the gain chosen.
+def _frame_level(ftrace: Path, pfm: Path, png: Path, warnings: _Warnings) -> Tuple[str, Optional[float]]:
+    """Meter one frame from its ``-hdr`` PFM: the auto-exposure level its image asks for, by ftrace's own
+    auto-exposure (``-topng <pfm> <scratch png> -exposure-anchor <scratch file>``, which meters the image and saves
+    the level it chose, at full precision, to the file). Into a scratch PNG in a temporary directory, deleted at
+    once: the frame's own PNG and note are not touched until the shared level is known.
 
-    Into a scratch PNG, deleted at once: the frame's own PNG is not touched until the shared gain is
-    known, so a frame whose re-develop then fails keeps the image its render wrote.
-
-    ``remeter`` (``-remeter``): a checkpoint whose render locked its exposure (``exposure_lock``,
-    ``-exposure-anchor``) records the locked level, which ``-topng`` otherwise develops at
-    (0.475.4) -- the meter pass wants each frame's own. An ftrace before 0.475.4 has no such flag,
-    and needs none: it records no level, and meters every frame itself."""
+    Returns ``("level", v)``; ``("fixed", None)`` for a frame developed at a fixed exposure -- absolute exposure (the
+    scene rates its lights in watts or lumens) or a fixed gain -- which reads no level; ``("dark", None)`` for one
+    with too little of it lit to ask for a level (ftrace shows such a frame at exposure 1); ``("failed", None)``
+    when ``-topng`` failed (its say is in ``warnings``)."""
     with tempfile.TemporaryDirectory(prefix="loom_meter_") as tmp:
-        scratch = Path(tmp) / png.name
-        cmd = [str(ftrace), "-topng", str(ftbuf), str(scratch), *(["-remeter"] if remeter else []),
-               *develop_args]
-        r = subprocess.run(cmd, capture_output=True, text=True, cwd=str(repo_root()))
-    if warnings is not None:
-        warnings.add(png, ftbuf, r.stderr)
+        scratch, level = Path(tmp) / png.name, Path(tmp) / "level.txt"
+        r = subprocess.run([str(ftrace), "-topng", str(pfm), str(scratch), "-exposure-anchor", str(level)],
+                           capture_output=True, text=True, cwd=str(repo_root()))
+        text = level.read_text(encoding="utf-8") if level.is_file() else ""
+        warnings.add(png, r.stderr, (scratch, level, tmp))
     if r.returncode != 0:
-        return None
-    return _anchor_of(r.stdout)
+        return "failed", None
+    try:
+        v = float(text.split()[0])
+    except (IndexError, ValueError):
+        v = 0.0
+    if v > 0.0 and math.isfinite(v):
+        return "level", v
+    return ("fixed" if "is not used:" in (r.stdout or "") else "dark"), None
 
 
 def stabilize_exposure(pngs: Sequence[os.PathLike], *,
                        anchor_file: Optional[os.PathLike] = None,
                        quiet: bool = False,
-                       develop_args: Sequence[str] = (),
                        ftrace: Optional[os.PathLike] = None) -> Optional[float]:
-    """Re-develop a rendered sequence through ONE shared auto-exposure anchor.
+    """Re-tone a rendered sequence through ONE shared auto-exposure anchor.
 
     A loom sequence is rendered one ftrace process per frame, so every frame picks its
     own auto-exposure — and that anchor is a single order statistic (the 99th luminance
@@ -747,10 +651,17 @@ def stabilize_exposure(pngs: Sequence[os.PathLike], *,
     (the static background, p95, the median) moved less than 2.3% over the same step.
     Each frame is individually defensible; the assembled movie visibly flickers.
 
-    The fix is one anchor for the whole sequence, and it costs no re-rendering: the
-    ``-checkpoint`` sidecars still hold the raw linear film, so only the tone map has to
-    be redone.  Two cheap passes over the checkpoints — measure every frame's own
-    anchor, then re-develop them all through the **median** of those.
+    The fix is one anchor for the whole sequence, and it costs no re-rendering: each
+    frame's ``-hdr`` PFM is its final linear image -- denoised, its directly seen sky in it,
+    before any exposure -- so only the tone map has to be redone, with no denoiser run again.
+    Two cheap passes over the PFMs, both through ftrace (``-topng`` of a PFM, so the arithmetic
+    is its own): measure every frame's own level (:func:`_frame_level`), then re-tone each into
+    its PNG at the **median** of those, keeping each frame's own exposure compensation, knee and
+    absolute flag from its tone note. Each frame is then what a render of it at that level
+    writes, to the float precision the PFM keeps (now and then a channel a level apart), and its
+    note is rewritten to record the shared level, so it describes the PNG on disk (the PFM,
+    unchanged, is not written again): a later ``-topng`` of the PFM, ``-denoise-shot`` or
+    ``tools/grade_hdr.py`` with no flags develops the frame as it now is.
 
     The median specifically, not the first frame's: "first frame wins" is what ftrace's
     ``-exposure-lock`` does *within* one process, but frame 0 of a loop is an arbitrary
@@ -759,102 +670,74 @@ def stabilize_exposure(pngs: Sequence[os.PathLike], *,
     dark.  The median leaves the typical frame's exposure exactly where it already was
     and pulls only the outliers into line.
 
-    ``develop_args`` are the render's develop flags (``_develop_args`` of its own
-    arguments: ``-denoise`` and its knobs, ``-ev``), passed to every re-develop by an
-    ftrace before 0.475.4, so a frame is developed the way it was rendered; a later one
-    develops each checkpoint by its record (the tone, the denoisers, the lock's level, the
-    sky), and is passed none.
+    A frame with no PFM (rendered without ``-hdr``) keeps its own exposure, and so does one
+    developed at a fixed exposure (absolute exposure, or a fixed gain); a sequence of those
+    alone has nothing to stabilize, which is said, not warned of. ``ftrace`` is the binary
+    to develop with (default :func:`find_ftrace`): one from 0.477.0 on, which develops a PFM.
+    What ``-topng`` says on stderr is printed, each warning once (``_Warnings``), ``quiet``
+    or not.
 
-    ``ftrace`` is the binary that rendered them (default :func:`find_ftrace`), so they are
-    developed by the build that wrote them. Its version decides how (``ftrace -version``),
-    and what it lacks is said: before 0.475.4 the meter pass has no ``-remeter`` (none is
-    needed: such a checkpoint records no lock's level); before 0.476.0 a re-develop leaves
-    each frame's checkpoint record and ``-hdr`` tone note saying the level its render chose,
-    so only ``anchor_file`` holds the shared one. From 0.476.0 on, ``-topng`` over a frame's
-    own image rewrites both, so a later ``-topng``, ``-denoise-shot`` or ``grade_hdr.py``
-    with no flags develops the frame as it now is.
-
-    What ``-topng`` says on stderr -- a frame it could not develop as rendered, say -- is
-    printed, each warning once (``_Warnings``), ``quiet`` or not.
-
-    Returns the chosen anchor, or ``None`` if no checkpoint was usable (a sequence
-    rendered without ``-checkpoint`` cannot be re-developed, and is left alone).
+    Returns the shared anchor, or ``None`` if there was none to share.
     """
     ftrace = Path(ftrace) if ftrace is not None else find_ftrace()
-    version = ftrace_version(ftrace)
-    if version is None:
-        print(f"[loom] exposure: WARNING could not read {ftrace}'s version (-version): developing as an "
-              f"ftrace before 0.475.4 would, without -remeter, so a frame its render locked is metered at "
-              f"the lock's level", flush=True)
-    old = version is None or version < _RECORDS_DENOISERS
-    if old:
-        if version is not None and not quiet:
-            print(f"[loom] exposure: ftrace {'.'.join(map(str, version))} predates -remeter (0.475.4); its "
-                  f"checkpoints record no lock's level, so each frame is metered at its own without it",
-                  flush=True)
-    else:
-        develop_args = ()      # the checkpoint records them, and -topng applies flags on top of the record
     warn = _Warnings()
     frames = [Path(p) for p in pngs]
-    pairs = [(p, Path(str(p) + ".ftbuf")) for p in frames]
-    usable = [(p, b) for p, b in pairs if b.is_file()]
+    usable = [(p, p.with_suffix(".pfm")) for p in frames if p.with_suffix(".pfm").is_file()]
     if not usable:
         if not quiet:
-            print("[loom] exposure: no .ftbuf checkpoints found, leaving frames as "
-                  "rendered (render with -checkpoint to enable this)", flush=True)
+            print("[loom] exposure: no -hdr PFMs beside the frames, leaving them as rendered "
+                  "(render with -hdr to enable this)", flush=True)
         return None
-    if len(usable) < len(pairs) and not quiet:
-        print(f"[loom] exposure: {len(pairs) - len(usable)} of {len(pairs)} frames have "
-              f"no checkpoint and will keep their own exposure", flush=True)
+    if len(usable) < len(frames) and not quiet:
+        print(f"[loom] exposure: {len(frames) - len(usable)} of {len(frames)} frames have no -hdr PFM "
+              f"and keep their own exposure", flush=True)
 
     if not quiet:
         print(f"[loom] exposure: metering {len(usable)} frames…", flush=True)
-    anchors = []
-    for png, ftbuf in usable:
-        a = _frame_anchor(ftrace, ftbuf, png, develop_args, remeter=not old, warnings=warn)
-        if a is not None and a > 0.0:
-            anchors.append((png, ftbuf, a))
-    if not anchors:
+    kinds: dict = {"level": [], "fixed": [], "dark": [], "failed": []}
+    for png, pfm in usable:
+        kind, v = _frame_level(ftrace, pfm, png, warn)
+        kinds[kind].append((png, pfm, v))
+    if not kinds["level"]:
         warn.close()
-        print("[loom] exposure: WARNING could not read any frame's anchor, so the frames are left "
-              "as rendered, each at its own exposure", flush=True)
+        if kinds["fixed"] and not kinds["failed"]:
+            if not quiet:
+                print("[loom] exposure: the frames are developed at a fixed exposure (absolute exposure: the "
+                      "scene rates its lights in watts or lumens), which they share already: nothing to "
+                      "stabilize", flush=True)
+        else:
+            print("[loom] exposure: WARNING could not meter any frame (ftrace's say above), so the frames are "
+                  "left as rendered, each at its own exposure", flush=True)
         return None
+    if kinds["fixed"] and not quiet:
+        print(f"[loom] exposure: {len(kinds['fixed'])} frame(s) are developed at a fixed exposure and keep it",
+              flush=True)
 
-    vals = sorted(a for _, _, a in anchors)
+    vals = sorted(v for _, _, v in kinds["level"])
     shared = vals[len(vals) // 2]
     if not quiet:
-        spread = vals[-1] / vals[0] if vals[0] > 0 else float("inf")
+        spread = vals[-1] / vals[0]
         print(f"[loom] exposure: per-frame anchors span {spread:.2f}x "
               f"({math.log2(spread):.2f} stops); sharing the median {shared:.6g}",
               flush=True)
     if anchor_file is not None:
         Path(anchor_file).write_text(f"{shared!r}\n", encoding="utf-8")
 
-    # Every frame, the median's own included: the gain a meter pass developed at is
-    # its full-precision own, while `shared` is that gain as the write's line printed it
-    # (three digits), so a frame skipped for `own == shared` would sit up to 0.5 % off
-    # the rest. One more -topng for the median frame buys a sequence on one gain.
-    # Over the frame's own PNG: from 0.476.0 the checkpoint's record (and a -hdr PFM's note) is rewritten
-    # with it, so both go on describing the image on disk.
+    # Every frame that reads a level, the median's own included (its PNG was made from the render's doubles, the
+    # PFM's floats are what the others are made from), and a dark one too, which then shows at the shared level.
     n_re = 0
-    for png, ftbuf, own in anchors:
-        r = subprocess.run([str(ftrace), "-topng", str(ftbuf), str(png),
-                            "-exposure-anchor", repr(shared), *develop_args],
+    for png, pfm, _ in kinds["level"] + kinds["dark"]:
+        r = subprocess.run([str(ftrace), "-topng", str(pfm), str(png), "-exposure-anchor", repr(shared)],
                            capture_output=True, text=True, cwd=str(repo_root()))
-        warn.add(png, ftbuf, r.stderr)
+        warn.add(png, r.stderr)
         if r.returncode != 0:
-            print(f"[loom] exposure: WARNING re-develop failed for {png.name} "
+            print(f"[loom] exposure: WARNING re-tone failed for {png.name} "
                   f"(exit {r.returncode}; ftrace's say above)", flush=True)
             continue
         n_re += 1
     warn.close()
     if not quiet:
-        print(f"[loom] exposure: re-developed {n_re} frames through the shared anchor",
-              flush=True)
-    if version is not None and version < _KEEPS_RECORD and n_re:
-        print(f"[loom] exposure: note: ftrace {'.'.join(map(str, version))} predates 0.476.0, so each frame's "
-              f"checkpoint (and -hdr tone note) still records the level its render chose; "
-              f"{anchor_file or 'the anchor returned'} holds the shared one", flush=True)
+        print(f"[loom] exposure: re-toned {n_re} frames at the shared anchor", flush=True)
     return shared
 
 

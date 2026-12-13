@@ -14497,10 +14497,10 @@ static std::string sidecarStemFor(const std::string& imagePath);   // below, wit
 
 // The note beside a -hdr PFM, `<stem>.tone.txt`, of how the image beside it was developed from it
 // (FilmTone), and which guide and AOV images beside it are its render's (AovRecord): a PFM has nowhere
-// to say, and -denoise-shot, which develops PFMs, reads it (readToneNote). Written only for a tone other
-// than the default or a render that wrote guides or AOVs, and removed otherwise, so a default render
-// writes what it always did and no note outlives what it describes -- the rule GuideScope's
-// `.guides-noisy.txt` marker keeps.
+// to say, and -topng, -denoise-shot and tools/grade_hdr.py, which develop PFMs, read it (readToneNote).
+// Written with every PFM since 0.477.0, the default tone's too, so a PFM with no note is one a build
+// before it wrote -- whose lock and AOVs nothing says -- and a note's `aovs 0` is always there to say
+// that none beside it are the render's.
 static std::string toneNotePath(const std::string& pfmPath) {
     return sidecarStemFor(pfmPath) + ".tone.txt";
 }
@@ -14518,15 +14518,10 @@ static std::string contentKeyHex(const ContentKey& k) {
 // with a warning, its known keys read.
 static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone, const AovRecord& aovs) {
     const std::string p = toneNotePath(pfmPath);
-    if (tone.plain() && aovs.files.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(assetbytes::toPath(p), ec);
-        return true;
-    }
     // Each number in the fewest digits that read back as itself (0.9, not 0.90000000000000002).
     using groom::fmtNum;
     return filereplace::writeReplacing(p, [&](std::ostream& o) -> bool {
-        o << "# How ftrace developed the image beside this PFM from it; -denoise-shot does the same.\n"
+        o << "# How ftrace developed the image beside this PFM from it; -topng, -denoise-shot and grade_hdr.py read it.\n"
           << "exposure " << fmtNum(tone.expComp) << "    # the exposure compensation; 0 is none\n"
           << "shoulder " << fmtNum(tone.knee) << "    # the highlight knee; 1 is none\n"
           << "absolute " << (tone.absolute ? 1 : 0)
@@ -14536,7 +14531,7 @@ static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone, cons
               << "    # the camera equation's (pi/4)/N^2, on top of the compensation\n";
         if (tone.anchor > 0.0)
             o << "anchor " << fmtNum(tone.anchor)
-              << "    # the auto-exposure level used in place of the frame's own (a lock)\n";
+              << "    # the auto-exposure level used in place of the frame's own (a lock, a shared one)\n";
         if (tone.gain > 0.0)
             o << "gain " << fmtNum(tone.gain)
               << "    # a fixed multiplier used in place of all of the above's exposure\n";
@@ -14551,9 +14546,9 @@ static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone, cons
     });
 }
 // The tone the note beside `pfmPath` records, into `tone`, and, if `aovs` is given, which guides and
-// AOVs beside it are its render's: false, both untouched, when there is none (the default tone with no
-// guides, or a render before 0.475.2) or it cannot be read, which `err` then says. A note from before
-// 0.476.1 records no guides: `aovs` then says it does not know (AovRecord::known).
+// AOVs beside it are its render's: false, both untouched, when there is none (a render before 0.477.0 at
+// the default tone with no guides, or before 0.475.2) or it cannot be read, which `err` then says. A note
+// from before 0.476.1 records no guides: `aovs` then says it does not know (AovRecord::known).
 static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string& err,
                          AovRecord* aovs = nullptr) {
     const std::string p = toneNotePath(pfmPath);
@@ -14825,10 +14820,12 @@ static void warnAbsDark(const char* path, double evUnder) {
 // `tone` is the camera's (FilmTone): the exposure compensation, knee and absolute exposure the
 // image is developed with. `recorded`, if given, receives the tone as a record of the image holds it
 // (recordedTone: with the level a lock exposed it at), which the -hdr PFM's note records and a
-// checkpoint written beside the image records too.
+// checkpoint written beside the image records too. `inLin`, if given, is the image's scene-linear
+// buffer already made -- a PFM -topng develops -- and `f` then gives only its size (filmToRgb8's).
 static bool writeFilm(const char* path, const Film& f, double N, const FilmTone& tone,
                       bool quiet = false, double* lockAnchor = nullptr,
-                      std::vector<Vec3>* linOut = nullptr, FilmTone* recorded = nullptr) {
+                      std::vector<Vec3>* linOut = nullptr, FilmTone* recorded = nullptr,
+                      const std::vector<Vec3>* inLin = nullptr) {
     const int W = f.resX, H = f.resY;
     const bool absolute = tone.absolute && !(tone.gain > 0.0);
     const FilmTone rec = recordedTone(tone, (lockAnchor && *lockAnchor > 0.0) ? *lockAnchor : 0.0);
@@ -14838,7 +14835,7 @@ static bool writeFilm(const char* path, const Film& f, double N, const FilmTone&
     std::vector<Vec3> lin;
     std::vector<uint8_t> img = filmToRgb8(f, N, tone, lockAnchor,
                                           &eAuto, &exposure, absolute ? &dk : nullptr,
-                                          (g_writeHdr || linOut) ? &lin : nullptr);
+                                          (g_writeHdr || linOut) ? &lin : nullptr, inLin);
     struct HandOver {   // on every return, so a failed write still spares the repaint the work
         std::vector<Vec3>& from; std::vector<Vec3>* to;
         ~HandOver() { if (to) *to = std::move(from); }
@@ -20384,6 +20381,10 @@ static bool readCompositeCheckpoint(const std::string& outPath, int res, int res
 //     `-remeter` the level. Only the raw film: a denoiser runs when the command line asks
 //     for one (-denoise, -oidn; guides only from -oidn-guides), and the sky a forward
 //     camera saw, which its writes drew over the film, is not in it (said).
+//   * .pfm (0.477.0) — a render's -hdr image: its final linear image, denoised and with its
+//     sky, developed with the tone note beside it (readToneNote; none, the defaults), the
+//     same flags replacing their part. Into the PNG beside it, the note is written again to
+//     describe that PNG (the PFM is not): how loom's stabilize_exposure re-tones a sequence.
 //   * .ftsl — NOT handled here (it is a scene, not an image): render it with -in.
 
 // -topng's command line, beyond its input and output and the denoiser flags, which main sets as a
@@ -20432,14 +20433,14 @@ static bool readBinaryPPM(const std::string& path, int& W, int& H,
 }
 
 // `args` is the command line's say (TopngArgs): what it gives replaces the record's part. It only
-// affects a .ftbuf, whose linear film is still developed here; a .ppm is already 8-bit sRGB and is
-// copied through verbatim.
+// affects a .ftbuf or a .pfm, whose linear image is still developed here; a .ppm is already 8-bit sRGB
+// and is copied through verbatim.
 // `lockAnchor` (optional, -exposure-anchor) is the shared auto-exposure anchor: >0 on
 // entry means reuse it instead of measuring this film's p99, and it is written back
 // when it starts at 0.
 // A -hdr PFM and its tone note are written beside the PNG only when -hdr asks (writeFilm, g_writeHdr):
-// written over the render's own image, -topng leaves the render's PFM and note as they are, describing
-// the render's image.
+// written over the render's own image from its checkpoint, -topng leaves the render's PFM and note as
+// they are, describing the render's image. From a PFM into the PNG beside it, the note follows the PNG.
 // Returns the exit code: 0, 1 when it cannot read the input or write the PNG, 2 when the denoiser
 // asked for cannot run or the guides named cannot be read.
 static int convertToPng(const std::string& inPath, const std::string& outPath, const TopngArgs& args,
@@ -20474,9 +20475,12 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
         if (args.ev)   tone.expComp = *args.ev;     // the aperture factor stays: it is the camera's
         if (args.knee) tone.knee = *args.knee;
         if (args.anchorGiven || args.remeter) tone.anchor = 0.0;   // their level, or the frame's own
-        if (tone.absolute && (args.anchorGiven || args.remeter))
-            std::printf("[topng] %s is not used: the render's exposure is absolute, a fixed gain\n",
-                        args.anchorGiven ? "-exposure-anchor" : "-remeter");
+        const char* fixed = tone.gain > 0.0 ? "the image was developed at a fixed gain (-denoise-shot -exposure)"
+                          : tone.absolute   ? "the render's exposure is absolute, a fixed gain" : nullptr;
+        if (fixed && (args.anchorGiven || args.remeter))
+            std::printf("[topng] %s is not used: %s\n", args.anchorGiven ? "-exposure-anchor" : "-remeter", fixed);
+        if (tone.gain > 0.0 && args.ev)
+            std::printf("[topng] -ev is not used: %s\n", fixed);
         return tone;
     };
     if (endsWithCI(inPath, ".ftbuf")) {
@@ -20542,8 +20546,42 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
         return writeFilm(outPath.c_str(), f, (double)std::max<long long>(Nph, 1), tone,
                          /*quiet*/false, lockAnchor) ? 0 : 1;
     }
+    if (endsWithCI(inPath, ".pfm")) {
+        int W = 0, H = 0;
+        std::vector<Vec3> lin;
+        std::string err;
+        if (!readPfm(inPath, W, H, lin, err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+        // Its note: the tone its render developed it with, and which guides and AOVs beside it are the render's.
+        FilmTone noted;
+        AovRecord aovs;
+        const bool hasNote = readToneNote(inPath, noted, err, &aovs);
+        if (!hasNote && !err.empty()) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+        if (!hasNote)
+            std::printf("[topng] %s has no tone note beside it (written before 0.477.0, at the default tone, or "
+                        "before 0.475.2): it is developed at the defaults\n", inPath.c_str());
+        const FilmTone tone = toneFor(noted, hasNote);
+        // Developed into the PNG beside it, the note goes on describing that PNG: it is written again, the AOV
+        // record it holds kept. The PFM is the image, unchanged, and is not written again.
+        const bool own = samePath(pfmPathFor(outPath), inPath);
+        if (own) g_writeHdr = false;
+        Film shape;
+        shape.resX = W; shape.resY = H;
+        FilmTone recorded;
+        if (!writeFilm(outPath.c_str(), shape, 1.0, tone, /*quiet*/false, lockAnchor, nullptr, &recorded, &lin))
+            return 1;
+        if (own) {
+            if (!writeToneNote(inPath, recorded, aovs)) {
+                std::fprintf(stderr, "error: could not write %s, which still describes the image before this one\n",
+                             toneNotePath(inPath).c_str());
+                return 1;
+            }
+            std::printf("[topng] %s records how %s is now developed\n", toneNotePath(inPath).c_str(),
+                        outPath.c_str());
+        }
+        return 0;
+    }
     std::fprintf(stderr,
-        "error: -topng converts .ppm and .ftbuf inputs; got '%s'.\n"
+        "error: -topng converts .ppm, .ftbuf and .pfm inputs; got '%s'.\n"
         "       A .ftsl is a scene, not an image — render it with: "
         "ftrace -in scene.ftsl -o out.png\n", inPath.c_str());
     return 1;
@@ -25281,14 +25319,16 @@ static void printHelp(const char* prog) {
 "  -dpi <n|auto>         screen pixel density; -convergence <m> = convergence-plane distance\n"
 "\n"
 "Utilities (exit after running):\n"
-"  -topng|-convert <in> <out.png> [-ev <c>]   convert .ppm/.ftbuf to PNG\n"
+"  -topng|-convert <in> <out.png> [-ev <c>]   convert .ppm/.ftbuf/.pfm to PNG\n"
 "                        (a .ftbuf's raw film develops with the tone it records: the\n"
 "                         compensation, knee, absolute exposure and locked auto-exposure\n"
 "                         level; -ev and -shoulder replace theirs. -ev re-develops it\n"
 "                         brighter/darker, no re-render; -exposure-anchor <v|file> one\n"
 "                         shared level; -remeter the frame's own instead of a lock's.\n"
 "                         It is denoised only by -denoise / -oidn given here, and holds\n"
-"                         no directly seen sky; -hdr writes a PFM and its tone note)\n"
+"                         no directly seen sky; -hdr writes a PFM and its tone note.\n"
+"                         A -hdr .pfm, the render's final image, develops with its tone\n"
+"                         note, which follows the PNG beside it when written over it)\n"
 "  -review <base>        play a rendered frame sequence on the live window\n"
 "  -export-mesh <o.obj> [-mesh-res N] [-mesh-adaptive]   isosurface -> mesh\n"
 "  -bake-elastic <scene%%04d.ftsl> <first> <last>   simulate a shot's dynamic elastics in frame\n"
@@ -25377,11 +25417,11 @@ static int run(int argc, char** argv) {
         }
     }
     // Standalone artifact -> PNG conversion (no rendering): `ftrace -topng <in> <out>`
-    // (`-convert` is an alias). Handles .ppm (P6 8-bit) and .ftbuf (raw linear film
-    // checkpoint). Kept before all scene/CLI setup so it is a pure utility path.
+    // (`-convert` is an alias). Handles .ppm (P6 8-bit), .ftbuf (raw linear film
+    // checkpoint) and .pfm (a -hdr image). Kept before all scene/CLI setup so it is a pure utility path.
     if (argc >= 2 && (!std::strcmp(argv[1], "-topng") || !std::strcmp(argv[1], "-convert"))) {
         if (argc < 4) {
-            std::fprintf(stderr, "usage: %s -topng <input.ppm|input.ftbuf> <output.png> [-ev <c>] "
+            std::fprintf(stderr, "usage: %s -topng <input.ppm|input.ftbuf|input.pfm> <output.png> [-ev <c>] "
                                  "[-shoulder <k|off>] [-exposure-anchor <val|file>] [-remeter] [-hdr] "
                                  "[-denoise [amount] ...] [-oidn ... [-oidn-guides <stem>]]\n",
                          argv[0]);
@@ -25442,7 +25482,7 @@ static int run(int argc, char** argv) {
         if (isPpm) {
             const auto ignored = [](const char* flag) {
                 std::fprintf(stderr, "warning: %s ignored for a .ppm input (already 8-bit sRGB); "
-                                     "it only applies to a .ftbuf's linear film\n", flag);
+                                     "it only applies to a .ftbuf's or a .pfm's linear image\n", flag);
             };
             if (g_denoise)          ignored("-denoise");
             if (g_oidn)             ignored("-oidn");
@@ -25450,6 +25490,13 @@ static int run(int argc, char** argv) {
             if (targs.knee)         ignored("-shoulder");
             if (targs.anchorGiven)  ignored("-exposure-anchor");
             if (targs.remeter)      ignored("-remeter");
+            g_oidn = false;
+        }
+        if (endsWithCI(argv[2], ".pfm") && (g_denoise || g_oidn)) {
+            // A -hdr PFM is its render's image after the denoisers it ran; -denoise-shot denoises PFMs.
+            std::fprintf(stderr, "warning: -denoise and -oidn are ignored for a .pfm input (its render's "
+                                 "denoisers ran already; -denoise-shot denoises a shot's PFMs)\n");
+            g_denoise = false;
             g_oidn = false;
         }
         ExposureAnchorFile convAnchor;

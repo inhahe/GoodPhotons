@@ -16,7 +16,7 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      brightest channel is at or below the knee is unchanged (the exposure is the auto-exposure
      filmToRgb8 computes, re-derived from the PFM); no channel of any pixel is brighter; and fewer
      pixels are pure white. It prints the share of pixels left identical and of pure white ones.
-     The default render writes no tone note beside its PFM; `-shoulder off`'s does.
+     Each PFM has its tone note beside it, saying its knee (0.477.0: the default render's too).
   3. PER CAMERA, AND THE COMMAND LINE WINS. A scene whose two cameras (one view) say `film {
      shoulder 0.95 }` and `film { shoulder off }` renders each with its own: in mode R (one camera
      at a time), each matches a render of that camera alone with the same knee given as
@@ -66,11 +66,19 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      and note only with -hdr -- over a render's own image it leaves the render's PFM and note as they
      were, and beside an unrelated `<stem>.pfm` it touches nothing. Since 0.476.1 (DSHOT-STALE-AOVS):
      a default-tone render with -write-aovs writes a note naming its AOVs by content, which
-     -denoise-shot uses; an earlier render's AOVs left beside a frame whose note records none are
-     refused (said once) unless -unrecorded-aovs, and beside one whose note records `aovs 0`, or
-     replaced by another view's, refused even with it; -topng over the image leaves the note alone;
-     a frame rendered by a `--before` older than 0.476.1 is "unknown" (refused; -unrecorded-aovs uses
-     it), and that build reads the new note; grade_hdr.py reads it without a word about the AOV keys.
+     -denoise-shot uses; a default-tone render that wrote none records `aovs 0` (0.477.0: a note with
+     every PFM), so an earlier render's AOVs left beside it are refused, -unrecorded-aovs or not, as
+     are ones replaced by another view's; beside a frame with no note they are refused (said once)
+     unless -unrecorded-aovs; -topng over the image leaves the note alone; a default-tone frame a
+     `--before` older than 0.477.0 rendered has no note and is "unknown" (refused; -unrecorded-aovs
+     uses it), and that build develops a 0.477.0 note's PFM; grade_hdr.py reads a note naming AOVs
+     without a word about the keys. Since 0.477.0 (the PFM is the render's final image): -topng of a
+     sky render's PFM is its PNG, where its checkpoint's is not; into the PNG beside it the note is
+     written again (exposure 2 after -ev 2, the AOV record kept) and the PFM is not, and a flagless
+     -topng of the PFM gives that PNG again; loom's stabilize_exposure re-tones a 3-frame sequence
+     from its PFMs, and each frame's PNG is byte for byte a render of it with -exposure-anchor <the
+     shared level>, its note that render's note, its PFM untouched; grade_hdr.py holds frames with no
+     note at the first one's level and says so once.
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
@@ -420,8 +428,9 @@ def section5_0476(a, d, ck, four, have_oidn, modeR, modeB):
            not os.path.exists(un + ".tone.txt"),
            "-topng without -hdr beside an unrelated <stem>.pfm: it is not touched, and no note is written (exit %d)" % rc)
     rc, log = run(a.exe, ["-topng", un + ".png.ftbuf", un + ".png", "-hdr"], out=un + "_b")
-    ck.say(rc == 0 and os.path.getsize(un + ".pfm") > 1000,
-           "... and with -hdr, the developed image's PFM is written there (exit %d)" % rc)
+    ck.say(rc == 0 and os.path.getsize(un + ".pfm") > 1000 and note_keys(un + ".png").get("aovs") == "0",
+           "... and with -hdr, the developed image's PFM and its note (`aovs 0`: no AOV beside it is its "
+           "own) are written there (exit %d)" % rc)
 
     # --- grade_hdr.py develops each frame at the level its render did: a lock's, else its own; a directory of
     # both reproduces.
@@ -489,23 +498,26 @@ def section5_0476_1(a, d, ck, four, modeR, before_version):
                ", ".join(sorted(k for k in keys if k.startswith("aov"))) or "no note"))
     rc, log = shot(own)
     ck.say(rc == 0 and "not used" not in log, "-denoise-shot svgf uses a frame's own AOVs (exit %d)" % rc)
-    # The same -o rendered again from another view without -write-aovs, at the default tone: no note, so
-    # nothing vouches for the AOVs left beside it. Not used unless -unrecorded-aovs asks.
+    # The same -o rendered again from another view without -write-aovs, at the default tone: its note (0.477.0:
+    # written at every tone) says none of the AOVs left beside it are the frame's (`aovs 0`), and -unrecorded-aovs
+    # does not override a record (DSHOT-STALE-AOVS at the default tone: Opus 4 / Fable 4 of batch 17).
     wipe(d + "/aov_stale")
     stale = frame("aov_stale", four, "plain", ["-write-aovs"])
     frame("aov_stale", moved, "moved", [])
+    keys = note_keys(stale + "/f0000.png")
+    rc, log = shot(stale)
+    rc2, log2 = shot(stale, "-unrecorded-aovs")
+    ck.say(keys.get("aovs") == "0" and rc == 2 and rc2 == 2 and "is not the albedo its render wrote" in log2,
+           "a default-tone frame rendered without AOVs records `aovs 0`: an earlier render's AOVs beside it are not "
+           "used, -unrecorded-aovs or not (exit %d, %d)" % (rc, rc2))
+    # A frame with no note (written before 0.477.0, at the default tone): nothing says whose the AOVs beside it
+    # are. Not used, said once a shot, unless -unrecorded-aovs asks.
+    os.remove(tone_note(stale + "/f0000.png"))
     rc, log = shot(stale)
     ck.say(rc == 2 and "records no guides or AOVs" in log and log.count("records no guides") == 1,
-           "an earlier render's AOVs beside a frame whose note records none: said once, not used (exit %d)" % rc)
+           "the AOVs beside a frame with no note: said once, not used (exit %d)" % rc)
     rc, log = shot(stale, "-unrecorded-aovs")
     ck.say(rc == 0, "... and -unrecorded-aovs uses them, as before 0.476.1 (exit %d)" % rc)
-    # Again, at another tone: the note now says none of those beside it are the frame's (`aovs 0`), and
-    # -unrecorded-aovs does not override a record.
-    frame("aov_stale", moved, "moved", ["-shoulder", "off"])
-    keys = note_keys(stale + "/f0000.png")
-    rc, log = shot(stale, "-unrecorded-aovs")
-    ck.say(keys.get("aovs") == "0" and rc == 2 and "is not the albedo its render wrote" in log,
-           "a note recording no AOVs (aovs 0): those beside it are not used, -unrecorded-aovs or not (exit %d)" % rc)
     # A frame with its own AOVs, one of which another view's has replaced: its content is not the one named.
     wipe(d + "/aov_swap")
     sw = frame("aov_swap", moved, "moved", ["-write-aovs"])
@@ -522,35 +534,133 @@ def section5_0476_1(a, d, ck, four, modeR, before_version):
     rc, log = shot(tp)
     ck.say(keys.get("exposure") == "0" and keys.get("aovs") == "7" and rc == 0,
            "-topng -ev 2 over a frame's own image leaves its note, and its record of its AOVs, alone (exit %d)" % rc)
-    # A note from before 0.476.1 records none: its frame's AOVs are not used, nor after -topng over it.
-    if before_version and before_version < (0, 476, 1):
+    # A frame a build before 0.477.0 rendered at the default tone writes no note: its AOVs -- here another
+    # render's, left beside it -- are unknown, and -topng over its image does not make them known.
+    if before_version and before_version < (0, 477, 0):
+        bv, bexe = ".".join(map(str, before_version)), os.path.abspath(a.before)
         wipe(d + "/aov_old")
-        old = frame("aov_old", four, "plain", ["-write-aovs", "-checkpoint", "-shoulder", "off"],
-                    exe=os.path.abspath(a.before))
+        old = frame("aov_old", four, "plain", ["-write-aovs"])
+        frame("aov_old", moved, "moved", ["-checkpoint"], exe=bexe)
         rc, log = shot(old)
         rc2, _ = shot(old, "-unrecorded-aovs")
-        ck.say(rc == 2 and "records no guides or AOVs" in log and rc2 == 0,
-               "a frame %s rendered (its note names no AOVs): its AOVs are not used, and are with "
-               "-unrecorded-aovs (exit %d, %d)" % (".".join(map(str, before_version)), rc, rc2))
+        ck.say(not os.path.exists(tone_note(old + "/f0000.png")) and rc == 2 and "records no guides or AOVs" in log
+               and rc2 == 0, "a default-tone frame %s rendered (no note): the AOVs beside it are not used, and are "
+               "with -unrecorded-aovs (exit %d, %d)" % (bv, rc, rc2))
         run(a.exe, ["-topng", old + "/f0000.png.ftbuf", old + "/f0000.png", "-ev", "2"], out=old + "/topng")
         rc, _ = shot(old)
-        ck.say(rc == 2 and "aovs" not in note_keys(old + "/f0000.png"),
-               "... and -topng over its image does not make them its own (exit %d)" % rc)
-        # The other way: that build reads a 0.476.1 note, passing over the keys it does not know.
+        ck.say(rc == 2 and not os.path.exists(tone_note(old + "/f0000.png")),
+               "... and -topng over its image leaves it without a note, its AOVs unknown (exit %d)" % rc)
+        # The other way: that build reads a 0.477.0 note, the default tone's.
         od = own + "_old"
         os.makedirs(od, exist_ok=True)
         fresh(od + "/f0000.png")
-        rc, log = run(os.path.abspath(a.before), ["-denoise-shot", "none", own + "/f%04d.pfm", od + "/f%04d.png",
-                                                  "0", "0"], out=od + "/f0000")
-        ck.say(rc == 0 and "unknown key 'aovs'" in log,
-               "%s develops a frame whose note names its AOVs, passing over the keys it does not know (exit %d)" % (
-                   ".".join(map(str, before_version)), rc))
+        rc, log = run(bexe, ["-denoise-shot", "none", own + "/f%04d.pfm", od + "/f%04d.png", "0", "0"], out=od + "/f0000")
+        x, y = png(od + "/f0000.png"), png(own + "/f0000.png")
+        off = int(np.abs(x.astype(int) - y.astype(int)).max()) if x is not None and y is not None else 999
+        ck.say(rc == 0 and off <= 1, "%s develops a 0.477.0 frame's PFM by its note, as rendered (%d level off: the "
+               "PFM's float rounding; exit %d)" % (bv, off, rc))
     else:
-        print("(no --before older than 0.476.1: a note without the record is not checked)")
+        print("(no --before older than 0.477.0: a frame with no note from an older build is not checked)")
     r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "grade_hdr.py"), own + "/f0000.pfm", "--out",
                         own + "_graded"], capture_output=True, text=True)
     ck.say(r.returncode == 0 and "unknown key" not in r.stderr,
            "grade_hdr.py reads a note naming AOVs without a word about them (exit %d)" % r.returncode)
+
+
+def section5_0477(a, d, ck, sky, modeR, udir, uframes):
+    """0.477.0, the develop record simplified: -topng of a -hdr PFM develops the render's final image by its note,
+    and into the PNG beside it writes the note again (not the PFM) to describe that PNG, its AOV record kept;
+    loom's stabilize_exposure re-tones a sequence from its PFMs, every frame then byte for byte the render of it at
+    the shared level, its note that render's note; grade_hdr.py holds frames with no note at the first one's
+    level, and says so."""
+    print("-- 0.477.0: developing the -hdr PFM --")
+    grade = os.path.join(ROOT, "tools", "grade_hdr.py")
+
+    def topng(src, out, *flags):
+        return run(a.exe, ["-topng", src, out] + list(flags), out=out[:-4] + "_topng")
+
+    # The PFM is the render's final image -- its sky in it -- so -topng of it is the render's PNG, where -topng of
+    # its checkpoint is not.
+    ps = d + "/pfm_sky.png"
+    img, _ = render(a.exe, sky, ps, ["-camera", "s1", "-mode", "B", "-device", "cpu", "-n", "400000", "-hdr",
+                                     "-checkpoint"])
+    fresh(d + "/pfm_sky_dev.png", d + "/pfm_sky_ck.png")
+    rc, log = topng(ps[:-4] + ".pfm", d + "/pfm_sky_dev.png")
+    topng(ps + ".ftbuf", d + "/pfm_sky_ck.png")
+    ck.say(rc == 0 and same(img, png(d + "/pfm_sky_dev.png")) and not same(img, png(d + "/pfm_sky_ck.png")) and
+           not os.path.exists(d + "/pfm_sky_dev.tone.txt"),
+           "-topng of a sky render's -hdr PFM, no flags, is its PNG (%s), sky and all, where its checkpoint's is "
+           "not; into another PNG it writes no note (exit %d)" % (
+               "byte-identical" if same(img, png(d + "/pfm_sky_dev.png")) else describe(img, png(d + "/pfm_sky_dev.png")),
+               rc))
+    # Into the PNG beside it: the note follows the PNG, and the PFM is not written again.
+    pfm0 = open(ps[:-4] + ".pfm", "rb").read()
+    rc, log = topng(ps[:-4] + ".pfm", ps, "-ev", "2")
+    keys = note_keys(ps)
+    fresh(d + "/pfm_sky_again.png")
+    topng(ps[:-4] + ".pfm", d + "/pfm_sky_again.png")
+    ck.say(rc == 0 and keys.get("exposure") == "2" and open(ps[:-4] + ".pfm", "rb").read() == pfm0 and
+           "records how" in log and same(png(ps), png(d + "/pfm_sky_again.png")) and not same(png(ps), img),
+           "-topng -ev 2 of the PFM into the PNG beside it: the note says exposure 2, the PFM is untouched, and a "
+           "flagless -topng of the PFM develops that PNG again (exit %d)" % rc)
+    # ... keeping the note's record of the AOVs beside it.
+    own = d + "/aov_own/f0000"
+    rc, _ = topng(own + ".pfm", own + ".png", "-ev", "2")
+    keys = note_keys(own + ".png")
+    ck.say(rc == 0 and keys.get("exposure") == "2" and keys.get("aovs") == "7",
+           "-topng -ev 2 of a frame's PFM into its PNG keeps its note's record of its 7 AOVs (exit %d)" % rc)
+
+    # loom's stabilize_exposure from the PFMs: every frame, re-toned at the shared level, is byte for byte the
+    # render of that frame at that level (-exposure-anchor), and its note that render's note; its PFM untouched.
+    sys.path.insert(0, os.path.join(ROOT, "tools", "loom"))
+    from loom import drive
+    stab = d + "/stab"
+    if os.path.isdir(stab):
+        shutil.rmtree(stab)
+    os.makedirs(stab)
+    spngs = []
+    for k, f in enumerate(uframes):
+        copy_set(os.path.join(udir, f), "%s/s%d" % (stab, k), (".png", ".pfm", ".tone.txt"))
+        spngs.append("%s/s%d.png" % (stab, k))
+    pfms = [open(p[:-4] + ".pfm", "rb").read() for p in spngs]
+    shared = drive.stabilize_exposure(spngs, quiet=True, ftrace=a.exe, anchor_file=stab + "/anchor.txt")
+    ref = d + "/stab_ref"
+    if os.path.isdir(ref + "_free"):
+        shutil.rmtree(ref + "_free")
+    rc, _ = run(a.exe, ["-in", d + "/unlock.ftsl", "-o", ref + ".png", "-camera", "free", "-window-min", "-hdr",
+                        "-exposure-anchor", repr(shared)] + modeR, out=ref) if shared else (1, "")
+    refs = sorted(f[:-4] for f in os.listdir(ref + "_free") if f.endswith(".png")) if os.path.isdir(ref + "_free") else []
+    rows, ok = [], len(uframes) == 3 and len(refs) == 3 and rc == 0
+    for k, p in enumerate(spngs):
+        r = os.path.join(ref + "_free", refs[k]) if k < len(refs) else ""
+        mine, theirs = png(p), png(r + ".png") if r else None
+        noted = note_keys(p).get("anchor")
+        good = (same(mine, theirs) and noted is not None and float(noted) == shared and
+                open(p[:-4] + ".tone.txt", "rb").read() == open(r + ".tone.txt", "rb").read() and
+                open(p[:-4] + ".pfm", "rb").read() == pfms[k])
+        ok &= good
+        rows.append("frame %d %s" % (k, "byte-identical" if same(mine, theirs) else describe(mine, theirs)))
+    ck.say(ok, "loom's stabilize_exposure from the PFMs (shared %r): each frame's PNG is the render of it at "
+           "-exposure-anchor <the shared level>, its note that render's (anchor recorded), its PFM untouched (%s)" % (
+               shared, "; ".join(rows)))
+
+    # grade_hdr.py: frames with no note (before 0.477.0) say nothing of a lock, and are held at the first one's
+    # level -- as exposure_lock holds a sequence, and as grade_hdr.py did before 0.476 -- which it says.
+    nn = d + "/grade_nonote"
+    if os.path.isdir(nn):
+        shutil.rmtree(nn)
+    os.makedirs(nn)
+    for k, f in enumerate(uframes):
+        copy_set(os.path.join(udir, f), "%s/n%d" % (nn, k), (".pfm",))
+    r = subprocess.run([sys.executable, grade, nn, "--out", nn + "_out"], capture_output=True, text=True)
+    expos = re.findall(r"exposure ([0-9.eE+-]+)", r.stdout)
+    r2 = subprocess.run([sys.executable, grade, nn, "--out", nn + "_own", "--per-frame-auto"], capture_output=True,
+                        text=True)
+    own_expos = re.findall(r"exposure ([0-9.eE+-]+)", r2.stdout)
+    ck.say(r.returncode == 0 and r.stdout.count("has no tone note") == 1 and len(expos) == 3 and
+           len(set(expos)) == 1 and len(set(own_expos)) == 3,
+           "grade_hdr.py holds frames with no note at the first one's level, and says so once (exposures %s; "
+           "--per-frame-auto: %s)" % (expos, own_expos))
 
 
 def main():
@@ -629,10 +739,9 @@ def main():
                     continue
                 with open(pfo, "rb") as f1, open(pfd, "rb") as f2:
                     ck.say(f1.read() == f2.read(), "%s: the -hdr PFM is the same with and without the shoulder" % tag)
-                # The note says what the defaults do not: -shoulder off always, -ev 4 too, -ev 1 nothing.
-                ck.say(os.path.exists(tone_note(defp)) == (ev != "1") and os.path.exists(tone_note(offp)),
-                       "%s: a tone note beside the PFM of -shoulder off's render, %s the default's" % (
-                           tag, "and" if ev != "1" else "none beside"))
+                # A note beside every PFM (0.477.0), the default's too: each says its knee.
+                ck.say(note_keys(defp).get("shoulder") == "0.9" and note_keys(offp).get("shoulder") == "1",
+                       "%s: a tone note beside each PFM, with its knee (0.9, and 1 for -shoulder off)" % tag)
                 lin = read_pfm(pfd, top_down=True)
                 m = lin.max(axis=2) * auto_exposure(lin) * float(ev)
                 below = m <= KNEE * (1 - 1e-5)        # float32 PFM: a hair of margin at the knee itself
@@ -835,9 +944,9 @@ def main():
         rec, off, k09 = shot[("off", "rec")][0], shot[("off", "off")][0], shot[("off", "k09")][0]
         ck.say(same(rec, off) and not same(rec, k09), "-denoise-shot: the `off` camera's frame is developed "
                "with its note's knee, as -shoulder off develops it and not as 0.9 does")
-        ck.say(os.path.exists("%s/dshot_off_rec/f0000.tone.txt" % d) and
-               not os.path.exists("%s/dshot_plain_rec/f0000.tone.txt" % d),
-               "-denoise-shot: its output's PFM carries the note it developed with (none for the defaults)")
+        ck.say(note_keys("%s/dshot_off_rec/f0000.png" % d).get("shoulder") == "1" and
+               note_keys("%s/dshot_plain_rec/f0000.png" % d).get("aovs") == "0",
+               "-denoise-shot: its output's PFM carries the note it developed with (the default tone's too)")
         e_ev, e_plain = shot[("ev", "rec")][1], shot[("plain", "rec")][1]
         ck.say(e_ev is not None and e_plain and abs(e_ev / e_plain - 2.0) < 2e-3,
                "-denoise-shot: the `exposure 2` camera's frame at twice the exposure of the same film "
@@ -1086,8 +1195,9 @@ def main():
                "a -hdr render whose PFM cannot be written writes no tone note beside it")
         os.rmdir(blocker)
 
-        section5_0476(a, d, ck, four, have_oidn, modeR, modeB)
+        udir, uframes = section5_0476(a, d, ck, four, have_oidn, modeR, modeB)
         section5_0476_1(a, d, ck, four, modeR, before_version)
+        section5_0477(a, d, ck, sky, modeR, udir, uframes)
 
 
     print("PASS" if ck.ok else "FAILED")

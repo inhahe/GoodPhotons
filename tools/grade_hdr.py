@@ -41,16 +41,19 @@ camera equation's aperture factor an absolute mode-B camera with an f-number tak
 An approximation here (a 2.2 power, or a different percentile) would make graded frames
 subtly mismatch the renderer's own PNGs, which is worse than not having the tool.
 
-EACH FRAME'S TONE NOTE IS READ BY DEFAULT. A -hdr render writes `<stem>.tone.txt` beside a PFM
-whose image it developed other than at the defaults (main.cpp writeToneNote): the compensation,
-the knee, absolute exposure, the aperture factor, the auto-exposure level a lock developed it
-at, a fixed gain (-denoise-shot -exposure). Each is the default for that frame; a flag given on
-the command line replaces it (`--absolute` / `--no-absolute`, `--exp-comp`, `--anchor`,
-`--per-frame-auto`, `--shoulder`; any of the exposure ones drops a recorded fixed gain), and
-`--no-note` reads none. A frame whose note records no lock's level -- or that has no note --
-metered itself in the render, and is developed at its own level here too. So a flat development
-with no flags reproduces the renderer's PNGs, frame by frame, whether the sequence was locked,
-metered frame by frame, or both (a directory of the two).
+EACH FRAME'S TONE NOTE IS READ BY DEFAULT. A -hdr render writes `<stem>.tone.txt` beside every
+PFM (main.cpp writeToneNote; since 0.477.0 at the default tone too, before it only otherwise): the
+compensation, the knee, absolute exposure, the aperture factor, the auto-exposure level a lock (or
+loom's stabilize_exposure) developed it at, a fixed gain (-denoise-shot -exposure). Each is the
+default for that frame; a flag given on the command line replaces it (`--absolute` /
+`--no-absolute`, `--exp-comp`, `--anchor`, `--per-frame-auto`, `--shoulder`; any of the exposure
+ones drops a recorded fixed gain), and `--no-note` reads none. A frame whose note records no level
+metered itself in the render, and is developed at its own level here too. A frame with NO note was
+written before 0.477.0, and nothing says whether a lock developed it: such frames are held at the
+first one's level, as `exposure_lock` holds a sequence (and as this tool held every frame before
+0.476), which it says (`--per-frame-auto` develops each at its own). So a flat development with no
+flags reproduces the renderer's PNGs, frame by frame, whether the sequence was locked, metered frame
+by frame, or both (a directory of the two).
 
 USAGE
 -----
@@ -235,7 +238,8 @@ def main(argv=None):
                     help="auto mode: reuse this anchor for every frame (what exposure_lock "
                          "does). 0 = derive it from the FIRST frame and hold it. Default: the "
                          "level the frame's note records (a lock's), else the frame's own, as "
-                         "the render developed it")
+                         "the render developed it; frames with no note (before 0.477.0), the "
+                         "first such frame's")
     ap.add_argument("--per-frame-auto", action="store_true",
                     help="auto mode: every frame at its own level, a lock's recorded one too. "
                          "Flickers where a lock held it still; for stills.")
@@ -269,6 +273,7 @@ def main(argv=None):
     os.makedirs(args.out, exist_ok=True)
 
     held = args.anchor if args.anchor is not None and args.anchor > 0 else 0.0
+    unnoted = 0.0                       # the level frames with no note are held at: the first one's
     # Any exposure flag says how to expose: a gain a note records (-denoise-shot -exposure) then goes.
     exposure_flags = (args.absolute is not None or args.exp_comp is not None or args.anchor is not None
                       or args.per_frame_auto)
@@ -297,6 +302,15 @@ def main(argv=None):
         else:
             if args.per_frame_auto:
                 e_auto = auto_anchor(lin)
+            elif args.anchor is None and note is None and not args.no_note:
+                # Written before 0.477.0: nothing says whether a lock developed it. Held at the first such
+                # frame's level, as a lock holds a sequence.
+                if unnoted <= 0.0:
+                    unnoted = auto_anchor(lin)
+                    print("%s has no tone note (a render before 0.477.0): nothing says whether a lock developed "
+                          "it, so the frames without one are held at its level, %.6g, as exposure_lock holds a "
+                          "sequence (--per-frame-auto develops each at its own)" % (os.path.basename(path), unnoted))
+                e_auto = unnoted
             elif args.anchor is None:
                 # As the render developed it: at the level a lock exposed it at, else at its own.
                 e_auto = rec["anchor"] if rec["anchor"] > 0 else auto_anchor(lin)

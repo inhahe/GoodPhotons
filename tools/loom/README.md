@@ -145,6 +145,13 @@ builds a per-loop optimised palette and looks considerably better on detailed
 imagery. Both default to `loop=0` — GIF for "repeat forever"; pass `loop=-1` for
 play-once.
 
+`render_range` gives the frames **one exposure** by default (`stabilize=True`): each frame
+auto-exposes on its own, which flickers where a bright highlight moves, so it renders them with
+`-hdr` and afterwards re-tones every frame's PNG from its PFM at the median of the frames' own
+auto-exposure levels (`stabilize_exposure`, through `ftrace -topng <frame>.pfm <frame>.png
+-exposure-anchor <median>`; each frame's tone note then records that level). No photon is traced
+again. `stabilize_exposure(pngs)` does the same for any `-hdr` sequence already rendered.
+
 Two things to know if the loop must be **seamless**:
 
 - **Use a frame rate that divides 100.** A GIF stores its inter-frame delay in whole

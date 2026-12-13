@@ -21,7 +21,7 @@ from loom import (  # noqa: E402
     Scene, Camera, Sphere, phase_drift, emit_frames, assemble_gif,
     assemble_gif_ffmpeg, assemble_mp4,
 )
-from loom.drive import _anchor_of, _develop_args, _stage_frames  # noqa: E402
+from loom.drive import _stage_frames  # noqa: E402
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None
 try:
@@ -82,37 +82,6 @@ def test_emit_frames_open_timeline_has_distinct_endpoints(tmp_path):
 
 def test_emit_frames_pads_index_width_to_the_frame_count(tmp_path):
     assert emit_frames(_scene(), 1200, tmp_path, "big")[0].name == "big0000.ftsl"
-
-
-# --- the develop flags a re-develop must repeat -------------------------------
-
-def test_develop_args_keeps_denoise_and_exposure_and_drops_the_rest():
-    args = ["-spp", "64", "-denoise", "-denoise-luma", "0.4", "-window",
-            "-ev", "1.5", "-fireflies", "3", "-mode", "R"]
-    assert _develop_args(args) == ["-denoise", "-denoise-luma", "0.4", "-ev", "1.5",
-                                   "-fireflies", "3"]
-
-
-def test_develop_args_reads_an_optional_denoise_amount_only_when_it_is_a_number():
-    assert _develop_args(["-denoise", "2"]) == ["-denoise", "2"]
-    assert _develop_args(["-denoise", "-o", "x.png"]) == ["-denoise"]
-    assert _develop_args(["--denoise", "0.5", "--exposure", "2"]) == ["-denoise", "0.5",
-                                                                     "-exposure", "2"]
-    assert _develop_args(["-denoise-chroma"]) == []          # no value: not a flag pair
-
-
-def test_develop_args_keeps_the_tone_shoulder():
-    assert _develop_args(["-spp", "8", "-shoulder", "off", "-mode", "D"]) == ["-shoulder", "off"]
-    assert _develop_args(["--shoulder", "0.95"]) == ["-shoulder", "0.95"]
-
-
-def test_anchor_is_read_with_and_without_an_exposure_compensation():
-    # writeFilm's lines (main.cpp): plain auto-exposure, auto-exposure with a compensation (-ev,
-    # or since 0.475.2 the one a checkpoint records), and absolute exposure, which has no anchor.
-    assert _anchor_of("wrote f.png (64x48), auto-exposure=0.0123\n") == 0.0123
-    assert _anchor_of("[topng] the render's tone: exposure compensation 2, shoulder off\n"
-                      "wrote f.png (64x48), exposure=0.0246 (auto 0.0123 x 2EV-comp)\n") == 0.0123
-    assert _anchor_of("wrote f.png (64x48), exposure=12 (absolute: gain 6 x 2 comp)\n") is None
 
 
 # --- the concat script ------------------------------------------------------
@@ -219,167 +188,170 @@ def test_a_shot_servers_own_status_file_wins_over_the_shots_flags(monkeypatch):
         server.status.unlink()
 
 
-def _fake_sequence(tmp_path, n=3, version="0.476.0"):
-    """`n` frames with checkpoints, and a stand-in ftrace.exe of `version` (None: it says no version);
-    returns (pngs, ftrace)."""
+def _fake_sequence(tmp_path, n=3, pfm=True):
+    """`n` frames, each with a -hdr PFM beside it when `pfm`, and a stand-in ftrace.exe; returns (pngs, ftrace)."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     pngs = []
     for i in range(n):
         p = tmp_path / f"f{i}.png"
         p.write_bytes(b"rendered")
-        Path(str(p) + ".ftbuf").write_bytes(b"")
+        if pfm:
+            p.with_suffix(".pfm").write_bytes(b"PF")
         pngs.append(p)
-    exe = tmp_path / f"ftrace_{version}.exe"
+    exe = tmp_path / "ftrace.exe"
     exe.write_bytes(b"")
     return pngs, exe
 
 
-def _version_of(cmd, version):
-    """A fake `ftrace -version`'s answer, or None when `cmd` is no version query."""
-    if "-version" not in cmd:
-        return None
-    return subprocess.CompletedProcess(cmd, 0, f"ftrace {version}\n" if version else "", "")
+def _fake_topng(levels, *, retone=None, metered=None, stderr=""):
+    """A stand-in for `ftrace -topng <pfm> <png> -exposure-anchor <file|value>`: metering (a path) saves the
+    frame's level from `levels` (by its PFM; None: a fixed exposure, which saves none and says so) to the file at
+    full precision, as ExposureAnchorFile::save does; re-toning (a number) is recorded in `retone` as
+    (png name, value). `metered` collects the meter pass's output paths; `stderr` (with `{stem}` for the frame's
+    stem) is what every run says there."""
+    def run(cmd, **kw):
+        pfm, out, arg = Path(cmd[2]), Path(cmd[3]), cmd[cmd.index("-exposure-anchor") + 1]
+        err = stderr.format(stem=str(pfm.with_suffix("")))
+        try:
+            v = float(arg)
+        except ValueError:
+            v = None
+        if v is not None:
+            if retone is not None:
+                retone.append((out.name, arg))
+            return subprocess.CompletedProcess(cmd, 0, "", err)
+        if metered is not None:
+            metered.append(out)
+        out.write_bytes(b"metered")
+        level = levels[pfm.stem]
+        if level is None:
+            return subprocess.CompletedProcess(cmd, 0, "[topng] -exposure-anchor is not used: the render's "
+                                                        "exposure is absolute, a fixed gain\n", err)
+        Path(arg).write_text("%.17g\n" % level, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", err)
+    return run
 
 
-def test_stabilize_exposure_develops_every_frame_at_the_shared_gain(tmp_path, monkeypatch):
-    """The median frame too: its meter pass developed it at its own full-precision gain, which the
-    three-digit `auto-exposure=` line only rounds to the shared anchor (STABILIZE-DIGITS)."""
+def test_stabilize_exposure_retones_every_frame_from_its_pfm_at_the_median(tmp_path, monkeypatch):
+    """Each frame is metered from its -hdr PFM by ftrace's own auto-exposure, at full precision (the anchor file
+    -topng saves), and every frame -- the median's own too -- is re-toned from its PFM into its PNG at the median,
+    passed as the exact double."""
     from loom import drive
-    gains = [0.0123457, 0.0101, 0.0150]          # the line prints each to three digits
+    levels = {"f0": 0.012345678901234, "f1": 0.0101, "f2": 0.015}
     pngs, exe = _fake_sequence(tmp_path)
-    developed = []
-
-    def fake_run(cmd, **kw):
-        if (v := _version_of(cmd, "0.476.0")) is not None:
-            return v
-        png = Path(cmd[3])
-        if "-exposure-anchor" in cmd:
-            developed.append((png.name, cmd[cmd.index("-exposure-anchor") + 1]))
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        own = gains[pngs.index(Path(cmd[2][:-len(".ftbuf")]))]
-        return subprocess.CompletedProcess(cmd, 0, f"wrote {png.name}, auto-exposure={own:.3g}\n", "")
-
-    monkeypatch.setattr(drive.subprocess, "run", fake_run)
-    shared = drive.stabilize_exposure(pngs, quiet=True, ftrace=exe)
-    assert shared == 0.0123
-    assert sorted(developed) == [(f"f{i}.png", repr(shared)) for i in range(3)]
-
-
-def test_stabilize_exposure_meters_each_frames_own_gain_not_a_recorded_lock(tmp_path, monkeypatch):
-    """A checkpoint whose render locked its exposure records the locked level, and `-topng` develops
-    at it unless told `-remeter` (0.475.4): the meter pass must ask for each frame's own gain, or the
-    shared anchor is the lock and the sequence's own exposures are never looked at."""
-    from loom import drive
-    own = [0.0101, 0.0123, 0.0150]
-    lock = 0.0456                                 # what each checkpoint records
-    pngs, exe = _fake_sequence(tmp_path)
-
-    def fake_run(cmd, **kw):
-        if (v := _version_of(cmd, "0.476.0")) is not None:
-            return v
-        if "-exposure-anchor" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        gain = own[pngs.index(Path(cmd[2][:-len(".ftbuf")]))] if "-remeter" in cmd else lock
-        return subprocess.CompletedProcess(cmd, 0, f"wrote x.png, auto-exposure={gain:.3g}\n", "")
-
-    monkeypatch.setattr(drive.subprocess, "run", fake_run)
-    shared = drive.stabilize_exposure(pngs, quiet=True, ftrace=exe)
-    assert shared == 0.0123
+    retone = []
+    monkeypatch.setattr(drive.subprocess, "run", _fake_topng(levels, retone=retone))
+    shared = drive.stabilize_exposure(pngs, quiet=True, ftrace=exe, anchor_file=tmp_path / "anchor.txt")
+    assert shared == 0.012345678901234
+    assert sorted(retone) == [(f"f{i}.png", repr(shared)) for i in range(3)]
+    assert float((tmp_path / "anchor.txt").read_text(encoding="utf-8")) == shared
 
 
 def test_stabilize_meters_into_a_scratch_png_never_the_frames_own(tmp_path, monkeypatch):
-    """The meter pass develops each frame at its own level, which for a locked frame is not the image
-    its render wrote: into the frame's own PNG, a re-develop that then failed would leave the frame at
-    neither the lock's level nor the shared one. It writes a scratch PNG, deleted at once."""
+    """The meter pass develops each frame at its own level into a scratch PNG, deleted at once: a re-tone that then
+    fails leaves the frame's PNG as its render wrote it."""
     from loom import drive
     pngs, exe = _fake_sequence(tmp_path)
     metered = []
+    fake = _fake_topng({"f0": 0.01, "f1": 0.01, "f2": 0.01}, metered=metered)
 
-    def fake_run(cmd, **kw):
-        if (v := _version_of(cmd, "0.476.0")) is not None:
-            return v
-        out = Path(cmd[3])
-        if "-exposure-anchor" in cmd:          # the re-develop fails for every frame
+    def run(cmd, **kw):
+        r = fake(cmd, **kw)
+        if Path(cmd[3]) in pngs:                 # the re-tone fails for every frame
             return subprocess.CompletedProcess(cmd, 1, "", "error: could not write\n")
-        out.write_bytes(b"metered")            # what ftrace would write
-        metered.append(out)
-        return subprocess.CompletedProcess(cmd, 0, "wrote x, auto-exposure=0.01\n", "")
+        return r
 
-    monkeypatch.setattr(drive.subprocess, "run", fake_run)
+    monkeypatch.setattr(drive.subprocess, "run", run)
     drive.stabilize_exposure(pngs, quiet=True, ftrace=exe)
     assert len(metered) == 3
     assert all(m not in pngs and not m.exists() for m in metered)
     assert all(p.read_bytes() == b"rendered" for p in pngs)
 
 
-def test_stabilize_with_an_ftrace_before_remeter_meters_without_it(tmp_path, monkeypatch, capsys):
-    """An ftrace before 0.475.4 refuses -remeter: it is not passed (none is needed: such a checkpoint records
-    no lock's level), and the render's develop flags are, since its checkpoints do not record the denoisers.
-    From 0.475.4 on, the develop flags are not passed: -topng applies them on top of the record."""
+def test_frames_without_a_pfm_keep_their_own_exposure(tmp_path, monkeypatch, capsys):
     from loom import drive
-    seen = {}
-    for version in ("0.475.3", "0.475.4", "0.476.0"):
-        pngs, exe = _fake_sequence(tmp_path / version.replace(".", "_"), version=version)
-
-        def fake_run(cmd, **kw):
-            if (v := _version_of(cmd, version)) is not None:
-                return v
-            if "-remeter" in cmd and version == "0.475.3":
-                return subprocess.CompletedProcess(cmd, 2, "", "error: -topng: '-remeter' is not one of its flags\n")
-            seen.setdefault(version, []).append(list(cmd))
-            return subprocess.CompletedProcess(cmd, 0, "wrote x, auto-exposure=0.01\n", "")
-
-        monkeypatch.setattr(drive.subprocess, "run", fake_run)
-        assert drive.stabilize_exposure(pngs, quiet=True, ftrace=exe, develop_args=["-denoise", "2"]) == 0.01
-    meter = {v: [c for c in cmds if "-exposure-anchor" not in c] for v, cmds in seen.items()}
-    assert len(meter["0.475.3"]) == 3
-    assert all("-remeter" not in c and c[-2:] == ["-denoise", "2"] for c in seen["0.475.3"])
-    for v in ("0.475.4", "0.476.0"):
-        assert len(meter[v]) == 3 and all("-remeter" in c for c in meter[v])
-        assert all("-denoise" not in c for c in seen[v])
-    out = capsys.readouterr().out
-    assert "predates 0.476.0" in out          # 0.475.4's records are not brought in line with the PNGs
+    pngs, exe = _fake_sequence(tmp_path / "none", pfm=False)
+    monkeypatch.setattr(drive.subprocess, "run", lambda *a, **k: pytest.fail("nothing to run"))
+    assert drive.stabilize_exposure(pngs, ftrace=exe) is None
+    assert "no -hdr PFMs" in capsys.readouterr().out
+    pngs, exe = _fake_sequence(tmp_path / "some")
+    pngs[1].with_suffix(".pfm").unlink()
+    retone = []
+    monkeypatch.setattr(drive.subprocess, "run", _fake_topng({"f0": 0.01, "f2": 0.02}, retone=retone))
+    drive.stabilize_exposure(pngs, ftrace=exe)
+    assert "1 of 3 frames have no -hdr PFM" in capsys.readouterr().out
+    assert sorted(n for n, _ in retone) == ["f0.png", "f2.png"]
 
 
-def test_stabilize_says_when_ftrace_has_no_version(tmp_path, monkeypatch, capsys):
-    from loom import drive
-    pngs, exe = _fake_sequence(tmp_path, version=None)
-
-    def fake_run(cmd, **kw):
-        if (v := _version_of(cmd, None)) is not None:
-            return v
-        return subprocess.CompletedProcess(cmd, 0, "wrote x, auto-exposure=0.01\n", "")
-
-    monkeypatch.setattr(drive.subprocess, "run", fake_run)
-    drive.stabilize_exposure(pngs, quiet=True, ftrace=exe)
-    assert "could not read" in capsys.readouterr().out
-
-
-def test_stabilize_prints_what_topng_warns_of_once(tmp_path, monkeypatch, capsys):
-    """-topng's warnings (a frame developed without the guides its render used, so not as rendered) were
-    swallowed with the rest of its output. They are printed, quiet or not, each once, with a count of the
-    frames that said the same."""
+def test_an_absolute_exposure_sequence_has_nothing_to_stabilize(tmp_path, monkeypatch, capsys):
+    """Absolute exposure reads no level: its frames share one fixed gain already. That is said, not warned of, and
+    under `quiet` not at all; nothing is re-toned."""
     from loom import drive
     pngs, exe = _fake_sequence(tmp_path)
+    retone = []
+    monkeypatch.setattr(drive.subprocess, "run", _fake_topng({"f0": None, "f1": None, "f2": None}, retone=retone))
+    assert drive.stabilize_exposure(pngs, ftrace=exe) is None
+    out = capsys.readouterr().out
+    assert "nothing to stabilize" in out and "WARNING" not in out and not retone
+    assert drive.stabilize_exposure(pngs, ftrace=exe, quiet=True) is None
+    assert capsys.readouterr().out == ""
 
-    def fake_run(cmd, **kw):
-        if (v := _version_of(cmd, "0.476.0")) is not None:
-            return v
-        ck = cmd[2]
-        err = f"warning: {ck[:-len('.png.ftbuf')]}.albedo/.normal.pfm are not the guides the render wrote\n"
-        return subprocess.CompletedProcess(cmd, 0, "wrote x, auto-exposure=0.01\n", err)
 
-    monkeypatch.setattr(drive.subprocess, "run", fake_run)
+def test_stabilize_warns_when_no_frame_could_be_metered(tmp_path, monkeypatch, capsys):
+    from loom import drive
+    pngs, exe = _fake_sequence(tmp_path)
+    monkeypatch.setattr(drive.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1, "", "error: -topng converts .ppm and .ftbuf inputs; got 'x.pfm'.\n"))
+    assert drive.stabilize_exposure(pngs, quiet=True, ftrace=exe) is None
+    out = capsys.readouterr().out
+    assert "WARNING could not meter any frame" in out and out.count("-topng converts") == 2   # and summed up
+    assert "2 more frame(s) said the same" in out
+
+
+def test_stabilize_prints_what_topng_says_once_with_the_frames_that_said_it(tmp_path, monkeypatch, capsys):
+    """-topng's warnings are printed, quiet or not, each once, with a count of the OTHER frames that said the same --
+    frames, not runs: each frame runs -topng twice (its meter and its re-tone)."""
+    from loom import drive
+    pngs, exe = _fake_sequence(tmp_path)
+    monkeypatch.setattr(drive.subprocess, "run", _fake_topng(
+        {"f0": 0.01, "f1": 0.01, "f2": 0.01}, stderr="warning: {stem}.tone.txt: unknown key 'future' passed over\n"))
     drive.stabilize_exposure(pngs, quiet=True, ftrace=exe)
     out = capsys.readouterr().out
-    assert out.count("are not the guides the render wrote") == 2      # once, and once summed up
-    assert "5 more frame(s) said the same" in out                    # 3 meters + 3 re-develops
+    assert out.count("unknown key 'future'") == 2                    # once, and once summed up
+    assert "2 more frame(s) said the same" in out
 
 
-def test_a_guided_oidn_render_saves_its_guides_for_the_re_develop():
-    from loom.drive import _with_oidn_guides
-    assert _with_oidn_guides(["-spp", "8", "-oidn"]) == ["-spp", "8", "-oidn", "-oidn-write-guides"]
-    assert _with_oidn_guides(["--oidn-quality", "fast"])[-1] == "-oidn-write-guides"
-    for args in (["-spp", "8"], ["-oidn", "-oidn-noguides"], ["-oidn", "-oidn-write-guides"],
-                 ["-oidn", "-write-aovs"], ["-denoise"]):
-        assert _with_oidn_guides(args) == args
+def test_render_range_renders_the_frames_with_hdr_when_it_stabilizes(tmp_path, monkeypatch):
+    """stabilize_exposure re-tones the frames from their -hdr PFMs, so render_range asks for them -- once, whether or
+    not the caller did -- and not when it does not stabilize."""
+    from loom import drive
+    seen = []
+
+    class Runner:
+        def __init__(self, ftrace, common):
+            seen.append(list(common))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def describe(self, args):
+            return " ".join(args)
+
+        def frame(self, args, stop):
+            return 0, False
+
+        def failed(self):
+            pass
+
+    monkeypatch.setattr(drive, "_ShotServer", Runner)
+    monkeypatch.setattr(drive, "stabilize_exposure", lambda *a, **k: None)
+    for k, (stab, extra) in enumerate(((True, ["-spp", "1"]), (True, ["-spp", "1", "--hdr"]),
+                                       (False, ["-spp", "1"]))):
+        drive.render_range(_scene(), 2, outdir=tmp_path / str(k), ftrace=tmp_path / "f.exe", window=False,
+                           stabilize=stab, extra_args=extra)
+    assert seen[0].count("-hdr") == 1
+    assert seen[1].count("-hdr") == 0 and seen[1].count("--hdr") == 1
+    assert "-hdr" not in seen[2]

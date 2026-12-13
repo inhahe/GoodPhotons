@@ -788,7 +788,14 @@ whole-file `scene { … }` → live `Scene` builder is likewise still FUTURE (§
 
 - **`render_range(scene, frames)`** → for each frame `k`: `t=k/frames`, run cycle
   check, evaluate, emit `.ftsl`, invoke `ftrace` (with the mandatory `-window` /
-  crash-safe flags per project rules), collect PNG.
+  crash-safe flags per project rules), collect PNG. Then, by default, **`stabilize_exposure`**:
+  the frames are rendered with `-hdr`, and each one's PFM -- its final linear image, denoised and
+  with its sky, before exposure -- is metered by ftrace (`-topng <pfm> <scratch> -exposure-anchor
+  <scratch file>` saves the level its auto-exposure picks) and re-toned into its PNG at the median
+  level (`-topng <pfm> <png> -exposure-anchor <median>`, which also rewrites the frame's tone
+  note to record it, not the PFM). ftrace does the arithmetic, so a frame comes out as a render of
+  it at that level would. (Until ftrace 0.477.0 it re-developed each frame's `.ftbuf` checkpoint,
+  which had to repeat the render's denoisers, guides and sky.)
 - **Live viewer** (cheap GUI value): emit → raster preview so you can watch loops
   while tuning. Passive; no editing.
 - **Assembly**: `assemble_gif` (Pillow, no external dep), `assemble_gif_ffmpeg`

@@ -116,6 +116,13 @@ another view's, refused even with it; `-topng` keeps the record; a 0.476.0 frame
 the flag; `-topng` does not make it known), and 0.476.0 reads the new note. Against the 0.476.0 binary every
 one of these but the last (which runs the old build on purpose) fails.
 
+**The gap left, closed in 0.477.0** (the reviews of 21ee8be..2b02c41, Opus 4 / Fable 4): a render at the default
+tone that wrote no AOVs wrote no note at all, not `aovs 0`, so its frame could not be told from one before 0.476.1,
+and `-unrecorded-aovs` -- which a shot mixing old and new frames needs -- fed it the AOVs an earlier render left
+beside it. The note is now written with every PFM, the default tone's too: no note means a build before 0.477.0.
+`tools/check_shoulder.py` section 5: such a frame records `aovs 0` and the stale AOVs are refused with
+`-unrecorded-aovs` too; a frame without a note (its note removed, and one 0.476.1 rendered) is unknown.
+
 ## DONE (2026-12-13, 0.476.0): REVIEW-B16 — what the Opus and Fable (xhigh) reviews of 737fd3a..21ee8be found
 
 Part 1 (692e851) moved a loom test above its `__main__` guard. Opus's `values.py` `side_by_side` finding was
