@@ -129,8 +129,10 @@ def _target_spp(extra_args: Sequence[str]) -> Optional[int]:
 # The render flags that shape how a finished film is DEVELOPED into its PNG, and that a
 # re-develop (``-topng``) must therefore repeat: the denoiser's, the exposure compensation
 # and the tone map's highlight shoulder. Each takes one value, except ``-denoise``, whose
-# amount is optional. (A camera's own ``film { shoulder }`` is not in the checkpoint, so a
-# re-develop of such a scene's frames takes the default knee unless ``-shoulder`` is given.)
+# amount is optional. Since 0.475.2 a checkpoint records the compensation and the knee its
+# render developed with (the camera's film and these flags alike), so ``-topng`` repeats them
+# unasked; they are still passed, for checkpoints from older builds, which record neither.
+# The denoiser's are recorded nowhere.
 _DEVELOP_FLAGS = {"-denoise-chroma", "-denoise-luma", "-denoise-levels", "-fireflies",
                   "-ev", "-exposure", "-shoulder"}
 
@@ -605,8 +607,16 @@ def _run_frame(cmd: Sequence[str], ftrace: Path,
 
 
 # ftrace prints exactly one of these per image write; the number is the auto-exposure
-# gain it chose for that film.
-_ANCHOR_RE = re.compile(r"auto-exposure=([0-9.eE+-]+)")
+# gain it chose for that film: "auto-exposure=<gain>", or, with an exposure compensation
+# (``-ev``, or since 0.475.2 the one a checkpoint records), "(auto <gain> x <comp>EV-comp)".
+# An absolute-exposure film has none, and is not metered.
+_ANCHOR_RE = re.compile(r"auto-exposure=([0-9.eE+-]+)|\(auto ([0-9.eE+-]+) x ")
+
+
+def _anchor_of(stdout: str) -> Optional[float]:
+    """The auto-exposure gain an image write's line reports (``_ANCHOR_RE``), or None."""
+    m = _ANCHOR_RE.search(stdout)
+    return float(m.group(1) or m.group(2)) if m else None
 
 
 def _frame_anchor(ftrace: Path, ftbuf: Path, png: Path,
@@ -616,8 +626,7 @@ def _frame_anchor(ftrace: Path, ftbuf: Path, png: Path,
                        capture_output=True, text=True, cwd=str(repo_root()))
     if r.returncode != 0:
         return None
-    m = _ANCHOR_RE.search(r.stdout)
-    return float(m.group(1)) if m else None
+    return _anchor_of(r.stdout)
 
 
 def stabilize_exposure(pngs: Sequence[os.PathLike], *,

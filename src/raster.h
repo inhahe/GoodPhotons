@@ -2020,6 +2020,12 @@ inline const std::array<uint8_t, 4097>& srgbLut8() {
     return t;
 }
 
+// The see-through composite's haze tint, in display space: the colour of the light the crossed
+// clear surfaces scatter. One constant for renderFrame, the CUDA rasterizer (raster_cuda.cu), the
+// GPU mesh preview's exposeAndEncodeT call (render_cuda.cu) and -checkrastertone, so the twins
+// composite with one tint and the check exercises the tint they use.
+inline const Vec3 kMilkColor{0.52, 0.55, 0.60};
+
 // One pixel of the tone tail before its sRGB encode: the exposure (hit pixels only; the
 // background keeps its unexposed tint), the see-through composite of clear glass, and the
 // highlight shoulder (color.h toneShoulder), in that order. `c` is the pixel's HDR colour, `hit`
@@ -2128,7 +2134,7 @@ inline std::vector<uint8_t> exposeAndEncodeT(
     };
 
     // Auto-exposure anchor (mirror filmToRgb8): map the 99th-percentile luminance of the
-    // lit surfaces to ~0.9. Background (unhit) pixels are excluded so an empty frame
+    // lit surfaces to kAutoExposureTarget. Background (unhit) pixels are excluded so an empty frame
     // margin can't skew the anchor; emitters are excluded too so the *subject* drives the
     // exposure (they just clip to white, as in the real render, instead of dragging the
     // anchor down when a large light fills the frame). Absolute EV (autoExpose=false)
@@ -2208,7 +2214,7 @@ inline std::vector<uint8_t> exposeAndEncodeT(
                 // serial partition recursion.
                 size_t k = (size_t)(0.99 * (total - 1));
                 double p99 = selectKthNonNeg(s_lum.data(), total, k, pool, nThreads);
-                eAuto = (p99 > 0.0) ? 0.9 / p99 : 1.0;
+                eAuto = (p99 > 0.0) ? kAutoExposureTarget / p99 : 1.0;
             }
             if (lockAnchor) *lockAnchor = eAuto;    // first frame sets the anchor
         }
@@ -2447,7 +2453,6 @@ inline std::vector<uint8_t> renderFrame(const PreviewGeom& geom, const Camera& c
     const double invL0 = 1.0 / L0;
     const double milkPer = kMilkPerSurface;
     const double kRimStrength    = 0.55;                     // extra silhouette milk (Fresnel-ish)
-    const Vec3   kMilkColor{0.52, 0.55, 0.60};               // display-space haze tint
 
     // Dispatch a per-row-band body across nThreads (each band owns disjoint rows -> no
     // locking; the same row split the old spawn-per-pass version used).

@@ -21,7 +21,7 @@ from loom import (  # noqa: E402
     Scene, Camera, Sphere, phase_drift, emit_frames, assemble_gif,
     assemble_gif_ffmpeg, assemble_mp4,
 )
-from loom.drive import _develop_args, _stage_frames  # noqa: E402
+from loom.drive import _anchor_of, _develop_args, _stage_frames  # noqa: E402
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None
 try:
@@ -104,6 +104,15 @@ def test_develop_args_reads_an_optional_denoise_amount_only_when_it_is_a_number(
 def test_develop_args_keeps_the_tone_shoulder():
     assert _develop_args(["-spp", "8", "-shoulder", "off", "-mode", "D"]) == ["-shoulder", "off"]
     assert _develop_args(["--shoulder", "0.95"]) == ["-shoulder", "0.95"]
+
+
+def test_anchor_is_read_with_and_without_an_exposure_compensation():
+    # writeFilm's lines (main.cpp): plain auto-exposure, auto-exposure with a compensation (-ev,
+    # or since 0.475.2 the one a checkpoint records), and absolute exposure, which has no anchor.
+    assert _anchor_of("wrote f.png (64x48), auto-exposure=0.0123\n") == 0.0123
+    assert _anchor_of("[topng] the render's tone: exposure compensation 2, shoulder off\n"
+                      "wrote f.png (64x48), exposure=0.0246 (auto 0.0123 x 2EV-comp)\n") == 0.0123
+    assert _anchor_of("wrote f.png (64x48), exposure=12 (absolute: gain 6 x 2 comp)\n") is None
 
 
 # --- the concat script ------------------------------------------------------

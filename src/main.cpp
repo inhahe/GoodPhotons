@@ -132,6 +132,7 @@
 #include <csignal>
 #include <chrono>
 #include <fstream>
+#include <sstream>              // readToneNote
 #include <vector>
 #include <algorithm>
 #include <thread>
@@ -5044,14 +5045,18 @@ static int checkDenoise() {
 // rasterizer's twin of the tone tail.
 //   (a) The curve: below or at the knee a pixel is left bit for bit; above it the brightest
 //       channel lands on k + (1-k)(m-k)/((m-k)+(1-k)), below m and below 1, rising with m, with
-//       the channels' ratios kept; `off` (k = 1) leaves everything.
+//       the channels' ratios kept; `off` (k = 1) leaves everything. Then which channel is the
+//       brightest, against an expectation that selects it apart from toneShoulder's comparisons:
+//       each channel the brightest in turn, ties, zero and negative channels, and an infinite or
+//       NaN one.
 //   (b) raster_cuda's tone kernel against raster::exposeAndEncodeT on the SAME HDR buffer, byte
 //       for byte, and its linear values (toneLinear) against raster::toneLinearPixel's bit for
 //       bit -- one ulp of drift rarely moves a byte, so the doubles are what catch a reordered
 //       or contracted operation -- over knees, exposures and the see-through composite. Whole frames from the two
 //       rasterizers are not byte-identical (their geometry runs in float and double, known-issues
 //       0.98.x), so this is where the twin's exactness is checked: the input is shared.
-// Exit 0 when both hold, 1 when either does not, 2 when there is no CUDA device to run (b) on.
+// Exit 0 when both hold, 1 when either does not, 2 when (a) holds and there is no CUDA device to
+// run (b) on.
 static int checkRasterTone() {
     bool pass = true;
     Pcg32 rng; rng.seed(0x5800DE2u, 0x7A1Eu);
@@ -5082,11 +5087,68 @@ static int checkRasterTone() {
         std::printf("[checkrastertone] the curve: %lld of %lld cases wrong  (%s)\n", bad, n,
                     bad == 0 ? "ok" : "BAD");
     }
-#ifdef HAVE_CUDA
-    if (!raster_cuda::available()) {
-        std::printf("[checkrastertone] no CUDA device: the GPU twin cannot be checked\n");
-        return 2;
+    {   // Which channel is the brightest. The expectation picks it its own way: a NaN red leaves
+        // the pixel alone (red is the first comparand, and nothing compares greater than a NaN),
+        // a NaN green or blue is passed over (fmax), and of the rest the largest is the m the
+        // curve takes; an infinite m is left to clip, and at or below the knee nothing moves.
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        long long bad = 0, n = 0;
+        const auto check = [&](double r, double g, double b, double k) {
+            double got[3] = {r, g, b}, want[3] = {r, g, b};
+            toneShoulder(got[0], got[1], got[2], k);
+            const double M = std::fmax(r, std::fmax(g, b));
+            if (k < 1.0 && !std::isnan(r) && M > k && !std::isinf(M)) {
+                const double y = k + (1.0 - k) * (M - k) / ((M - k) + (1.0 - k));
+                for (double& c : want) c *= y / M;
+            }
+            ++n;
+            for (int c = 0; c < 3; ++c) {
+                const bool ok = (std::isnan(got[c]) && std::isnan(want[c])) || got[c] == want[c] ||
+                                std::fabs(got[c] - want[c]) <= 1e-15 * std::fabs(want[c]);
+                if (ok) continue;
+                if (++bad <= 4)
+                    std::printf("[checkrastertone]   knee %.2f: (%.6g, %.6g, %.6g) -> (%.6g, %.6g, %.6g), "
+                                "expected (%.6g, %.6g, %.6g)\n", k, r, g, b, got[0], got[1], got[2],
+                                want[0], want[1], want[2]);
+                break;
+            }
+        };
+        static const double kSpecial[][3] = {
+            {inf, 1.0, 0.5}, {0.5, inf, 1.0}, {1.0, 0.5, inf}, {inf, inf, inf}, {-inf, 2.0, 0.5},
+            {nan, 2.0, 0.5}, {2.0, nan, 0.5}, {0.5, 2.0, nan}, {0.5, nan, 2.0}, {nan, nan, nan},
+            {1.0, inf, nan}, {0.0, 0.0, 0.0}, {0.0, 3.0, 0.0}, {0.0, 0.0, 3.0}, {-1.0, -2.0, -3.0},
+            {-0.5, 4.0, 0.25}, {0.25, -0.5, 4.0}, {2.0, 2.0, 2.0}, {2.0, 2.0, 0.5}, {0.5, 2.0, 2.0},
+            {2.0, 0.5, 2.0}, {0.9, 0.9, 0.9}, {0.95, 0.95, 0.2}};
+        for (double k : {0.6, 0.9, 0.95, 1.0}) {
+            for (const auto& p : kSpecial) check(p[0], p[1], p[2], k);
+            for (int i = 0; i < 60000; ++i) {
+                const double m = (i % 2) ? k * rng.uniform() : k + std::pow(10.0, 6.0 * rng.uniform() - 4.0);
+                // The other two: below m, now and then negative, zero, or tied with it.
+                double lo[2];
+                for (double& v : lo) {
+                    const double u = rng.uniform();
+                    v = u < 0.1 ? 0.0 : u < 0.2 ? m : u < 0.35 ? -m * rng.uniform() : m * rng.uniform();
+                }
+                const double t[3] = {m, lo[0], lo[1]};
+                static const int kPerm[6][3] = {{0,1,2}, {1,0,2}, {1,2,0}, {0,2,1}, {2,0,1}, {2,1,0}};
+                const int* q = kPerm[i % 6];      // each channel the brightest, in each order
+                check(t[q[0]], t[q[1]], t[q[2]], k);
+            }
+        }
+        pass = pass && bad == 0;
+        std::printf("[checkrastertone] the brightest channel (each in turn, ties, 0, < 0, inf, NaN): "
+                    "%lld of %lld cases wrong  (%s)\n", bad, n, bad == 0 ? "ok" : "BAD");
     }
+    // Part (a) decides the exit when (b) cannot run: a broken curve is a failure, not a skip.
+    const auto cannotRunB = [&](const char* why) {
+        std::printf("[checkrastertone] %s: the GPU twin cannot be checked\n", why);
+        if (pass) return 2;
+        std::printf("[checkrastertone] FAIL\n");
+        return 1;
+    };
+#ifdef HAVE_CUDA
+    if (!raster_cuda::available()) return cannotRunB("no CUDA device");
     const size_t N = 1u << 16;
     std::vector<float> accum(N * 3), zbuf(N), clearT(N * 3), milkT(N);
     std::vector<uint8_t> emis(N, 0);
@@ -5099,7 +5161,15 @@ static int checkRasterTone() {
         milkT[i] = clear ? 1.0f : (float)rng.uniform();
     }
     for (int c = 0; c < 3; ++c) { accum[c] = 0.0f; accum[3 + c] = 1e30f; accum[6 + c] = 0.9f; }
-    const Vec3 milkColor{0.52, 0.55, 0.60};                  // raster.h / raster_cuda.cu kMilkColor
+    // An infinite channel in each place, and a negative one, on drawn pixels: both twins must leave
+    // the first to clip and scale the second with the rest.
+    const float finf = std::numeric_limits<float>::infinity();
+    const float odd[4][3] = {{finf, 1.0f, 0.5f}, {0.5f, finf, 1.0f}, {1.0f, 0.5f, finf}, {-1.0f, 4.0f, 0.5f}};
+    for (int j = 0; j < 4; ++j) {
+        for (int c = 0; c < 3; ++c) accum[(size_t)(3 + j) * 3 + c] = odd[j][c];
+        zbuf[3 + j] = 1.0f;
+    }
+    const Vec3& milkColor = raster::kMilkColor;              // the tint renderFrame composites with
     long long cases = 0, failed = 0;
     for (int see = 0; see < 2; ++see)
         for (double k : {0.6, 0.9, 0.95, 1.0})
@@ -5142,8 +5212,7 @@ static int checkRasterTone() {
                 "encoded): %lld of %lld settings differ (%zu pixels each)  (%s)\n", failed, cases, N,
                 failed == 0 ? "ok" : "BAD");
 #else
-    std::printf("[checkrastertone] built without CUDA: the GPU twin cannot be checked\n");
-    return 2;
+    return cannotRunB("built without CUDA");
 #endif
     std::printf("[checkrastertone] %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
@@ -14156,12 +14225,12 @@ static double p99Luminance(const std::vector<Vec3>& lin) {
     std::nth_element(lum.begin(), lum.begin() + k, lum.end());
     return lum[k];
 }
-// The auto-exposure level a linear frame asks for: 0.9 over its p99 luminance, or 0 when it asks
-// for none (under ~1 % of the frame lit). filmToRgb8 shows such a frame at exposure 1; the meter
-// must skip it (MeterConverge drops 0) rather than lock a path at 1.
+// The auto-exposure level a linear frame asks for: kAutoExposureTarget over its p99 luminance, or 0
+// when it asks for none (under ~1 % of the frame lit). filmToRgb8 shows such a frame at exposure 1;
+// the meter must skip it (MeterConverge drops 0) rather than lock a path at 1.
 static double autoExposureOf(const std::vector<Vec3>& lin) {
     const double p99 = p99Luminance(lin);
-    return (p99 > 0) ? 0.9 / p99 : 0.0;
+    return (p99 > 0) ? kAutoExposureTarget / p99 : 0.0;
 }
 // An ABSOLUTE-exposure frame that comes out black (0.366.0). Absolute mode trusts the scene's
 // `power` / `lumens` ratings, so a rating off by orders of magnitude -- picowatts where watts
@@ -14179,12 +14248,24 @@ struct AbsDark {
     double evUnder  = 0.0;     // out: stops below the auto-exposure level
 };
 static constexpr int kAbsDarkByte = 8;
-// The highlight shoulder's knee (color.h toneShoulder) that filmToRgb8 and ansiPreview apply: the
-// knee of the camera whose image is being made. A render sets it from its RenderCam (`-shoulder`,
-// else the film's `shoulder`, else kToneShoulderDefault) before each camera renders and before each
-// of a shared pass's per-camera writes; -topng and -denoise-shot set it from their own flag. run()
-// resets it, as -serve runs it again per frame. The rasterizer takes its knee as a parameter instead.
-static double g_toneShoulder = kToneShoulderDefault;
+// How a camera asks for its film to be developed into an 8-bit image, beyond what the film itself
+// fixes: what filmToRgb8, writeFilm, the live window and -preview are given with every film, always
+// from the camera whose image they are making. A checkpoint records it (kToneTag), and so does the
+// note beside a -hdr PFM (writeToneNote), so -topng and -denoise-shot develop a film as its render
+// did. The default is a render with nothing said: plain auto-exposure at the default knee.
+struct FilmTone {
+    double expComp  = 0.0;                    // exposure compensation (film exposure/iso/shutter, -ev);
+                                              //   <= 0 is none
+    double knee     = kToneShoulderDefault;   // the highlight shoulder's knee (color.h toneShoulder:
+                                              //   -shoulder, else the film's, else the default); >= 1 none
+    bool   absolute = false;                  // absolute exposure (the scene rates its lights in watts or
+                                              //   lumens): a fixed gain instead of the auto-exposure
+    // The tone of a render with nothing said: no compensation (0 and 1 alike), the default knee,
+    // and auto-exposure.
+    bool plain() const {
+        return (expComp <= 0.0 || expComp == 1.0) && knee == kToneShoulderDefault && !absolute;
+    }
+};
 // A `-shoulder` value (the render's, -topng's, -denoise-shot's), into `k`: `off`, or a knee
 // in (0, 1), 1 being off as well -- the film block's own rule. Anything else is an error, said
 // here under the name `flag`, and false.
@@ -14209,8 +14290,8 @@ static bool parseShoulderArg(const char* flag, const char* s, double& k) {
 // denoised) -- so a caller that also wants it, the -hdr sidecar, does not reduce and denoise the
 // film a second time. `inLin`, if given, IS that buffer for this film and N, already made (by a
 // write in the same report), and is used instead of reducing the film again.
-static std::vector<uint8_t> filmToRgb8(const Film& f, double N, double expComp,
-                                       bool absolute, double* lockAnchor,
+static std::vector<uint8_t> filmToRgb8(const Film& f, double N, const FilmTone& tone,
+                                       double* lockAnchor,
                                        double* outEAuto = nullptr,
                                        double* outExposure = nullptr,
                                        AbsDark* dark = nullptr,
@@ -14220,6 +14301,8 @@ static std::vector<uint8_t> filmToRgb8(const Film& f, double N, double expComp,
     std::vector<Vec3> linOwn;
     if (!inLin) linOwn = filmToLinear(f, N);
     const std::vector<Vec3>& lin = inLin ? *inLin : linOwn;
+    const double expComp = tone.expComp;
+    const bool absolute = tone.absolute;
     double eAuto;
     double exposure;
     if (absolute) {
@@ -14253,7 +14336,7 @@ static std::vector<uint8_t> filmToRgb8(const Film& f, double N, double expComp,
     exposure = eAuto * (expComp > 0.0 ? expComp : 1.0);
     }
 
-    const double knee = g_toneShoulder;
+    const double knee = tone.knee;
     auto quantise = [&](double e) {
         std::vector<uint8_t> out((size_t)W * H * 3);
         for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
@@ -14274,7 +14357,7 @@ static std::vector<uint8_t> filmToRgb8(const Film& f, double N, double expComp,
             for (const Vec3& c : lin) anchor = std::max({anchor, c.x, c.y, c.z});
         if (anchor > 0.0) {                          // an EMPTY film is not an exposure problem
             dark->dark = true;
-            const double eWould = 0.9 / anchor;      // the auto-exposure branch's own formula
+            const double eWould = kAutoExposureTarget / anchor;   // as the auto-exposure branch
             dark->evUnder = std::log2(eWould / exposure);
             if (dark->reexpose) { exposure = eWould; img = quantise(exposure); }
         }
@@ -14320,6 +14403,77 @@ static bool writePfm(const std::string& path, int W, int H, const std::vector<Ve
         }
         return (bool)fo;
     });
+}
+
+// The note beside a -hdr PFM, `<stem>.tone.txt`, of how the image beside it was developed from it
+// (FilmTone): a PFM has nowhere to say, and -denoise-shot, which develops PFMs, reads it
+// (readToneNote). Written only for a tone other than the default and removed otherwise, so a
+// default render writes what it always did and no note outlives the tone it describes -- the rule
+// GuideScope's `.guides-noisy.txt` marker keeps.
+static std::string toneNotePath(const std::string& pfmPath) {
+    const size_t dot = pfmPath.size() >= 4 ? pfmPath.size() - 4 : pfmPath.size();   // pfmPathFor's .pfm
+    return pfmPath.substr(0, dot) + ".tone.txt";
+}
+static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone) {
+    const std::string p = toneNotePath(pfmPath);
+    if (tone.plain()) {
+        std::error_code ec;
+        std::filesystem::remove(assetbytes::toPath(p), ec);
+        return true;
+    }
+    // Each number in the fewest digits that read back as itself (0.9, not 0.90000000000000002).
+    const auto exact = [](double v) {
+        char b[32];
+        for (int prec = 1; prec <= 17; ++prec) {
+            std::snprintf(b, sizeof b, "%.*g", prec, v);
+            if (std::strtod(b, nullptr) == v) break;
+        }
+        return std::string(b);
+    };
+    return filereplace::writeReplacing(p, [&](std::ostream& o) -> bool {
+        o << "# How ftrace developed the image beside this PFM from it; -denoise-shot does the same.\n"
+          << "exposure " << exact(tone.expComp) << "    # the exposure compensation; 0 is none\n"
+          << "shoulder " << exact(tone.knee) << "    # the highlight knee; 1 is none\n"
+          << "absolute " << (tone.absolute ? 1 : 0)
+          << "    # 1: a fixed sensor gain instead of the auto-exposure\n";
+        return (bool)o;
+    });
+}
+// The tone the note beside `pfmPath` records, into `tone`: false, `tone` untouched, when there is
+// none (the default tone, or a render before 0.475.2) or it cannot be read, which `err` then says.
+static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string& err) {
+    const std::string p = toneNotePath(pfmPath);
+    std::ifstream in(assetbytes::toPath(p));
+    if (!in) return false;
+    FilmTone t;
+    int seen = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream ls(line.substr(0, line.find('#')));
+        std::string key, num, extra;
+        if (!(ls >> key)) continue;
+        // strtod, as writeToneNote's numbers were checked to read back through it.
+        char* end = nullptr;
+        const double v = (ls >> num) ? std::strtod(num.c_str(), &end) : 0.0;
+        if (num.empty() || *end || !std::isfinite(v) || (ls >> extra)) {
+            err = p + ": '" + line + "' is not a key and a number";
+            return false;
+        }
+        if (key == "exposure") {
+            t.expComp = v; seen |= 1;
+        } else if (key == "shoulder") {
+            if (!toneShoulderKneeOk(v)) { err = p + ": the knee must be above 0 and at most 1"; return false; }
+            t.knee = v; seen |= 2;
+        } else if (key == "absolute") {
+            t.absolute = v != 0.0; seen |= 4;
+        } else {
+            err = p + ": unknown key '" + key + "'";
+            return false;
+        }
+    }
+    if (seen != 7) { err = p + " lacks one of exposure, shoulder, absolute"; return false; }
+    tone = t;
+    return true;
 }
 
 // Read a colour PFM back into film row order -- writePfm's inverse, so no flip (PFM runs
@@ -14453,14 +14607,18 @@ static void warnAbsDark(const char* path, double evUnder) {
 }
 // `linOut`, if given, receives the scene-linear (denoised) buffer the image was made from, for a
 // live-window repaint of the same film in the same report (liveWindowUpdate's `lin`).
-static bool writeFilm(const char* path, const Film& f, double N, double expComp = 0.0,
+// `tone` is the camera's (FilmTone): the exposure compensation, knee and absolute exposure the
+// image is developed with, which the -hdr PFM's note records.
+static bool writeFilm(const char* path, const Film& f, double N, const FilmTone& tone,
                       bool quiet = false, double* lockAnchor = nullptr,
-                      bool absolute = false, std::vector<Vec3>* linOut = nullptr) {
+                      std::vector<Vec3>* linOut = nullptr) {
     const int W = f.resX, H = f.resY;
+    const double expComp = tone.expComp;
+    const bool absolute = tone.absolute;
     double eAuto = 0.0, exposure = 0.0;
     AbsDark dk;
     std::vector<Vec3> lin;
-    std::vector<uint8_t> img = filmToRgb8(f, N, expComp, absolute, lockAnchor,
+    std::vector<uint8_t> img = filmToRgb8(f, N, tone, lockAnchor,
                                           &eAuto, &exposure, absolute ? &dk : nullptr,
                                           (g_writeHdr || linOut) ? &lin : nullptr);
     struct HandOver {   // on every return, so a failed write still spares the repaint the work
@@ -14482,6 +14640,8 @@ static bool writeFilm(const char* path, const Film& f, double N, double expComp 
             std::fprintf(stderr, "warning: could not write %s\n", hp.c_str());
         else if (!quiet)
             std::printf("wrote %s (%dx%d, 32-bit float, scene-linear)\n", hp.c_str(), W, H);
+        if (!writeToneNote(hp, tone))
+            std::fprintf(stderr, "warning: could not write %s\n", toneNotePath(hp).c_str());
     }
     if (quiet) return true;
     if (absolute)
@@ -16774,7 +16934,10 @@ static void enableAnsiTerminal() {
     }
 #endif
 }
-static void ansiPreview(const Film& f, double N, double expComp, const char* status) {
+// `tone` is the camera's (FilmTone). The thumbnail is always auto-exposed, an absolute-exposure
+// frame too (`tone.absolute` is not read): it shows the render converging, as the live window shows
+// a frame its absolute exposure leaves black (AbsDark).
+static void ansiPreview(const Film& f, double N, const FilmTone& tone, const char* status) {
     const int W = f.resX, H = f.resY;
     const int gw = std::min(W, 72);                   // thumbnail width in characters
     int gh = std::max(2, (int)std::llround((double)H / W * gw)); // thumbnail pixel rows
@@ -16797,10 +16960,10 @@ static void ansiPreview(const Film& f, double N, double expComp, const char* sta
     }
     std::vector<double> sorted = lum; std::sort(sorted.begin(), sorted.end());
     double p99 = sorted.empty() ? 0.0 : sorted[(size_t)(0.99 * (sorted.size() - 1))];
-    double eAuto = (p99 > 0) ? 0.9 / p99 : 1.0;
-    double exposure = eAuto * (expComp > 0.0 ? expComp : 1.0);
+    double eAuto = (p99 > 0) ? kAutoExposureTarget / p99 : 1.0;
+    double exposure = eAuto * (tone.expComp > 0.0 ? tone.expComp : 1.0);
 
-    const double knee = g_toneShoulder;
+    const double knee = tone.knee;
     auto px = [&](int gx, int gy, int& r, int& g, int& b) {
         // Flip vertically so +y is image-top, matching writeFilm.
         const Vec3& c = grid[(size_t)(gh - 1 - gy) * gw + gx];
@@ -16857,7 +17020,7 @@ static void thinFilmSwatch(double n1, double n2) {
     }
     // N=1: writeFilm's 1/(N*cieYIntegral) makes a perfect (R=1) reflector map to
     // white, so the swatch colours are physical reflectances (up to auto-exposure).
-    writeFilm("thinfilm_swatch.ppm", f, 1.0);
+    writeFilm("thinfilm_swatch.ppm", f, 1.0, FilmTone{});
     std::printf("[thinfilm] swatch n1=%.2f n2=%.2f: rows=thickness %.0f-%.0fnm, cols=angle 0-85deg\n",
                 n1, n2, dMin, dMax);
 }
@@ -18807,7 +18970,8 @@ static void liveWindowPlaceholder(int w, int h, const std::string& stage) {
 // is restored; restored mid-render, it is redrawn at the next update.
 // `lin`: this film's scene-linear buffer at N, if a write in the same report already made it
 // (writeFilm's `linOut`), so the repaint does not reduce and denoise the film a second time.
-static void liveWindowUpdate(const Film& f, double N, double expComp, bool absolute,
+// `tone`: the camera's (FilmTone) whose frame is on screen.
+static void liveWindowUpdate(const Film& f, double N, const FilmTone& tone,
                              const char* status = nullptr, bool final = false,
                              const std::vector<Vec3>* lin = nullptr) {
     if (!g_showWindow || N <= 0.0) return;
@@ -18837,8 +19001,8 @@ static void liveWindowUpdate(const Film& f, double N, double expComp, bool absol
     // the title says so (AbsDark, 0.366.0): the PNG keeps the scene's exposure, the window's
     // job is to show the render converging.
     AbsDark dk; dk.reexpose = true;
-    std::vector<uint8_t> rgb = filmToRgb8(f, N, expComp, absolute, nullptr, nullptr, nullptr,
-                                          absolute ? &dk : nullptr, nullptr,
+    std::vector<uint8_t> rgb = filmToRgb8(f, N, tone, nullptr, nullptr, nullptr,
+                                          tone.absolute ? &dk : nullptr, nullptr,
                                           (lin && lin->size() == f.xyz.size()) ? lin : nullptr);
     g_liveWin->update(f.resX, f.resY, rgb);
     // The title's fixed fields (subject, mode, frame, device) are liveTitle()'s; only the
@@ -19029,8 +19193,9 @@ static std::string pmGatherStatus(const Film& f, long long sppDone, long long sp
 // title is cheap and wants to look alive (window cadence), while stdout is as often a piped
 // log as a terminal and a 5 Hz progress line would be thousands of junk lines in a build
 // log (30 s).
-static StageProgress makeStageProgress(int w, int h, double expComp = 1.0,
-                                       bool absolute = false) {
+// `toneNow` is the tone (FilmTone) of the camera whose frame a partial film is of, asked at each
+// paint: a shared gather moves from frame to frame under one StageProgress.
+static StageProgress makeStageProgress(int w, int h, std::function<FilmTone()> toneNow) {
     using clk = std::chrono::steady_clock;
     // The rate is a TrailingRate (60 s, its default): wide enough to span several gather slices
     // (and so several scanline bands) even when a slice costs ~12 s, as on gallery_rain, and
@@ -19082,9 +19247,9 @@ static StageProgress makeStageProgress(int w, int h, double expComp = 1.0,
     // entry points can differ ONLY in the text they compose and in whether they feed the rate
     // window — everything about throttling, film-vs-placeholder and duty-cycling is identical
     // and must stay that way.
-    auto emit = [tk, w, h, expComp, absolute](const char* b, bool wantWin, bool wantLog,
-                                              const Film* partial, double divisor,
-                                              clk::time_point now) {
+    auto emit = [tk, w, h, toneNow](const char* b, bool wantWin, bool wantLog,
+                                    const Film* partial, double divisor,
+                                    clk::time_point now) {
         if (wantWin) {
             // Draw the image-so-far when the phase has one. The placeholder stays the answer
             // for a deposit or a BVH build, which genuinely have no pixels to show.
@@ -19097,7 +19262,7 @@ static StageProgress makeStageProgress(int w, int h, double expComp = 1.0,
                 const size_t sp = wb.find(' ', 16);   // past "frame N/M"
                 wb = "gathering" + (sp == std::string::npos ? std::string() : wb.substr(sp));
             }
-            if (drewFilm) liveWindowUpdate(*partial, divisor, expComp, absolute, wb.c_str());
+            if (drewFilm) liveWindowUpdate(*partial, divisor, toneNow(), wb.c_str());
             else          liveWindowPlaceholder(w, h, wb);
             const auto painted = clk::now();
             // Cost this paint and set the next gap from it. A film draw is charged from
@@ -19571,12 +19736,57 @@ static void readRadCacheSection(std::istream& in, bool adopt = true) {
 // section, and only when non-zero, so every other sidecar is unchanged; older builds stop reading
 // before it.
 static constexpr char kLightEpochTag[8] = {'F','T','L','S','E','P','O','1'};
+
+// ---- how the film was developed, a section of a .ftbuf sidecar (0.475.2) ---------------------
+// The render's FilmTone -- its exposure compensation, highlight knee and absolute exposure, after the
+// command line's -ev and -shoulder -- so -topng develops the film as the render did instead of at the
+// defaults. Last before the version trailer, after the light-epoch section, so the builds before it,
+// which read the sections in order and stop, still find theirs; its readers find it from the file's
+// end (readToneSection). The tag, then the compensation and the knee (doubles) and the flags (bit 0:
+// absolute).
+static constexpr char kToneTag[8] = {'F','T','T','O','N','E','0','1'};
+static constexpr std::streamoff kToneSectionBytes = 32;
+static void writeToneSection(std::ostream& o, const FilmTone& tone) {
+    const uint64_t flags = tone.absolute ? 1u : 0u;
+    o.write(kToneTag, 8);
+    o.write((const char*)&tone.expComp, 8);
+    o.write((const char*)&tone.knee, 8);
+    o.write((const char*)&flags, 8);
+}
+// The tone section of the sidecar `in` (`size` bytes), into `tone`: false, `tone` untouched, when
+// there is none (a sidecar written before 0.475.2) or it holds no knee a render could have used.
+static bool readToneSection(std::istream& in, std::streamoff size, FilmTone& tone) {
+    const std::streamoff at = trailerStart(in, size) - kToneSectionBytes;
+    if (at < 0) return false;
+    char tag[8] = {0};
+    double comp = 0.0, knee = 0.0;
+    uint64_t flags = 0;
+    in.clear();
+    in.seekg(at);
+    in.read(tag, 8);
+    in.read((char*)&comp, 8);
+    in.read((char*)&knee, 8);
+    in.read((char*)&flags, 8);
+    const bool ok = in && std::memcmp(tag, kToneTag, 8) == 0 && std::isfinite(comp) &&
+                    toneShoulderKneeOk(knee) && flags <= 1;
+    in.clear();
+    if (ok) tone = FilmTone{comp, knee, flags != 0};
+    return ok;
+}
 // Where the sections after a radiance-cache section begin, found from the file's end: the light-epoch
-// section if one sits just before the version trailer, else the trailer (or the end, without one).
+// section if one sits just before the version trailer (or before the tone section there), else the
+// tone section, else the trailer (or the end, without one).
 static std::streampos sectionsTail(std::istream& in) {
     in.clear();
     in.seekg(0, std::ios::end);
     std::streamoff tail = trailerStart(in, (std::streamoff)in.tellg());
+    if (tail >= kToneSectionBytes) {
+        char tt[8] = {0};
+        in.seekg(tail - kToneSectionBytes);
+        in.read(tt, 8);
+        if (in && std::memcmp(tt, kToneTag, 8) == 0) tail -= kToneSectionBytes;
+        in.clear();
+    }
     if (tail >= 16) {
         char et[8] = {0};
         in.seekg(tail - 16);
@@ -19615,8 +19825,9 @@ static std::string pathWithSuffix(const std::string& path, const char* suffix) {
     return path.substr(0, dot) + suffix + path.substr(dot);
 }
 
+// `tone` is the FilmTone the render develops this film with (its image's), recorded for -topng.
 static bool writeCheckpoint(const std::string& outPath, const Checkpoint& c,
-                            uint64_t guard, char mode) {
+                            uint64_t guard, char mode, const FilmTone& tone) {
     return filereplace::writeReplacing(checkpointPath(outPath), [&](std::ostream& o) -> bool {
         const char magic[8] = {'F','T','B','U','F','0','1','\n'};
         int32_t rx = c.film.resX, ry = c.film.resY, m = (int32_t)(unsigned char)mode;
@@ -19631,6 +19842,7 @@ static bool writeCheckpoint(const std::string& outPath, const Checkpoint& c,
         o.write((const char*)c.film.hits.data(), c.film.hits.size() * sizeof(double));
         if (!writeRadCacheSection(o)) return false;
         writeLightEpochSection(o, c.lightEpochs);
+        writeToneSection(o, tone);
         writeVersionTrailer(o);
         return (bool)o;
     });
@@ -19735,7 +19947,9 @@ static CheckpointCounts peekCheckpointCounts(const std::string& outPath, int res
 // SUM film (over spp) — so its resumable sidecar stores both, plus their two counts.
 // The per-pixel classification is view-dependent and cheap, so it is recomputed on
 // resume rather than serialized. Magic "FTPCM02\n" distinguishes it from the single-film
-// "FTBUF01\n" format so a stale/mismatched sidecar can never be misread.
+// "FTBUF01\n" format so a stale/mismatched sidecar can never be misread. It records no FilmTone
+// (kToneTag): nothing develops it but the render that resumes it, which has its camera's own --
+// composing its two films needs the scene's classification, which -topng does not have.
 struct CompositeCheckpoint {
     Film fwd;                 // SUM over N photons (forward model-B layer)
     Film ref;                 // SUM over spp (backward camera-side layer; under a blur, its
@@ -19838,12 +20052,12 @@ static bool readCompositeCheckpoint(const std::string& outPath, int res, int res
 // binary. Dispatched from main() before any scene/CLI setup, so it is a pure,
 // dependency-free utility path. Handles:
 //   * .ppm  — binary P6, 8-bit — re-encoded as PNG (a lossless RGB copy).
-//   * .ftbuf — the raw linear film checkpoint — loaded and tone-mapped to PNG. The
-//     sidecar does not persist the exposure mode, so this uses the same p99 auto-
-//     exposure as a non-absolute render; an absolute (power/lumens) scene may look
-//     brighter/darker than its original -o image. Re-run the render for an
-//     exposure-exact PNG. A trailing `-ev <c>` scales that auto-exposure, which is
-//     how you re-develop a finished render brighter without paying for it again.
+//   * .ftbuf — the raw linear film checkpoint — loaded and tone-mapped to PNG with the
+//     tone the render recorded in it (its FilmTone: exposure compensation, highlight
+//     knee, absolute exposure; kToneTag), so the PNG is the render's own; one written
+//     before 0.475.2 records none and is developed at the defaults. A trailing
+//     `-ev <c>` replaces the compensation, which is how you re-develop a finished render
+//     brighter without paying for it again, and `-shoulder` the knee.
 //   * .ftsl — NOT handled here (it is a scene, not an image): render it with -in.
 
 // Read a binary P6 (8-bit) PPM into a top-row-first RGB byte buffer. Returns false
@@ -19880,16 +20094,18 @@ static bool readBinaryPPM(const std::string& path, int& W, int& H,
     return (bool)in && in.gcount() == (std::streamsize)rgb.size();
 }
 
-// `expComp` is the -exposure/-ev multiplier applied on top of the auto-exposure
-// (<= 0 means "plain auto"). It only affects a .ftbuf, whose linear film is still
-// tone-mapped here; a .ppm is already 8-bit sRGB and is copied through verbatim.
+// `expCli` and `kneeCli`, when given (-ev/-exposure, -shoulder), replace the exposure
+// compensation (<= 0: plain auto-exposure) and the highlight knee the checkpoint recorded. They
+// only affect a .ftbuf, whose linear film is still tone-mapped here; a .ppm is already 8-bit sRGB
+// and is copied through verbatim.
 // `lockAnchor` (optional, -exposure-anchor) is the shared auto-exposure anchor: >0 on
 // entry means reuse it instead of measuring this film's p99, and it is written back
 // when it starts at 0. Re-developing a directory of .ftbuf checkpoints through one
 // anchor is how a finished but flickering sequence is repaired WITHOUT re-rendering —
 // the checkpoints still hold the raw linear film, so only the tone map has to be redone.
 static int convertToPng(const std::string& inPath, const std::string& outPath,
-                        double expComp = 0.0, double* lockAnchor = nullptr) {
+                        std::optional<double> expCli, std::optional<double> kneeCli,
+                        double* lockAnchor = nullptr) {
     if (endsWithCI(inPath, ".ppm")) {
         int W = 0, H = 0; std::vector<uint8_t> rgb;
         if (!readBinaryPPM(inPath, W, H, rgb)) {
@@ -19924,10 +20140,26 @@ static int convertToPng(const std::string& inPath, const std::string& outPath,
         in.read((char*)f.xyz.data(),  (std::streamsize)(f.xyz.size()  * sizeof(Vec3)));
         in.read((char*)f.hits.data(), (std::streamsize)(f.hits.size() * sizeof(double)));
         if (!in) { std::fprintf(stderr, "error: %s truncated\n", inPath.c_str()); return 1; }
-        // Tone-map with the p99 auto-exposure (see note above), scaled by -ev if given,
-        // or with the shared -exposure-anchor when one was supplied.
+        // Develop it as the render did (its recorded FilmTone), with what the command line gives
+        // in place of its part; the p99 auto-exposure, or the shared -exposure-anchor.
+        in.seekg(0, std::ios::end);
+        FilmTone tone;
+        if (readToneSection(in, (std::streamoff)in.tellg(), tone) && !tone.plain()) {
+            char knee[32];
+            if (tone.knee >= 1.0) std::snprintf(knee, sizeof knee, "off");
+            else                  std::snprintf(knee, sizeof knee, "%.6g", tone.knee);
+            std::printf("[topng] the render's tone: exposure compensation %.6g, shoulder %s%s%s\n",
+                        tone.expComp > 0.0 ? tone.expComp : 1.0, knee,
+                        tone.absolute ? ", absolute exposure" : "",
+                        (expCli || kneeCli) ? " (the command line replaces its part)" : "");
+        }
+        if (expCli)  tone.expComp = *expCli;
+        if (kneeCli) tone.knee = *kneeCli;
+        if (tone.absolute && lockAnchor)
+            std::printf("[topng] -exposure-anchor is not used: the render's exposure is absolute, "
+                        "a fixed gain\n");
         // writeFilm prints the "wrote <out> ..." line, including the comp when != 1.
-        return writeFilm(outPath.c_str(), f, (double)std::max<long long>(Nph, 1), expComp,
+        return writeFilm(outPath.c_str(), f, (double)std::max<long long>(Nph, 1), tone,
                          /*quiet*/false, lockAnchor) ? 0 : 1;
     }
     std::fprintf(stderr,
@@ -20467,11 +20699,11 @@ static Film cpuSppChunks(long long sppTarget, const SppProgress* prog, int resX,
 // -forever stopping. `sppReq` is the requested spp; when a time/noise/forever budget is
 // set the target is opened up (kUnboundedSpp) and the stop is driven by the budget. The
 // display divides the SUM film by the spp completed, so brightness is constant and only
-// graininess falls as more samples land. Returns the process exit code (0 ok, 1 on a
-// write failure).
+// graininess falls as more samples land. `tone` is the camera's (FilmTone): every image of the
+// render, and the checkpoint's record. Returns the process exit code (0 ok, 1 on a write failure).
 static int runSppProgressive(
         const std::string& outPath, long long sppReq,
-        double manualExposure, double* exposureAnchor, bool absolute,
+        const FilmTone& tone, double* exposureAnchor,
         double timeBudgetSec, double noiseTarget, bool runForever,
         double intervalSec, bool preview,
         const std::function<Film(long long, const SppProgress*)>& renderChunked,
@@ -20588,13 +20820,13 @@ static int runSppProgressive(
             if (wantSave) {
                 // The converged/stopping frame owns the exposure anchor; intermediate frames
                 // auto-expose independently (they only refine, never lock the anchor).
-                writeOk = writeFilm(outPath.c_str(), *shown, (double)totalSpp, manualExposure,
-                                    /*quiet*/preview, done ? exposureAnchor : nullptr, absolute,
+                writeOk = writeFilm(outPath.c_str(), *shown, (double)totalSpp, tone,
+                                    /*quiet*/preview, done ? exposureAnchor : nullptr,
                                     wantWin ? &shownLin : nullptr);
                 if (wantCheckpoint) {
                     Checkpoint save; save.film = *shown; save.N = totalSpp;
                     save.lightEpochs = lightEpochs;
-                    if (!writeCheckpoint(outPath, save, guard, mode))
+                    if (!writeCheckpoint(outPath, save, guard, mode, tone))
                         std::fprintf(stderr, "[checkpoint] could not write %s\n",
                                      checkpointPath(outPath).c_str());
                 }
@@ -20603,7 +20835,7 @@ static int runSppProgressive(
                 // both go to stdout, which is a LOG as often as it is a terminal, and a
                 // 5 Hz repaint that is nice on screen is thousands of junk lines in a
                 // piped build log.
-                if (preview) ansiPreview(*shown, (double)totalSpp, manualExposure, st);
+                if (preview) ansiPreview(*shown, (double)totalSpp, tone, st);
                 else { std::printf("%s\n", st); std::fflush(stdout); }
             }
             if (wantWin) {
@@ -20615,7 +20847,7 @@ static int runSppProgressive(
                 ls.noisePct = g_whitted ? -1.0 : noisePct;   // whitted is deterministic: no noise figure,
                 ls.noiseNote = g_whitted ? "deterministic" : "";   // and the title says so in that slot
                 ls.noiseTarget = noiseTarget; ls.why = why;
-                liveWindowUpdate(*shown, (double)totalSpp, manualExposure, absolute,
+                liveWindowUpdate(*shown, (double)totalSpp, tone,
                                  liveStatusText(ls).c_str(), done,
                                  shownLin.empty() ? nullptr : &shownLin);
             }
@@ -20660,12 +20892,11 @@ static int runSppProgressive(
 static int runCompositeProgressive(
         const Scene& scene, const Camera& cam, int res, int resY,
         long long N, long long spp, int nThreads, bool diffraction, bool useGpu, bool wavefront,
-        const std::string& outPath, double manualExposure, double* exposureAnchor,
+        const std::string& outPath, const FilmTone& tone, double* exposureAnchor,
         double timeBudgetSec, double noiseTarget, bool runForever, double intervalSec,
         bool preview, bool resume, bool wantCheckpoint, uint64_t guard) {
     using clk = std::chrono::steady_clock;
     if (intervalSec <= 0.0) intervalSec = 15.0;
-    const bool absolute = scene.absolute;
     const bool budgeted = timeBudgetSec > 0.0 || noiseTarget > 0.0 || runForever;
     // Photons traced per backward sample-per-pixel, so the two halves grow at the ratio the
     // user requested (N photons alongside spp samples). Defaults keep both halves nonzero.
@@ -20745,8 +20976,8 @@ static int runCompositeProgressive(
                                   glows ? &glowView : nullptr);
     };
     auto persist = [&](const Film& comp, bool done) {
-        writeOk = writeFilm(outPath.c_str(), comp, 1.0, manualExposure, /*quiet*/preview,
-                            done ? exposureAnchor : nullptr, absolute);
+        writeOk = writeFilm(outPath.c_str(), comp, 1.0, tone, /*quiet*/preview,
+                            done ? exposureAnchor : nullptr);
         if (wantCheckpoint && !writeCompositeCheckpoint(outPath, acc, guard))
             std::fprintf(stderr, "[checkpoint] could not write %s\n",
                          checkpointPath(outPath).c_str());
@@ -20868,7 +21099,7 @@ static int runCompositeProgressive(
             if (wantSave) {
                 persist(comp, done);
                 lastSave = clk::now();
-                if (preview) ansiPreview(comp, 1.0, manualExposure, st);
+                if (preview) ansiPreview(comp, 1.0, tone, st);
                 else { std::printf("%s\n", st); std::fflush(stdout); }
             }
             if (wantWin) {
@@ -20882,7 +21113,7 @@ static int runCompositeProgressive(
                 ls.photonRate = (budgeted || acc.N < endN) ? phRate : 0.0;
                 ls.sppRate = sppRate;
                 ls.noisePct = noisePct; ls.noiseTarget = noiseTarget; ls.why = why;
-                liveWindowUpdate(comp, 1.0, manualExposure, absolute, liveStatusText(ls).c_str(), done);
+                liveWindowUpdate(comp, 1.0, tone, liveStatusText(ls).c_str(), done);
             }
         }
         if (done) break;
@@ -21311,11 +21542,13 @@ static bool vramPreflight(char m, const std::function<GpuRoute()>& routeOf, size
 }
 #endif
 
+// `tone` is the camera's (FilmTone): its exposure compensation, its knee, and the scene's absolute
+// exposure, which every image of this render is developed with.
 static int runRender(const Scene& scene, const Camera& cam, char mode,
                      long long N, int res, int resY, long long spp, int nThreads,
                      const char* device, bool diffraction,
                      const char* lightLabel, const std::string& outPath,
-                     double manualExposure = 0.0,
+                     const FilmTone& tone,
                      double timeBudgetSec = 0.0, bool resume = false,
                      bool wantCheckpointFlag = false, bool runForever = false,
                      bool preview = false, double intervalSec = 15.0,
@@ -21790,7 +22023,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         // resumable .ftbuf sidecar; -resume continues it. The film is a SUM over spp.
         const bool ckpt = resume || wantCheckpointFlag ||
                           timeBudgetSec > 0.0 || noiseTarget > 0.0 || runForever;
-        return runSppProgressive(outPath, spp, manualExposure, exposureAnchor, scene.absolute,
+        return runSppProgressive(outPath, spp, tone, exposureAnchor,
                                  timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                  renderChunked, res, resY, resume, ckpt,
                                  checkpointGuard(scene, mode, res, resY, &cam), mode);
@@ -21823,8 +22056,10 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         // which ignored -o entirely and scattered output into the repo root.
         const std::string vFwd = pathWithSuffix(outPath, "_forward");
         const std::string vBk  = pathWithSuffix(outPath, "_backward");
-        writeFilm(vFwd.c_str(), fwd, (double)N);
-        writeFilm(vBk.c_str(),  ref, (double)spp);
+        // Each at its own auto-exposure, whatever the camera's exposure: two estimates to compare.
+        const FilmTone vTone{0.0, tone.knee, false};
+        writeFilm(vFwd.c_str(), fwd, (double)N, vTone);
+        writeFilm(vBk.c_str(),  ref, (double)spp, vTone);
         return 0;
     }
 
@@ -21866,7 +22101,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         // resumable .ftbuf sidecar; -resume continues it. The film is a SUM over spp.
         const bool ckpt = resume || wantCheckpointFlag ||
                           timeBudgetSec > 0.0 || noiseTarget > 0.0 || runForever;
-        return runSppProgressive(outPath, spp, manualExposure, exposureAnchor, scene.absolute,
+        return runSppProgressive(outPath, spp, tone, exposureAnchor,
                                  timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                  renderChunked, res, resY, resume, ckpt,
                                  checkpointGuard(scene, mode, res, resY, &cam), mode);
@@ -22066,7 +22301,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         BatchCache& jlc = (shareFrozen || shareEpochs) ? *batch : jlocal;
         BeamMap&       bmap = jlc.bmap;
         bdpt::SurfMap& smap = jlc.smap;
-        StageProgress stageProg = makeStageProgress(res, resY);
+        StageProgress stageProg = makeStageProgress(res, resY, [&tone] { return tone; });
         // Hoisted out of the build below because epoch 0 DECIDES the map size and every later
         // epoch reuses that decision: re-running the budget pilot per refresh would pay for it
         // over and over and let the subpath count wander between realizations for no benefit.
@@ -23115,7 +23350,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         };
         const bool ckpt = resume || wantCheckpointFlag ||
                           timeBudgetSec > 0.0 || noiseTarget > 0.0 || runForever;
-        return runSppProgressive(outPath, spp, manualExposure, exposureAnchor, scene.absolute,
+        return runSppProgressive(outPath, spp, tone, exposureAnchor,
                                  timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                  renderChunked, res, resY, resume, ckpt,
                                  checkpointGuard(scene, mode, res, resY, &cam), mode);
@@ -23147,7 +23382,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         auto tp0 = std::chrono::steady_clock::now();
         // The deposit and the builds run before a single pixel exists, so the sample-driven
         // progress the gather reports below cannot cover them. StageProgress does.
-        StageProgress stageProg = makeStageProgress(res, resY);
+        StageProgress stageProg = makeStageProgress(res, resY, [&tone] { return tone; });
         liveWindowPlaceholder(res, resY, "tracing photons\xE2\x80\xA6");
         long long nAimed = 0;
         const caim::AimMap aimMap = buildAimMap(scene, N, nAimed, "mode M:");
@@ -23459,7 +23694,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             const auto tM0 = std::chrono::steady_clock::now();
             const bool mCkpt = resume || wantCheckpointFlag ||
                                timeBudgetSec > 0.0 || noiseTarget > 0.0 || runForever;
-            const auto out = runSppProgressive(outPath, spp, manualExposure, exposureAnchor, scene.absolute,
+            const auto out = runSppProgressive(outPath, spp, tone, exposureAnchor,
                                          timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                          renderChunked, res, resY, resume, mCkpt,
                                          checkpointGuard(scene, mode, res, resY, &cam), mode);
@@ -23518,8 +23753,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                         }
                         return disp;
                     };
-                    int rc = runSppProgressive(outPath, spp, manualExposure, exposureAnchor,
-                                               scene.absolute, timeBudgetSec, noiseTarget,
+                    int rc = runSppProgressive(outPath, spp, tone, exposureAnchor,
+                                               timeBudgetSec, noiseTarget,
                                                runForever, intervalSec, preview,
                                                renderChunked, res, resY);
                     return rc;   // sessHold ends the session
@@ -23553,7 +23788,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             }
             return disp;
         };
-        return runSppProgressive(outPath, spp, manualExposure, exposureAnchor, scene.absolute,
+        return runSppProgressive(outPath, spp, tone, exposureAnchor,
                                  timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                  renderChunked, res, resY);
     }
@@ -23623,8 +23858,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                         }
                         return disp;
                     };
-                    int rc = runSppProgressive(outPath, spp, manualExposure, exposureAnchor,
-                                               scene.absolute, timeBudgetSec, noiseTarget,
+                    int rc = runSppProgressive(outPath, spp, tone, exposureAnchor,
+                                               timeBudgetSec, noiseTarget,
                                                runForever, intervalSec, preview,
                                                renderChunked, res, resY);
                     return rc;
@@ -23661,7 +23896,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             }
             return disp;
         };
-        return runSppProgressive(outPath, spp, manualExposure, exposureAnchor, scene.absolute,
+        return runSppProgressive(outPath, spp, tone, exposureAnchor,
                                  timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                  renderChunked, res, resY);
     }
@@ -23675,7 +23910,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         const bool ckpt = resume || wantCheckpointFlag ||
                           timeBudgetSec > 0.0 || noiseTarget > 0.0 || runForever;
         return runCompositeProgressive(scene, cam, res, resY, N, spp, nThreads, diffraction,
-                                       useGpu, wavefront, outPath, manualExposure, exposureAnchor,
+                                       useGpu, wavefront, outPath, tone, exposureAnchor,
                                        timeBudgetSec, noiseTarget, runForever, intervalSec, preview,
                                        resume, ckpt, checkpointGuard(scene, mode, res, resY, &cam));
     }
@@ -23708,10 +23943,10 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     auto writeOut = [&](bool announceCheckpoint, bool quiet = false, bool useAnchor = true) {
         Film disp = acc.film;                        // display copy (+ direct sky view)
         if (useCamera && !forwardCatch) addEnvBackground(disp, scene, cam, acc.N, sky);
-        writeOk = writeFilm(outPath.c_str(), disp, (double)acc.N, manualExposure, quiet,
-                  useAnchor ? exposureAnchor : nullptr, scene.absolute);
+        writeOk = writeFilm(outPath.c_str(), disp, (double)acc.N, tone, quiet,
+                  useAnchor ? exposureAnchor : nullptr);
         if (wantCheckpoint) {
-            if (writeCheckpoint(outPath, acc, guard, mode)) {
+            if (writeCheckpoint(outPath, acc, guard, mode, tone)) {
                 if (announceCheckpoint)
                     std::printf("[checkpoint] wrote %s (%lld photons) — rerun with -resume to continue\n",
                                 checkpointPath(outPath).c_str(), acc.N);
@@ -23853,7 +24088,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                     Film disp = acc.film;
                     if (useCamera && !forwardCatch) addEnvBackground(disp, scene, cam, acc.N, sky);
                     if (wantSave) {
-                        if (preview) ansiPreview(disp, (double)acc.N, manualExposure, st);
+                        if (preview) ansiPreview(disp, (double)acc.N, tone, st);
                         else { std::printf("%s\n", st); std::fflush(stdout); }
                     }
                     if (wantWin) {
@@ -23864,7 +24099,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                         ls.photonRate = phRate;
                         ls.batches = chunkFixed ? -1 : batches;
                         ls.noisePct = noisePct; ls.noiseTarget = chunkFixed ? 0.0 : noiseTarget; ls.why = why;
-                        liveWindowUpdate(disp, (double)acc.N, manualExposure, scene.absolute,
+                        liveWindowUpdate(disp, (double)acc.N, tone,
                                          liveStatusText(ls).c_str(), done);
                         liveWindowNotePaintCost(     // env composite is part of the repaint
                             std::chrono::duration<double>(clk::now() - tPrep).count());
@@ -24665,7 +24900,9 @@ static void printHelp(const char* prog) {
 "\n"
 "Utilities (exit after running):\n"
 "  -topng|-convert <in> <out.png> [-ev <c>]   convert .ppm/.ftbuf to PNG\n"
-"                        (-ev re-develops a .ftbuf brighter/darker, no re-render;\n"
+"                        (a .ftbuf develops as its render did: the exposure, knee\n"
+"                         and absolute exposure it records; -ev and -shoulder replace\n"
+"                         theirs. -ev re-develops it brighter/darker, no re-render;\n"
 "                         -exposure-anchor <v|file> re-develops a whole flickering\n"
 "                         sequence through one shared anchor, also no re-render;\n"
 "                         -denoise and its knobs filter a .ftbuf's chroma first)\n"
@@ -24723,8 +24960,6 @@ static int run(int argc, char** argv) {
     g_modeSppD = 1.0; g_modeSppJ = 1.0; g_modeSppCli = false;
     // And a flag a shot's frame passes for itself (runServe's `frame` requests): the next frame's own, or none.
     g_frameLabelCli.clear();
-    // The tone shoulder each camera sets before it renders; -topng sets its own below.
-    g_toneShoulder = kToneShoulderDefault;
     // Normalize GNU-style double-dash options to the single-dash spellings the parser
     // uses, so EVERY flag accepts either form (`--window` == `-window`, `--beams` ==
     // `-beams`, etc.). We simply advance the pointer past one leading dash for any token
@@ -24776,20 +25011,21 @@ static int run(int argc, char** argv) {
         // re-developed through ONE anchor (see ExposureAnchorFile).
         // The denoiser's flags work here too: it runs in filmToLinear, which a .ftbuf is
         // developed through. Anything else is refused rather than dropped.
-        double convExp = 0.0;   // <=0 = plain p99 auto-exposure
+        std::optional<double> convExp;     // -ev: replaces the checkpoint's exposure compensation
         std::string convAnchorArg;
         // -oidn-guides <stem>: the guides a render saved with -oidn-write-guides
         // (<stem>.albedo.pfm, <stem>.normal.pfm). There is no camera here to render them from.
         std::string convGuideStem;
-        // -shoulder: the highlight knee to develop with. A .ftbuf records no camera's film, so a
-        // scene's `film { shoulder }` is the caller's to repeat here; without it, the default.
-        bool convShoulderGiven = false;
+        // -shoulder: the highlight knee to develop with, replacing the one the checkpoint recorded
+        // (the render's: its film's, or its -shoulder).
+        std::optional<double> convKnee;
         for (int i = 4; i < argc; ++i) {
             if ((!std::strcmp(argv[i], "-exposure") || !std::strcmp(argv[i], "-ev")) && i + 1 < argc)
                 convExp = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "-shoulder") && i + 1 < argc) {
-                if (!parseShoulderArg("-topng: -shoulder", argv[++i], g_toneShoulder)) return 2;
-                convShoulderGiven = true;
+                double k = 0.0;
+                if (!parseShoulderArg("-topng: -shoulder", argv[++i], k)) return 2;
+                convKnee = k;
             }
             else if (!std::strcmp(argv[i], "-exposure-anchor") && i + 1 < argc)
                 convAnchorArg = argv[++i];
@@ -24844,10 +25080,10 @@ static int run(int argc, char** argv) {
             std::printf("[oidn] -topng has no camera to render guides from: denoising the colour "
                         "alone (pass -oidn-guides <stem> for a render's saved guides)\n");
         }
-        if (convExp > 0.0 && isPpm)
+        if (convExp && isPpm)
             std::fprintf(stderr, "warning: -ev ignored for a .ppm input (already 8-bit sRGB); "
                                  "it only applies to a .ftbuf's linear film\n");
-        if (convShoulderGiven && isPpm)
+        if (convKnee && isPpm)
             std::fprintf(stderr, "warning: -shoulder ignored for a .ppm input (already 8-bit sRGB); "
                                  "it only applies to a .ftbuf's linear film\n");
         if (!convAnchorArg.empty() && isPpm)
@@ -24855,7 +25091,7 @@ static int run(int argc, char** argv) {
                                  "8-bit sRGB); it only applies to a .ftbuf's linear film\n");
         ExposureAnchorFile convAnchor;
         convAnchor.resolve(convAnchorArg);
-        int convRc = convertToPng(argv[2], argv[3], convExp,
+        int convRc = convertToPng(argv[2], argv[3], convExp, convKnee,
                                   convAnchorArg.empty() ? nullptr : &convAnchor.value);
         if (convRc == 0) convAnchor.save(convAnchor.value);
         return convRc;
@@ -27135,6 +27371,8 @@ static int run(int argc, char** argv) {
         if (shoulderCli > 0.0) return shoulderCli;
         return (cs && cs->shoulder > 0.0) ? cs->shoulder : kToneShoulderDefault;
     };
+    // The tone (FilmTone) every image of camera `rc` is developed with, and its checkpoint records.
+    auto toneOf = [&](const RenderCam& rc) { return FilmTone{rc.exposure, rc.shoulder, scene.absolute}; };
     // `-camera <path base>` (with or without -frames) picked a path's frames -- frames of a
     // camera_path/curve/orbit, not stills whose names merely share the prefix. Each frame
     // is then written under its own name in the path's directory (outFor) even when only ONE is
@@ -28482,9 +28720,9 @@ static int run(int argc, char** argv) {
             }
             const bool autoExp = !scene.absolute;   // per-frame auto-exposure while navigating
             // The seed camera's tone-map knee, for every frame of the session: the raster frames
-            // take it as a parameter, the traced ones (mode W, path-trace) through filmToRgb8.
+            // take it as a parameter, the traced ones (mode W, path-trace) in their FilmTone.
             const double shoulder = rc0.shoulder;
-            g_toneShoulder = shoulder;
+            const FilmTone traceTone{ev, shoulder, scene.absolute};
             // Unified fly-camera state: an eye position and a normalized look direction
             // `fwd` (no separate orientation target — you always travel where you look).
             // The world up is fixed (no roll), so mouse-look is a yaw about worldUp plus a
@@ -30337,7 +30575,7 @@ static int run(int argc, char** argv) {
                                                  0, /*forceWhitted*/true);
                         traceAnchor = 0.0;                     // recompute the anchor for this pose
                         std::vector<uint8_t> small =
-                            filmToRgb8(cf, 1.0, ev, scene.absolute, &traceAnchor);
+                            filmToRgb8(cf, 1.0, traceTone, &traceAnchor);
                         wImg.assign((size_t)VW * VH * 3, 0);   // nearest-neighbour up to full size
                         for (int y = 0; y < VH; ++y) {
                             const int sy = std::min(ch - 1, y * ch / VH);
@@ -30374,7 +30612,7 @@ static int run(int argc, char** argv) {
                         std::memcpy(bf.xyz.data(), &wFilm.xyz[(size_t)y0 * VW],
                                     sizeof(Vec3) * (size_t)VW * (y1 - y0));
                         std::vector<uint8_t> bimg =
-                            filmToRgb8(bf, (double)(wPass + 1), ev, scene.absolute, &traceAnchor);
+                            filmToRgb8(bf, (double)(wPass + 1), traceTone, &traceAnchor);
                         for (int r = 0; r < y1 - y0; ++r) {
                             // bimg row r is film row (y1-1-r); the shown image has film row f at
                             // image row VH-1-f.
@@ -30460,8 +30698,8 @@ static int run(int argc, char** argv) {
                         if (backwardRGBSessionSamples(traceSess) < kTraceCapSpp) {
                             long long traceSpp = backwardRGBSessionAccumulate(traceSess, kTraceBatchSpp, /*diffraction*/false);
                             backwardRGBSessionDownload(traceSess, traceFilm);
-                            std::vector<uint8_t> img = filmToRgb8(traceFilm, (double)traceSpp, ev,
-                                                                  scene.absolute, &traceAnchor);
+                            std::vector<uint8_t> img = filmToRgb8(traceFilm, (double)traceSpp, traceTone,
+                                                                  &traceAnchor);
                             drawOverlay(c, VW, VH, img);
                             g_liveWin->update(VW, VH, img);
                             g_windowBackend = gpuBackend;   // the PV_PT session is a CUDA one
@@ -31434,7 +31672,6 @@ static int run(int argc, char** argv) {
             : frameLabel(toRender[idx[0]], 1, idx.size()) + " shown; all " + std::to_string(nc) +
               " render at once";
         g_windowFrame = sharedFrame;
-        g_toneShoulder = toRender[idx[0]].shoulder;   // ... and its tone curve (writeOut sets each camera's)
 
 #ifdef HAVE_CUDA
         bool accFresh = true;   // do host acc[]/accE match the device accumulators?
@@ -31531,16 +31768,15 @@ static int run(int argc, char** argv) {
                 std::unique_ptr<GuideScope> guides;
                 if (final && (g_oidn || g_writeAovs))
                     guides = std::make_unique<GuideScope>(scene, rc.cam, rc.res, rc.resY, groupMode, op);
-                g_toneShoulder = rc.shoulder;
-                if (!writeFilm(op.c_str(), disp, (double)accN, rc.exposure, quiet, nullptr, scene.absolute))
+                if (!writeFilm(op.c_str(), disp, (double)accN, toneOf(rc), quiet, nullptr))
                     sharedWriteFail = true;
                 if (wantCheckpoint) {
                     Checkpoint ck; ck.film = acc[c]; ck.N = accN; ck.energy = accE;
-                    if (!writeCheckpoint(op, ck, checkpointGuard(scene, groupMode, rxs[c], rys[c], &cams[c]), groupMode))
+                    if (!writeCheckpoint(op, ck, checkpointGuard(scene, groupMode, rxs[c], rys[c], &cams[c]), groupMode,
+                                         toneOf(rc)))
                         std::fprintf(stderr, "[checkpoint] could not write %s\n", checkpointPath(op).c_str());
                 }
             }
-            g_toneShoulder = toRender[idx[0]].shoulder;   // the window and -preview show camera 0
         };
 
         using clk = std::chrono::steady_clock;
@@ -31648,7 +31884,7 @@ static int run(int argc, char** argv) {
                         Film disp = acc[0];
                         addEnvBackground(disp, scene, toRender[idx[0]].cam, accN, skies[0]);
                         if (wantSave) {
-                            if (preview) ansiPreview(disp, (double)accN, toRender[idx[0]].exposure, st);
+                            if (preview) ansiPreview(disp, (double)accN, toneOf(toRender[idx[0]]), st);
                             else { std::printf("%s\n", st); std::fflush(stdout); }
                         }
                         if (wantWin) {
@@ -31660,8 +31896,8 @@ static int run(int argc, char** argv) {
                             ls.batches = chunkFixed ? -1 : batches;   // same fields as the single-camera loop
                             ls.noisePct = noisePct; ls.noiseTarget = chunkFixed ? 0.0 : noiseTarget; ls.why = why;
                             g_windowFrame = sharedFrame;
-                            liveWindowUpdate(disp, (double)accN, toRender[idx[0]].exposure,
-                                             scene.absolute, liveStatusText(ls).c_str(), done);
+                            liveWindowUpdate(disp, (double)accN, toneOf(toRender[idx[0]]),
+                                             liveStatusText(ls).c_str(), done);
                             // Charge the sync + env composite to the repaint budget too.
                             liveWindowNotePaintCost(
                                 std::chrono::duration<double>(clk::now() - tPrep).count());
@@ -31729,9 +31965,6 @@ static int run(int argc, char** argv) {
         // serve every frame; each gathered frame stamps its own label.
         g_windowFrame   = (idx.size() == 1) ? frameLabel(toRender[idx[0]], std::max(1, apartNo), std::max(1, apartOf))
                                             : std::string();
-        // The tone curve of the frame being gathered: the first now, each next one as the one
-        // before it is written (both branches below).
-        g_toneShoulder  = toRender[idx[0]].shoulder;
         double radius = (g_pmRadiusAbs > 0.0) ? g_pmRadiusAbs
                                               : scene.sceneRadius * g_pmRadiusFactor;
         // Photon beams (the view-independent volume cache). Decided — and warned about —
@@ -31821,9 +32054,10 @@ static int run(int argc, char** argv) {
                 SppProgress liveProg;
                 auto gStart = std::chrono::steady_clock::now();
                 size_t gatherFrame = 0;
-                // Hoisted out of the `if` below because the gather's StageProgress needs it
-                // too, to tone-map the partial-film preview exactly as the live view does.
-                const double liveExp = toRender[idx[0]].exposure;
+                // The tone of the frame being gathered (gatherFrame, which writeFrame advances), for
+                // the live view below and the gather's StageProgress, which tone-maps its partial film
+                // exactly as the live view does.
+                const auto gatherTone = [&] { return toneOf(toRender[idx[std::min(gatherFrame, idx.size() - 1)]]); };
                 // `-preview` DRIVES THIS PATH TOO (0.297.0). The ANSI thumbnail was listed as belonging to
                 // the single-camera driver, which is not true: the shared FORWARD group already draws
                 // one from its own accumulator (see the `preview || wantWin` block in runSharedGroup).
@@ -31840,17 +32074,16 @@ static int run(int argc, char** argv) {
                     // One meter for the group: a new frame's spp drops, which restarts it.
                     auto gMeter = std::make_shared<TrailingRate>();
                     gMeter->start(0.0, 0.0);
-                    liveProg.report = [&, liveExp, lastEcho, gMeter](const Film& f, long long sppDone, bool fin) -> bool {
+                    liveProg.report = [&, lastEcho, gMeter](const Film& f, long long sppDone, bool fin) -> bool {
                         const auto now = std::chrono::steady_clock::now();
                         const double el = std::chrono::duration<double>(now - gStart).count();
                         const size_t gf = std::min(gatherFrame, idx.size() - 1);
                         const std::string st = pmGatherStatus(
                             f, sppDone, spp, frameLabel(toRender[idx[gf]], gf + 1, idx.size()), N, el,
                             gMeter->add(el, (double)sppDone));
-                        g_toneShoulder = toRender[idx[gf]].shoulder;   // the frame on screen's curve
                         if (g_showWindow)
-                            liveWindowUpdate(f, (double)sppDone, liveExp, scene.absolute, st.c_str(), fin);
-                        if (preview) ansiPreview(f, (double)sppDone, liveExp, st.c_str());
+                            liveWindowUpdate(f, (double)sppDone, gatherTone(), st.c_str(), fin);
+                        if (preview) ansiPreview(f, (double)sppDone, gatherTone(), st.c_str());
                         if (lastEcho->time_since_epoch().count() == 0 ||
                             std::chrono::duration<double>(now - *lastEcho).count() >= 30.0) {
                             if (g_windowFrame.empty()) std::printf("[camera] %s\n", st.c_str());
@@ -31868,13 +32101,11 @@ static int run(int argc, char** argv) {
                 // window), and passing it is also what CHUNKS the device deposit — which
                 // changes the RNG realization, so gating it on `-window` would make the same
                 // command produce a different image depending on whether anyone was looking.
-                // The exposure/absolute pair is what lets the GATHER phase hand back a
-                // partially-filled film to draw (see StageProgress::report's `partial`)
-                // rather than a placeholder — it has to tone-map it the same way the
-                // per-chunk live view above does, or the image would jump when the first
-                // complete chunk takes over.
-                StageProgress stageProg = makeStageProgress(titleWg, titleHg, liveExp,
-                                                            scene.absolute);
+                // The tone is what lets the GATHER phase hand back a partially-filled film to
+                // draw (see StageProgress::report's `partial`) rather than a placeholder — it has
+                // to tone-map it the same way the per-chunk live view above does, or the image
+                // would jump when the first complete chunk takes over.
+                StageProgress stageProg = makeStageProgress(titleWg, titleHg, gatherTone);
                 // Write each frame to disk the instant its gather completes (crash-safe
                 // incremental output, same as the CPU mode-M path below): a flythrough of
                 // hundreds of frames can run for many minutes, and batching every write to
@@ -31925,20 +32156,17 @@ static int run(int argc, char** argv) {
                         if (sppDone < spp && !midEpoch)
                             std::printf("[camera] '%s' stopped at %lld / %lld spp — writing "
                                         "what gathered.\n", rc.name.c_str(), sppDone, spp);
-                        g_toneShoulder = rc.shoulder;
-                        if (!writeFilm(op.c_str(), f, (double)sppDone, rc.exposure, false, anchor, scene.absolute))
+                        if (!writeFilm(op.c_str(), f, (double)sppDone, toneOf(rc), false, anchor))
                             sharedWriteFail = true;
                         if (!midEpoch) {
                             guidesFor((size_t)k + 1);
                             gatherFrame = (size_t)k + 1;
                             // Label the next frame now: the device draws its first spp through
-                            // StageProgress, which reads the frame field but never stamps it --
-                            // and tone-maps it, so it takes the next frame's curve too.
-                            if (gatherFrame < idx.size()) {
+                            // StageProgress, which reads the frame field but never stamps it (its
+                            // tone it takes from gatherFrame, gatherTone).
+                            if (gatherFrame < idx.size())
                                 g_windowFrame = frameLabel(toRender[idx[gatherFrame]],
                                                            gatherFrame + 1, idx.size());
-                                g_toneShoulder = toRender[idx[gatherFrame]].shoulder;
-                            }
                         }
                         return g_stopRequested != 0;   // window closed / Ctrl-C -> stop after this frame
                     };
@@ -32340,7 +32568,9 @@ static int run(int argc, char** argv) {
         // from a wedged one. `liveWindowPlaceholder` re-titles an existing window and creates
         // one only if the meter above did not.
         const int titleW = toRender[idx[0]].res, titleH = toRender[idx[0]].resY;
-        StageProgress stageProg = makeStageProgress(titleW, titleH);
+        // Its phases (the deposit, the builds) come before any frame is gathered: the first frame's tone.
+        const FilmTone firstTone = toneOf(toRender[idx[0]]);
+        StageProgress stageProg = makeStageProgress(titleW, titleH, [firstTone] { return firstTone; });
         if (!mapLoaded) {
             liveWindowPlaceholder(titleW, titleH, "tracing photons\xE2\x80\xA6");
             // ... and, since 0.199.4, with a photon COUNT and an ETA in it rather than a
@@ -32389,7 +32619,7 @@ static int run(int argc, char** argv) {
             // the whole flythrough or abruptly terminating a live render mid-gather.
             if (g_stopRequested) break;
             const RenderCam& rc = toRender[idx[k]];
-            g_toneShoulder = rc.shoulder;   // its live repaints and its write
+            const FilmTone tone = toneOf(rc);   // its live repaints and its write
             // -oidn: this frame's guides, for its live repaints and its write (as runRender's).
             const GuideScope guideScope(scene, rc.cam, rc.res, rc.resY, 'M', outFor(rc.name));
             // Drive the live window, exactly as the GPU branch above does with its own
@@ -32415,11 +32645,10 @@ static int run(int argc, char** argv) {
             TrailingRate fMeter;          // this frame's gather rate
             fMeter.start(0.0, 0.0);
             if (g_showWindow) {
-                const double liveExp = rc.exposure;
-                liveProg.report = [&, liveExp](const Film& pf, long long sppDone, bool fin) -> bool {
+                liveProg.report = [&](const Film& pf, long long sppDone, bool fin) -> bool {
                     const double el = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - gStart).count();
-                    liveWindowUpdate(pf, (double)sppDone, liveExp, scene.absolute,
+                    liveWindowUpdate(pf, (double)sppDone, tone,
                         pmGatherStatus(pf, sppDone, spp, frameLabel(rc, k + 1, idx.size()), N, el,
                                        fMeter.add(el, (double)sppDone)).c_str(), fin);
                     return g_stopRequested != 0;   // window closed / -stop -> stop after this chunk
@@ -32444,7 +32673,7 @@ static int run(int argc, char** argv) {
                 std::printf("[camera] '%s' (mode M, %dx%d) -> %s\n",
                             rc.name.c_str(), rc.res, rc.resY, op.c_str());
             double* anchor = (rc.expGroup >= 0) ? &expAnchors[rc.expGroup] : nullptr;
-            if (!writeFilm(op.c_str(), f, (double)spp, rc.exposure, false, anchor, scene.absolute))
+            if (!writeFilm(op.c_str(), f, (double)spp, tone, false, anchor))
                 sharedWriteFail = true;
         }
         noteFinishReason(g_stopRequested ? "stopped early" : "all frames gathered");
@@ -32496,10 +32725,9 @@ static int run(int argc, char** argv) {
         // Name the frame in the title bar (frameLabel). runRender stamps the mode itself; the
         // frame is the flight loop's to know.
         g_windowFrame = frameLabel(rc, ri + 1, restIdx.size());
-        g_toneShoulder = rc.shoulder;   // every image runRender makes of this camera: writes, window, -preview
         double* anchor = (rc.expGroup >= 0) ? &expAnchors[rc.expGroup] : nullptr;
         int rv = runRender(scene, rc.cam, rc.mode, N, rc.res, rc.resY, spp, nThreads,
-                           device, diffraction, lightLabel, outFor(rc.name), rc.exposure,
+                           device, diffraction, lightLabel, outFor(rc.name), toneOf(rc),
                            timeBudgetSec, resume, wantCheckpointFlag, runForever,
                            preview, intervalSec, noiseTarget, wavefront, anchor, rgbBackward,
                            &batchCache);
@@ -32966,6 +33194,9 @@ static int runBakeElastic(int argc, char** argv, int at) {
 //   none   the frames as they are
 // Every frame's PNG is developed at one exposure -- `-exposure <e>`, the multiplier the PNG's sRGB
 // encoding sees, or else the first frame's auto-exposure -- so the shot cannot flicker through it.
+// Each frame is developed with the tone its render recorded beside its PFM (readToneNote): its
+// highlight knee, which `-shoulder` replaces, and, without `-exposure`, its exposure compensation
+// on that auto-exposure or its absolute exposure.
 // `-passes`, `-alpha` and `-clamp` override svgf's tuned SvgfOptions; -oidn-quality and
 // -oidn-device set oidn's; any other option is refused.
 
@@ -33010,6 +33241,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
         return 2;
     }
     double exposure = 0.0;
+    std::optional<double> kneeCli;   // -shoulder: replaces each frame's recorded knee
     temporal::SvgfOptions so;
     for (int i = at + 6; i < argc; ++i) {
         const auto num = [&](double lo, double hi, double& v) {
@@ -33030,7 +33262,9 @@ static int runDenoiseShot(int argc, char** argv, int at) {
                 std::fprintf(stderr, "error: -denoise-shot: -shoulder takes a knee in (0, 1), or `off`\n");
                 return 2;
             }
-            if (!parseShoulderArg("-denoise-shot: -shoulder", argv[++i], g_toneShoulder)) return 2;
+            double k = 0.0;
+            if (!parseShoulderArg("-denoise-shot: -shoulder", argv[++i], k)) return 2;
+            kneeCli = k;
         } else if (!std::strcmp(argv[i], "-passes")) {
             if (!num(0, 10, v)) return 2;
             so.iterations = (int)v;
@@ -33160,12 +33394,23 @@ static int runDenoiseShot(int argc, char** argv, int at) {
             lin.resize(N);
             for (size_t i = 0; i < N; ++i) lin[i] = Vec3{col[3 * i], col[3 * i + 1], col[3 * i + 2]};
         }
+        // The frame's recorded tone (none: the defaults). -exposure fixes the multiplier itself, so
+        // it takes neither the compensation nor the absolute gain; -shoulder replaces the knee.
+        FilmTone tone;
+        err.clear();
+        if (!readToneNote(pfmPathFor(in), tone, err) && !err.empty()) {
+            std::fprintf(stderr, "error: -denoise-shot: %s\n", err.c_str());
+            return 2;
+        }
+        if (exposure > 0.0) { tone.expComp = 0.0; tone.absolute = false; }
+        if (kneeCli) tone.knee = *kneeCli;
         Film shape;
         shape.resX = w; shape.resY = h;
         double eAuto = 0.0, used = 0.0;
-        const std::vector<uint8_t> img = filmToRgb8(shape, 1.0, 0.0, /*absolute*/false, &anchor, &eAuto,
+        const std::vector<uint8_t> img = filmToRgb8(shape, 1.0, tone, &anchor, &eAuto,
                                                     &used, nullptr, nullptr, &lin);
-        if (!writeImage(out, w, h, img) || !writePfm(pfmPathFor(out), w, h, lin)) {
+        if (!writeImage(out, w, h, img) || !writePfm(pfmPathFor(out), w, h, lin) ||
+            !writeToneNote(pfmPathFor(out), tone)) {
             std::fprintf(stderr, "error: -denoise-shot: could not write %s\n", out.c_str());
             return 2;
         }

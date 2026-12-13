@@ -7100,10 +7100,9 @@ std::vector<uint8_t> renderIsoPreviewCuda(const Scene& scene, const Camera& cam,
         emis[i]  = ef[i];
     }
     const double expComp = (exposure > 0.0) ? exposure : 1.0;
-    const Vec3 kMilkColor{0.52, 0.55, 0.60};             // unused (seeThrough=false)
-    std::vector<uint8_t> out =
+    std::vector<uint8_t> out =   // the milk tint is unused here (seeThrough=false)
         raster::exposeAndEncode(accum, zf, emis, W, H, nThreads, expComp, autoExpose,
-                                lockAnchor, /*seeThrough=*/false, {}, {}, kMilkColor, shoulder);
+                                lockAnchor, /*seeThrough=*/false, {}, {}, raster::kMilkColor, shoulder);
     // D2H copies + the host tone map. Named into a local first so this lap covers
     // exposeAndEncode -- returning its result directly would leave that cost untimed
     // and silently inflate whatever the caller measures around this function.

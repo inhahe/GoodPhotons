@@ -3391,7 +3391,7 @@ camera "cam" {
 | `format <name>` | named sensor → physical mm (see §14.3); `size` overrides it |
 | `size <Wmm> <Hmm>` | explicit physical sensor in millimetres |
 | `iso` / `shutter` / `exposure` | exposure *compensation* on top of auto-exposure: `comp = exposure·(iso/100)·shutter` |
-| `shoulder <k\|off>` | the tone map's highlight knee (since 0.475.0): above `k` a pixel's brightest exposed channel rolls off toward white, the whole pixel scaled so it keeps its hue, instead of clipping; at or below it nothing changes. `k` is above 0 and below 1; `off` (or `1`) is the plain clip. Default 0.9. The command line's `-shoulder` wins over every camera's. Only the 8-bit image sees it, not `-hdr`'s PFM (REFERENCE.md, *Output*) |
+| `shoulder <k\|off>` | the tone map's highlight knee (since 0.475.0): above `k` a pixel's brightest exposed channel rolls off toward white, the whole pixel scaled so it keeps its hue, instead of clipping; at or below it nothing changes. `k` is above 0 and below 1; `off` (or `1`) is the plain clip. Default 0.9. The command line's `-shoulder` wins over every camera's. Only the 8-bit image sees it, not `-hdr`'s PFM, but the `.ftbuf` checkpoint and a note beside the PFM record it, with the film's `exposure`, so `-topng` and `-denoise-shot` re-develop the camera's frames with it (since 0.475.2; REFERENCE.md, *Output*) |
 
 ### 14.3 Film formats
 `full-frame`/`35mm`/`135`/`ff`, `half-frame`, `super35`/`s35`, `academy`,

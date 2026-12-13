@@ -19,13 +19,14 @@ modification time says):
           loom resumes a sequence by them (`render_range(skip_existing=True)`) and re-develops
           its exposure from them, so they stay until the frames rule takes the sequence.
   pfm     A `-hdr` sidecar under png/ or gallery/ older than --days: a .pfm beside the image (or
-          checkpoint) of the same stem, written for a comparison that has since been made. A
-          .pfm alone is an input (an environment map, a reference) and stays; a numbered
-          sequence's go with its frames, since a sequence is graded from them
-          (tools/grade_hdr.py) until its video is made.
+          checkpoint) of the same stem, written for a comparison that has since been made, with
+          the `.tone.txt` note beside it (how the image was developed from it). A .pfm alone is
+          an input (an environment map, a reference) and stays; a numbered sequence's go with its
+          frames, since a sequence is graded from them (tools/grade_hdr.py) until its video is
+          made.
   frames  The numbered frames under png/ (`<name>000.png` ..., at least 8 of them) of a set
-          already assembled into a video beside them, with each frame's .ftbuf, .pfm, .ppm and
-          .jpg -- at any age. The video must have been modified after every frame was written
+          already assembled into a video beside them, with each frame's .ftbuf, .pfm (and its
+          .tone.txt note), .ppm and .jpg -- at any age. The video must have been modified after every frame was written
           (its modification time: a copy of an old video is as old as its content) and either be named for
           the set (`<name>.mp4` for `<name>000.png`) and hold at least as many frames, or be
           beside no other set and hold exactly as many (a flyby's own directory, whose video
@@ -103,7 +104,7 @@ DUMP_EXT = {".txt", ".csv", ".json", ".html"}
 SCRAPS_DATA_SIZE = 1 * MB
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".ppm")   # what `-o` writes, beside which `-hdr` puts a .pfm
 VIDEO_EXT = {".gif", ".mp4", ".webm", ".mov", ".avi", ".mkv"}
-FRAME_SIBLINGS = (".png.ftbuf", ".pfm", ".ppm", ".jpg")
+FRAME_SIBLINGS = (".png.ftbuf", ".pfm", ".tone.txt", ".ppm", ".jpg")
 MIN_FRAMES = 8
 FRAME_RE = re.compile(r"^(?P<stem>.*?)(?P<num>\d{2,})\.png$", re.IGNORECASE)
 # Directories whose files cite nothing of ours: environments, caches, CMake output, vendored code.
@@ -653,6 +654,7 @@ def find(rules, days):
                     and any(low[:-4] + e in names for e in IMAGE_EXT + (".png.ftbuf",)) \
                     and os.path.normcase(full[:-4] + ".png") not in sequence_frames:
                 take("pfm", full)
+                take("pfm", full[:-4] + ".tone.txt")   # the note of how its image was developed
 
     if "pmap" in rules:
         oldest = pmap_oldest_read()

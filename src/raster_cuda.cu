@@ -1633,7 +1633,8 @@ __device__ inline uchar3 tonemapPixel(const float3* accum, const float* zbuf, si
     return make_uchar3(encodeSrgb(c.x, lut), encodeSrgb(c.y, lut), encodeSrgb(c.z, lut));
 }
 
-// -checkrastertone's probe: tonemapPixel's bytes AND toneLinear's doubles, one thread a pixel.
+// -checkrastertone's probe: toneLinear's doubles, and the bytes tonemapPixel would make of them
+// (it is toneLinear and then encodeSrgb), one thread a pixel.
 __global__ void kToneProbe(const float3* accum, const float* zbuf, size_t n,
                            double finalExp, int seeThrough,
                            const float* clearT, const float* milkT,
@@ -1644,9 +1645,9 @@ __global__ void kToneProbe(const float3* accum, const float* zbuf, size_t n,
     const double3 c = toneLinear(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
                                  milkX, milkY, milkZ, shoulder);
     lin[i * 3 + 0] = c.x; lin[i * 3 + 1] = c.y; lin[i * 3 + 2] = c.z;
-    const uchar3 b = tonemapPixel(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
-                                  milkX, milkY, milkZ, shoulder, lut);
-    img[i * 3 + 0] = b.x; img[i * 3 + 1] = b.y; img[i * 3 + 2] = b.z;
+    img[i * 3 + 0] = encodeSrgb(c.x, lut);
+    img[i * 3 + 1] = encodeSrgb(c.y, lut);
+    img[i * 3 + 2] = encodeSrgb(c.z, lut);
 }
 
 // Tonemap + encode into the downloadable RGB8 frame, one thread per pixel.
@@ -2154,10 +2155,6 @@ static inline void paddEv(double& acc, cudaEvent_t a, cudaEvent_t b) {
     if (cudaEventElapsedTime(&ms, a, b) == cudaSuccess) acc += ms;
 }
 
-// The see-through composite's milk (haze) tint — raster::renderFrame's constant. File
-// scope because renderCore stops before the tonemap and both tonemap callers need it.
-static const Vec3 kMilkColor{0.52, 0.55, 0.60};
-
 // Resolve the per-pass event pairs into the profiling tally. Call only after something
 // has fenced the frame (the image download, or the interop unmap's stream sync).
 static void profResolve(Scene* sc) {
@@ -2314,7 +2311,7 @@ static bool renderCore(Scene* sc, const Camera& cam, int W, int H,
                 float p99f;                          // exact k-th smallest luminance
                 std::memcpy(&p99f, &bits, sizeof(float));
                 const double p99 = (double)p99f;     // widening is exact, as on the host
-                eAuto = (p99 > 0.0) ? 0.9 / p99 : 1.0;
+                eAuto = (p99 > 0.0) ? kAutoExposureTarget / p99 : 1.0;
             }
             if (lockAnchor) *lockAnchor = eAuto;     // first frame sets the anchor
         }
@@ -2336,7 +2333,8 @@ std::vector<uint8_t> renderFrame(Scene* sc, const Camera& cam, int W, int H, int
     const size_t N = (size_t)W * H;
 
     kToneMap<<<gPix, TPB>>>(sc->accum, sc->zbuf, N, finalExp, seeThrough ? 1 : 0,
-                            sc->clearRGB, sc->milkT, kMilkColor.x, kMilkColor.y, kMilkColor.z,
+                            sc->clearRGB, sc->milkT,
+                            raster::kMilkColor.x, raster::kMilkColor.y, raster::kMilkColor.z,
                             shoulder, sc->dlut, sc->dimg);
     if (g_prof) cudaEventRecord(sc->ev[6], 0);
 
@@ -2375,8 +2373,8 @@ bool toneProbe(const float* accum, const float* zbuf, const float* clearRGB, con
     if (ok) {
         const int TPB = 256;
         kToneProbe<<<(int)((n + TPB - 1) / TPB), TPB>>>(dAccum, dZ, n, finalExp, seeThrough ? 1 : 0,
-                                                        dClear, dMilk, kMilkColor.x, kMilkColor.y,
-                                                        kMilkColor.z, shoulder, dLut, dImg, dLin);
+                                                        dClear, dMilk, raster::kMilkColor.x, raster::kMilkColor.y,
+                                                        raster::kMilkColor.z, shoulder, dLut, dImg, dLin);
         out.assign(n * 3, 0);
         lin.assign(n * 3, 0.0);
         ok = cudaMemcpy(out.data(), dImg, n * 3, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -2447,7 +2445,7 @@ bool renderFrameToTarget(Scene* sc, const Camera& cam, int W, int H, int nThread
         if (cudaCreateSurfaceObject(&surf, &rd) == cudaSuccess) {
             kToneMapSurf<<<gPix, TPB>>>(sc->accum, sc->zbuf, N, W, finalExp, seeThrough ? 1 : 0,
                                         sc->clearRGB, sc->milkT,
-                                        kMilkColor.x, kMilkColor.y, kMilkColor.z,
+                                        raster::kMilkColor.x, raster::kMilkColor.y, raster::kMilkColor.z,
                                         shoulder, sc->dlut, surf);
             if (g_prof) cudaEventRecord(sc->ev[6], 0);
             cudaDestroySurfaceObject(surf);

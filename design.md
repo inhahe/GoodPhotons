@@ -6418,7 +6418,12 @@ as the one at fault.
   0.434.5: `FTLSEPO1` and an `i64`, the wall-clock refresh's light-side realizations the film
   holds, so a resume carries on down the merge radii's shrink schedule; written only when
   non-zero. Each section reader leaves the stream where it was when its tag is not next, so
-  either may be absent.) Three details carry the design. **Sparse**, because
+  either may be absent. Last before the trailer, 0.475.2: `FTTONE01`, the render's `FilmTone`
+  -- its exposure compensation and knee (doubles) and a flags word (bit 0 absolute exposure),
+  always written -- which `-topng` finds from the end (`readToneSection`), so it develops the
+  film as the render did; `sectionsTail` steps back over it and then the epoch section. It
+  comes after the epoch section so the builds before it, which read in order and stop, still
+  find theirs.) Three details carry the design. **Sparse**, because
   the default table is 262 144 cells (~82 MB) and would otherwise be rewritten every
   `-interval`; occupancy is a tiny fraction of that (36 cells on a Cornell box, 8.7 k on
   `fur_creature`) since cells tile the visible *surface*. **Its own guard**
@@ -8309,9 +8314,15 @@ as the one at fault.
   (`raster.h`, the per-pixel body of `exposeAndEncodeT`: exposure, see-through composite,
   shoulder), and its CUDA twin `toneLinear` (`raster_cuda.cu`), the same comparisons and
   operations in the same order through `__dsub_rn`/`__dmul_rn`/`__dadd_rn`/`__ddiv_rn` so nvcc
-  cannot contract them. `-checkrastertone` checks the curve and runs the twin and the host on one
-  HDR buffer through `raster_cuda::toneProbe`, comparing the encoded doubles bit for bit as well
-  as the bytes (one ulp rarely moves a byte, so the doubles are what catch a drifted operation).
+  cannot contract them. `-checkrastertone` checks the curve, then which channel the shoulder takes
+  as the brightest -- each in turn, ties, zero, negative, infinite and NaN channels -- against an
+  expectation that selects it its own way (a slip shared by both twins passes any comparison of one
+  with the other), and runs the twin and the host on one HDR buffer through
+  `raster_cuda::toneProbe`, comparing the encoded doubles bit for bit as well as the bytes (one ulp
+  rarely moves a byte, so the doubles are what catch a drifted operation). The see-through
+  composite's haze tint is one constant, `raster::kMilkColor`, which both rasterizers, the GPU mesh
+  preview and the check read. When the second half cannot run, the first decides: exit 1 if it
+  failed, 2 (cannot check) only if it passed.
   Whole raster frames from the two backends stay as byte-identical as they were before, which is
   not quite (float vs double geometry: the 0.98.x crack entry in known-issues).
   **Where the knee comes from.** `film { shoulder <k|off> }` → `CamSpec::shoulder` (0 = not
@@ -8322,19 +8333,32 @@ as the one at fault.
   takes it as an explicit last parameter of `raster::renderFrame`, `exposeAndEncode(T)`,
   `raster_cuda::renderFrame` / `renderFrameToTarget` and `renderIsoPreviewCuda` (their defaults
   were removed, so no caller can leave it out); `main`'s `rasterOne` / `rasterPresent` pass the
-  RenderCam's. The film path reads the global `g_toneShoulder`, as it reads the rest of a
-  render's state: it is set to the camera's knee before `runRender` (the per-camera loop), per
-  camera inside `runSharedGroup`'s `writeOut` and back to camera 0's after it (the camera the
-  window and `-preview` show), per gathered frame in `runSharedPhotonMap` (the next frame's as
-  soon as one is written, so its first StageProgress repaint has its curve), and to the seed
-  camera's for the interactive explorer's traced previews. `run()` resets it (`-serve` reruns it
-  per frame); `-topng` and `-denoise-shot` set it from their own `-shoulder`. **Invariants.** The
-  auto-exposure anchor, the meter and `AbsDark` read the linear buffer or the bottom of the byte
-  range, so none of them moves; the `-hdr` PFM and the `.ftbuf` are scene-linear and unchanged;
-  `-shoulder off` reproduces the binary before byte for byte (`tools/check_shoulder.py`). A
-  `.ftbuf` records no film, so a re-develop of a camera whose film set a knee must be given it
-  (`-topng -shoulder`; loom's `_develop_args` carries a render's `-shoulder`).
-  `tools/grade_hdr.py --shoulder` reproduces the curve for PFM sequences.
+  RenderCam's. The film path takes it in a **`FilmTone`** (0.475.2) -- the exposure compensation,
+  the knee and absolute exposure, what a camera asks of the 8-bit development -- which
+  `filmToRgb8`, `writeFilm`, `ansiPreview`, `liveWindowUpdate`, `runRender`, `runSppProgressive`
+  and `runCompositeProgressive` take in place of the separate `expComp`/`absolute` they took, and
+  `makeStageProgress` as a function asked at each paint (a shared gather moves from frame to frame
+  under one). `main`'s `toneOf(rc)` makes a camera's; every write takes the tone of the camera it
+  writes, and every repaint the tone of the frame on screen (the shared photon map's
+  `gatherTone`, from `gatherFrame`). It replaced a global (`g_toneShoulder`) that a dozen sites set
+  and restored, whose correctness hung on call order. The explorer's traced previews take the
+  seed camera's; `-topng` and `-denoise-shot` the one their input records, with their own
+  `-shoulder` / `-ev` in its place. **What records it.** A `.ftbuf` (its `FTTONE01` section,
+  always written; see the checkpoint format above), so `-topng` with no flags writes the render's
+  own PNG byte for byte, and loom's `stabilize_exposure` re-develops a sequence with each camera's
+  film; a checkpoint from before 0.475.2 develops at the defaults. A `-hdr` PFM has nowhere to say,
+  so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: three `key value` lines)
+  when the tone is not `FilmTone::plain()` and removes a stale one otherwise -- the rule
+  GuideScope's `.guides-noisy.txt` keeps -- and `-denoise-shot` reads it per frame
+  (`readToneNote`), as it writes one beside its own output. Mode P's dual-film sidecar records
+  none: nothing but its own resume develops it. **Invariants.** The auto-exposure anchor, the
+  meter and `AbsDark` read the linear buffer or the bottom of the byte range, so none of them
+  moves; the `-hdr` PFM and the `.ftbuf`'s film are scene-linear and unchanged; `-shoulder off`
+  reproduces the binary before byte for byte (`tools/check_shoulder.py`, which also checks the
+  records, its section 5). The default knee is the auto-exposure's target by definition
+  (`kToneShoulderDefault = kAutoExposureTarget`, `color.h`), which every auto-exposure site reads,
+  the rasterizer's and its device twin's included. `tools/grade_hdr.py --shoulder` reproduces the
+  curve for PFM sequences.
 - **`-hdr` (a 32-bit float PFM beside `-o`)** — the escape hatch from the tone map, added
   because *measuring* off a PNG had quietly been wrong all along. An 8-bit sRGB image clamps
   at white, and a caustic is by definition the brightest thing in frame, so its core prints
@@ -13829,9 +13853,10 @@ ftrace deletes nothing it writes; `tools/clean_outputs.py` prunes `png/`, `scrap
 build's compile, whose eviction of the file cache would otherwise make its walk slow). Five rules, each a property of the file rather than a guess about intent
 ("written" is the later of mtime and creation time, so a copy is as new as the copying):
 
-- a checkpoint, or an HDR sidecar (a `.pfm` beside an image of its stem; a lone `.pfm` is an
-  input), not written for a week — except a numbered sequence's, which loom resumes and
-  re-develops exposure from and `grade_hdr.py` grades from, and which go with the frames;
+- a checkpoint, or an HDR sidecar (a `.pfm` beside an image of its stem, with its `.tone.txt`
+  note; a lone `.pfm` is an input), not written for a week — except a numbered sequence's,
+  which loom resumes and re-develops exposure from and `grade_hdr.py` grades from, and which go
+  with the frames;
 - the numbered frames of a sequence once a video beside them was modified after all of them
   (its own mtime: an old video copied back in is as old as its content) and either is named
   for the set and holds at least as many frames, or is beside no other set and holds exactly

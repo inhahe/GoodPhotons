@@ -1,20 +1,22 @@
 """Regression check: the tone map's highlight shoulder (0.475.0) -- `-shoulder`, `film { shoulder }`.
 
     D:/python314/python.exe -u tools/check_shoulder.py [--exe ftrace.exe]
-        [--before scraps/ftrace_before.exe] [--out png/check_shoulder]
+        [--before scraps/ftrace_before.exe] [--out png/check_shoulder] [--sections 1,2,3,4,5]
 
 The 8-bit tone map used to be `clamp(srgbGamma(lin * exposure))`, a hard clip. It now rolls off
 above a knee k (color.h toneShoulder: a pixel whose brightest exposed channel m exceeds k is scaled,
 all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 by default. Checked:
 
-  1. OFF IS THE OLD TONE MAP. `-shoulder off` reproduces `--before` (the binary before the shoulder)
-     byte for byte: modes R and D on the CPU and the GPU, mode B on the CPU, and the raster preview
-     on both. (Skipped when no --before is given.)
+  1. OFF IS THE OLD TONE MAP. `-shoulder off` reproduces `--before` byte for byte: modes R and D on
+     the CPU and the GPU, mode B on the CPU, and the raster preview on both. A `--before` from before
+     the shoulder (0.475.0) is run as it is; a later one with `-shoulder off` too, which makes this a
+     check that the off path has not moved. (Skipped when no --before is given.)
   2. THE DEFAULT TOUCHES ONLY HIGHLIGHTS. Against `-shoulder off` on the same render: the `-hdr` PFM
      is byte-identical (the scene-linear outputs do not see the shoulder); every pixel whose exposed
      brightest channel is at or below the knee is unchanged (the exposure is the auto-exposure
      filmToRgb8 computes, re-derived from the PFM); no channel of any pixel is brighter; and fewer
      pixels are pure white. It prints the share of pixels left identical and of pure white ones.
+     The default render writes no tone note beside its PFM; `-shoulder off`'s does.
   3. PER CAMERA, AND THE COMMAND LINE WINS. A scene whose two cameras (one view) say `film {
      shoulder 0.95 }` and `film { shoulder off }` renders each with its own: in mode R (one camera
      at a time), each matches a render of that camera alone with the same knee given as
@@ -30,6 +32,16 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      is float on the GPU and double on the CPU, so a few edge pixels go to different triangles
      (known-issues.md, 0.98.x) -- so the frames' differing pixel counts are only printed, with the
      shoulder off, at the default and at 0.6, on this check's scene and two of the repository's.
+  5. A RE-DEVELOP IS THE RENDER'S OWN (0.475.2). The checkpoint records the tone its render developed
+     the film with (main.cpp kToneTag: the exposure compensation, the knee, absolute exposure), and
+     a -hdr PFM a note beside it (`<stem>.tone.txt`). Cameras with `film { shoulder off }`,
+     `film { shoulder 0.95 }` and `film { exposure 2 }`, and one with `exposure 2` in a scene that
+     rates its light in watts (absolute exposure), are rendered with -checkpoint in mode R on the
+     CPU; `-topng` of each checkpoint with no flags must write the render's own PNG byte for byte.
+     `-topng -shoulder 0.8` and `-topng -ev 3` must write what a render with that flag writes. A
+     checkpoint from a `--before` older than 0.475.2 has no record, and develops at the defaults.
+     `-denoise-shot none` develops a frame with its note's knee (as `-shoulder off` does, not as
+     0.9 does) and its compensation (twice the exposure of the same film without one).
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
@@ -108,7 +120,7 @@ def png(path):
 
 def fresh(*paths):
     for p in paths:
-        for q in (p, p + ".ftbuf", os.path.splitext(p)[0] + ".pfm"):
+        for q in (p, p + ".ftbuf", os.path.splitext(p)[0] + ".pfm", os.path.splitext(p)[0] + ".tone.txt"):
             if os.path.exists(q):
                 os.remove(q)
 
@@ -160,7 +172,21 @@ def auto_exposure(lin):
     lum = np.maximum(lin.max(axis=2), 0.0).ravel()
     k = int(0.99 * (lum.size - 1))
     p99 = float(np.partition(lum, k)[k])
-    return 0.9 / p99 if p99 > 0 else 1.0
+    return 0.9 / p99 if p99 > 0 else 1.0   # 0.9: color.h's kAutoExposureTarget
+
+
+def version_of(exe):
+    """`exe -version` as a tuple of ints, or None."""
+    try:
+        r = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=60)
+        return tuple(int(x) for x in r.stdout.split()[-1].split("."))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def tone_note(png_path):
+    """The tone note a -hdr render writes beside its PFM (main.cpp writeToneNote)."""
+    return os.path.splitext(png_path)[0] + ".tone.txt"
 
 
 def main():
@@ -168,7 +194,9 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "png", "check_shoulder"))
     ap.add_argument("--exe", default=os.path.join(ROOT, "ftrace.exe"))
     ap.add_argument("--before", default=os.path.join(ROOT, "scraps", "ftrace_before.exe"))
+    ap.add_argument("--sections", default="1,2,3,4,5", help="which of the checks to run (1-5)")
     a = ap.parse_args()
+    secs = {int(x) for x in a.sections.split(",") if x.strip()}
     a.exe = os.path.abspath(a.exe)          # CreateProcess wants a full path for a relative one
     d = os.path.abspath(a.out).replace(chr(92), "/")
     os.makedirs(d, exist_ok=True)
@@ -177,6 +205,7 @@ def main():
     write(one, BOX + camera("cam"))
     write(two, BOX + camera("a", "shoulder 0.95") + NL + camera("b", "shoulder off"))
     ck = Check()
+    before_version = version_of(os.path.abspath(a.before)) if a.before and os.path.exists(a.before) else None
 
     real = [("R_cpu", ["-mode", "R", "-device", "cpu", "-spp", "16"]),
             ("R_gpu", ["-mode", "R", "-device", "gpu", "-spp", "16"]),
@@ -185,179 +214,272 @@ def main():
             ("B_cpu", ["-mode", "B", "-device", "cpu", "-n", "2000000"])]
     rast = [("raster_cpu", ["-device", "cpu"]), ("raster_gpu", ["-device", "gpu"])]
 
-    # --- 1. -shoulder off is the binary before the shoulder ------------------------------------
-    print("== 1. -shoulder off reproduces the binary before the shoulder ==")
-    if a.before and os.path.exists(a.before):
-        before = os.path.abspath(a.before)
-        for tag, args in real + rast:
-            f = raster if tag.startswith("raster") else render
-            old, _ = f(before, one, "%s/before_%s.png" % (d, tag), args)
-            new, log = f(a.exe, one, "%s/off_%s.png" % (d, tag), args + ["-shoulder", "off"])
-            good = same(old, new)
-            if not good and old is not None and new is not None:
-                again, _ = f(before, one, "%s/before2_%s.png" % (d, tag), args)
-                if not same(old, again):
-                    ck.say(False, "%s: the binary before is not deterministic here (%s), so this "
-                                  "comparison cannot be made" % (tag, describe(old, again)))
+    if 1 in secs:
+        # --- 1. -shoulder off is the binary before the shoulder ------------------------------------
+        print("== 1. -shoulder off reproduces the binary before the shoulder ==")
+        if a.before and os.path.exists(a.before):
+            before = os.path.abspath(a.before)
+            # A before binary with the shoulder renders at its default knee: give it `off` as well.
+            bargs = ["-shoulder", "off"] if before_version and before_version >= (0, 475, 0) else []
+            if bargs:
+                print("(%s is %s, which has the shoulder: it renders with -shoulder off too)" % (
+                    a.before, ".".join(map(str, before_version))))
+            for tag, args in real + rast:
+                f = raster if tag.startswith("raster") else render
+                old, _ = f(before, one, "%s/before_%s.png" % (d, tag), args + bargs)
+                new, log = f(a.exe, one, "%s/off_%s.png" % (d, tag), args + ["-shoulder", "off"])
+                good = same(old, new)
+                if not good and old is not None and new is not None:
+                    again, _ = f(before, one, "%s/before2_%s.png" % (d, tag), args + bargs)
+                    if not same(old, again):
+                        ck.say(False, "%s: the binary before is not deterministic here (%s), so this "
+                                      "comparison cannot be made" % (tag, describe(old, again)))
+                        continue
+                ck.say(good, "%s: -shoulder off against the binary before: %s" % (
+                    tag, "byte-identical" if good else describe(old, new)))
+        else:
+            print("(skipped: no --before binary at %s)" % a.before)
+
+    if 2 in secs:
+        # --- 2. the default touches only highlights --------------------------------------------------
+        # At the scene's own exposure, and two stops over it (-ev 4), where every mode has pure white
+        # to take back -- at its own exposure mode R's frame has none to begin with.
+        print("== 2. the default knee touches only what lies above it ==")
+        stats = []
+
+        def whites(tag, off, dflt):
+            wo, wd = white(off), white(dflt)
+            ck.say(wd < wo if wo > 0 else wd == 0,
+                   "%s: pure white %.3f%% of pixels without the shoulder, %.3f%% with it" % (tag, 100 * wo, 100 * wd))
+            return wo, wd
+
+        for ev in ("1", "4"):
+            for tag, args in real:
+                tag = "%s_ev%s" % (tag, ev)
+                offp, defp = "%s/hdr_off_%s.png" % (d, tag), "%s/hdr_def_%s.png" % (d, tag)
+                off, _ = render(a.exe, one, offp, args + ["-ev", ev, "-hdr", "-shoulder", "off"])
+                dflt, log = render(a.exe, one, defp, args + ["-ev", ev, "-hdr"])
+                pfo, pfd = offp[:-4] + ".pfm", defp[:-4] + ".pfm"
+                if off is None or dflt is None or not os.path.exists(pfo) or not os.path.exists(pfd):
+                    ck.say(False, "%s: a render failed%s%s" % (tag, NL, log[-1500:]))
                     continue
-            ck.say(good, "%s: -shoulder off against the binary before: %s" % (
-                tag, "byte-identical" if good else describe(old, new)))
-    else:
-        print("(skipped: no --before binary at %s)" % a.before)
-
-    # --- 2. the default touches only highlights --------------------------------------------------
-    # At the scene's own exposure, and two stops over it (-ev 4), where every mode has pure white
-    # to take back -- at its own exposure mode R's frame has none to begin with.
-    print("== 2. the default knee touches only what lies above it ==")
-    stats = []
-
-    def whites(tag, off, dflt):
-        wo, wd = white(off), white(dflt)
-        ck.say(wd < wo if wo > 0 else wd == 0,
-               "%s: pure white %.3f%% of pixels without the shoulder, %.3f%% with it" % (tag, 100 * wo, 100 * wd))
-        return wo, wd
-
-    for ev in ("1", "4"):
-        for tag, args in real:
-            tag = "%s_ev%s" % (tag, ev)
-            offp, defp = "%s/hdr_off_%s.png" % (d, tag), "%s/hdr_def_%s.png" % (d, tag)
-            off, _ = render(a.exe, one, offp, args + ["-ev", ev, "-hdr", "-shoulder", "off"])
-            dflt, log = render(a.exe, one, defp, args + ["-ev", ev, "-hdr"])
-            pfo, pfd = offp[:-4] + ".pfm", defp[:-4] + ".pfm"
-            if off is None or dflt is None or not os.path.exists(pfo) or not os.path.exists(pfd):
-                ck.say(False, "%s: a render failed%s%s" % (tag, NL, log[-1500:]))
+                with open(pfo, "rb") as f1, open(pfd, "rb") as f2:
+                    ck.say(f1.read() == f2.read(), "%s: the -hdr PFM is the same with and without the shoulder" % tag)
+                # The note says what the defaults do not: -shoulder off always, -ev 4 too, -ev 1 nothing.
+                ck.say(os.path.exists(tone_note(defp)) == (ev != "1") and os.path.exists(tone_note(offp)),
+                       "%s: a tone note beside the PFM of -shoulder off's render, %s the default's" % (
+                           tag, "and" if ev != "1" else "none beside"))
+                lin = read_pfm(pfd, top_down=True)
+                m = lin.max(axis=2) * auto_exposure(lin) * float(ev)
+                below = m <= KNEE * (1 - 1e-5)        # float32 PFM: a hair of margin at the knee itself
+                diff = (dflt != off).any(axis=2)
+                ck.say(not diff[below].any(), "%s: every pixel at or below the knee is unchanged (%d of %d "
+                       "pixels below it; %d of those differ)" % (tag, int(below.sum()), below.size,
+                                                                 int(diff[below].sum())))
+                ck.say(bool((dflt <= off).all()), "%s: no channel is brighter than without the shoulder" % tag)
+                wo, wd = whites(tag, off, dflt)
+                stats.append((tag, 1.0 - float(diff.mean()), wo, wd))
+        for tag, args in rast:
+            off, _ = raster(a.exe, one, "%s/r_off_%s.png" % (d, tag), args + ["-shoulder", "off"])
+            dflt, _ = raster(a.exe, one, "%s/r_def_%s.png" % (d, tag), args)
+            if off is None or dflt is None:
+                ck.say(False, "%s: a raster preview failed" % tag)
                 continue
-            with open(pfo, "rb") as f1, open(pfd, "rb") as f2:
-                ck.say(f1.read() == f2.read(), "%s: the -hdr PFM is the same with and without the shoulder" % tag)
-            lin = read_pfm(pfd, top_down=True)
-            m = lin.max(axis=2) * auto_exposure(lin) * float(ev)
-            below = m <= KNEE * (1 - 1e-5)        # float32 PFM: a hair of margin at the knee itself
             diff = (dflt != off).any(axis=2)
-            ck.say(not diff[below].any(), "%s: every pixel at or below the knee is unchanged (%d of %d "
-                   "pixels below it; %d of those differ)" % (tag, int(below.sum()), below.size,
-                                                             int(diff[below].sum())))
             ck.say(bool((dflt <= off).all()), "%s: no channel is brighter than without the shoulder" % tag)
             wo, wd = whites(tag, off, dflt)
             stats.append((tag, 1.0 - float(diff.mean()), wo, wd))
-    for tag, args in rast:
-        off, _ = raster(a.exe, one, "%s/r_off_%s.png" % (d, tag), args + ["-shoulder", "off"])
-        dflt, _ = raster(a.exe, one, "%s/r_def_%s.png" % (d, tag), args)
-        if off is None or dflt is None:
-            ck.say(False, "%s: a raster preview failed" % tag)
-            continue
-        diff = (dflt != off).any(axis=2)
-        ck.say(bool((dflt <= off).all()), "%s: no channel is brighter than without the shoulder" % tag)
-        wo, wd = whites(tag, off, dflt)
-        stats.append((tag, 1.0 - float(diff.mean()), wo, wd))
-    if stats:
-        print("   %-12s %14s %14s %14s" % ("case", "px identical", "white (off)", "white (0.9)"))
-        for tag, ident, wo, wd in stats:
-            print("   %-12s %13.3f%% %13.3f%% %13.3f%%" % (tag, 100 * ident, 100 * wo, 100 * wd))
+        if stats:
+            print("   %-12s %14s %14s %14s" % ("case", "px identical", "white (off)", "white (0.9)"))
+            for tag, ident, wo, wd in stats:
+                print("   %-12s %13.3f%% %13.3f%% %13.3f%%" % (tag, 100 * ident, 100 * wo, 100 * wd))
 
-    # --- 3. per camera, and the command line wins ------------------------------------------------
-    print("== 3. each camera's film knee, and -shoulder over them all ==")
-    for cli, ka, kb in ((None, "0.95", "off"), ("0.8", "0.8", "0.8")):
-        extra = ["-shoulder", cli] if cli else []
-        lab = "-shoulder %s" % cli if cli else "the films' own"
-        # mode R: one camera at a time (runRender)
-        base = "%s/two_R%s.png" % (d, cli or "")
-        fresh(base[:-4] + "_a.png", base[:-4] + "_b.png")
-        rc, log = run(a.exe, ["-in", two, "-o", base, "-camera", "all", "-window-min", "-mode", "R",
-                              "-device", "cpu", "-spp", "16"] + extra, out=base)
-        ia, ib = png(base[:-4] + "_a.png"), png(base[:-4] + "_b.png")
-        sa, _ = render(a.exe, two, "%s/solo_R_a%s.png" % (d, ka), ["-camera", "a", "-mode", "R", "-device",
-                                                                   "cpu", "-spp", "16", "-shoulder", ka])
-        sb, _ = render(a.exe, two, "%s/solo_R_b%s.png" % (d, kb), ["-camera", "b", "-mode", "R", "-device",
-                                                                   "cpu", "-spp", "16", "-shoulder", kb])
-        ck.say(same(ia, sa), "mode R, %s: camera a is camera a alone at -shoulder %s (%s)" % (
-            lab, ka, "byte-identical" if same(ia, sa) else describe(ia, sa)))
-        ck.say(same(ib, sb), "mode R, %s: camera b is camera b alone at -shoulder %s (%s)" % (
-            lab, kb, "byte-identical" if same(ib, sb) else describe(ib, sb)))
-        if not cli:
-            ck.say(ia is not None and ib is not None and not np.array_equal(ia, ib),
-                   "mode R: the two cameras' images differ (one view, two knees)")
-        # mode B's shared flight: each camera's PNG is its checkpoint developed at its own knee
-        for dev in ("cpu", "gpu"):
-            base = "%s/two_B%s_%s.png" % (d, cli or "", dev)
+    if 3 in secs:
+        # --- 3. per camera, and the command line wins ------------------------------------------------
+        print("== 3. each camera's film knee, and -shoulder over them all ==")
+        for cli, ka, kb in ((None, "0.95", "off"), ("0.8", "0.8", "0.8")):
+            extra = ["-shoulder", cli] if cli else []
+            lab = "-shoulder %s" % cli if cli else "the films' own"
+            # mode R: one camera at a time (runRender)
+            base = "%s/two_R%s.png" % (d, cli or "")
             fresh(base[:-4] + "_a.png", base[:-4] + "_b.png")
-            rc, log = run(a.exe, ["-in", two, "-o", base, "-camera", "all", "-window-min", "-mode", "B",
-                                  "-device", dev, "-n", "2000000", "-checkpoint"] + extra, out=base)
-            ck.say("shared model-B pass" in log, "mode B %s, %s: the two cameras rode one shared flight"
-                   % (dev, lab))
-            for cam, k, other in (("a", ka, kb), ("b", kb, ka)):
-                img = png("%s_%s.png" % (base[:-4], cam))
-                own = "%s/dev_B%s_%s_%s.png" % (d, cli or "", dev, cam)
-                wrong = "%s/devx_B%s_%s_%s.png" % (d, cli or "", dev, cam)
-                fresh(own, wrong)
-                run(a.exe, ["-topng", "%s_%s.png.ftbuf" % (base[:-4], cam), own, "-shoulder", k], out=own)
-                ck.say(same(img, png(own)), "mode B %s, %s: camera %s's PNG is its checkpoint at -shoulder %s"
-                       " (%s)" % (dev, lab, cam, k, "byte-identical" if same(img, png(own)) else describe(img, png(own))))
-                if k != other:
-                    run(a.exe, ["-topng", "%s_%s.png.ftbuf" % (base[:-4], cam), wrong, "-shoulder", other],
-                        out=wrong)
-                    ck.say(png(wrong) is not None and not same(img, png(wrong)),
-                           "mode B %s, %s: ... and not at the other camera's %s" % (dev, lab, other))
-        # the raster preview, both backends
-        for dev in ("cpu", "gpu"):
-            base = "%s/two_raster%s_%s.png" % (d, cli or "", dev)
-            fresh(base[:-4] + "_a.png", base[:-4] + "_b.png")
-            run(a.exe, ["-in", two, "-o", base, "-camera", "all", "-raster", "-window-min", "-device", dev]
-                + extra, out=base)
-            for cam, k in (("a", ka), ("b", kb)):
-                img = png("%s_%s.png" % (base[:-4], cam))
-                solo, _ = raster(a.exe, two, "%s/solo_raster_%s_%s%s.png" % (d, dev, cam, k),
-                                 ["-camera", cam, "-device", dev, "-shoulder", k])
-                ck.say(same(img, solo), "raster %s, %s: camera %s is camera %s alone at -shoulder %s (%s)" % (
-                    dev, lab, cam, cam, k, "byte-identical" if same(img, solo) else describe(img, solo)))
-    # refusals
-    for bad in ("1.5", "0", "-0.2", "soft"):
-        p = "%s/bad.ftsl" % d
-        write(p, BOX + camera("c", "shoulder %s" % bad))
-        out = "%s/bad.png" % d
+            rc, log = run(a.exe, ["-in", two, "-o", base, "-camera", "all", "-window-min", "-mode", "R",
+                                  "-device", "cpu", "-spp", "16"] + extra, out=base)
+            ia, ib = png(base[:-4] + "_a.png"), png(base[:-4] + "_b.png")
+            sa, _ = render(a.exe, two, "%s/solo_R_a%s.png" % (d, ka), ["-camera", "a", "-mode", "R", "-device",
+                                                                       "cpu", "-spp", "16", "-shoulder", ka])
+            sb, _ = render(a.exe, two, "%s/solo_R_b%s.png" % (d, kb), ["-camera", "b", "-mode", "R", "-device",
+                                                                       "cpu", "-spp", "16", "-shoulder", kb])
+            ck.say(same(ia, sa), "mode R, %s: camera a is camera a alone at -shoulder %s (%s)" % (
+                lab, ka, "byte-identical" if same(ia, sa) else describe(ia, sa)))
+            ck.say(same(ib, sb), "mode R, %s: camera b is camera b alone at -shoulder %s (%s)" % (
+                lab, kb, "byte-identical" if same(ib, sb) else describe(ib, sb)))
+            if not cli:
+                ck.say(ia is not None and ib is not None and not np.array_equal(ia, ib),
+                       "mode R: the two cameras' images differ (one view, two knees)")
+            # mode B's shared flight: each camera's PNG is its checkpoint developed at its own knee
+            for dev in ("cpu", "gpu"):
+                base = "%s/two_B%s_%s.png" % (d, cli or "", dev)
+                fresh(base[:-4] + "_a.png", base[:-4] + "_b.png")
+                rc, log = run(a.exe, ["-in", two, "-o", base, "-camera", "all", "-window-min", "-mode", "B",
+                                      "-device", dev, "-n", "2000000", "-checkpoint"] + extra, out=base)
+                ck.say("shared model-B pass" in log, "mode B %s, %s: the two cameras rode one shared flight"
+                       % (dev, lab))
+                for cam, k, other in (("a", ka, kb), ("b", kb, ka)):
+                    img = png("%s_%s.png" % (base[:-4], cam))
+                    own = "%s/dev_B%s_%s_%s.png" % (d, cli or "", dev, cam)
+                    wrong = "%s/devx_B%s_%s_%s.png" % (d, cli or "", dev, cam)
+                    fresh(own, wrong)
+                    run(a.exe, ["-topng", "%s_%s.png.ftbuf" % (base[:-4], cam), own, "-shoulder", k], out=own)
+                    ck.say(same(img, png(own)), "mode B %s, %s: camera %s's PNG is its checkpoint at -shoulder %s"
+                           " (%s)" % (dev, lab, cam, k, "byte-identical" if same(img, png(own)) else describe(img, png(own))))
+                    if k != other:
+                        run(a.exe, ["-topng", "%s_%s.png.ftbuf" % (base[:-4], cam), wrong, "-shoulder", other],
+                            out=wrong)
+                        ck.say(png(wrong) is not None and not same(img, png(wrong)),
+                               "mode B %s, %s: ... and not at the other camera's %s" % (dev, lab, other))
+            # the raster preview, both backends
+            for dev in ("cpu", "gpu"):
+                base = "%s/two_raster%s_%s.png" % (d, cli or "", dev)
+                fresh(base[:-4] + "_a.png", base[:-4] + "_b.png")
+                run(a.exe, ["-in", two, "-o", base, "-camera", "all", "-raster", "-window-min", "-device", dev]
+                    + extra, out=base)
+                for cam, k in (("a", ka), ("b", kb)):
+                    img = png("%s_%s.png" % (base[:-4], cam))
+                    solo, _ = raster(a.exe, two, "%s/solo_raster_%s_%s%s.png" % (d, dev, cam, k),
+                                     ["-camera", cam, "-device", dev, "-shoulder", k])
+                    ck.say(same(img, solo), "raster %s, %s: camera %s is camera %s alone at -shoulder %s (%s)" % (
+                        dev, lab, cam, cam, k, "byte-identical" if same(img, solo) else describe(img, solo)))
+        # refusals
+        for bad in ("1.5", "0", "-0.2", "soft"):
+            p = "%s/bad.ftsl" % d
+            write(p, BOX + camera("c", "shoulder %s" % bad))
+            out = "%s/bad.png" % d
+            fresh(out)
+            rc, log = run(a.exe, ["-in", p, "-o", out, "-window-min", "-mode", "R", "-spp", "1"], out=out)
+            ck.say(rc != 0 and not os.path.exists(out) and "shoulder" in log,
+                   "film { shoulder %s } is refused (exit %d)" % (bad, rc))
+            rc, log = run(a.exe, ["-in", one, "-o", out, "-window-min", "-mode", "R", "-spp", "1",
+                                  "-shoulder", bad], out=out)
+            ck.say(rc != 0 and not os.path.exists(out) and "-shoulder" in log,
+                   "-shoulder %s is refused (exit %d)" % (bad, rc))
+        ftbuf = "%s/two_B_cpu_a.png.ftbuf" % d
+        out = "%s/bad_topng.png" % d
         fresh(out)
-        rc, log = run(a.exe, ["-in", p, "-o", out, "-window-min", "-mode", "R", "-spp", "1"], out=out)
-        ck.say(rc != 0 and not os.path.exists(out) and "shoulder" in log,
-               "film { shoulder %s } is refused (exit %d)" % (bad, rc))
-        rc, log = run(a.exe, ["-in", one, "-o", out, "-window-min", "-mode", "R", "-spp", "1",
-                              "-shoulder", bad], out=out)
-        ck.say(rc != 0 and not os.path.exists(out) and "-shoulder" in log,
-               "-shoulder %s is refused (exit %d)" % (bad, rc))
-    ftbuf = "%s/two_B_cpu_a.png.ftbuf" % d
-    out = "%s/bad_topng.png" % d
-    fresh(out)
-    rc, log = run(a.exe, ["-topng", ftbuf, out, "-shoulder", "2"], out=out)
-    ck.say(rc == 2 and not os.path.exists(out), "-topng -shoulder 2 is refused (exit %d)" % rc)
+        rc, log = run(a.exe, ["-topng", ftbuf, out, "-shoulder", "2"], out=out)
+        ck.say(rc == 2 and not os.path.exists(out), "-topng -shoulder 2 is refused (exit %d)" % rc)
 
-    # --- 4. the GPU raster's tone tail is the CPU's ---------------------------------------------
-    # Whole frames from the two rasterizers were never byte-identical: their geometry runs in float
-    # and double, so a few edge pixels go to different triangles (known-issues, 0.98.x). What IS an
-    # exact twin is the tone tail, so -checkrastertone feeds both the same HDR buffer and compares
-    # bytes. The whole-frame CPU/GPU differences are printed beside it, with and without the
-    # shoulder, to show the shoulder adds none worth the name.
-    print("== 4. the GPU rasterizer's tone tail writes the CPU's bytes ==")
-    rc, log = run(a.exe, ["-checkrastertone"], out="%s/checkrastertone" % d)
-    for line in log.splitlines():
-        if line.startswith("[checkrastertone]"):
-            print("   " + line)
-    ck.say(rc == 0, "-checkrastertone: the shoulder's curve, and the GPU tone tail against the host's "
-                    "on one HDR buffer (exit %d)" % rc)
-    scenes = [("check", one), ("cornell", os.path.join(ROOT, "scenes", "cornell.ftsl")),
-              ("raster_bench", os.path.join(ROOT, "scenes", "_raster_bench.ftsl"))]
-    for name, sc in scenes:
-        if not os.path.exists(sc):
-            print("(no %s)" % sc)
-            continue
-        counts = []
-        for knee in ("off", None, "0.6"):
-            extra = ["-shoulder", knee] if knee else []
-            tag = "%s_%s" % (name, knee or "default")
-            cpu, _ = raster(a.exe, sc, "%s/r4_cpu_%s.png" % (d, tag), ["-device", "cpu"] + extra)
-            gpu, glog = raster(a.exe, sc, "%s/r4_gpu_%s.png" % (d, tag), ["-device", "gpu"] + extra)
-            ck.say("GPU rasterizer" in glog, "%s: the GPU frame came from the GPU rasterizer" % tag)
-            n = int((cpu != gpu).any(axis=2).sum()) if cpu is not None and gpu is not None else -1
-            counts.append("%s %d" % (knee or "0.9", n))
-        print("   %s: pixels where the CPU and GPU frames differ, by knee: %s (of %d)" % (
-            name, ", ".join(counts), cpu.shape[0] * cpu.shape[1] if cpu is not None else 0))
+    if 4 in secs:
+        # --- 4. the GPU raster's tone tail is the CPU's ---------------------------------------------
+        # Whole frames from the two rasterizers were never byte-identical: their geometry runs in float
+        # and double, so a few edge pixels go to different triangles (known-issues, 0.98.x). What IS an
+        # exact twin is the tone tail, so -checkrastertone feeds both the same HDR buffer and compares
+        # bytes. The whole-frame CPU/GPU differences are printed beside it, with and without the
+        # shoulder, to show the shoulder adds none worth the name.
+        print("== 4. the GPU rasterizer's tone tail writes the CPU's bytes ==")
+        rc, log = run(a.exe, ["-checkrastertone"], out="%s/checkrastertone" % d)
+        for line in log.splitlines():
+            if line.startswith("[checkrastertone]"):
+                print("   " + line)
+        ck.say(rc == 0, "-checkrastertone: the shoulder's curve, and the GPU tone tail against the host's "
+                        "on one HDR buffer (exit %d)" % rc)
+        scenes = [("check", one), ("cornell", os.path.join(ROOT, "scenes", "cornell.ftsl")),
+                  ("raster_bench", os.path.join(ROOT, "scenes", "_raster_bench.ftsl"))]
+        for name, sc in scenes:
+            if not os.path.exists(sc):
+                print("(no %s)" % sc)
+                continue
+            counts = []
+            for knee in ("off", None, "0.6"):
+                extra = ["-shoulder", knee] if knee else []
+                tag = "%s_%s" % (name, knee or "default")
+                cpu, _ = raster(a.exe, sc, "%s/r4_cpu_%s.png" % (d, tag), ["-device", "cpu"] + extra)
+                gpu, glog = raster(a.exe, sc, "%s/r4_gpu_%s.png" % (d, tag), ["-device", "gpu"] + extra)
+                ck.say("GPU rasterizer" in glog, "%s: the GPU frame came from the GPU rasterizer" % tag)
+                n = int((cpu != gpu).any(axis=2).sum()) if cpu is not None and gpu is not None else -1
+                counts.append("%s %d" % (knee or "0.9", n))
+            print("   %s: pixels where the CPU and GPU frames differ, by knee: %s (of %d)" % (
+                name, ", ".join(counts), cpu.shape[0] * cpu.shape[1] if cpu is not None else 0))
+
+    # --- 5. a re-develop is the render's own ---------------------------------------------------
+    # The checkpoint records the tone (main.cpp kToneTag), the -hdr PFM a note beside it; -topng and
+    # -denoise-shot develop with them, and their own -shoulder/-ev replace their part.
+    if 5 in secs:
+        print("== 5. -topng and -denoise-shot develop a film as its render did ==")
+        four = d + "/four.ftsl"
+        write(four, BOX + camera("off", "shoulder off") + NL + camera("k95", "shoulder 0.95") + NL +
+              camera("ev", "exposure 2") + NL + camera("plain"))
+        absl = d + "/absolute.ftsl"
+        write(absl, BOX.replace("spd preset:bb6500 }", "spd preset:bb6500  power 100 }") + NL +
+              camera("abs", "exposure 2"))
+        modeR = ["-mode", "R", "-device", "cpu", "-spp", "16"]
+        cams = (("off", four), ("k95", four), ("ev", four), ("abs", absl))
+        for cam, sc in cams:
+            out = "%s/re_%s.png" % (d, cam)
+            img, log = render(a.exe, sc, out, ["-camera", cam, "-checkpoint", "-hdr"] + modeR)
+            own = "%s/re_%s_topng.png" % (d, cam)
+            fresh(own)
+            rc, tlog = run(a.exe, ["-topng", out + ".ftbuf", own], out=own)
+            mine = png(own)
+            ck.say(rc == 0 and same(img, mine), "camera %s: -topng of its checkpoint, no flags, is its render's "
+                   "PNG (%s)" % (cam, "byte-identical" if same(img, mine) else describe(img, mine)))
+            if cam == "abs":
+                ck.say("absolute" in tlog, "camera abs: -topng says the render's exposure is absolute")
+        # The command line replaces the recorded part: -shoulder the knee, -ev the compensation. Mode R
+        # on the CPU renders one film whatever the tone, so a render with the flag is the reference.
+        for cam, flag in (("off", ["-shoulder", "0.8"]), ("k95", ["-shoulder", "0.8"]), ("ev", ["-ev", "3"]),
+                          ("plain", ["-shoulder", "off"])):
+            ref, _ = render(a.exe, four, "%s/re_%s_ref%s.png" % (d, cam, flag[1]), ["-camera", cam] + flag + modeR)
+            base = "%s/re_%s.png" % (d, cam)
+            if not os.path.exists(base + ".ftbuf"):
+                fresh(base)
+                render(a.exe, four, base, ["-camera", cam, "-checkpoint", "-hdr"] + modeR)
+            dev = "%s/re_%s_topng%s.png" % (d, cam, flag[1])
+            fresh(dev)
+            run(a.exe, ["-topng", base + ".ftbuf", dev] + flag, out=dev)
+            got = png(dev)
+            ck.say(same(ref, got), "camera %s: -topng %s is a render with %s (%s)" % (
+                cam, " ".join(flag), " ".join(flag), "byte-identical" if same(ref, got) else describe(ref, got)))
+            ck.say(got is not None and not same(got, png(base)), "camera %s: ... and not the render's own PNG" % cam)
+        # A checkpoint written before the record develops at the defaults.
+        if before_version and before_version < (0, 475, 2):
+            old = "%s/re_old_off.png" % d
+            oimg, _ = render(os.path.abspath(a.before), four, old, ["-camera", "off", "-checkpoint"] + modeR)
+            dflt, at09 = "%s/re_old_off_topng.png" % d, "%s/re_old_off_topng09.png" % d
+            fresh(dflt, at09)
+            run(a.exe, ["-topng", old + ".ftbuf", dflt], out=dflt)
+            run(a.exe, ["-topng", old + ".ftbuf", at09, "-shoulder", "0.9"], out=at09)
+            ck.say(same(png(dflt), png(at09)) and not same(png(dflt), oimg),
+                   "a checkpoint from %s (no record) develops at the default knee, not its film's `off`" %
+                   ".".join(map(str, before_version)))
+        else:
+            print("(no --before older than 0.475.2: the record-less checkpoint is not checked)")
+        # -denoise-shot `none`: one frame each of `off`, `ev` and `plain` (one view, one film).
+        shot = {}
+        for cam in ("off", "ev", "plain"):
+            sdir = "%s/dshot_%s" % (d, cam)
+            os.makedirs(sdir, exist_ok=True)
+            render(a.exe, four, sdir + "/f0000.png", ["-camera", cam, "-hdr"] + modeR)
+            for tag, extra in (("rec", []), ("off", ["-shoulder", "off"]), ("k09", ["-shoulder", "0.9"])):
+                odir = "%s/dshot_%s_%s" % (d, cam, tag)
+                os.makedirs(odir, exist_ok=True)
+                fresh(odir + "/f0000.png")
+                rc, log = run(a.exe, ["-denoise-shot", "none", sdir + "/f%04d.pfm", odir + "/f%04d.png", "0", "0"]
+                              + extra, out=odir + "/f0000")
+                m = [l for l in log.splitlines() if l.startswith("[denoise-shot]") and "(exposure " in l]
+                shot[(cam, tag)] = (png(odir + "/f0000.png"),
+                                    float(m[-1].rsplit("(exposure ", 1)[1].rstrip(")")) if m else None)
+        rec, off, k09 = shot[("off", "rec")][0], shot[("off", "off")][0], shot[("off", "k09")][0]
+        ck.say(same(rec, off) and not same(rec, k09), "-denoise-shot: the `off` camera's frame is developed "
+               "with its note's knee, as -shoulder off develops it and not as 0.9 does")
+        ck.say(os.path.exists("%s/dshot_off_rec/f0000.tone.txt" % d) and
+               not os.path.exists("%s/dshot_plain_rec/f0000.tone.txt" % d),
+               "-denoise-shot: its output's PFM carries the note it developed with (none for the defaults)")
+        e_ev, e_plain = shot[("ev", "rec")][1], shot[("plain", "rec")][1]
+        ck.say(e_ev is not None and e_plain and abs(e_ev / e_plain - 2.0) < 2e-3,
+               "-denoise-shot: the `exposure 2` camera's frame at twice the exposure of the same film "
+               "without it (%s against %s)" % (e_ev, e_plain))
+
 
     print("PASS" if ck.ok else "FAILED")
     return 0 if ck.ok else 1

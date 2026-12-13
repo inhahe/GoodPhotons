@@ -68,7 +68,14 @@ inline double srgbGamma(double c) {
 // operations in the same order through explicit round-to-nearest intrinsics so the GPU preview
 // stays byte-identical to the CPU one: change one, change the other (-checkrastertone compares
 // them bit for bit).
-constexpr double kToneShoulderDefault = 0.90;
+//
+// The auto-exposure's target: the level it gives a frame's 99th-percentile brightest channel
+// (exposure = kAutoExposureTarget / p99). Every auto-exposure site reads it -- filmToRgb8's
+// (autoExposureOf), the ANSI -preview's, the rasterizer's exposeAndEncodeT and its CUDA twin's.
+constexpr double kAutoExposureTarget = 0.90;
+// The default knee is that level, so the ~99 % of an auto-exposed frame at or below it encode as
+// they would with no shoulder; retuning the target moves the knee with it.
+constexpr double kToneShoulderDefault = kAutoExposureTarget;
 inline void toneShoulder(double& r, double& g, double& b, double k) {
     if (k >= 1.0) return;
     double m = r;                           // comparisons, not std::max: the device twin's NaN

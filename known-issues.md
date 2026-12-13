@@ -85,6 +85,50 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## DONE (2026-12-13, 0.475.2): REVIEW-0475 — what the Opus (xhigh) review of fa8a064..de3d126 found
+
+Eleven findings, all real, all fixed: four outside ftrace's C++ in 17b8c8c (loom's numpy import, its
+`/` and `%` temporaries, `_capcrop`'s shoulder, TODO moves), the seven below in 0.475.2.
+
+- **The film path's knee was a global** (`g_toneShoulder`), set and restored at a dozen sites, so an
+  image was developed with whichever camera set it last, right only by call order. (The review's
+  example, a mode-M shared gather's mid-epoch write, has one camera, so it wrote no wrong image; a
+  write path added later would have.) Now `FilmTone` (exposure compensation, knee, absolute) goes
+  with every film to `filmToRgb8`, `writeFilm`, the live window, `-preview` and the render drivers,
+  from the camera whose image it is (`toneOf`); the global is gone.
+- **The knee was recorded nowhere** (nor the film's `exposure`/`iso`/`shutter`, nor absolute
+  exposure), so `-topng`, loom's `stabilize_exposure` and `-denoise-shot` re-developed a camera with
+  a film knee, a film exposure or `power`-rated lights at the defaults, overwriting the render's PNGs
+  with no word. The checkpoint records its render's `FilmTone` (an `FTTONE01` section), a `-hdr` PFM
+  in a `.tone.txt` note beside it; `-topng` with no flags now writes the render's PNG byte for byte
+  (`tools/check_shoulder.py` section 5). A checkpoint written before 0.475.2 develops at the defaults.
+- `-checkrastertone` used a milk colour of its own, the fourth copy of `kMilkColor`: one constant,
+  `raster::kMilkColor`, for both rasterizers, the GPU mesh preview and the check.
+- `-checkrastertone` exited 2 ("no CUDA device") even when its curve check had failed: 1 now.
+- Its curve check always made red the brightest channel and fed no infinite or NaN one: it now
+  checks each channel in turn, ties, zero, negative, infinite and NaN channels against an expectation
+  that selects the channel its own way (a slip `if (b > m) m = g;` in both twins fails it).
+- `kToneProbe` ran `toneLinear` twice a pixel: it encodes the bytes from the doubles it has.
+- The default knee and the auto-exposure target were separate literals (five of them):
+  `kAutoExposureTarget` in color.h, every auto-exposure site reads it, and `kToneShoulderDefault`
+  is defined as it.
+
+## OPEN (2026-12-13): TOPNG-SKY — `-topng` of a mode A, B or C checkpoint leaves out the sky the camera sees
+
+**What.** Modes A, B and C checkpoint the pure photon film; the directly seen sky (an environment, a
+sun, a glow: `addEnvBackground`) is drawn on a copy at every write and never accumulated, so a resume
+cannot count it twice. `-topng` has no scene to draw it from, so it develops such a checkpoint
+without it, and loom's `stabilize_exposure` would overwrite the render's PNGs with sky-less ones
+(its anchor, metered without the sky, moves too). Found while making `-topng` reproduce a render
+(REVIEW-0475): with no sky the PNG is the render's own byte for byte; with one it is not. The shared
+model-B/A flight's checkpoints are the same.
+
+**Fix, which needs a decision.** Record what the write added: the sky's per-pixel sums at the
+write's sample count (`SkyView::sum` times `scaleAt`, three floats a pixel, about a third of the
+film's size again) as another tagged section, which `-topng` adds back; only for a camera that sees
+a sky. Or refuse (or warn) in `-topng` for a checkpoint marked as missing its sky, and leave loom to
+skip such frames.
+
 ## OPEN (2026-12-13): COMMA-RULES — FTSL's two comma rules disagree where a comma meets juxtaposed bracket groups
 
 **What.** FTSL gives a comma in `[ … ]` a role in two places, by two rules that agree everywhere but here:
@@ -28149,8 +28193,10 @@ the old hard clip. design.md has the plumbing. Measured on the shipped binary:
   shoulder off, 52 / 92 / 8357 with it on).
 
 Not measured again here: the flicker rows above (pastel_jack_ring's checkpoints are no longer on
-disk). A `.ftbuf` records no film, so a re-develop of a camera whose film sets a knee needs
-`-topng -shoulder` to match it; loom's `_develop_args` carries a render's own `-shoulder`.
+disk). ~~A `.ftbuf` records no film, so a re-develop of a camera whose film sets a knee needs
+`-topng -shoulder` to match it~~ -- since 0.475.2 the checkpoint records the knee, the exposure
+compensation and absolute exposure its render developed with, and a `-hdr` PFM a `.tone.txt` note
+beside it (REVIEW-0475, above).
 
 ### DEBT (2026-08-08, v0.156.0): the loom viewer's prebake cache costs ~6.4 MB per frame, which caps a long clock well short of what "1024 MB" suggests
 

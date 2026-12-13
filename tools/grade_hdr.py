@@ -124,7 +124,7 @@ def auto_anchor(lin):
     lum = np.maximum(lin.max(axis=2), 0.0).ravel()
     k = int(0.99 * (lum.size - 1))
     p99 = np.partition(lum, k)[k]
-    return (0.9 / p99) if p99 > 0 else 1.0
+    return (0.9 / p99) if p99 > 0 else 1.0   # 0.9: color.h's kAutoExposureTarget
 
 
 def smoothstep(t):

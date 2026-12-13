@@ -103,7 +103,9 @@ def build(t, procs):
     put("png/a/copied.png.ftbuf", age_days=10, created_now=True)     # copied in today: new where
     (kept if os.name == "nt" else gone).add("png/a/copied.png.ftbuf")  # a birth time is kept
     put("png/a/old.pfm", age_days=10); gone.add("png/a/old.pfm")            # beside old.png
+    put("png/a/old.tone.txt", age_days=10); gone.add("png/a/old.tone.txt")  # ... and its tone note
     put("png/a/new.pfm", age_days=1); kept.add("png/a/new.pfm")
+    put("png/a/new.tone.txt", age_days=1); kept.add("png/a/new.tone.txt")
     put("png/a/old.png", age_days=10); kept.add("png/a/old.png")            # a still: no rule
     put("png/a/studio_env.pfm", age_days=10); kept.add("png/a/studio_env.pfm")   # an input
     # an unassembled sequence keeps its checkpoints (loom resumes and re-develops by them) and
@@ -111,7 +113,7 @@ def build(t, procs):
     kept.update(frames("png/seq", "seq", 9, age_days=10))
 
     # frames: a video beside no other set, holding exactly as many, takes the set at any age
-    gone.update(frames("png/fly", "fly", 10))
+    gone.update(frames("png/fly", "fly", 10, sib=(".png.ftbuf", ".pfm", ".tone.txt")))
     for k in range(10):
         put("png/fly/fly%03d.ftsl" % k, age_days=0.5); kept.add("png/fly/fly%03d.ftsl" % k)
     put("png/fly/fly_cam.png", age_days=0.5); kept.add("png/fly/fly_cam.png")
