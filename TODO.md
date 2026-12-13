@@ -305,6 +305,30 @@ Each names the section its line is in.
     hazards from the map (2026-12-12): BatchCache::matches keys on the Scene address alone; prepareSunAim on the
     generation without buildCount; several statics keyed by address (vcstate::builtFor, g_medBeamBlur,
     reportedVdb, c_lenScale) -- each must key on content or be reset when a frame's scene replaces the last.
+34. **RAIN-GYROID-4D** (4.6) — `gallery_rain`'s glass gyroid plate turning constantly in a higher dimension,
+    so the scene is animated (2026-12-13, at the user's word). The piece is `gyroid_gem`: the solid k=10
+    gyroid (`G < 0`) in `material glass`, clipped to a 0.625 x 0.625 x 0.195 m box at (3.5, 1.30, 3.6) and
+    standing on three wire pins (`stand_gem_mount`). Turn it as loom's `gold_gyroids.py` turns two gyroids in
+    4-D and 5-D, and as `gyroid_nd.py` drifts and blooms an N-D gyroid's hidden axes: `loom.iso.SliceField`
+    reads an N-D field through an N-D rotation and slices it back to 3-D, baking the rotation into an
+    ordinary `expr` each frame. A rotation plane must touch a hidden axis, or the slice is only a 3-D turn of
+    the same lattice. A whole number of turns per plane over the shot closes the loop.
+    **How.** An FTSL field expression reads no time (`x y z r pi` only), so a frame's gem must come from
+    loom. A loom shot parses `scenes/gallery_rain.ftsl` (`parse_document`), replaces `gyroid_gem`'s
+    `function { expr }` with a `SliceField` gyroid at the frame's clock, and renders through `ftrace -shot`
+    (one `-serve` process, the frame cache). Keep the box clip and `contained_by`: the plate's flat
+    underside is that face, so the pins meet it whatever the lattice does. Keep the k=10 scale and the
+    solid, not a `|G| < T` shell: the shell measured as a diffuser rather than a caustic thrower (the scene's
+    CRYSTAL GYROID note). Give a `max_gradient` that bounds the rotated N-D field.
+    **Why it serves ANIM-UNIFY (33).** Everything in the scene holds still but one small piece, and that
+    piece's box is constant. So the frame cache's world BVH and near data, keyed by the primitives' boxes
+    and sizes, should hit every frame. Whether they do, and what a frame then costs, is the measurement
+    for stages c and d. The gem's caustic moves, so mode M's photon map cannot be kept as it is for a
+    still flyby; that is stage d's "keyed by what moved". It is also the case for FTSL fields keyed by
+    time (step 3): a `t` in field expressions would let the scene animate the gem without loom.
+    **The user's calls:** 4-D or 5-D, and the planes turned; turns per loop and the loop's length (frames,
+    fps); the camera (still, or §2's `fly` curve, whose 1147 frames would then rebuild the photon map in
+    every frame, beyond §2's two-day estimate).
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -1221,6 +1245,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **ANIM-UNIFY** (order 33) — one notion of animation: a still scene's flyby the special case of an animation
   whose frames reuse what has not changed, and FTSL keying a scene over a shot. Measured first: the camera array's
   sharing pays 2-8x over a process a frame, so it stays (4.0 has the agenda and the numbers).
+- [ ] **RAIN-GYROID-4D** (order 34) — `gallery_rain`'s glass gyroid plate (`gyroid_gem`) turning in 4-D or 5-D
+  through loom's `SliceField`, a loom shot over the scene, so the scene animates; ANIM-UNIFY's proving shot
+  (everything still but one piece of constant bounds). 4.0 has the plan and the user's open calls.
 - [ ] **CURVE-CAUSTIC** — modes M and S miss a point or spot light's caustic on a `type diffuse`
   strand (0.433.3 stopped depositing there); the fix is a strand-shaped estimate on the caustic map.
 - [x] **DEFORM-LIMITS** (0.440.0) — a dynamic elastic had to be first in its mesh's stack.
