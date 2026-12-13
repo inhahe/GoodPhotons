@@ -1098,19 +1098,17 @@ struct Medium {
         majorant = grid;
         return true;
     }
-    // Whether the medium reads the frame's time: its density, its index or its bound's field.
-    bool readsTime() const {
-        return patternReadsTime(density) || patternReadsTime(ior) || patternReadsTime(boundFieldExpr);
-    }
-
     // --- Gradient-index (GRIN) helpers ---------------------------------------
     bool grin() const { return !ior.empty(); }
+    // Whether `ior` reads no variable of the point (patternIsUniform): a literal, an expression of
+    // literals, or one of the frame's time `t` -- one index everywhere, whatever the time. Set by
+    // Scene::refreshMediaFlags (at every build, and after a strip changes `ior`), so bends() costs
+    // nothing on the shadow queries and march steps that ask it; false until then, which bends.
+    bool iorUniform = false;
     // Whether the region bends a ray: a GRIN field that is not uniform (a uniform index has no
     // gradient, and the region's boundary refracts nothing -- grin.h), so a straight segment through
-    // one is still a path. Uniform: the program reads no variable of the point (patternIsUniform) --
-    // a literal, an expression of literals, or one of the frame's time `t`, which is one value a
-    // frame -- not only a lone literal.
-    bool bends() const { return grin() && !patternIsUniform(ior); }
+    // one is still a path.
+    bool bends() const { return grin() && !iorUniform; }
 
     // Local refractive index n at a world point (>= a small floor). 1 when this
     // is not a GRIN medium. Evaluated by the shared pattern VM (x y z r live).
@@ -3309,8 +3307,18 @@ struct Scene {
     // lenScale (render_cuda.cu's c_lenScale).
     double lenScale = 1.0;
     double eps = 1e-6;
-    // Whether any enabled medium bends rays (Medium::bends), for crossesGrin's early out (build()).
+    // Whether any enabled medium bends rays (Medium::bends), for crossesGrin's early out.
     bool bendsAny = false;
+    // Each medium's Medium::iorUniform, and bendsAny from them: at every build, and again where a
+    // medium's index changes after one (`-on-unsupported strip`). The time does not change them: a
+    // program of `t` alone is one value everywhere at any time.
+    void refreshMediaFlags() {
+        bendsAny = false;
+        for (Medium& md : media) {
+            md.iorUniform = patternIsUniform(md.ior);
+            bendsAny = bendsAny || (md.enabled && md.bends());
+        }
+    }
     // A trace's tmin as a sentinel the trace resolves to `eps` (closestHit, occluded,
     // shadowTransmittance, occludedTo, occludedSkipHair, closestHitLinear default to it) -- or,
     // for a trace given a Ray, to the ray's own (Ray::tmin) where it has one.
@@ -5721,8 +5729,7 @@ struct Scene {
                 lenScale = 1.0;
             }
             eps = 1e-6 * lenScale;
-            bendsAny = false;
-            for (const Medium& md : media) bendsAny = bendsAny || (md.enabled && md.bends());
+            refreshMediaFlags();
         }
         tPhase = BuildClock::now();
         buildPrimNear();   // reads eps

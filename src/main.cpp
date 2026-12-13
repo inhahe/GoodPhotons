@@ -21171,6 +21171,12 @@ static bool resolveCameraModes(Scene& scene, const std::vector<CamRequest>& cams
         for (size_t i = 0; i < n; ++i)
             if (strip[i]) removed |= stripFor(scene, cams[i].mode, keepFire, keepGrin);
         if (removed & STRIP_FIRE) scene.finalizeEmissiveVolumes();   // no births from a fire now gone
+        // An index gone: no medium bends where it did, and a stripped index that read `t` reads it no
+        // longer -- what the build derived from both is derived again.
+        if (removed & STRIP_GRIN) {
+            scene.refreshMediaFlags();
+            scene.markTimeLive();
+        }
     }
     for (size_t i = 0; i < n; ++i) {
         const CamRequest& c = cams[i];
