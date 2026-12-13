@@ -79,13 +79,24 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      from its PFMs, and each frame's PNG is byte for byte a render of it with -exposure-anchor <the
      shared level>, its note that render's note, its PFM untouched; grade_hdr.py holds frames with no
      note at the level of the first lit one and says so once, a black frame before it showing at
-     exposure 1 and setting none (--anchor 0 too).
+     exposure 1 and setting none (--anchor 0 too). Since 0.478.0: -topng refuses an output that is its
+     input (a PFM's, a checkpoint's); -hdr writes no PFM over one already there -- so -topng of a
+     checkpoint over the render's own image with -hdr is refused, its PNG, PFM and note untouched --
+     and where none is, a checkpoint's note says nothing of the AOVs; a render's note names its PNG by
+     the file's SHA-256, a PFM is not re-toned over a PNG a later render wrote without -hdr, and
+     -denoise-shot's note names its PNG;
+     a later build's note keys survive -topng's rewrite verbatim, an unknown aov line counted; a level
+     -topng cannot save fails it; -oidn-guides with -oidn-noguides is an error, and guides that cannot
+     be read are, whatever the input; -stereo -hdr keeps each eye's PFM, note and AOVs, and without
+     -hdr nothing of the eyes stays.
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
 Exits 1 on any failure.
 """
 import argparse
+import glob
+import hashlib
 import os
 import re
 import shutil
@@ -302,6 +313,11 @@ def expected_thumbnail(lin, comp, knee=KNEE):
     return np.clip(srgb_gamma(v) * 255.0 + 0.5, 0, 255).astype(np.int64)
 
 
+def sha256_of(path):
+    """The SHA-256 of the file at `path`, as a tone note's `image` line writes it (0.478.0), or None."""
+    return hashlib.sha256(open(path, "rb").read()).hexdigest() if os.path.exists(path) else None
+
+
 def note_keys(png_path):
     """The `key value` lines of the tone note beside `png_path`'s PFM, as a dict of strings."""
     p = tone_note(png_path)
@@ -431,9 +447,17 @@ def section5_0476(a, d, ck, four, have_oidn, modeR, modeB):
            not os.path.exists(un + ".tone.txt"),
            "-topng without -hdr beside an unrelated <stem>.pfm: it is not touched, and no note is written (exit %d)" % rc)
     rc, log = run(a.exe, ["-topng", un + ".png.ftbuf", un + ".png", "-hdr"], out=un + "_b")
-    ck.say(rc == 0 and os.path.getsize(un + ".pfm") > 1000 and note_keys(un + ".png").get("aovs") == "0",
-           "... and with -hdr, the developed image's PFM and its note (`aovs 0`: no AOV beside it is its "
-           "own) are written there (exit %d)" % rc)
+    ck.say(rc == 2 and "already there" in log and
+           open(un + ".pfm", "rb").read() == b"PF\n2 1\n-1.0\n" + b"\0" * 24 and not os.path.exists(un + ".tone.txt"),
+           "... and with -hdr it is refused (0.478.0: -hdr writes no PFM over one already there), the PFM "
+           "untouched and no note written (exit %d)" % rc)
+    os.remove(un + ".pfm")
+    rc, log = run(a.exe, ["-topng", un + ".png.ftbuf", un + ".png", "-hdr"], out=un + "_c")
+    keys = note_keys(un + ".png")
+    ck.say(rc == 0 and os.path.getsize(un + ".pfm") > 1000 and "aovs" not in keys and
+           keys.get("image") == sha256_of(un + ".png"),
+           "... and where no PFM is, -hdr writes the developed image's PFM and its note, which names the PNG and "
+           "says nothing of the AOVs beside it (a checkpoint does not record them: no `aovs` line) (exit %d)" % rc)
 
     # --- grade_hdr.py develops each frame at the level its render did: a lock's, else its own; a directory of
     # both reproduces.
@@ -690,6 +714,129 @@ def section5_0477(a, d, ck, sky, modeR, udir, uframes):
            "grade_hdr.py holds frames with no note at the level of the first one with light in it, and says so once; "
            "a black frame before it shows at exposure 1 and sets none, with --anchor 0 too (exposures %s; "
            "--per-frame-auto: %s; --anchor 0: %s)" % (expos, own_expos, a0_expos))
+
+
+def section5_0478(a, d, ck, four, modeR):
+    """0.478.0, the review of the simplified develop record: nothing -topng writes goes over its input or over a PFM
+    already there; the tone note names the image it describes by its SHA-256, and a PFM is re-toned only over that
+    image; -stereo -hdr keeps each eye's PFM; -oidn-guides and -oidn-noguides together are an error, and guides that
+    cannot be read always are; a note's keys from a later build survive a rewrite; a level that cannot be saved fails
+    -topng."""
+    print("-- 0.478.0: the develop record's review --")
+    sd = d + "/r478"
+    if os.path.isdir(sd):
+        shutil.rmtree(sd)
+    os.makedirs(sd)
+    f = sd + "/f"
+    img, _ = render(a.exe, four, f + ".png", ["-camera", "plain", "-checkpoint", "-hdr", "-write-aovs"] + modeR)
+    keys = note_keys(f + ".png")
+    ck.say(img is not None and keys.get("image") == sha256_of(f + ".png") and keys.get("aovs") == "7",
+           "a -hdr render's note names its PNG by the PNG file's SHA-256 (%s), beside its record of the AOVs" %
+           (keys.get("image", "none")[:16] + "..."))
+
+    def unchanged(*paths):
+        return {p: open(p, "rb").read() for p in paths}
+
+    files = (f + ".png", f + ".pfm", f + ".tone.txt", f + ".png.ftbuf")
+    before = unchanged(*files)
+    # 1. An output that is the input itself: refused, the input untouched (batch 18's Opus 1).
+    rc1, log1 = run(a.exe, ["-topng", f + ".pfm", f + ".pfm"], out=sd + "/self_pfm")
+    rc2, log2 = run(a.exe, ["-topng", f + ".png.ftbuf", f + ".png.ftbuf"], out=sd + "/self_ftbuf")
+    ck.say(rc1 == 2 and rc2 == 2 and "is the input itself" in log1 + log2 and unchanged(*files) == before,
+           "-topng f.pfm f.pfm and -topng f.png.ftbuf f.png.ftbuf: refused, nothing written (exit %d, %d)" % (rc1, rc2))
+    # 2. -topng of the checkpoint over the render's own image with -hdr: the render's final PFM (denoised, its sky in
+    # it) is not replaced by the raw film, nor its note's AOV record stripped -- refused before anything is written
+    # (batch 18's Opus 4 / Fable 2).
+    rc, log = run(a.exe, ["-topng", f + ".png.ftbuf", f + ".png", "-hdr", "-ev", "2"], out=sd + "/ck_hdr")
+    ck.say(rc == 2 and "already there" in log and "another name" in log and unchanged(*files) == before,
+           "-topng <its checkpoint> <the render's image> -hdr: refused, naming another output; the PNG, PFM and note "
+           "(its record of 7 AOVs) untouched (exit %d)" % rc)
+    rc, log = run(a.exe, ["-topng", f + ".pfm", sd + "/g.png", "-hdr"], out=sd + "/copy_hdr")
+    fresh(sd + "/h.png")
+    shutil.copyfile(f + ".pfm", sd + "/h.pfm")
+    hp = open(sd + "/h.pfm", "rb").read()
+    rc2, log2 = run(a.exe, ["-topng", sd + "/g.pfm", sd + "/h.png", "-hdr"], out=sd + "/over_hdr")
+    ck.say(rc == 0 and note_keys(sd + "/g.png").get("aovs") == "0" and rc2 == 2 and
+           open(sd + "/h.pfm", "rb").read() == hp,
+           "-topng <a PFM> <another image> -hdr writes that image's PFM where none is (`aovs 0`: no AOV beside it is "
+           "its own), and is refused over a PFM already there (exit %d, %d)" % (rc, rc2))
+    # 3. The note names the image it describes: a PNG a later render wrote without -hdr is not that image, and a
+    # re-tone of the PFM over it is refused (batch 18's Opus 2 / Fable 5); a PNG that is gone is written afresh.
+    run(a.exe, ["-in", d + "/moved.ftsl", "-o", f + ".png", "-window-min", "-camera", "moved"] + modeR,
+        out=sd + "/later")                       # not render(), which would clear the PFM and note away first
+    later = open(f + ".png", "rb").read()
+    rc, log = run(a.exe, ["-topng", f + ".pfm", f + ".png", "-ev", "2"], out=sd + "/stale")
+    ck.say(rc == 2 and "is not the image" in log and open(f + ".png", "rb").read() == later and
+           open(f + ".tone.txt", "rb").read() == before[f + ".tone.txt"],
+           "a PNG a later render wrote without -hdr beside the PFM: -topng of the PFM over it is refused, the PNG and "
+           "note untouched (exit %d)" % rc)
+    os.remove(f + ".png")
+    rc, log = run(a.exe, ["-topng", f + ".pfm", f + ".png", "-ev", "2"], out=sd + "/retone")
+    keys = note_keys(f + ".png")
+    ck.say(rc == 0 and keys.get("image") == sha256_of(f + ".png") and keys.get("exposure") == "2" and
+           keys.get("aovs") == "7", "... and with the PNG gone, the PFM is developed into it, the note naming the new "
+           "PNG (its AOV record kept) (exit %d)" % rc)
+    # -denoise-shot's output note names its output PNG.
+    ds = sd + "/ds"
+    os.makedirs(ds)
+    copy_set(f, ds + "/i0", (".pfm", ".tone.txt"))
+    rc, _ = run(a.exe, ["-denoise-shot", "none", ds + "/i%d.pfm", ds + "/o%d.png", "0", "0"], out=ds + "/o0")
+    ck.say(rc == 0 and note_keys(ds + "/o0.png").get("image") == sha256_of(ds + "/o0.png"),
+           "-denoise-shot's output note names its output PNG (exit %d)" % rc)
+    # The rest from a frame of their own, so that each check stands whatever the ones above did to `f`.
+    f = sd + "/k"
+    render(a.exe, four, f + ".png", ["-camera", "plain", "-checkpoint", "-hdr", "-write-aovs"] + modeR)
+    # 11. A note's keys from a later build are kept, verbatim, when -topng rewrites it in place -- an unknown aov line
+    # among them, which the `aovs` count then counts (batch 18's Opus 10).
+    fu = sd + "/fut"
+    copy_set(f, fu, (".png", ".pfm", ".tone.txt"))
+    with open(fu + ".tone.txt", "a", encoding="utf-8", newline="") as fh:
+        fh.write("future 3    # a key from a later build" + NL + "aov.later " + "0123456789abcdef" * 2 + NL)
+    rc, log = run(a.exe, ["-topng", fu + ".pfm", fu + ".png", "-ev", "3"], out=fu + "_topng")
+    text = open(fu + ".tone.txt", encoding="utf-8").read()
+    keys = note_keys(fu + ".png")
+    ck.say(rc == 0 and "unknown key 'future'" in log and ("future 3    # a key from a later build" + NL) in text and
+           ("aov.later " + "0123456789abcdef" * 2 + NL) in text and keys.get("aovs") == "8" and
+           keys.get("exposure") == "3", "-topng of a PFM into its PNG keeps a later build's note keys verbatim "
+           "(`future`, `aov.later`, counted in `aovs` 8) (exit %d)" % rc)
+    # 7. A level -topng -exposure-anchor <file> cannot save fails it.
+    rc, log = run(a.exe, ["-topng", f + ".pfm", sd + "/lvl.ppm", "-exposure-anchor", sd + "/no_such_dir/level.txt"],
+                  out=sd + "/lvl")
+    ck.say(rc == 1 and "error: could not write exposure anchor" in log,
+           "-topng -exposure-anchor <a file it cannot write>: an error, and exit 1 (exit %d)" % rc)
+
+    # 10. -oidn-guides with -oidn-noguides: an error, whichever comes first; guides that cannot be read are an error
+    # whatever the input (batch 18's Opus 9 / Fable 8).
+    errs = []
+    for flags in (["-oidn-noguides", "-oidn-guides", f], ["-oidn-guides", f, "-oidn-noguides"]):
+        fresh(sd + "/pair.png")
+        rc, log = run(a.exe, ["-topng", f + ".png.ftbuf", sd + "/pair.png"] + flags, out=sd + "/pair")
+        errs.append(rc == 2 and "contradict" in log and not os.path.exists(sd + "/pair.png"))
+    rc, log = run(a.exe, ["-topng", f + ".pfm", sd + "/badg.png", "-oidn-guides", sd + "/nothing_here"],
+                  out=sd + "/badg")
+    ck.say(all(errs) and rc == 2 and "-oidn-guides" in log and not os.path.exists(sd + "/badg.png"),
+           "-oidn-guides with -oidn-noguides, either order: an error, nothing written; guides that cannot be read, "
+           "given with a PFM: an error (exit %d)" % rc)
+
+    # 6. -stereo -hdr: each eye's PFM, note and AOVs stay (the composite has no PFM); its PNG and checkpoint go.
+    # Without -hdr, everything beside the eyes goes, as before (batch 18's Opus 6).
+    for tag, extra in (("hdr", ["-hdr"]), ("plain", [])):
+        so = "%s/st_%s.png" % (sd, tag)
+        rc, log = run(a.exe, ["-in", four, "-o", so, "-window-min", "-camera", "plain", "-stereo", "sbs",
+                              "-checkpoint", "-write-aovs"] + extra + modeR, out=so[:-4])
+        eyes = sorted(glob.glob(so[:-4] + "*__eye*"))
+        names = sorted(os.path.basename(e)[len(os.path.basename(so[:-4])):] for e in eyes)
+        if tag == "hdr":
+            pfms = [e for e in eyes if e.endswith("__eyeL.pfm") or e.endswith("__eyeR.pfm")]
+            ck.say(rc == 0 and os.path.exists(so) and len(pfms) == 2 and
+                   all(os.path.exists(p[:-4] + ".tone.txt") and os.path.exists(p[:-4] + ".albedo.pfm") for p in pfms)
+                   and not any(e.endswith(".png") or e.endswith(".ftbuf") for e in eyes) and
+                   "each eye's PFM is kept" in log,
+                   "-stereo sbs -hdr: each eye's PFM, tone note and AOVs stay, said; its PNG and checkpoint go (%s)"
+                   % ", ".join(names))
+        else:
+            ck.say(rc == 0 and os.path.exists(so) and not eyes,
+                   "-stereo sbs without -hdr: nothing of the eyes stays (%s)" % (", ".join(names) or "none"))
 
 
 def main():
@@ -1227,6 +1374,7 @@ def main():
         udir, uframes = section5_0476(a, d, ck, four, have_oidn, modeR, modeB)
         section5_0476_1(a, d, ck, four, modeR, before_version)
         section5_0477(a, d, ck, sky, modeR, udir, uframes)
+        section5_0478(a, d, ck, four, modeR)
 
 
     print("PASS" if ck.ok else "FAILED")

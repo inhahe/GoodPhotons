@@ -6443,7 +6443,9 @@ as the one at fault.
   entry is stepped over by its length, an entry longer than the reader expects gives up the
   fields it knows (fields only ever grow at an entry's end), and an unknown `FTTONE01` flag bit
   is ignored with a warning -- so a later build can add to the record without an earlier one
-  misreading it. The `.tone.txt` note beside a `-hdr` PFM keeps the same rule for its keys.
+  misreading it. The `.tone.txt` note beside a `-hdr` PFM keeps the same rule for its keys, and a
+  note rewritten in place (`-topng` of a PFM into its own image) carries the lines of keys it does not
+  know through verbatim (`ToneNote::unknown`, 0.478.0), an unknown `aov.` line counted in `aovs`.
   **Safety** (0.476.0) is the other: an entry's length, the container's and the film header's
   own are held to the bytes left before anything is read or sized by them, so a damaged or
   crafted record is said and passed over, never a crash (`tools/check_shoulder.py` section 5
@@ -8234,25 +8236,25 @@ as the one at fault.
   primary-visibility pass, split into connected components and gated on purity/share.
   Depends on `camera.h` (it asks `genRay` which raster row is the top rather than
   assuming one), so it is included after it.
-- **`filmToRgb8` auto-exposure cost** — the p99 anchor wants exactly **one** order
+- **`linearToRgb8` auto-exposure cost** — the p99 anchor wants exactly **one** order
   statistic, so it uses `std::nth_element` (O(n), partitions in place) rather than a full
   `std::sort` of every pixel's luminance, and it builds the luminance array **only when
   that anchor is actually computed** — an absolute-EV render and a `camera_path` frame with
   a locked anchor both skip the pass and the allocation outright. `nth_element` guarantees
   the element at that index is the one a full sort would have placed there, so the anchor
   and every output pixel are **bit-for-bit identical** (verified against a pre-change
-  render). This matters because `filmToRgb8` is the shared choke point for `writeFilm`
-  *and* the live window, and once the window got its own repaint cadence it began running
+  render). This matters because `linearToRgb8` is the shared choke point for every written
+  image (`writeLinear`, which `writeFilm` calls) *and* the live window (`filmToRgb8`), and once the window got its own repaint cadence it began running
   several times a second: at 480² the sort alone was the bulk of a ~40 ms repaint, now
   ~25 ms.
 - **An absolute-exposure frame that comes out black (`AbsDark`, 0.366.0).** Absolute mode applies
   a fixed gain to a film whose scale comes from the lights' `power`/`lumens`, so a rating that is
   orders of magnitude off quantises every pixel to 0: the PNG and the live preview go black while
-  the pre-exposure `-hdr` PFM looks fine, and nothing says why. `filmToRgb8` takes an optional
+  the pre-exposure `-hdr` PFM looks fine, and nothing says why. `linearToRgb8` takes an optional
   `AbsDark*`: after quantising, one scan finds the brightest byte, and only if it is at or below
   `kAbsDarkByte` (8) does it compute the p99 anchor (the peak, when under 1 % of the frame is
   lit) and report how many stops the frame sits below the auto-exposure level; with `reexpose`
-  set it re-quantises at that level. `writeFilm` keeps the absolute exposure and calls
+  set it re-quantises at that level. `writeLinear` keeps the absolute exposure and calls
   `warnAbsDark` (once per process — a flythrough would say it per frame); `liveWindowUpdate`
   re-exposes and appends `preview AUTO-EXPOSED: …` to the title. The p99 is `p99Luminance`,
   shared with the auto-exposure branch, and every frame that is not black is byte-identical to
@@ -8346,7 +8348,7 @@ as the one at fault.
   by one factor `s = (k + (1-k)(m-k)/((m-k)+(1-k))) / m` — slope 1 at the knee, asymptote 1, hue
   kept. `k >= 1` is no shoulder (the plain per-channel clip); an infinite `m` is left alone to
   clip. It is the curve `scraps/anchor_study9.py` measured. **Four sites** call it:
-  `filmToRgb8`'s `quantise` (`main.cpp`: every written image, the live window, `-topng`,
+  `linearToRgb8`'s `quantise` (`main.cpp`: every written image, the live window, `-topng`,
   `-denoise-shot`), the ANSI `-preview`'s `px`, the CPU rasterizer's `raster::toneLinearPixel`
   (`raster.h`, the per-pixel body of `exposeAndEncodeT`: exposure, see-through composite,
   shoulder), and its CUDA twin `toneLinear` (`raster_cuda.cu`), the same comparisons and
@@ -8393,8 +8395,8 @@ as the one at fault.
   a record sets (0.475.4): `anchor`, the auto-exposure level an image was developed at when a lock
   set it rather than its own meter (`exposure_lock`, `-exposure-lock`, `-exposure-anchor`, a stereo
   pair, `-denoise-shot`'s one level a shot), and `gain`, a fixed multiplier in place of all the
-  rest (`-denoise-shot -exposure`); `filmToRgb8` honours both (gain first; a lock's level over a
-  recorded one; a recorded one seeds a lock). `writeFilm` hands back the tone as a record holds it
+  rest (`-denoise-shot -exposure`); `linearToRgb8` honours both (gain first; a lock's level over a
+  recorded one; a recorded one seeds a lock). `writeLinear` hands back the tone as a record holds it
   (`recordedTone`: the lock's level as the write found it), which its PFM's note and the checkpoint
   written beside the image take. **What records it.** A `.ftbuf` (`FTTONE01` and `FTDEVEL1`, see
   the checkpoint format above), so `-topng` with no flags develops the raw film at the render's
@@ -8403,18 +8405,29 @@ as the one at fault.
   says (`main` sets `g_denoise*` / `g_oidn*` from the flags, as a render's parse does), with guides
   only from `-oidn-guides`, which a mode A or C film takes as given, said; and it warns when the
   checkpoint's camera saw a sky (`SKY_SEEN`, which `addEnvBackground`'s draw decides). It writes
-  a PFM and note only under `-hdr`, as a render does. A `.pfm` input (0.477.0), the render's final
-  image, is developed with its note (`readToneNote`; none, the defaults) through `writeFilm`'s
-  `inLin`, the denoiser flags ignored; into the PNG beside it (`samePath`) the note is written again
-  from `writeFilm`'s `recorded` tone and the note's own AOV record, and the PFM is not -- the
-  re-tone loom's `stabilize_exposure` runs. A checkpoint from before 0.475.2
+  a PFM and note only under `-hdr`, as a render does, and never over a PFM already there -- a
+  render's final image or another -- nor anything over its input (0.478.0: both refused, exit 2,
+  before anything is written); such a note's AOV record is unknown (no `aovs` line: a checkpoint
+  does not record its render's guides). A `.pfm` input (0.477.0), the render's final image, is
+  developed with its note (`readToneNote`; none, the defaults) through `writeLinear` (the image
+  writer `writeFilm` calls after reducing a film), the denoiser flags ignored; into the image
+  beside it (`samePath`) the note is written again -- `writeLinear`'s `recorded` tone, the new
+  image's SHA-256, and the note's own AOV record and unknown lines -- and the PFM is not: the
+  re-tone loom's `stabilize_exposure` runs. Only over the image the note names: an image there
+  whose SHA-256 is not the note's `image` (written since, without `-hdr`) is refused. Guides named
+  by `-oidn-guides` are read in `main` before anything else, so a path that does not hold them is
+  an error whatever the input, and `-oidn-noguides` beside them is an error rather than a silent
+  winner. A checkpoint from before 0.475.2
   develops at the defaults, one from 0.475.2-3 with its tone alone. `-ev`, the render's and
   `-topng`'s, is read by one parser (`parseCompArg` over `parseFiniteNumber`, which
   `ExposureAnchorFile::asNumber` and `parseShoulderArg` use too) with one meaning: 0 or below is
   the camera's own compensation, the authored one in a render, the recorded one in `-topng`. A `-hdr` PFM has nowhere to
-  say, so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: `key value` lines,
-  `exposure`, `shoulder`, `absolute` always and `aperture`, `anchor`, `gain` where not the
-  default, so an older build can still read a common note) -- with every PFM since 0.477.0, the
+  say, so `writeLinear` writes `<stem>.tone.txt` beside it (`writeToneNote` of a `ToneNote`: `key
+  value` lines, `exposure`, `shoulder`, `absolute` always and `aperture`, `anchor`, `gain` where not
+  the default, so an older build can still read a common note; `image`, 0.478.0, the SHA-256 of the
+  image file written -- `sha256.h`, which Python's hashlib can check where ftrace's own XXH3 keys
+  need a package -- so a later write of the image without `-hdr` is told from the one the note
+  describes) -- with every PFM since 0.477.0, the
   default tone's too (before, only for another tone or guides and AOVs: a PFM with no note is an
   older build's, whose lock and AOVs nothing says) -- and only once the PFM itself is
   written, so a failed write leaves the old PFM and its note together. **Which guides and AOVs are
@@ -8430,7 +8443,7 @@ as the one at fault.
   and taken as missing unless `-unrecorded-aovs`, which never overrides a record. Missing guides
   stop the shot, as they always did. `-denoise-shot` reads it per frame (`readToneNote`), as it
   writes one beside its own output (the input's, with `-exposure` as a `gain`, or the shot's
-  level, and `aovs 0`), and so does `tools/grade_hdr.py`, whose flags
+  level, its output PNG's `image`, and `aovs 0`), and so does `tools/grade_hdr.py`, whose flags
   replace its parts and which passes over the AOV and image keys; a frame with no note it holds at
   the level of the first such frame with light in it (one under 1 % lit sets none and shows at 1, as
   the lock's `autoExposureOf` 0 does). The names of the files beside an image, which the Python tools
