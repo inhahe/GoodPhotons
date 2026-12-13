@@ -465,7 +465,8 @@ def check_window(exe, out, scenes):
 def check_cache(exe, out):
     """The frame cache (framecache.h). Its contract without a scene (`-checkframecache`: copies that share nothing,
     hits by content, eviction, FTRACE_CACHE_VERIFY's report). Then frames of the box scene, its glass sphere in an
-    included file, rendered by one -serve with FTRACE_LOADSTATS on -- f0 fresh, f1 only a colour changed (the
+    included file and a bead small enough that the near data is made, rendered by one -serve with FTRACE_LOADSTATS
+    on -- f0 fresh, f1 only a colour changed (the
     include, the world BVH and the near data all taken from f0's load), f2 the diffuse sphere moved (the include
     taken, the BVH and near data made again), f3 f1's geometry again (made again: f2's load dropped what it did not
     use) -- each frame byte-identical to its own process, the hits and misses as stated, the include's unread
@@ -482,7 +483,9 @@ def check_cache(exe, out):
                 "sphere { center 0.72 0.15 0.35  radius 0.12  material glass }" + NL)
     glass = "sphere {{ center 0.72 0.15 0.35  radius 0.12  material glass }}" + NL
     assert SCENE.count(glass) == 1, "boxscene's glass sphere changed: rebuild this case"
-    template = SCENE.replace(glass, 'include "cache_inc.ftsl"' + NL)
+    # A bead under 1000 eps across, a small feature: the near data is made (and cached) only where there is one.
+    template = SCENE.replace(glass, 'include "cache_inc.ftsl"' + NL +
+                             "sphere {{ center 0.2 0.0006 0.8  radius 0.0005  material white }}" + NL)
     frames = [dict(x=0.3, r=0.2, g=0.6, b=0.3), dict(x=0.3, r=0.7, g=0.2, b=0.3), dict(x=0.5, r=0.7, g=0.2, b=0.3),
               dict(x=0.3, r=0.2, g=0.6, b=0.3)]
     want_hits = [(0, 3), (3, 0), (1, 2), (1, 2)]   # (hits, misses) a frame

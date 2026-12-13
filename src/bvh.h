@@ -390,11 +390,11 @@ struct Bvh {
     // `tick` is per-call rather than a shared member so the stop poll costs no atomic in the
     // hot path. Each parallel task therefore polls on its own schedule, which changes only how
     // fast a `-stop` lands, never the tree: when nothing stops, the flag is never read true.
-    // `depth`: the node's, the root's 0. Each node keeps depth + levelsNeeded(count) <= MAX_DEPTH, which the
+    // `nodeDepth`: the node's, the root's 0. Each node keeps nodeDepth + levelsNeeded(count) <= MAX_DEPTH, which the
     // root does for any count an int holds: a SAH split whose larger side could not then finish within the
     // budget gives way to the median split, whose sides can. A tree SAH keeps within the budget everywhere is
     // built as it would be without one.
-    int buildRange(std::vector<BuildPrim>& bp, int start, int end, int depth,
+    int buildRange(std::vector<BuildPrim>& bp, int start, int end, int nodeDepth,
                    std::vector<BvhNode>& outNodes, unsigned& m_pollTick, BuildCtx& ctx) {
         int nodeIdx = (int)outNodes.size();
         outNodes.push_back(BvhNode{});
@@ -472,7 +472,7 @@ struct Bvh {
             });
             midIdx = (int)(mid - bp.begin());
         }
-        const bool tooDeep = depth + 1 + levelsNeeded(std::max(midIdx - start, end - midIdx)) > MAX_DEPTH;
+        const bool tooDeep = nodeDepth + 1 + levelsNeeded(std::max(midIdx - start, end - midIdx)) > MAX_DEPTH;
         if (midIdx == start || midIdx == end || tooDeep) {
             // No usable SAH split (or a degenerate partition), or one whose larger side would take
             // the tree past MAX_DEPTH: median-split by centroid along the chosen axis.
@@ -514,18 +514,18 @@ struct Bvh {
             // The spawned thread takes the LEFT half and this one continues with the right, so
             // the caller's stack keeps doing useful work instead of blocking on a join.
             std::thread th([&] {
-                buildRange(bp, start, midIdx, depth + 1, lbuf, lt, ctx);
+                buildRange(bp, start, midIdx, nodeDepth + 1, lbuf, lt, ctx);
                 ctx.budget.fetch_add(1, std::memory_order_relaxed);
             });
-            buildRange(bp, midIdx, end, depth + 1, rbuf, rt, ctx);
+            buildRange(bp, midIdx, end, nodeDepth + 1, rbuf, rt, ctx);
             th.join();
             // `outNodes` still holds exactly this parent as its last element, so the two bases
             // below are the same positions the sequential build would have used.
             l = (int)outNodes.size(); appendRemap(outNodes, lbuf);
             r = (int)outNodes.size(); appendRemap(outNodes, rbuf);
         } else {
-            l = buildRange(bp, start, midIdx, depth + 1, outNodes, m_pollTick, ctx);
-            r = buildRange(bp, midIdx, end, depth + 1, outNodes, m_pollTick, ctx);
+            l = buildRange(bp, start, midIdx, nodeDepth + 1, outNodes, m_pollTick, ctx);
+            r = buildRange(bp, midIdx, end, nodeDepth + 1, outNodes, m_pollTick, ctx);
         }
         // outNodes may have reallocated during recursion; index by nodeIdx.
         BvhNode& node = outNodes[nodeIdx];

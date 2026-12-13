@@ -15,10 +15,11 @@
 // the cache shares nothing with a scene -- a Value's nested block and array are shared_ptrs, which deepCopy
 // re-makes. So the cache costs one more copy of each product it holds, which FTRACE_LOADSTATS reports.
 //
-// Eviction: a frame that loaded through the cache drops, as it ends, every entry it did not use, whether it
-// rendered or not, so the cache holds at most one frame's products. One that asked it for nothing (a request that
-// loads no scene, or one that failed before its load) keeps it all. A stopped producer offers nothing; a frame
-// that runs out of host memory empties the cache.
+// Eviction, as a frame that asked the cache for anything ends: one that rendered drops every entry it did not
+// use, so the cache holds at most one frame's products; one that failed or was stopped drops only what it made
+// itself, keeping the last good frame's for the next (a typo fixed, a load stopped and restarted), and a run of
+// such frames adds nothing. One that asked for nothing (a request that loads no scene) keeps everything. A
+// stopped producer offers nothing; a frame that runs out of host memory empties the cache.
 //
 // FTRACE_CACHE_VERIFY=1 makes every product afresh even where the cache holds one, and compares the two: a
 // difference is a key that misses something its product reads, reported as `[framecache] VERIFY FAILED` and
@@ -33,6 +34,8 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <utility>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,16 +49,17 @@ public:
     // `verify`: FTRACE_CACHE_VERIFY's comparisons, above.
     explicit FrameCache(bool verify) : verify_(verify) {}
 
-    // The frame whose load comes next, and its end (the eviction above).
+    // The frame whose load comes next, and its end (the eviction above): `rendered` false for a frame that failed
+    // or was stopped.
     void beginFrame() {
         ++frame_;
         hits_ = misses_ = verified_ = failed_ = 0;
     }
-    void endFrame() {
+    void endFrame(bool rendered) {
         if (hits_ + misses_ == 0) return;
-        drop(includes_);
-        drop(bvhs_);
-        drop(nears_);
+        drop(includes_, rendered);
+        drop(bvhs_, rendered);
+        drop(nears_, rendered);
     }
     // Everything, at once: what a frame that ran out of host memory gives back.
     void clear() {
@@ -78,7 +82,7 @@ public:
         put(includes_, key, deepCopy(blocks), "an included file's parse");
     }
 
-    AccelKey bvhKey(const std::vector<Aabb>& boxes) override {
+    std::optional<ContentKey> bvhKey(const std::vector<Aabb>& boxes) override {
         static_assert(sizeof(Aabb) == 6 * sizeof(double), "an Aabb is its six doubles, no padding");
         constexpr size_t kRun = size_t(1) << 16;
         const std::uint64_t count = boxes.size();
@@ -88,23 +92,23 @@ public:
                            sink(boxes.data() + b0, (b1 - b0) * sizeof(Aabb));
                        });
     }
-    bool takeBvh(const AccelKey& key, Bvh& out) override {
-        const Bvh* b = find(bvhs_, fromAccel(key));
+    bool takeBvh(const ContentKey& key, Bvh& out) override {
+        const Bvh* b = find(bvhs_, key);
         if (b) out = *b;
         return b != nullptr;
     }
-    void keepBvh(const AccelKey& key, const Bvh& bvh) override { put(bvhs_, fromAccel(key), bvh, "the world BVH"); }
+    void keepBvh(const ContentKey& key, const Bvh& bvh) override { put(bvhs_, key, bvh, "the world BVH"); }
 
-    AccelKey nearKey(const NearInputs& in) override {
+    std::optional<ContentKey> nearKey(const NearInputs& in) override {
         return runsKey("primnear/2", in.head, in.headBytes, in.chunks, in.chunk);
     }
-    bool takePrimNear(const AccelKey& key, std::vector<float>& out) override {
-        const std::vector<float>* v = find(nears_, fromAccel(key));
+    bool takePrimNear(const ContentKey& key, std::vector<float>& out) override {
+        const std::vector<float>* v = find(nears_, key);
         if (v) out = *v;
         return v != nullptr;
     }
-    void keepPrimNear(const AccelKey& key, const std::vector<float>& nearData) override {
-        put(nears_, fromAccel(key), nearData, "the near data");
+    void keepPrimNear(const ContentKey& key, const std::vector<float>& nearData) override {
+        put(nears_, key, nearData, "the near data");
     }
 
     // For FTRACE_LOADSTATS: this frame's hits and misses, and what the cache holds.
@@ -121,9 +125,8 @@ public:
     // `-checkframecache`: the cache's contract, without a scene -- a parse taken from it shares nothing with the
     // frame that kept it or with an earlier taker (the loader marks its reads in the blocks: a shared nested block
     // would carry one frame's reads into the next and hide its unknown-key warnings), hits and misses follow the
-    // content, a frame that loaded through it drops what it did not use and one that asked nothing keeps it all,
-    // and FTRACE_CACHE_VERIFY reports a product that differs from the one held under its key. True when every
-    // expectation holds.
+    // content, the eviction above holds, and FTRACE_CACHE_VERIFY reports a product that differs from the one held
+    // under its key. True when every expectation holds.
     static bool selfTest();
 
 private:
@@ -131,25 +134,23 @@ private:
     struct Entry {
         T value;
         unsigned frame = 0;   // the last frame that made or took it
+        unsigned made = 0;    // the frame that made it
     };
     template <class T>
     using Store = std::map<ContentKey, Entry<T>>;
 
-    static ContentKey fromAccel(const AccelKey& k) { return {k.lo, k.hi}; }
-
     // The key of a product read as `head` and then `chunks` runs, run `i` written to a sink by `chunk(i, sink)`: each
-    // run hashed on its own thread, then the head and the runs' hashes in order. Invalid where a stop cut it short.
-    static AccelKey runsKey(const char* what, const void* head, size_t headBytes, size_t chunks,
-                            const std::function<void(size_t, const NearSink&)>& chunk) {
+    // run hashed on its own thread, then the head and the runs' hashes in order. None where a stop cut it short.
+    static std::optional<ContentKey> runsKey(const char* what, const void* head, size_t headBytes, size_t chunks,
+                                             const std::function<void(size_t, const NearSink&)>& chunk) {
         std::vector<ContentKey> runs(chunks);
         const bool done = ft::parallelFor(chunks, 1, [&](size_t i) {
             ContentHasher h("run");
             chunk(i, [&h](const void* p, size_t n) { h.bytes(p, n); });
             runs[i] = h.key();
         });
-        if (!done) return {};
-        const ContentKey k = ContentHasher(what).bytes(head, headBytes).span(runs).key();
-        return {k.lo, k.hi, true};
+        if (!done) return std::nullopt;
+        return ContentHasher(what).bytes(head, headBytes).span(runs).key();
     }
 
     // What the cache holds under `k`, or null; a hit under FTRACE_CACHE_VERIFY is null too, as its producer is to
@@ -174,17 +175,39 @@ private:
                              "its key -- the key misses one of its inputs\n", what);
             }
         }
+        const bool fresh = it == s.end();
         Entry<T>& e = s[k];
         e.value = std::move(v);
         e.frame = frame_;
+        if (fresh) e.made = frame_;
     }
+    // The end of a frame's eviction: one that rendered keeps what it used; one that did not drops what it made.
     template <class T>
-    void drop(Store<T>& s) {
-        for (auto it = s.begin(); it != s.end();) it = (it->second.frame == frame_) ? std::next(it) : s.erase(it);
+    void drop(Store<T>& s, bool rendered) {
+        for (auto it = s.begin(); it != s.end();) {
+            const bool keep = rendered ? it->second.frame == frame_ : it->second.made != frame_;
+            it = keep ? std::next(it) : s.erase(it);
+        }
     }
 
     // deepCopy, same and footprint below each name every field of these structs: a field added to one must be
-    // added to them, or a shared_ptr field would be shared between the cache and every frame, unverified.
+    // added to them, or a shared_ptr field would be shared between the cache and every frame, unverified. Each
+    // struct's field count (as aggregate initialization takes them) and its size, in its fields' sizes.
+    struct AnyField {
+        template <class U>
+        operator U() const;   // never called: only aggregate initialization counts it
+    };
+    template <class T, size_t... I>
+    static constexpr bool takesFields(std::index_sequence<I...>) {
+        return requires { T{((void)I, AnyField{})...}; };
+    }
+    template <class T, size_t N = 0>
+    static constexpr size_t fieldCount() {
+        if constexpr (takesFields<T>(std::make_index_sequence<N + 1>{})) return fieldCount<T, N + 1>();
+        else return N;
+    }
+    static_assert(fieldCount<BrItem>() == 3 && fieldCount<ArrayLit>() == 3 && fieldCount<Value>() == 3 &&
+                  fieldCount<Stmt>() == 4 && fieldCount<Block>() == 8, "a field added to Block or what it holds");
     static_assert(sizeof(BrItem) == 8 + sizeof(std::string) + sizeof(std::vector<BrItem>), "BrItem's fields");
     static_assert(sizeof(ArrayLit) == sizeof(std::vector<BrItem>) + sizeof(std::string) + 8, "ArrayLit's fields");
     static_assert(sizeof(Value) == sizeof(std::vector<std::string>) + sizeof(std::shared_ptr<Block>) +
@@ -358,14 +381,16 @@ inline bool FrameCache::selfTest() {
     }
     Bvh built;
     built.build(boxes);
-    const AccelKey bk = fc.bvhKey(boxes);
-    expect(bk.valid, "a BVH's key is not made");
+    const std::optional<ContentKey> bko = fc.bvhKey(boxes);
+    expect(bko.has_value(), "a BVH's key is not made");
+    if (!bko) return false;
+    const ContentKey bk = *bko;
     fc.keepBvh(bk, built);
     Bvh bvhTook;
-    expect(fc.takeBvh(fc.bvhKey(boxes), bvhTook) && same(bvhTook, built), "a BVH kept is not taken, or taken changed");
+    expect(fc.takeBvh(*fc.bvhKey(boxes), bvhTook) && same(bvhTook, built), "a BVH kept is not taken, or taken changed");
     std::vector<Aabb> moved = boxes;
     moved[17].hi.x += 1e-9;
-    expect(!fc.takeBvh(fc.bvhKey(moved), bvhTook), "a BVH is taken over other boxes");
+    expect(!fc.takeBvh(*fc.bvhKey(moved), bvhTook), "a BVH is taken over other boxes");
     const std::vector<double> nearIn = {1, 2, 3, 4, 5, 6, 7}, nearMoved = {1, 2, 3, 4, 5, 6.5, 7};
     const std::uint64_t nearHead = 7;
     const auto inputsOf = [&nearHead](const std::vector<double>& v) {   // three runs: 3, 3 and 1 values
@@ -380,26 +405,36 @@ inline bool FrameCache::selfTest() {
         return in;
     };
     const std::vector<float> nearOut = {0.5f, 0.25f, 0.125f};
-    fc.keepPrimNear(fc.nearKey(inputsOf(nearIn)), nearOut);
+    fc.keepPrimNear(*fc.nearKey(inputsOf(nearIn)), nearOut);
     std::vector<float> nearTook;
-    expect(fc.takePrimNear(fc.nearKey(inputsOf(nearIn)), nearTook) && nearTook == nearOut,
+    expect(fc.takePrimNear(*fc.nearKey(inputsOf(nearIn)), nearTook) && nearTook == nearOut,
            "near data kept is not taken as kept");
-    expect(!fc.takePrimNear(fc.nearKey(inputsOf(nearMoved)), nearTook), "near data is taken for other inputs");
+    expect(!fc.takePrimNear(*fc.nearKey(inputsOf(nearMoved)), nearTook), "near data is taken for other inputs");
+    const ContentKey nearK = *fc.nearKey(inputsOf(nearIn));
 
-    // Eviction: a frame that loaded through the cache keeps only what it used; one that asked nothing keeps it all.
-    fc.endFrame();
+    // Eviction. A rendered frame keeps what it used; a failed one drops only what it made; one that asked
+    // nothing keeps everything.
+    fc.endFrame(true);   // frame 1 made and used all three
     fc.beginFrame();
-    expect(fc.takeInclude(inc, other), "a frame dropped a parse it used");
-    fc.endFrame();   // used the parse alone
+    expect(fc.takeInclude(inc, other), "a rendered frame dropped a parse it used");
+    expect(fc.takeBvh(bk, bvhTook), "a rendered frame dropped a BVH it used");
+    const ContentKey inc2 = includeKey("c.ftsl", text);
+    fc.keepInclude(inc2, parsed);   // frame 2 makes a parse of its own, then fails
+    fc.endFrame(false);
     fc.beginFrame();
-    expect(!fc.takeBvh(bk, bvhTook), "a frame kept a BVH it did not use");
-    fc.endFrame();   // asked for the BVH alone, and missed
+    expect(!fc.takeInclude(inc2, other), "a failed frame kept a parse it made");
+    expect(fc.takeInclude(inc, other) && fc.takePrimNear(nearK, nearTook),
+           "a failed frame dropped what an earlier frame made");
+    fc.endFrame(true);   // frame 3 rendered, using the parse and the near data, not the BVH
     fc.beginFrame();
-    expect(!fc.takeInclude(inc, other), "a frame kept a parse it did not use");
+    expect(!fc.takeBvh(bk, bvhTook), "a rendered frame kept a BVH it did not use");
+    fc.endFrame(true);   // asked for the BVH alone, and missed
+    fc.beginFrame();
+    expect(!fc.takeInclude(inc, other), "a rendered frame kept a parse it did not use");
     fc.keepInclude(inc, parsed);
-    fc.endFrame();
+    fc.endFrame(true);
     fc.beginFrame();
-    fc.endFrame();   // asked for nothing
+    fc.endFrame(false);   // asked for nothing (failed before its load)
     fc.beginFrame();
     expect(fc.takeInclude(inc, other), "a frame that asked for nothing dropped what the cache held");
 
@@ -420,6 +455,7 @@ inline bool FrameCache::selfTest() {
     expect(alteredNested, "the test's material has no nested value to alter");
     expect(!vc.takeInclude(inc, other), "a hit under verification is not made afresh");
     std::printf("[checkframecache] a VERIFY FAILED line is expected next:\n");
+    std::fflush(stdout);   // before that stderr line
     vc.keepInclude(inc, altered);
     expect(vc.verified_ == 2 && vc.failed_ == 1, "verification does not report a parse that differs");
 

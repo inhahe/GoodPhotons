@@ -376,12 +376,32 @@ def render_range(scene: Scene, frames: int, *, name: str = "loom",
 _STOPPED = 75
 
 
+# A -serve server's flags (each with its value), which configure the server for its whole life: ftrace refuses
+# them in a run that is no -serve, so a frame's own process is not given them.
+SERVER_FLAGS = ("-frame-cache", "-serve-status")
+
+
+def without_server_flags(args: Sequence[str]) -> List[str]:
+    """`args` less every SERVER_FLAGS flag and the value after it."""
+    out: List[str] = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif str(a) in SERVER_FLAGS:
+            skip = True
+        else:
+            out.append(str(a))
+    return out
+
+
 class _FrameProcesses:
     """render_range's frames a process each (``one_process=False``): a frame's ftrace has the shot's common flags
-    and the frame's own, and is run by :func:`_run_frame`. The same interface as :class:`_ShotServer`."""
+    (less a server's own, :data:`SERVER_FLAGS`) and the frame's own, and is run by :func:`_run_frame`. The same
+    interface as :class:`_ShotServer`."""
 
     def __init__(self, ftrace: Path, common: Sequence[str]):
-        self.ftrace, self.common = ftrace, list(common)
+        self.ftrace, self.common = ftrace, without_server_flags(common)
 
     def __enter__(self) -> "_FrameProcesses":
         return self

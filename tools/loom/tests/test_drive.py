@@ -176,3 +176,11 @@ def test_assemble_gif_pillow_still_works(tmp_path):
     out = assemble_gif(_frames(tmp_path), tmp_path / "p.gif", fps=25.0)
     with Image.open(out) as im:
         assert im.n_frames == 4 and im.info.get("loop") == 0
+
+
+def test_a_frames_own_process_is_not_given_a_servers_flags():
+    from loom.drive import _FrameProcesses, without_server_flags
+    common = ["-spp", "16", "-frame-cache", "off", "-mode", "R", "-serve-status", "s.txt", "-window-min"]
+    assert without_server_flags(common) == ["-spp", "16", "-mode", "R", "-window-min"]
+    runner = _FrameProcesses(Path("ftrace.exe"), common)
+    assert "-frame-cache" not in runner.describe(["-in", "f.ftsl"])

@@ -15,9 +15,11 @@
 #include <chrono>
 #include <unordered_map>
 #include <functional>
+#include <optional>
 #include "geometry.h"
 #include "rng.h"
 #include "bvh.h"
+#include "contentid.h"   // AccelStore's keys
 #include "implicit.h"
 #include "curve.h"       // curve / fiber primitive (hair, fur, grass, wire)
 #include "medium_stack.h" // MediumStack: a birth's enclosing solids (BIRTH-EMPTY-STACK)
@@ -1914,25 +1916,19 @@ inline double emitterSamplePoint(const Scene& scene, const Emitter& em, double u
                                  Vec3& y, Vec3& nOut, double* areaScaleOut = nullptr,
                                  Pcg32* rng = nullptr);
 
-// A product's key in an AccelStore, which the store makes from the product's inputs and the scene hands back to
-// take and keep, so the inputs are read once: 128 bits, opaque here; `valid` false where a stop cut the reading
-// short, and then nothing is taken or kept.
-struct AccelKey {
-    uint64_t lo = 0, hi = 0;
-    bool valid = false;
-};
-
 // Acceleration structures kept from one build to another by their INPUTS (a -serve server's frame cache, ftsl
 // FrameCache, keys them by those inputs' content): Scene::build takes the world BVH, or the primitives' near data,
 // from the store where it holds one made from exactly the inputs at hand, and builds and offers it otherwise.
 // Each is a pure function of the inputs it is keyed by, so a scene built from the store is the scene built
-// afresh. The hashing is the store's: the device code includes this header.
+// afresh. The hashing is the store's (the device code includes this header): a product's key is made from its
+// inputs once, by the store, and handed back to take and keep; none where a stop cut the reading short, and then
+// nothing is taken or kept.
 struct AccelStore {
     virtual ~AccelStore() = default;
     // The world BVH over `boxes` (collectPrimBoxes').
-    virtual AccelKey bvhKey(const std::vector<Aabb>& boxes) = 0;
-    virtual bool takeBvh(const AccelKey& key, Bvh& out) = 0;   // copied into `out` where held, else false
-    virtual void keepBvh(const AccelKey& key, const Bvh& bvh) = 0;
+    virtual std::optional<ContentKey> bvhKey(const std::vector<Aabb>& boxes) = 0;
+    virtual bool takeBvh(const ContentKey& key, Bvh& out) = 0;   // copied into `out` where held, else false
+    virtual void keepBvh(const ContentKey& key, const Bvh& bvh) = 0;
     // Everything buildPrimNear reads: `head` (the primitive counts and eps), then `chunks` runs of per-primitive
     // records (box and feature size), run `i` written to `sink` by `chunk(i, sink)` -- runs the store may read at
     // once, on as many threads, so that neither the inputs are held whole twice nor one thread reads them all.
@@ -1943,9 +1939,9 @@ struct AccelStore {
         size_t chunks = 0;
         std::function<void(size_t i, const NearSink& sink)> chunk;
     };
-    virtual AccelKey nearKey(const NearInputs& in) = 0;
-    virtual bool takePrimNear(const AccelKey& key, std::vector<float>& out) = 0;
-    virtual void keepPrimNear(const AccelKey& key, const std::vector<float>& nearData) = 0;   // (`near`: a windows.h macro)
+    virtual std::optional<ContentKey> nearKey(const NearInputs& in) = 0;
+    virtual bool takePrimNear(const ContentKey& key, std::vector<float>& out) = 0;
+    virtual void keepPrimNear(const ContentKey& key, const std::vector<float>& nearData) = 0;   // (`near`: a windows.h macro)
 };
 
 struct Scene {
@@ -5970,17 +5966,14 @@ struct Scene {
             for (size_t g = g0; g < g1; ++g) run.push_back({primBox(g), sizeOf(g)});
             sink(run.data(), run.size() * sizeof(Rec));
         };
-        const AccelKey key = accelStore ? accelStore->nearKey(in) : AccelKey{};
-        if (key.valid && accelStore->takePrimNear(key, primNear)) return;
         std::vector<int> smallFeat;   // (`small` is a macro in the Windows headers)
         for (size_t g = 0; g < n; ++g) {
             const double sz = sizeOf(g);
             if (sz > 0.0 && 1e-3 * sz < eps) smallFeat.push_back((int)g);
         }
-        if (smallFeat.empty()) {
-            if (key.valid) accelStore->keepPrimNear(key, primNear);
-            return;
-        }
+        if (smallFeat.empty()) return;   // nothing to lower: empty whatever the boxes, so not worth a key
+        const std::optional<ContentKey> key = accelStore ? accelStore->nearKey(in) : std::nullopt;
+        if (key && accelStore->takePrimNear(*key, primNear)) return;
         const auto bitsOf = [](float f) { uint32_t u; std::memcpy(&u, &f, sizeof u); return u; };
         std::vector<std::atomic<uint32_t>> nearBits(n);
         const uint32_t none = bitsOf(FLT_MAX);
@@ -6008,16 +6001,16 @@ struct Scene {
             const uint32_t u = nearBits[g].load(std::memory_order_relaxed);
             std::memcpy(&primNear[g], &u, sizeof u);
         }
-        if (key.valid) accelStore->keepPrimNear(key, primNear);
+        if (key) accelStore->keepPrimNear(*key, primNear);
     }
 
     void buildBvh() {
         std::vector<Aabb> boxes;
         collectPrimBoxes(boxes, /*dropHair=*/false, nullptr);
-        const AccelKey key = accelStore ? accelStore->bvhKey(boxes) : AccelKey{};
-        if (!key.valid || !accelStore->takeBvh(key, bvh)) {
+        const std::optional<ContentKey> key = accelStore ? accelStore->bvhKey(boxes) : std::nullopt;
+        if (!key || !accelStore->takeBvh(*key, bvh)) {
             bvh.build(boxes);
-            if (key.valid && !bvh.stopped) accelStore->keepBvh(key, bvh);   // a stopped build is coarse
+            if (key && !bvh.stopped) accelStore->keepBvh(*key, bvh);   // a stopped build is coarse
         }
         bvhMove.clear(); movePrim.clear(); motionSegments_ = 0;
         useStillTree_ = false; bvhStill = Bvh{}; stillPrim.clear(); bvhStillNoHair = Bvh{}; stillNoHairPrim.clear();

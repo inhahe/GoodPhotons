@@ -17,10 +17,7 @@
 #endif
 #include "third_party/xxhash.h"
 
-struct ContentKey {
-    std::uint64_t lo = 0, hi = 0;
-    bool operator<(const ContentKey& o) const { return hi != o.hi ? hi < o.hi : lo < o.lo; }   // a map's order
-};
+#include "contentid.h"
 
 class ContentHasher {
 public:
