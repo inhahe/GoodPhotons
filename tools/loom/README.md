@@ -69,6 +69,7 @@ tools/loom/
 │   ├── mathnd.py    N-D vectors / matrices, Givens-rotation builder, the 3-D slicer
 │   ├── data.py      datasets: PointPath | TrackedPath | Grid | Scatter (N-D, DAG nodes)
 │   ├── textvalue.py tables and expressions as text (FTSL's array spelling, Signal entries; parsed, never eval'd)
+│   ├── ftslmath.py  FTSL's functions of numbers, defined once: the scalar forms for text, the numpy ones for fields
 │   ├── color.py     colour model: RGB + HSV + HSL (animatable, seamless hue loops)
 │   ├── interp.py    interpolators (loop curve | tracked multi-curve | grid field | scatter field)
 │   ├── iso.py       isosurfaces: gyroid / Schwarz-P / Schwarz-D / Neovius, in 3-D and true N-D (`SliceField`)
@@ -268,7 +269,8 @@ an FTSL expression, read by FTSL's own grammar, so a table copied to or from a `
 numbers, names, `+ - * / %`, `^`, parentheses, and FTSL's functions of numbers (`abs sqrt sin cos tan exp log
 floor fract sign saturate`, `min max pow atan2 step`, `clamp mix smoothstep`), with FTSL's precedence (unary
 minus binds tightest, so `-2^2` is 4) and FTSL's definitions (`x / 0` and `x % 0` are 0). It builds the
-Signal nodes the same Python would.
+Signal nodes the same Python would. A `loom.spatial` field computes the same functions by the same definitions
+(`loom.ftslmath` holds both forms), so a formula gives one value as text, as a field and in ftrace's render.
 
 **Names.** Given `names=` (`Grid(text, names={"a": amp})`), a name is a key of it and nothing else, even
 when it is `{}`: for text read from a file, pass `names=` so that only those names are known. Without it, a

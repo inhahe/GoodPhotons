@@ -70,6 +70,7 @@ from typing import Callable, List, Sequence, Tuple, Union
 from .signals.core import Signal, Number, as_signal
 from .signals.retime import retimed_clock
 from .ftsl_emit import fmt
+from .ftslmath import FUNCTIONS as _FTSL, OPERATORS as _FTSL_OPS
 
 try:  # numpy is only needed for the 2-D numeric path
     import numpy as _np
@@ -98,6 +99,8 @@ class SpatialExpr:
     def __rmul__(self, o): return _Bin("*", _coerce(o), self)
     def __truediv__(self, o): return _Bin("/", self, _coerce(o))
     def __rtruediv__(self, o): return _Bin("/", _coerce(o), self)
+    def __mod__(self, o): return _Bin("%", self, _coerce(o))
+    def __rmod__(self, o): return _Bin("%", _coerce(o), self)
     def __neg__(self): return _Neg(self)
     def __pow__(self, o): return spow(self, o)
     def __abs__(self): return sabs(self)
@@ -1059,8 +1062,9 @@ class SigAt(SpatialExpr):
 # operators
 # ---------------------------------------------------------------------------
 
-_BINOPS = {"+": operator.add, "-": operator.sub,
-           "*": operator.mul, "/": operator.truediv}
+# ``/`` and ``%`` are FTSL's (0 for a zero divisor), from loom.ftslmath as the functions are.
+_BINOPS = {"+": operator.add, "-": operator.sub, "*": operator.mul,
+           "/": _FTSL_OPS["/"].array, "%": _FTSL_OPS["%"].array}
 
 
 class _Bin(SpatialExpr):
@@ -1136,56 +1140,39 @@ A = Surface("a", emit_ok=False)     # albedo binding placeholder (no ftrace var)
 T = _Time()
 
 
-def _mk(name: str, npfn: Callable) -> Callable[..., SpatialExpr]:
+def _mk(name: str) -> Callable[..., SpatialExpr]:
+    """The spatial form of FTSL's function ``name``. Its numpy twin is :mod:`loom.ftslmath`'s array form,
+    whose scalar form :mod:`loom.textvalue` uses, so a formula means the same in either and in ftrace."""
+    npfn = _FTSL[name].array
+
     def f(*args):
         return _Fn(name, [_coerce(a) for a in args], npfn)
     f.__name__ = name
     return f
 
 
-def _np_step(edge, x):
-    return _np.where(_np.asarray(x) >= edge, 1.0, 0.0)
-
-
-def _np_clamp(x, lo, hi):
-    return _np.minimum(hi, _np.maximum(lo, x))
-
-
-def _np_mix(a, b, t):
-    return a + (b - a) * t
-
-
-def _np_smoothstep(e0, e1, x):
-    t = _np.clip((_np.asarray(x) - e0) / (e1 - e0), 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
-
-
-def _np_fract(x):
-    return x - _np.floor(x)
-
-
 # unary
-sin = _mk("sin", lambda x: _np.sin(x))
-cos = _mk("cos", lambda x: _np.cos(x))
-tan = _mk("tan", lambda x: _np.tan(x))
-sqrt = _mk("sqrt", lambda x: _np.sqrt(x))
-exp = _mk("exp", lambda x: _np.exp(x))
-log = _mk("log", lambda x: _np.log(x))
-floor = _mk("floor", lambda x: _np.floor(x))
-fract = _mk("fract", _np_fract)
-sign = _mk("sign", lambda x: _np.sign(x))
-saturate = _mk("saturate", lambda x: _np.clip(x, 0.0, 1.0))
-sabs = _mk("abs", lambda x: _np.abs(x))       # ``abs`` shadows the builtin -> sabs
+sin = _mk("sin")
+cos = _mk("cos")
+tan = _mk("tan")
+sqrt = _mk("sqrt")
+exp = _mk("exp")
+log = _mk("log")
+floor = _mk("floor")
+fract = _mk("fract")
+sign = _mk("sign")
+saturate = _mk("saturate")
+sabs = _mk("abs")       # ``abs`` shadows the builtin -> sabs
 # binary
-smin = _mk("min", lambda a, b: _np.minimum(a, b))
-smax = _mk("max", lambda a, b: _np.maximum(a, b))
-spow = _mk("pow", lambda a, b: _np.power(a, b))
-atan2 = _mk("atan2", lambda a, b: _np.arctan2(a, b))
-step = _mk("step", _np_step)
+smin = _mk("min")
+smax = _mk("max")
+spow = _mk("pow")
+atan2 = _mk("atan2")
+step = _mk("step")
 # ternary
-clamp = _mk("clamp", _np_clamp)
-mix = _mk("mix", _np_mix)
-smoothstep = _mk("smoothstep", _np_smoothstep)
+clamp = _mk("clamp")
+mix = _mk("mix")
+smoothstep = _mk("smoothstep")
 
 
 # ---------------------------------------------------------------------------

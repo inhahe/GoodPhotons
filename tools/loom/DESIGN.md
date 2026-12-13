@@ -830,6 +830,7 @@ tools/loom/
     mathnd.py               Vec/Mat, Givens rotation, slice3 (new)
     data.py                 PointPath / Grid / Scatter datasets (new)
     textvalue.py            tables and expressions as text: FTSL's array spelling and grammar
+    ftslmath.py             FTSL's functions of numbers, once: scalar forms (textvalue), numpy forms (spatial)
     interp.py               LoopCurve(N-D) / GridField / ScatterField (new)
     sweep.py                sweep engine + frame field + 4 presets (new)
     iso.py                  isosurface + N-D slicer emit (new)
@@ -1324,7 +1325,12 @@ tools/loom/
   renders it as an ftsl string in x/y/z (the 3-D isosurface/pattern). Every emitted builtin
   (`sin`/`sign`/`clamp`/`mix`/…) is a real `src/pattern.h` op and isosurfaces share that
   same `patternEval` engine, so one string is valid for both; the numpy twins compute the
-  same maths (`noise` deliberately omitted — no bit-identical numpy value-noise). It plugs
+  same maths (`noise` deliberately omitted — no bit-identical numpy value-noise). The twins
+  are `loom/ftslmath.py`'s array forms, beside the scalar forms `loom.textvalue` reads text
+  with, each kept to `evalPattern`'s guards (`sqrt` of a negative 0, `log(0)` as `log(1e-300)`,
+  equal `smoothstep` edges 0, `x / 0` and `x % 0` 0, `min`/`max`/`clamp` as C's `fmin`/`fmax`);
+  `tests/test_ftslmath.py` holds each array form to its scalar one over every combination of
+  edge values, infinities and NaN included. A field takes `%` too. It plugs
   into `Isosurface`/`FuncPattern` through their **existing** `build()`/`param_signals()`
   duck-typed protocol — zero changes there. `Canvas2D.field` now type-dispatches (SpatialExpr
   / 3-tuple of them / opaque callable) and **bakes a time-independent field once** (auto for

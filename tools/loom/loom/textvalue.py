@@ -53,6 +53,7 @@ import re
 import sys
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple, Union
 
+from . import ftslmath as _ftslmath
 from .signals.core import Cache, Clock, Cos, Phase, Signal, Sin, as_signal, lower_axsignal
 from .signals.vector import VecSignal
 
@@ -63,76 +64,13 @@ class TextValueError(ValueError):
     """Text that is not a value loom can build: the message names the entry and what is wrong with it."""
 
 
-# ---- FTSL's functions of numbers, with FTSL's definitions (pattern.h evalPattern) ----------------------------
-# Each gives what the C function gives for finite arguments where Python's would raise instead (an overflow, a
-# zero to a negative power), so neither the constant fold nor an FtslFn node meets a Python exception: the fold
-# refuses a non-finite result, and the node's Signal.at refuses one as every loom Signal does.
+# ---- FTSL's functions of numbers: the scalar forms of loom.ftslmath's table, which loom.spatial's fields share.
+# Each gives C's result where Python's math would raise (an overflow, a zero to a negative power), so neither the
+# constant fold nor an FtslFn node meets a Python exception: the fold refuses a non-finite result, and the
+# node's Signal.at refuses one as every loom Signal does.
 
-def _floor(x: float) -> float:
-    """C's ``floor``: inf and NaN pass through, where ``math.floor`` raises."""
-    return float(math.floor(x)) if math.isfinite(x) else x
-
-
-def _exp(x: float) -> float:
-    try:
-        return math.exp(x)
-    except OverflowError:
-        return math.inf
-
-
-def _pow(a: float, b: float) -> float:
-    """C's ``pow``: ``pow(+-0, y < 0)`` is +-inf (the sign kept for an odd whole ``y``), a negative base to a
-    fractional power NaN, and an overflow +-inf."""
-    try:
-        return math.pow(a, b)
-    except (ValueError, OverflowError):
-        pass
-    odd = b.is_integer() and b % 2.0 == 1.0
-    if a == 0.0:
-        return math.copysign(math.inf, a) if odd else math.inf
-    if a < 0.0 and not b.is_integer():
-        return math.nan
-    return -math.inf if a < 0.0 and odd else math.inf
-
-
-def _smoothstep(e0: float, e1: float, x: float) -> float:
-    tt = (x - e0) / (e1 - e0) if e1 != e0 else 0.0
-    tt = min(1.0, max(0.0, tt))
-    return tt * tt * (3.0 - 2.0 * tt)
-
-
-def _div(a: float, b: float) -> float:
-    """FTSL's ``a / b`` (pattern.h ``Div``): 0 for a zero divisor."""
-    return a / b if b != 0.0 else 0.0
-
-
-def _mod(a: float, b: float) -> float:
-    """FTSL's ``a % b`` (pattern.h ``Mod``): floor modulo, 0 for a zero divisor. A quotient that overflows
-    gives C's result (``1e308 % 1e-308`` is -inf), not an exception."""
-    return a - b * _floor(a / b) if b != 0.0 else 0.0
-
-
-FUNCTIONS: dict = {
-    "abs": (1, abs),
-    "sqrt": (1, lambda x: math.sqrt(max(0.0, x))),
-    "sin": (1, math.sin),
-    "cos": (1, math.cos),
-    "tan": (1, math.tan),
-    "exp": (1, _exp),
-    "log": (1, lambda x: math.log(max(1e-300, x))),
-    "floor": (1, _floor),
-    "fract": (1, lambda x: x - _floor(x)),
-    "sign": (1, lambda x: float((x > 0.0) - (x < 0.0))),
-    "saturate": (1, lambda x: min(1.0, max(0.0, x))),
-    "min": (2, min),
-    "max": (2, max),
-    "pow": (2, _pow),
-    "atan2": (2, math.atan2),
-    "step": (2, lambda edge, x: 1.0 if x >= edge else 0.0),
-    "clamp": (3, lambda x, lo, hi: min(hi, max(lo, x))),
-    "mix": (3, lambda a, b, k: a + (b - a) * k),
-    "smoothstep": (3, _smoothstep),
-}
+FUNCTIONS: dict = {name: (f.arity, f.scalar) for name, f in _ftslmath.FUNCTIONS.items()}
+_div, _mod, _pow = (_ftslmath.OPERATORS[op].scalar for op in "/%^")
 
 
 class FtslFn(Signal):
