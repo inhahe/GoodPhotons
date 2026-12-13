@@ -378,6 +378,42 @@ Each names the section its line is in.
     e. **Under a shutter** a sample's time is its `t`, so an expression of `t` blurs exactly, as motion
        keys approximate today.
     The frame cache stays for loom's file-a-frame shots until (d) retires them.
+37. **ANIM-ASSETS** (asked 2026-12-13) — import animated assets, in as many formats as can be done well, with
+    their animation evaluated at the frame's `t` (36). Today ftrace reads OBJ, PLY, STL, glTF/GLB and FBX (ufbx)
+    as STATIC geometry only: gltf.h skips skins, morph targets and animations, and the FBX bridge bakes the
+    rest pose. USD/USDZ, Alembic and Collada are not read at all. An animated OBJ is a file a frame
+    (`tools/obj_sequence_to_video.py`). (`.flx` is Autodesk Animator's 2-D FLIC variant, images and not
+    geometry, so it has nothing to import.) In order:
+    a. **The FTSL side, shared by every format.** A mesh block names its animation and maps the shot's time
+       onto the clip's: `mesh { file "x.glb"  animation "Walk"  time (t - 2) * 1.5  loop }` (the clip's own
+       time an expression of `t`; default: the first clip, `time t`, held at its ends; `loop`/`pingpong`).
+       A mesh whose clip time reads `t` is re-evaluated every frame (positions, normals, its BVH refit, not
+       rebuilt) and keeps the rest of the scene (36b's dependency rule); one that does not stays static.
+       Under a shutter (36e) the clip is sampled at each sample's time, so deformation blurs exactly.
+       Instancing: one animated asset drawn many times evaluates once a frame.
+    b. **glTF/GLB animation**: node TRS channels (translation, rotation, scale; STEP/LINEAR/CUBICSPLINE
+       samplers, quaternion slerp), skinning (JOINTS_n/WEIGHTS_n, inverseBindMatrices, skeleton root),
+       morph targets (POSITION/NORMAL deltas, mesh and animated `weights`), several clips by name. The
+       Khronos sample models (CesiumMan, RiggedFigure, AnimatedMorphCube, Fox) are the test set: each frame
+       against a reference evaluator (e.g. Blender's or three.js's export of the posed mesh, or
+       `pygltflib` + numpy) to a tolerance.
+    c. **FBX animation** through ufbx, which already evaluates it: `ufbx_evaluate_scene` at the clip time,
+       skin deformers and blend shapes, animation stacks by name. Same tests on FBX exports of the same
+       rigs.
+    d. **USD / USDZ**: vendor a reader rather than OpenUSD itself (a large build: TBB, its plugin system).
+       Candidate: tinyusdz (Apache-2.0; USDA, USDC, USDZ; UsdGeomMesh, xforms, time samples, UsdSkel
+       partly). Static meshes and materials (UsdPreviewSurface -> the spectral BSDFs, as glTF's PBR is
+       mapped), then time-sampled points and xforms, then UsdSkel skinning. Decide by trying tinyusdz on
+       Apple's USDZ samples and a Blender USD export; fall back to OpenUSD behind a build flag only if it
+       cannot do what is needed.
+    e. **Alembic (.abc)**: the format of baked vertex caches (cloth, fluid, rigid sims), so it suits a
+       renderer well: per-frame points, no rig to evaluate. The official library (BSD) with the Ogawa
+       backend only (no HDF5), plus Imath. Read PolyMesh/SubD with their time samples, xforms, UVs and
+       normals.
+    f. **Collada (.dae) and the long tail** (3DS, older formats): only if asked, or through Assimp (BSD) as
+       one catch-all importer for formats with no dedicated loader, its animation through the same (a).
+    Each format: REFERENCE.md and FTSL.md document what is read and what is not (as gltf.h's header does
+    now), and a check renders a posed frame of each test asset against its reference.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
