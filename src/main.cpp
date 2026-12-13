@@ -16016,6 +16016,19 @@ static void warnBeamsApart(const Scene& scene, bool beamsOn, char mode, int nApa
         "         without -beams.\n", mode, nApart);
 }
 
+// ...and when they fly apart because they are at different times: a scene that reads `t` (FTSL-TIME)
+// renders each camera at its own time, and a flight's one light side serves one time, so frames of a
+// flyby at different times are flights of one camera each -- which keep the analog volumetrics, as any
+// lone camera does (see above).
+static void warnBeamsApartByTime(const Scene& scene, bool beamsOn, char mode, int nApart) {
+    if (!beamsOn || scene.media.empty() || nApart <= 0) return;
+    std::fprintf(stderr,
+        "[mode %c] warning: -beams needs cameras that share a forward flight, and this scene reads `t`:\n"
+        "         a flight's light side serves one scene time, so %d camera(s) at times no other camera\n"
+        "         shares each render alone, without -beams (the ordinary analog volumetrics).\n",
+        mode, nApart);
+}
+
 static void warnBeamsNeedsCameras(const Scene& scene, bool beamsOn, char mode, int nCam) {
     if (!beamsOn || scene.media.empty() || nCam != 1) return;   // 0 = no camera of this mode
     if (mode != 'A' && mode != 'B' && mode != 'C') return;
@@ -18169,14 +18182,18 @@ static Film renderBackward(const Scene& scene, const Camera& cam, int resX, int 
         // the auto one following the camera and the resolution -- an exposure meter's, a frame
         // after it, the next camera) starts the table afresh, and the batch pending with it:
         // their cells would be read over regions they were never gathered in.
-        static uint64_t lastKeyGuard = 0;
+        // So does a pass of another scene, or of this one at another time (a scene that reads `t`
+        // renews its generation at each: Scene::setTime) -- its cells hold radiance of the scene as
+        // it was.
+        static uint64_t lastKeyGuard = 0, lastGen = 0;
         static bool haveKeyGuard = false;
         const uint64_t keyGuard = g_radianceCache.keyGuard();
-        if (haveKeyGuard && keyGuard != lastKeyGuard) {
+        if (haveKeyGuard && (keyGuard != lastKeyGuard || scene.generation != lastGen)) {
             g_radianceCache.init(g_radianceCache.key.size());
             g_rcPending = RadCacheBank{};
         }
         lastKeyGuard = keyGuard;
+        lastGen = scene.generation;
         haveKeyGuard = true;
         // -resume: adopt the table saved in the .ftbuf sidecar, at the first pass under the
         // settings it was saved with. No-op on a fresh render, and once adopted.
@@ -19727,6 +19744,14 @@ static uint64_t checkpointGuard(const Scene& scene, char mode, int res, int resY
     // key of every motion set and what each moves, the shutter of a camera that sees motion, and
     // a moving camera's keys.
     auto mixD = [&](double d) { uint64_t v; std::memcpy(&v, &d, sizeof v); mix(v); };
+    // A scene that reads `t` (FTSL-TIME) renders another image at another time: its time and its time
+    // programs' values, so `-resume` at another `-at` refuses the film rather than blend two times. A
+    // scene that reads none mixes nothing in, and keeps its sidecars' guards.
+    if (scene.readsTime()) {
+        mix(0x54494D45ULL);   // "TIME"
+        mixD(scene.time);
+        for (double v : scene.timeVals) mixD(v);
+    }
     if (scene.hasMotion()) {
         // 2: the blurred forward sky is in the film, and lights move with their groups (0.410).
         constexpr uint64_t kMotionGuard = 2;
@@ -20287,8 +20312,8 @@ static const char* readCheckpointHead(std::ifstream& in, int res, int resY, uint
     in.read((char*)&g, 8);
     if (!in) return "is truncated; starting fresh";
     if (h.rx != res || h.ry != resY || m != (int32_t)(unsigned char)mode || g != guard)
-        return "does not match this render (scene/mode/resolution differ, or mode J's -jbeams map "
-               "rule); starting fresh";
+        return "does not match this render (scene/mode/resolution differ, mode J's -jbeams map "
+               "rule, or the scene time `t` of a scene that reads it); starting fresh";
     h.body = (std::streamoff)h.rx * h.ry * (std::streamoff)(sizeof(Vec3) + sizeof(double));
     if (!checkpointHasBytes(in, h.body)) return "is truncated; starting fresh";
     return nullptr;
@@ -21783,6 +21808,10 @@ struct BatchCache {
     size_t framesDJ = 0;         // cameras of this batch that render in mode D or J
     size_t framesLeftDJ = 0;     // of them, still to render, the current one included
     int    flightN = 0;          // the current camera's flight length (0: a standalone camera)
+    // Of framesLeftDJ, those at the current camera's scene time that render before any camera at
+    // another: in a scene that reads `t` the only ones a light side drawn now can serve, as the next
+    // time renews the generation and the key above drops it.
+    size_t framesNowDJ = 0;
 #ifdef HAVE_CUDA
     CudaSceneHold* held = nullptr;
 #endif
@@ -22856,8 +22885,11 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         const bool epochsWanted = ((epochsAsked && !g_beamFreeze) || blurEpochsJ) && !budgetedJ &&
                                   (wantBeams || wantSurf);
         const bool shareFrozen = batch && g_beamFreeze && !blurEpochsJ;
-        // Kept only where another camera of the batch will render them.
-        const bool shareEpochs = batch && batch->framesDJ > 1 && epochsWanted && !blurEpochsJ;
+        // Kept only where another camera of the batch will render them -- in a scene that reads `t`,
+        // one at this camera's time before any at another (BatchCache drops them with the
+        // generation, which the next time renews).
+        const bool shareEpochs = batch && epochsWanted && !blurEpochsJ &&
+                                 (scene.readsTime() ? batch->framesNowDJ > 1 : batch->framesDJ > 1);
         BatchCache jlocal;
         BatchCache& jlc = (shareFrozen || shareEpochs) ? *batch : jlocal;
         BeamMap&       bmap = jlc.bmap;
@@ -23632,10 +23664,15 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 // it would keep each realization for all of them -- so a frame re-rendered alone
                 // settles on the K its neighbours did; otherwise over the frames this batch
                 // shares them with.
+                // In a scene that reads `t` a realization serves only the frames at its time that
+                // render before the next time drops it (BatchCache::framesNowDJ): a flight's frame,
+                // each at its own time, keeps it for itself alone, so that is what it is priced at.
                 const size_t bytes = BatchCache::realizationBytes(*curB, *curS);
-                const double frames = inFlight ? (double)batch->flightN
+                const double frames = scene.readsTime() ? (shareEpochs ? (double)batch->framesNowDJ : 1.0)
+                                    : inFlight ? (double)batch->flightN
                                     : shareEpochs ? (double)jlc.framesLeftDJ : 1.0;
-                const long long keepable = (inFlight || shareEpochs) ? jlc.keepable(bytes) : 0;
+                const long long keepable = (scene.readsTime() ? shareEpochs : (inFlight || shareEpochs))
+                                               ? jlc.keepable(bytes) : 0;
                 long long K = jAutoEpochs(total, tSetup, tBuild, tSpp, frames, keepable,
                                           g_beamRefreshFrac);
                 K = wholeEpochs(total, K);
@@ -28731,6 +28768,20 @@ static int run(int argc, char** argv) {
     constexpr int    kMeterMin = 8, kMeterMax = 64;
     constexpr double kMeterTolStops = 0.02;   // stop when the mean moves < 0.02 stop
 
+    // -savemap / -loadmap keep ONE photon map, which a scene reading `t` cannot share across frames at
+    // different times: refused, before anything is metered or traced, rather than storing one frame's
+    // map for all or loading it into all. (A map saved at one time and loaded at another, one time a
+    // run, is refused by photonMapGuard, which mixes the time in.)
+    if (scene.readsTime() && (!g_pmapLoad.empty() || !g_pmapSave.empty())) {
+        std::set<double> mTimes;
+        for (const RenderCam& rc : toRender) if (rc.mode == 'M') mTimes.insert(rc.time);
+        if (mTimes.size() > 1) {
+            std::fprintf(stderr, "error: -savemap / -loadmap keep one photon map, and this scene reads `t`: its "
+                                 "mode-M frames at %zu different times need one each. Render one time a run "
+                                 "(-camera <one frame>, or stills at -at)\n", mTimes.size());
+            return 1;
+        }
+    }
     if (noMeter) {
         bool anyLocked = false;
         for (const auto& rc : toRender) if (rc.expGroup >= 0) { anyLocked = true; break; }
@@ -28772,6 +28823,7 @@ static int run(int argc, char** argv) {
     if (!noMeter && fromFtsl && !ftslScene.cameras.empty() && !scene.absolute &&
         (!forceExposureLock || lockPathGroup >= 0)) {
         // Build a camera the same way the render loop does, minus the verbose lens logging.
+        bool meterTimeFailed = false;   // a meter frame camTimeOf could not time
         auto buildMeterCam = [&](const ftsl::CamSpec& cs) -> MeterCam {
             MeterCam m;
             m.res  = resFromCli ? res : (cs.res  > 0 ? cs.res  : res);
@@ -28795,8 +28847,9 @@ static int run(int argc, char** argv) {
             m.cam.enclosure = scene.eyeStack(m.cam.eye);   // as the frames' cameras start (below)
             m.name = cs.name;
             m.shoulder = shoulderFor(&cs);
-            // A path with no fps in a scene reading `t` has already failed the camera list.
-            if (camTimeOf) (void)camTimeOf(cs, m.time);
+            // A frame the meter reads is timed as a rendered one is; one that cannot be (a path with
+            // no fps, in a scene that reads `t`: camTimeOf says so) refuses the run below.
+            if (camTimeOf && !camTimeOf(cs, m.time)) meterTimeFailed = true;
             return m;
         };
         // Which locked groups are actually in the render set?
@@ -28869,6 +28922,7 @@ static int run(int argc, char** argv) {
                     break;
             }
         }
+        if (meterTimeFailed) return 1;   // a meter frame has no time (said by camTimeOf)
     }
 
     // -----------------------------------------------------------------------------
@@ -31558,6 +31612,7 @@ static int run(int argc, char** argv) {
     // -beams carve-out on the GPU meter below; that one falls back to here, so here it must
     // actually be right.
     PhotonMap meterPmap, meterPmapC; bool meterPmapBuilt = false;
+    uint64_t  meterPmapGen = 0;   // the scene generation they were traced at
     BeamMap   meterBmap;
 #ifdef HAVE_CUDA
     // Meter on the device the run asked for. The meter is a REAL reduced render, so when
@@ -31707,11 +31762,18 @@ static int run(int argc, char** argv) {
                 break;
             }
             case 'M': {
-                // CPU fallback only: mode-M groups that pass the GPU gates are metered in
-                // ONE batched renderPhotonMapSharedCuda call in the group loop below
-                // (shared device map + GPU gathers), never per-frame here.
+                // CPU fallback only: mode-M groups that pass the GPU gates are metered by
+                // batched renderPhotonMapSharedCuda calls in the group loop below (a shared
+                // device map + GPU gathers, one call a scene time), never per-frame here.
                 const bool meterBeams = g_beamGather && !scene.media.empty();
+                // Traced for the scene as it is: a scene that reads `t` at another time
+                // (Scene::setTime renews the generation) is another light side.
+                if (meterPmapBuilt && meterPmapGen != scene.generation) {
+                    meterPmap = PhotonMap{}; meterPmapC = PhotonMap{}; meterBmap = BeamMap{};
+                    meterPmapBuilt = false;
+                }
                 if (!meterPmapBuilt) {
+                    meterPmapGen = scene.generation;
                     double radius = (g_pmRadiusAbs > 0.0) ? g_pmRadiusAbs
                                                           : scene.sceneRadius * g_pmRadiusFactor;
                     // Scale the beam budget down with the reduced photon count, so the meter
@@ -31789,6 +31851,15 @@ static int run(int argc, char** argv) {
         // black meter ends in the "no valid anchor" notice instead of a silent lock at 1.
         return eAuto;
     };
+    // Each metered frame's anchor, at full precision (and its scene time, in a scene that reads
+    // `t`): what the group's lock averages, said so a frame's meter can be checked against a
+    // render of that frame alone (tools/check_ftsl_time.py).
+    auto sayMeterFrame = [&](const MeterCam& mc, double a) {
+        if (scene.readsTime())
+            std::printf("[meter] metered '%s' at t = %.17g s: anchor %.17g\n", mc.name.c_str(), mc.time, a);
+        else
+            std::printf("[meter] metered '%s': anchor %.17g\n", mc.name.c_str(), a);
+    };
     // The RENDER's photon budget, named before the loop shadows `N` with the camera count —
     // the GPU meter's beam budget scales against it (see meterBeamTarget below).
     const long long renderPhotonN = N;
@@ -31816,77 +31887,90 @@ static int run(int argc, char** argv) {
         if (mGpuOk) {
                 volCacheHostGather() = true;    // 0.310.0: the device gather marches the cache too
             bool allM = true, allPinhole = true;
-            // One map serves every frame it meters, so in a scene that reads `t` they must share
-            // one time; frames at several are metered a frame at a time below, each at its own.
-            bool oneTime = true;
-            for (int i = 0; i < kmx; ++i)
-                if (scene.readsTime() && cams[(size_t)i].time != cams[0].time) oneTime = false;
-            if (!oneTime) allM = false;
-            else scene.setTime(cams[0].time);
             for (const auto& mc : cams) {
                 if (mc.mode != 'M')    allM = false;
                 if (mc.cam.hasLens()) allPinhole = false;
             }
             if (allM && allPinhole) {
-                std::vector<Camera> mcams; std::vector<int> rxs, rys;
-                for (int i = 0; i < kmx; ++i) {
-                    mcams.push_back(cams[i].cam);
-                    rxs.push_back(cams[i].res); rys.push_back(cams[i].resY);
+                // One device map serves the frames of one scene time (FTSL-TIME 36a): the meter
+                // frames, in their metering order, are cut into runs of one time each -- all of
+                // them one run in a scene that reads no `t` -- and each run is metered by a map of
+                // its own, the scene put at its time and its cameras started in the solids
+                // around them then. The convergence test runs on across the runs.
+                std::vector<std::pair<int, int>> runs;   // [first, end) of each run within cams
+                for (int i = 0; i < kmx; ++i)
+                    if (i == 0 || (scene.readsTime() && cams[(size_t)i].time != cams[(size_t)i - 1].time))
+                        runs.push_back({i, i + 1});
+                    else
+                        runs.back().second = i + 1;
+                bool meterDone = false;
+                for (const auto& [r0, r1] : runs) {
+                    if (meterDone || g_stopRequested) break;
+                    if (scene.readsTime()) scene.setTime(cams[(size_t)r0].time);
+                    std::vector<Camera> mcams; std::vector<int> rxs, rys;
+                    for (int i = r0; i < r1; ++i) {
+                        mcams.push_back(cams[i].cam);
+                        if (scene.readsTime()) mcams.back().enclosure = scene.eyeStack(mcams.back().eye);
+                        rxs.push_back(cams[i].res); rys.push_back(cams[i].resY);
+                    }
+                    const long long meterN = std::clamp((long long)cams[0].res * cams[0].resY * 40LL,
+                                                        500000LL, 4000000LL);
+                    const long long meterSpp = 16;   // matches meterAnchor's reduced budget
+                    double radius = (g_pmRadiusAbs > 0.0) ? g_pmRadiusAbs
+                                                          : scene.sceneRadius * g_pmRadiusFactor;
+                    std::printf("[meter] exposure lock: group %d metering on %s (shared "
+                                "photon map, up to %d frame(s)%s) ...\n",
+                                g, cudaDeviceName(), r1 - r0,
+                                runs.size() > 1 ? ", one map a scene time" : "");
+                    std::fflush(stdout);
+                    EnergyReport e;
+                    std::function<bool(int, const Film&, long long)> onFrame =
+                        [&](int k, const Film& f, long long sppDone) -> bool {
+                            // Normalise by what LANDED, not by what was asked for: a metering
+                            // frame cut short by a stop would otherwise read darker than it is
+                            // and anchor the whole group's exposure too hot. A frame that asks
+                            // for no exposure reads 0, which conv skips.
+                            const double landed = (double)(sppDone > 0 ? sppDone : meterSpp);
+                            const double a = autoExposureOf(filmToLinear(f, landed));
+                            sayMeterFrame(cams[(size_t)(r0 + k)], a);
+                            meterDone = conv.add(a) || g_stopRequested != 0;
+                            return meterDone;
+                        };
+                    // Same beam pass the real render gets, at a budget scaled down with the
+                    // reduced photon count so the meter keeps the render's beams-per-photon
+                    // density (a denser throwaway map would only be slower). Work is understated
+                    // on purpose — a coarser split spends less on a BVH about to be discarded.
+                    BeamMap  mBmapGpu;
+                    BeamPass mBeamPass;
+                    if (meterBeamsGpu) {
+                        mBeamPass.map = &mBmapGpu;
+                        mBeamPass.target = (g_beamTarget > 0)
+                            ? std::max(1LL, (long long)((double)g_beamTarget * (double)meterN
+                                                        / std::max(1.0, (double)renderPhotonN)))
+                            : 0;
+                        const double mWork = (double)cams[0].res * (double)cams[0].resY
+                                           * (double)meterSpp;
+                        mBeamPass.build = [mWork, &scene](BeamMap& bm) {
+                            buildBeamMap(bm, "[meter]", mWork, /*quiet*/false, &scene);
+                            volCachePrepareForGather(scene, bm);   // VOLCACHE: split + grids for the device
+                        };
+                    }
+                    const RtStepDownScope stepDownScope;   // the verdict ends with this render
+                    cudaSetRtStepDown(mStepDown);   // mGpuOk's verdict, which a later preflight may have replaced
+                    renderPhotonMapSharedCuda(scene, mcams, rxs, rys, meterN, radius, e,
+                                              diffraction, meterSpp, nullptr, &onFrame,
+                                              nullptr, nullptr, g_heroC, g_pmFinalGather,
+                                              g_pmAutoRadius ? g_pmAutoCount : 0.0,
+                                              meterBeamsGpu ? &mBeamPass : nullptr, nullptr,
+                                              // The meter must gather exactly what the render
+                                              // gathers: metering with the caustic map OFF anchors
+                                              // the exposure to a dimmer image than the one that
+                                              // gets written, and every render comes out hot.
+                                              g_pmCaustics ? g_pmCausticCount : 0.0,
+                                              nullptr, 0,
+                                              g_pmAdaptive ? (g_pmAdaptiveK > 0.0 ? g_pmAdaptiveK
+                                                                                  : -1.0) : 0.0);
                 }
-                const long long meterN = std::clamp((long long)cams[0].res * cams[0].resY * 40LL,
-                                                    500000LL, 4000000LL);
-                const long long meterSpp = 16;   // matches meterAnchor's reduced budget
-                double radius = (g_pmRadiusAbs > 0.0) ? g_pmRadiusAbs
-                                                      : scene.sceneRadius * g_pmRadiusFactor;
-                std::printf("[meter] exposure lock: group %d metering on %s (shared "
-                            "photon map, up to %d frame(s)) ...\n",
-                            g, cudaDeviceName(), kmx);
-                std::fflush(stdout);
-                EnergyReport e;
-                std::function<bool(int, const Film&, long long)> onFrame =
-                    [&](int, const Film& f, long long sppDone) -> bool {
-                        // Normalise by what LANDED, not by what was asked for: a metering
-                        // frame cut short by a stop would otherwise read darker than it is
-                        // and anchor the whole group's exposure too hot. A frame that asks
-                        // for no exposure reads 0, which conv skips.
-                        const double landed = (double)(sppDone > 0 ? sppDone : meterSpp);
-                        return conv.add(autoExposureOf(filmToLinear(f, landed))) ||
-                               g_stopRequested != 0;
-                    };
-                // Same beam pass the real render gets, at a budget scaled down with the
-                // reduced photon count so the meter keeps the render's beams-per-photon
-                // density (a denser throwaway map would only be slower). Work is understated
-                // on purpose — a coarser split spends less on a BVH about to be discarded.
-                BeamMap  mBmapGpu;
-                BeamPass mBeamPass;
-                if (meterBeamsGpu) {
-                    mBeamPass.map = &mBmapGpu;
-                    mBeamPass.target = (g_beamTarget > 0)
-                        ? std::max(1LL, (long long)((double)g_beamTarget * (double)meterN
-                                                    / std::max(1.0, (double)renderPhotonN)))
-                        : 0;
-                    const double mWork = (double)cams[0].res * (double)cams[0].resY
-                                       * (double)meterSpp;
-                    mBeamPass.build = [mWork, &scene](BeamMap& bm) {
-                        buildBeamMap(bm, "[meter]", mWork, /*quiet*/false, &scene);
-                        volCachePrepareForGather(scene, bm);   // VOLCACHE: split + grids for the device
-                    };
-                }
-                const RtStepDownScope stepDownScope;   // the verdict ends with this render
-                cudaSetRtStepDown(mStepDown);   // mGpuOk's verdict, which a later preflight may have replaced
-                renderPhotonMapSharedCuda(scene, mcams, rxs, rys, meterN, radius, e,
-                                          diffraction, meterSpp, nullptr, &onFrame,
-                                          nullptr, nullptr, g_heroC, g_pmFinalGather,
-                                          g_pmAutoRadius ? g_pmAutoCount : 0.0,
-                                          meterBeamsGpu ? &mBeamPass : nullptr, nullptr,
-                                          // The meter must gather exactly what the render
-                                          // gathers: metering with the caustic map OFF anchors
-                                          // the exposure to a dimmer image than the one that
-                                          // gets written, and every render comes out hot.
-                                          g_pmCaustics ? g_pmCausticCount : 0.0,
-                                          nullptr, 0,
-                                          g_pmAdaptive ? (g_pmAdaptiveK > 0.0 ? g_pmAdaptiveK
-                                                                              : -1.0) : 0.0);
                 metered = true;   // a black meter falls into the no-anchor warning below
             }
         }
@@ -31913,7 +31997,9 @@ static int run(int argc, char** argv) {
                     scene.setTime(mc.time);
                     mc.cam.enclosure = scene.eyeStack(mc.cam.eye);
                 }
-                if (conv.add(meterAnchor(mc))) break;   // adaptive early-stop once converged
+                const double a = meterAnchor(mc);
+                sayMeterFrame(mc, a);
+                if (conv.add(a)) break;   // adaptive early-stop once converged
             }
         // A stop cuts the meter short: an average of its first few frames is not the group's anchor, and an
         // -exposure-anchor file would keep it for every later invocation. Nothing is stored; the run is
@@ -32083,15 +32169,6 @@ static int run(int argc, char** argv) {
             std::printf("[time] the scene reads no `t`: nothing is remade per frame, and the frames share "
                         "what they shared before.\n");
         }
-        // -savemap / -loadmap keep ONE photon map, which a scene reading `t` cannot share across frames at
-        // different times: refused rather than storing one frame's map for all, or loading it into all.
-        if (sceneReadsTime && times.size() > 1 && (!g_pmapLoad.empty() || !g_pmapSave.empty()) &&
-            std::any_of(toRender.begin(), toRender.end(), [](const RenderCam& rc) { return rc.mode == 'M'; })) {
-            std::fprintf(stderr, "error: -savemap / -loadmap keep one photon map, and this scene reads `t`: its "
-                                 "frames at %zu different times need one each. Render one time a run "
-                                 "(-camera <one frame>, or stills at -at)\n", times.size());
-            return 1;
-        }
     }
     // Shared forward flights, mode B's and mode A's. A flight draws one shutter time per photon for
     // all its cameras, so cameras share one only when they share a shutter, or when neither sees
@@ -32215,10 +32292,33 @@ static int run(int argc, char** argv) {
     // no-op silently (see warnBeamsNeedsCameras).
     for (auto* flights : {&groupsB, &groupsA}) {
         const char m = (flights == &groupsB) ? 'B' : 'A';
-        size_t total = 0, apart = 0;
-        for (const std::vector<int>& f : *flights) { total += f.size(); apart += (f.size() == 1); }
+        // A lone camera is apart for its shutter, or -- in a scene that reads `t` -- only for its
+        // time: some camera of another flight shares its shutter rule but not its time.
+        const auto apartByTime = [&](int i) {
+            if (!sceneReadsTime) return false;
+            const Camera& c = toRender[(size_t)i].cam;
+            for (const std::vector<int>& g : *flights)
+                for (int j : g) {
+                    if (j == i) continue;
+                    const Camera& o = toRender[(size_t)j].cam;
+                    if ((c.shutterOpen == o.shutterOpen && c.shutterClose == o.shutterClose) ||
+                        (!c.seesMotion(scene) && !o.seesMotion(scene)))
+                        return true;
+                }
+            return false;
+        };
+        size_t total = 0, apart = 0, apartTime = 0;
+        for (const std::vector<int>& f : *flights) {
+            total += f.size();
+            if (f.size() != 1) continue;
+            if (apartByTime(f[0])) ++apartTime;
+            else ++apart;
+        }
         if (total == 1) warnBeamsNeedsCameras(scene, g_beamGather, m, 1);
-        else if (apart > 0) warnBeamsApart(scene, g_beamGather, m, (int)apart);
+        else {
+            if (apart > 0) warnBeamsApart(scene, g_beamGather, m, (int)apart);
+            if (apartTime > 0) warnBeamsApartByTime(scene, g_beamGather, m, (int)apartTime);
+        }
         for (std::vector<int>& f : *flights)
             if (f.size() < 2) {
                 for (int i : f) restIdx.push_back(i);
@@ -33447,6 +33547,9 @@ static int run(int argc, char** argv) {
         const RenderCam& rc = toRender[i];
         batchCache.flightN      = rc.flightN;
         batchCache.framesLeftDJ = djLeft;
+        batchCache.framesNowDJ  = 0;
+        for (size_t rj = ri; rj < restIdx.size() && toRender[(size_t)restIdx[rj]].time == rc.time; ++rj)
+            batchCache.framesNowDJ += rendersDJ(restIdx[rj]);
         if (rendersDJ(i)) --djLeft;
         if (toRender.size() > 1)
             std::printf("[camera] rendering '%s' (mode %c, %dx%d) -> %s  [%zu/%zu]\n",

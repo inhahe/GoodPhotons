@@ -164,6 +164,13 @@ inline uint64_t photonMapGuard(const Scene& scene, bool diffraction) {
     mix((uint64_t)scene.emitters.size());
     uint64_t tp; std::memcpy(&tp, &scene.totalPower, sizeof tp); mix(tp);
     mix(diffraction ? 0x9E37ULL : 0x1234ULL);
+    // A scene that reads `t` (FTSL-TIME) is another light side at another time: its time and its
+    // time programs' values, so a map saved at one time is refused at another. A scene that reads
+    // none mixes nothing in, and keeps its maps' guards.
+    if (scene.readsTime()) {
+        uint64_t b; std::memcpy(&b, &scene.time, sizeof b); mix(b ^ 0x71AEULL);
+        for (double v : scene.timeVals) { std::memcpy(&b, &v, sizeof b); mix(b); }
+    }
     return h;
 }
 
