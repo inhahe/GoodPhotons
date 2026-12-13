@@ -1565,7 +1565,7 @@ __device__ inline unsigned char encodeSrgb(double c, const unsigned char* lut) {
 // path (or from the host tail) no matter what is done to either kernel's plumbing.
 // `shoulder` is the highlight knee: the device twin of color.h's toneShoulder, applied last.
 // toneLinear is everything before the encode -- raster.h's toneLinearPixel, which
-// -checkrastertone compares it with bit for bit (toneProbe) -- and tonemapPixel encodes it.
+// -checkrastertone compares it with bit for bit (toneProbe) -- and encodePixel encodes it.
 __device__ inline double3 toneLinear(const float3* accum, const float* zbuf, size_t i,
                                      double finalExp, int seeThrough,
                                      const float* clearT, const float* milkT,
@@ -1623,18 +1623,24 @@ __device__ inline double3 toneLinear(const float3* accum, const float* zbuf, siz
     return make_double3(cx, cy, cz);
 }
 
+// A pixel's three toned values (toneLinear's) as its bytes: the one encode every writer of bytes
+// uses -- tonemapPixel, so kToneMap and kToneMapSurf, and -checkrastertone's kToneProbe.
+__device__ inline uchar3 encodePixel(const double3& c, const unsigned char* lut) {
+    return make_uchar3(encodeSrgb(c.x, lut), encodeSrgb(c.y, lut), encodeSrgb(c.z, lut));
+}
+
 __device__ inline uchar3 tonemapPixel(const float3* accum, const float* zbuf, size_t i,
                                       double finalExp, int seeThrough,
                                       const float* clearT, const float* milkT,
                                       double milkX, double milkY, double milkZ,
                                       double shoulder, const unsigned char* lut) {
-    const double3 c = toneLinear(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
-                                 milkX, milkY, milkZ, shoulder);
-    return make_uchar3(encodeSrgb(c.x, lut), encodeSrgb(c.y, lut), encodeSrgb(c.z, lut));
+    return encodePixel(toneLinear(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
+                                  milkX, milkY, milkZ, shoulder), lut);
 }
 
-// -checkrastertone's probe: toneLinear's doubles, and the bytes tonemapPixel would make of them
-// (it is toneLinear and then encodeSrgb), one thread a pixel.
+// -checkrastertone's probe: toneLinear's doubles, and the bytes the production kernels make of them
+// through the same encodePixel (tonemapPixel is the two composed), one thread a pixel; toneLinear
+// runs once.
 __global__ void kToneProbe(const float3* accum, const float* zbuf, size_t n,
                            double finalExp, int seeThrough,
                            const float* clearT, const float* milkT,
@@ -1645,9 +1651,10 @@ __global__ void kToneProbe(const float3* accum, const float* zbuf, size_t n,
     const double3 c = toneLinear(accum, zbuf, i, finalExp, seeThrough, clearT, milkT,
                                  milkX, milkY, milkZ, shoulder);
     lin[i * 3 + 0] = c.x; lin[i * 3 + 1] = c.y; lin[i * 3 + 2] = c.z;
-    img[i * 3 + 0] = encodeSrgb(c.x, lut);
-    img[i * 3 + 1] = encodeSrgb(c.y, lut);
-    img[i * 3 + 2] = encodeSrgb(c.z, lut);
+    const uchar3 e = encodePixel(c, lut);
+    img[i * 3 + 0] = e.x;
+    img[i * 3 + 1] = e.y;
+    img[i * 3 + 2] = e.z;
 }
 
 // Tonemap + encode into the downloadable RGB8 frame, one thread per pixel.

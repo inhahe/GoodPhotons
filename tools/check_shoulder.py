@@ -41,7 +41,18 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      `-topng -shoulder 0.8` and `-topng -ev 3` must write what a render with that flag writes. A
      checkpoint from a `--before` older than 0.475.2 has no record, and develops at the defaults.
      `-denoise-shot none` develops a frame with its note's knee (as `-shoulder off` does, not as
-     0.9 does) and its compensation (twice the exposure of the same film without one).
+     0.9 does) and its compensation (twice the exposure of the same film without one); with
+     `-exposure`, the output's note records that gain beside the input's compensation, and
+     developing the output again writes the same PNG. Since 0.475.4 (every camera's checkpoint is
+     rendered afresh each run): `-topng -ev` with a typo or 0 is refused; an absolute mode-B camera
+     with `fstop 8` reproduces, and `-topng -ev` there is a render with that `-ev` (the aperture
+     factor kept apart); each frame of an `exposure_lock` path reproduces (the lock's level is
+     recorded) and `-remeter` does not; renders with `-denoise` and with `-oidn -oidn-write-guides`
+     reproduce (the denoisers are recorded) and `-no-denoise` does not; the sky a camera sees
+     directly reproduces in modes B and A and in the shared model-B flight (it is recorded apart
+     from the photon film); a note key, a tone flag bit and a record entry from a later build are
+     passed over; a PFM that cannot be written leaves no note; tools/grade_hdr.py develops a frame
+     by its note (compensation, gain) and with `--no-note` does not.
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
@@ -413,7 +424,9 @@ def main():
         write(absl, BOX.replace("spd preset:bb6500 }", "spd preset:bb6500  power 100 }") + NL +
               camera("abs", "exposure 2"))
         modeR = ["-mode", "R", "-device", "cpu", "-spp", "16"]
-        cams = (("off", four), ("k95", four), ("ev", four), ("abs", absl))
+        # Every camera's checkpoint is rendered afresh, `plain`'s too: a re-run must not develop one an
+        # earlier binary wrote.
+        cams = (("off", four), ("k95", four), ("ev", four), ("abs", absl), ("plain", four))
         for cam, sc in cams:
             out = "%s/re_%s.png" % (d, cam)
             img, log = render(a.exe, sc, out, ["-camera", cam, "-checkpoint", "-hdr"] + modeR)
@@ -431,9 +444,6 @@ def main():
                           ("plain", ["-shoulder", "off"])):
             ref, _ = render(a.exe, four, "%s/re_%s_ref%s.png" % (d, cam, flag[1]), ["-camera", cam] + flag + modeR)
             base = "%s/re_%s.png" % (d, cam)
-            if not os.path.exists(base + ".ftbuf"):
-                fresh(base)
-                render(a.exe, four, base, ["-camera", cam, "-checkpoint", "-hdr"] + modeR)
             dev = "%s/re_%s_topng%s.png" % (d, cam, flag[1])
             fresh(dev)
             run(a.exe, ["-topng", base + ".ftbuf", dev] + flag, out=dev)
@@ -479,6 +489,191 @@ def main():
         ck.say(e_ev is not None and e_plain and abs(e_ev / e_plain - 2.0) < 2e-3,
                "-denoise-shot: the `exposure 2` camera's frame at twice the exposure of the same film "
                "without it (%s against %s)" % (e_ev, e_plain))
+        # -exposure: the output's note records the fixed gain, keeping the input's compensation, so the
+        # output's PFM developed again (no -exposure) is that PNG.
+        odir, rdir = "%s/dshot_ev_gain" % d, "%s/dshot_ev_gain_again" % d
+        for x in (odir, rdir):
+            os.makedirs(x, exist_ok=True)
+            fresh(x + "/f0000.png")
+        run(a.exe, ["-denoise-shot", "none", "%s/dshot_ev/f%%04d.pfm" % d, odir + "/f%04d.png", "0", "0",
+                    "-exposure", "0.05"], out=odir + "/f0000")
+        note = open(odir + "/f0000.tone.txt", encoding="utf-8").read() if os.path.exists(odir + "/f0000.tone.txt") else ""
+        keys = dict(l.split("#")[0].split()[:2] for l in note.splitlines() if l.split("#")[0].split())
+        ck.say(keys.get("gain") == "0.05" and keys.get("exposure") == "2",
+               "-denoise-shot -exposure 0.05: the output's note records the gain and keeps the input's "
+               "compensation (%s)" % ", ".join("%s %s" % kv for kv in sorted(keys.items())))
+        run(a.exe, ["-denoise-shot", "none", odir + "/f%04d.pfm", rdir + "/f%04d.png", "0", "0"], out=rdir + "/f0000")
+        g1, g2 = png(odir + "/f0000.png"), png(rdir + "/f0000.png")
+        ck.say(same(g1, g2), "-denoise-shot of that output, no -exposure, develops it at the recorded gain (%s)" % (
+            "byte-identical" if same(g1, g2) else describe(g1, g2)))
+
+        # tools/grade_hdr.py develops each frame as its note says: the `ev` camera's frame (exposure 2) is its
+        # render's PNG, to the level its docstring promises, and with --no-note it is not; the gain note too.
+        gdir = "%s/grade_ev" % d
+        for src, out, extra in (("%s/dshot_ev" % d, gdir, []), ("%s/dshot_ev" % d, gdir + "_nonote", ["--no-note"]),
+                                (odir + "/f0000.pfm", gdir + "_gain", [])):
+            subprocess.run([sys.executable, os.path.join(ROOT, "tools", "grade_hdr.py"), src, "--out", out] + extra,
+                           capture_output=True, text=True)
+
+        def worst(x, y):
+            return int(np.abs(x.astype(int) - y.astype(int)).max()) if x is not None and y is not None else 999
+        ref = png("%s/dshot_ev/f0000.png" % d)
+        ck.say(worst(png(gdir + "/f0000.png"), ref) <= 1 and worst(png(gdir + "_nonote/f0000.png"), ref) > 1,
+               "grade_hdr.py develops the `exposure 2` frame by its note, as its render did (up to %d level off; "
+               "%d with --no-note)" % (worst(png(gdir + "/f0000.png"), ref), worst(png(gdir + "_nonote/f0000.png"), ref)))
+        ck.say(worst(png(gdir + "_gain/f0000.png"), g1) <= 1,
+               "grade_hdr.py develops -denoise-shot's output at its note's gain (up to %d level off)" %
+               worst(png(gdir + "_gain/f0000.png"), g1))
+
+        # -topng -ev is checked as -shoulder is: a typo, or 0, is refused rather than taken for none.
+        bad = "%s/re_bad_ev.png" % d
+        for v in ("2x", "abc", "0", "-1"):
+            fresh(bad)
+            rc, _ = run(a.exe, ["-topng", "%s/re_ev.png.ftbuf" % d, bad, "-ev", v], out=bad)
+            ck.say(rc == 2 and not os.path.exists(bad), "-topng -ev %s is refused (exit %s)" % (v, rc))
+
+        # The camera equation's aperture factor (absolute exposure, mode B, an f-number) is recorded apart
+        # from the compensation: -topng -ev replaces the compensation alone, as a render's -ev does. (Mode B's
+        # absolute film here is ~1e11 over mode R's, so the compensations are small enough to leave the image
+        # unclipped: a clipped one looks the same at every exposure and would prove nothing.)
+        aper = d + "/aperture.ftsl"
+        write(aper, BOX.replace("spd preset:bb6500 }", "spd preset:bb6500  power 100 }") + NL +
+              'camera "f8" { %s  lens 50  fstop 8  film { res 128 96  exposure 8e-11 } }' % VIEW)
+        modeB = ["-mode", "B", "-device", "cpu", "-n", "400000"]
+        out = "%s/re_f8.png" % d
+        img, log = render(a.exe, aper, out, ["-checkpoint"] + modeB)
+        own = "%s/re_f8_topng.png" % d
+        fresh(own)
+        run(a.exe, ["-topng", out + ".ftbuf", own], out=own)
+        ck.say(img is not None and same(img, png(own)), "camera f8 (fstop 8, absolute, mode B): -topng of its "
+               "checkpoint is its render's PNG (%s)" % ("byte-identical" if same(img, png(own)) else describe(img, png(own))))
+        ck.say(img is not None and 0.0 < float(img.mean()) < 128.0 and white(img) < 0.01,
+               "camera f8's image is neither black nor clipped (mean %.1f)" % (img.mean() if img is not None else -1))
+        ref, _ = render(a.exe, aper, "%s/re_f8_ref3.png" % d, ["-ev", "2.4e-10"] + modeB)
+        dev = "%s/re_f8_topng3.png" % d
+        fresh(dev)
+        run(a.exe, ["-topng", out + ".ftbuf", dev, "-ev", "2.4e-10"], out=dev)
+        ck.say(ref is not None and same(ref, png(dev)) and not same(ref, img), "camera f8: -topng -ev 2.4e-10 is a "
+               "render with -ev 2.4e-10, the aperture factor kept (%s)" % (
+                   "byte-identical" if same(ref, png(dev)) else describe(ref, png(dev))))
+
+        # A locked path's frame (exposure_lock): each records the level it was developed at.
+        lockf = d + "/lock.ftsl"
+        write(lockf, BOX + NL + 'camera_path "dolly" { look_at 0.5 0.45 0.5  up 0 1 0  fov_y 40  frames 3\n'
+              '  film { res 128 96 }\n  key 0 0.5 0.55 2.2\n  key 1 0.1 0.8 1.4\n  exposure_lock\n}')
+        ldir = d + "/lock_dolly"
+        if os.path.isdir(ldir):
+            for f in os.listdir(ldir):
+                os.remove(os.path.join(ldir, f))
+        rc, log = run(a.exe, ["-in", lockf, "-o", d + "/lock.png", "-camera", "dolly", "-window-min",
+                              "-checkpoint"] + modeR, out=d + "/lock")
+        frames = sorted(f for f in os.listdir(ldir) if f.endswith(".png")) if os.path.isdir(ldir) else []
+        ck.say(rc == 0 and len(frames) == 3, "the locked path rendered its 3 frames (%s)" % ", ".join(frames))
+        for k, f in enumerate(frames):
+            src = os.path.join(ldir, f)
+            own = "%s/re_lock%d_topng.png" % (d, k)
+            fresh(own)
+            run(a.exe, ["-topng", src + ".ftbuf", own], out=own)
+            ck.say(same(png(src), png(own)), "locked frame %d: -topng of its checkpoint, no flags, is its "
+                   "render's PNG (%s)" % (k, "byte-identical" if same(png(src), png(own)) else describe(png(src), png(own))))
+        if frames:
+            src = os.path.join(ldir, frames[-1])
+            mine = "%s/re_lock_remeter.png" % d
+            fresh(mine)
+            rc, tlog = run(a.exe, ["-topng", src + ".ftbuf", mine, "-remeter"], out=mine)
+            m = [l for l in tlog.splitlines() if "auto-exposure=" in l]
+            ck.say(rc == 0 and png(mine) is not None and not same(png(src), png(mine)),
+                   "the last locked frame with -remeter: its own auto-exposure, not the lock's (%s)" %
+                   (m[-1].split("auto-exposure=")[-1] if m else "?"))
+
+        # Denoised renders: -topng applies the denoisers the render recorded; -no-denoise drops them.
+        for tag, extra in (("filter", ["-denoise"]), ("oidn", ["-oidn", "-oidn-write-guides"])):
+            out = "%s/re_dn_%s.png" % (d, tag)
+            img, log = render(a.exe, four, out, ["-camera", "plain", "-checkpoint"] + extra + modeR)
+            if img is None and "-oidn" in log:
+                print("(no OIDN here: %s)" % log.strip().splitlines()[-1][:200])
+                continue
+            own, raw = "%s/re_dn_%s_topng.png" % (d, tag), "%s/re_dn_%s_raw.png" % (d, tag)
+            fresh(own, raw)
+            rc, tlog = run(a.exe, ["-topng", out + ".ftbuf", own], out=own)
+            ck.say(rc == 0 and same(img, png(own)), "a render with %s: -topng of its checkpoint, no flags, is its "
+                   "PNG (%s)" % (" ".join(extra), "byte-identical" if same(img, png(own)) else describe(img, png(own))))
+            run(a.exe, ["-topng", out + ".ftbuf", raw, "-no-denoise"], out=raw)
+            ck.say(png(raw) is not None and not same(img, png(raw)), "... and with -no-denoise it is not")
+
+        # The sky a forward camera sees, which its checkpoint holds apart from the photon film: modes A and B
+        # on one camera (runRender) and the shared model-B flight of two.
+        sky = d + "/sky.ftsl"
+        cam_s = 'camera "%s" { eye %s  look_at 0 0.5 0  up 0 1 0  fov_y 45  film { res 96 72 } }'
+        write(sky, open(os.path.join(ROOT, "scenes", "envlight.ftsl"), encoding="utf-8").read()
+              .split("# --- camera")[0] + NL + cam_s % ("s1", "0 1.1 3.4") + NL + cam_s % ("s2", "0.6 1.4 3.0"))
+        for tag, args in (("B", ["-camera", "s1", "-mode", "B"]), ("A", ["-camera", "s1", "-mode", "A"]),
+                          ("Bshared", ["-camera", "all", "-mode", "B"])):
+            out = "%s/re_sky_%s.png" % (d, tag)
+            outs = [out] if tag != "Bshared" else ["%s_s1.png" % out[:-4], "%s_s2.png" % out[:-4]]
+            fresh(*outs)
+            rc, log = run(a.exe, ["-in", sky, "-o", out, "-window-min", "-device", "cpu", "-n", "400000",
+                                  "-checkpoint"] + args, out=out)
+            if tag == "Bshared":
+                ck.say("shared model-B pass" in log, "the sky scene's two cameras rode one shared flight")
+            for o in outs:
+                own = o[:-4] + "_topng.png"
+                fresh(own)
+                run(a.exe, ["-topng", o + ".ftbuf", own], out=own)
+                ck.say(png(o) is not None and same(png(o), png(own)), "sky, mode %s: -topng of %s's checkpoint is "
+                       "its render's PNG, the sky drawn back (%s)" % (tag, os.path.basename(o),
+                                                                  "byte-identical" if same(png(o), png(own))
+                                                                  else describe(png(o), png(own))))
+
+        # Forward compatibility: a later build's additions are passed over, the known part still read.
+        # A note with a key this build does not know:
+        src, fut = "%s/dshot_off" % d, "%s/dshot_future" % d
+        os.makedirs(fut, exist_ok=True)
+        for sfx in (".pfm", ".tone.txt"):
+            with open(src + "/f0000" + sfx, "rb") as f1, open(fut + "/f0000" + sfx, "wb") as f2:
+                f2.write(f1.read())
+        with open(fut + "/f0000.tone.txt", "a", encoding="utf-8", newline="") as f:
+            f.write("future 3    # a key from a later build" + NL)
+        odir = fut + "_out"
+        os.makedirs(odir, exist_ok=True)
+        fresh(odir + "/f0000.png")
+        rc, log = run(a.exe, ["-denoise-shot", "none", fut + "/f%04d.pfm", odir + "/f%04d.png", "0", "0"],
+                      out=odir + "/f0000")
+        ck.say(rc == 0 and "unknown key 'future'" in log and same(png(odir + "/f0000.png"), shot[("off", "rec")][0]),
+               "a note with an unknown key: warned of, and the frame developed with the keys known (exit %d)" % rc)
+        # ... and a checkpoint with a FTTONE01 flag bit and a FTDEVEL1 entry this build does not know.
+        with open("%s/re_f8.png.ftbuf" % d, "rb") as f:
+            blob = bytearray(f.read())
+        t = blob.rfind(b"FTTONE01")
+        ck.say(t > 0 and blob[t - 8:t] == b"FTDEVEL1", "camera f8's checkpoint holds a develop record "
+               "(FTDEVEL1) before its tone section")
+        flags = int.from_bytes(blob[t + 24:t + 32], "little") | 2
+        blob[t + 24:t + 32] = flags.to_bytes(8, "little")
+        total = int.from_bytes(blob[t - 16:t - 8], "little")
+        entry = b"FUTURE01" + (8).to_bytes(8, "little") + b"\x01" * 8
+        blob[t - 16:t - 8] = (total + len(entry)).to_bytes(8, "little")
+        blob[t - 16:t - 16] = entry
+        fut_ck = "%s/re_f8_future.png.ftbuf" % d
+        with open(fut_ck, "wb") as f:
+            f.write(bytes(blob))
+        own = "%s/re_f8_future_topng.png" % d
+        fresh(own)
+        rc, log = run(a.exe, ["-topng", fut_ck, own], out=own)
+        ck.say(rc == 0 and "flags this build does not know" in log and same(png(own), png("%s/re_f8.png" % d)),
+               "a checkpoint with an unknown tone flag and an unknown record entry: developed with the known "
+               "part, the render's PNG (exit %d)" % rc)
+
+        # The note describes the PFM beside it: when that PFM cannot be written, the note is not touched.
+        out = "%s/re_nopfm.png" % d
+        blocker = out[:-4] + ".pfm"
+        if os.path.isdir(blocker):
+            os.rmdir(blocker)
+        fresh(out)
+        os.makedirs(blocker)                         # a directory where the PFM would go
+        rc, log = run(a.exe, ["-in", four, "-o", out, "-window-min", "-camera", "off", "-hdr"] + modeR, out=out)
+        ck.say("could not write" in log and not os.path.exists(tone_note(out)),
+               "a -hdr render whose PFM cannot be written writes no tone note beside it")
+        os.rmdir(blocker)
 
 
     print("PASS" if ck.ok else "FAILED")

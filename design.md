@@ -6419,11 +6419,23 @@ as the one at fault.
   holds, so a resume carries on down the merge radii's shrink schedule; written only when
   non-zero. Each section reader leaves the stream where it was when its tag is not next, so
   either may be absent. Last before the trailer, 0.475.2: `FTTONE01`, the render's `FilmTone`
-  -- its exposure compensation and knee (doubles) and a flags word (bit 0 absolute exposure),
-  always written -- which `-topng` finds from the end (`readToneSection`), so it develops the
-  film as the render did; `sectionsTail` steps back over it and then the epoch section. It
-  comes after the epoch section so the builds before it, which read in order and stop, still
-  find theirs.) Three details carry the design. **Sparse**, because
+  -- its whole exposure compensation and knee (doubles) and a flags word (bit 0 absolute
+  exposure), always written -- and just before it, 0.475.4, `FTDEVEL1`, a container written
+  only when it holds an entry: `<tag 8><u64 n><n bytes>` entries, then the entries' byte count
+  and the tag. Its entries are `EXPOSURE` (the compensation and the aperture factor apart, and
+  the auto-exposure level a lock exposed the image at), `DENOISER` (the denoisers filmToLinear
+  ran, `DenoiseRecord`) and `SKY_VIEW` (the sky a mode A/B/C write drew over the photon film:
+  `SkyView`'s float sums, K, K0, grow mask, and the photons they were scaled to). `-topng` finds
+  both from the end (`readDevelopRecord`), so it develops the film as the render did;
+  `sectionsTail` steps back over them and then the epoch section. They come after the epoch
+  section so the builds before them, which read in order and stop, still find theirs, and
+  `FTTONE01` stays last and whole so 0.475.2-3 still develop a 0.475.4 checkpoint's tone.
+  **Forward compatibility** is a rule every reader of these keeps: an unknown `FTDEVEL1`
+  entry is stepped over by its length, an entry longer than the reader expects gives up the
+  fields it knows (fields only ever grow at an entry's end), and an unknown `FTTONE01` flag bit
+  is ignored with a warning -- so a later build can add to the record without an earlier one
+  misreading it. The `.tone.txt` note beside a `-hdr` PFM keeps the same rule for its keys.)
+  Three details carry the design. **Sparse**, because
   the default table is 262 144 cells (~82 MB) and would otherwise be rewritten every
   `-interval`; occupancy is a tiny fraction of that (36 cells on a Cornell box, 8.7 k on
   `fur_creature`) since cells tile the visible *surface*. **Its own guard**
@@ -8291,9 +8303,10 @@ as the one at fault.
   same way — the tone map hard-clipped with no shoulder, which is *why* the anchor is forced
   to track the moving top of the histogram (fixed in 0.475.0: the highlight shoulder, below).
   **Repair path for already-rendered sequences** — `loom.stabilize_exposure(pngs)`
-  (`tools/loom/loom/drive.py`) develops each `<frame>.png.ftbuf` once with `-topng` to
+  (`tools/loom/loom/drive.py`) develops each `<frame>.png.ftbuf` once with `-topng -remeter` to
   read back the anchor that frame *would* have chosen (scraped from the
-  `auto-exposure=<v>` line), takes the **median** across the sequence, and re-develops
+  `auto-exposure=<v>` line; `-remeter` because a locked frame's checkpoint records the lock's
+  level, which `-topng` otherwise develops at), takes the **median** across the sequence, and re-develops
   every frame at it. Median rather than "first frame wins" because on `pastel_jack_ring`
   frame 0's anchor sat at the **93rd percentile** — 0.502× the median, a full stop — so
   the obvious rule would have darkened the whole movie. It is a pure post-pass over
@@ -8315,11 +8328,15 @@ as the one at fault.
   shoulder), and its CUDA twin `toneLinear` (`raster_cuda.cu`), the same comparisons and
   operations in the same order through `__dsub_rn`/`__dmul_rn`/`__dadd_rn`/`__ddiv_rn` so nvcc
   cannot contract them. `-checkrastertone` checks the curve, then which channel the shoulder takes
-  as the brightest -- each in turn, ties, zero, negative, infinite and NaN channels -- against an
-  expectation that selects it its own way (a slip shared by both twins passes any comparison of one
-  with the other), and runs the twin and the host on one HDR buffer through
+  as the brightest -- each of the six orders of the channels' magnitudes on both sides of the knee
+  (it counts them, and fails one it never met), ties, zero, negative, infinite and NaN channels --
+  against an expectation that selects it its own way (a slip shared by both twins passes any
+  comparison of one with the other), and runs the twin and the host on one HDR buffer through
   `raster_cuda::toneProbe`, comparing the encoded doubles bit for bit as well as the bytes (one ulp
-  rarely moves a byte, so the doubles are what catch a drifted operation). The see-through
+  rarely moves a byte, so the doubles are what catch a drifted operation). The probe kernel
+  (`kToneProbe`) runs the production kernels' own two halves, `toneLinear` and `encodePixel`
+  (`tonemapPixel` is the two composed), so what it checks is what `kToneMap` and `kToneMapSurf`
+  write. The see-through
   composite's haze tint is one constant, `raster::kMilkColor`, which both rasterizers, the GPU mesh
   preview and the check read. When the second half cannot run, the first decides: exit 1 if it
   failed, 2 (cannot check) only if it passed.
@@ -8334,28 +8351,53 @@ as the one at fault.
   `raster_cuda::renderFrame` / `renderFrameToTarget` and `renderIsoPreviewCuda` (their defaults
   were removed, so no caller can leave it out); `main`'s `rasterOne` / `rasterPresent` pass the
   RenderCam's. The film path takes it in a **`FilmTone`** (0.475.2) -- the exposure compensation,
-  the knee and absolute exposure, what a camera asks of the 8-bit development -- which
-  `filmToRgb8`, `writeFilm`, `ansiPreview`, `liveWindowUpdate`, `runRender`, `runSppProgressive`
-  and `runCompositeProgressive` take in place of the separate `expComp`/`absolute` they took, and
-  `makeStageProgress` as a function asked at each paint (a shared gather moves from frame to frame
-  under one). `main`'s `toneOf(rc)` makes a camera's; every write takes the tone of the camera it
-  writes, and every repaint the tone of the frame on screen (the shared photon map's
-  `gatherTone`, from `gatherFrame`). It replaced a global (`g_toneShoulder`) that a dozen sites set
-  and restored, whose correctness hung on call order. The explorer's traced previews take the
-  seed camera's; `-topng` and `-denoise-shot` the one their input records, with their own
-  `-shoulder` / `-ev` in its place. **What records it.** A `.ftbuf` (its `FTTONE01` section,
-  always written; see the checkpoint format above), so `-topng` with no flags writes the render's
-  own PNG byte for byte, and loom's `stabilize_exposure` re-develops a sequence with each camera's
-  film; a checkpoint from before 0.475.2 develops at the defaults. A `-hdr` PFM has nowhere to say,
-  so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: three `key value` lines)
-  when the tone is not `FilmTone::plain()` and removes a stale one otherwise -- the rule
-  GuideScope's `.guides-noisy.txt` keeps -- and `-denoise-shot` reads it per frame
-  (`readToneNote`), as it writes one beside its own output. Mode P's dual-film sidecar records
-  none: nothing but its own resume develops it. **Invariants.** The auto-exposure anchor, the
-  meter and `AbsDark` read the linear buffer or the bottom of the byte range, so none of them
-  moves; the `-hdr` PFM and the `.ftbuf`'s film are scene-linear and unchanged; `-shoulder off`
-  reproduces the binary before byte for byte (`tools/check_shoulder.py`, which also checks the
-  records, its section 5). The default knee is the auto-exposure's target by definition
+  the knee and absolute exposure, what a camera asks of the 8-bit development, and (0.475.4) the
+  camera equation's aperture factor (`camEq`: an absolute mode-B camera with an f-number, which
+  `cexp` used to fold into the compensation) kept apart so `-topng -ev` replaces the compensation
+  alone -- which `filmToRgb8`, `writeFilm`, `ansiPreview`, `liveWindowUpdate`, `runRender`,
+  `runSppProgressive` and `runCompositeProgressive` take in place of the separate
+  `expComp`/`absolute` they took; `makeStageProgress` takes a pointer to one its caller keeps
+  current (the shared GPU gather's `gatherTone`, which `writeFrame` moves on with `gatherFrame`).
+  `main`'s `toneOf(rc)` makes a camera's (`RenderCam::exposure` and `camEq`;
+  `FilmTone::compensation()` is their product, which the raster previews read too); every write
+  takes the tone of the camera it writes, and every repaint the tone of the frame on screen. It
+  replaced a global (`g_toneShoulder`) that a dozen sites set and restored, whose correctness hung
+  on call order. The explorer's traced previews take the seed camera's; `-topng` and
+  `-denoise-shot` the one their input records, with their own flags in its place. Two fields only
+  a record sets (0.475.4): `anchor`, the auto-exposure level an image was developed at when a lock
+  set it rather than its own meter (`exposure_lock`, `-exposure-lock`, `-exposure-anchor`, a stereo
+  pair, `-denoise-shot`'s one level a shot), and `gain`, a fixed multiplier in place of all the
+  rest (`-denoise-shot -exposure`); `filmToRgb8` honours both (gain first; a lock's level over a
+  recorded one; a recorded one seeds a lock). `writeFilm` hands back the tone as a record holds it
+  (`recordedTone`: the lock's level as the write found it), which its PFM's note and the checkpoint
+  written beside the image take. **What records it.** A `.ftbuf` (`FTTONE01` and `FTDEVEL1`, see
+  the checkpoint format above), so `-topng` with no flags writes the render's own PNG byte for
+  byte -- with the denoisers it ran (`DenoiseRecord`, from `denoiseInForce` at the write) and the
+  sky its write drew (modes A, B, C; `addSkyView` draws it back) -- and loom's
+  `stabilize_exposure` re-develops a sequence with each camera's film; `-remeter` meters the frame
+  instead of a recorded level, `-no-denoise` drops the recorded denoisers, and the command line's
+  `-denoise` / `-oidn` flags replace the recorded filter / OIDN. A checkpoint from before 0.475.2
+  develops at the defaults, one from 0.475.2-3 with its tone alone. A `-hdr` PFM has nowhere to
+  say, so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: `key value` lines,
+  `exposure`, `shoulder`, `absolute` always and `aperture`, `anchor`, `gain` where not the
+  default, so an older build can still read a common note) when the tone is not
+  `FilmTone::plain()` and removes a stale one otherwise -- the rule GuideScope's
+  `.guides-noisy.txt` keeps -- and only once the PFM itself is written, so a failed write leaves
+  the old PFM and its note together. `-denoise-shot` reads it per frame (`readToneNote`), as it
+  writes one beside its own output (the input's, with `-exposure` as a `gain`, or the shot's
+  level), and so does `tools/grade_hdr.py`, whose flags replace its parts. Mode P's dual-film
+  sidecar records none: nothing but its own resume develops it. **Forward compatibility** (both
+  records): a reader passes over a note key, a `FTDEVEL1` entry or a `FTTONE01` flag bit it does
+  not know (warning of the key and the flags) and develops with the part it knows; an entry's
+  fields only ever grow at its end. **What reproduces.** The tone, the level, the sky and the
+  `-denoise` filter byte for byte; OIDN only on the same kind of device as the render's -- OIDN
+  2.5.1 repeated byte for byte on the CPU and on CUDA here, the two disagreeing with each other
+  by a level in a fifth of the pixels -- and only guided by guides the render saved
+  (`-oidn-write-guides`), which `-topng` finds beside the image. **Invariants.** The auto-exposure
+  anchor, the meter and `AbsDark` read the linear buffer or the bottom of the byte range, so none
+  of them moves; the `-hdr` PFM and the `.ftbuf`'s film are scene-linear and unchanged;
+  `-shoulder off` reproduces the binary before byte for byte (`tools/check_shoulder.py`, which also
+  checks the records, its section 5). The default knee is the auto-exposure's target by definition
   (`kToneShoulderDefault = kAutoExposureTarget`, `color.h`), which every auto-exposure site reads,
   the rasterizer's and its device twin's included. `tools/grade_hdr.py --shoulder` reproduces the
   curve for PFM sequences.
@@ -9607,8 +9649,11 @@ as the one at fault.
 
   **Commas.** The lexer does not split at a comma, so one reaches the loader glued to an
   entry (`0,`), joining two (`0,1`) or as a word of its own. `Builder::applyArrayCommas`,
-  run by `flattenArray` at every bracket level (so inline literals, composed literals and
-  a grid's or scatter's bracketed `data` alike), spends them by the value syntax's rule
+  run by `flattenArray` at every bracket level a comma is in (so inline literals, composed
+  literals and a grid's or scatter's bracketed `data` alike; a level with none, every level
+  of a big bracketed grid, is walked as the front end gave it, copying nothing, and a level
+  with one copies only the words it splits: `ArrayItem` points at the rest), spends them by
+  the value syntax's rule
   that `loom/grammar/values.py` and loom's `Grid` text follow: between lone items
   (entries or groups) a comma only separates, between runs of items side by side it ends
   a row (the runs become groups); a comma with no entry before or after it is an error,
@@ -13351,8 +13396,9 @@ re-upload, and every host touch of the pixels in between. Design points:
 - **Byte-identity by construction.** Passes A–C are literally the same code (`renderCore`,
   factored out of `renderFrame`), and the tonemap's per-pixel body — including the explicit
   RN double intrinsics that stop nvcc contracting to FMA — lives in one shared
-  `__device__ inline tonemapPixel()` that both `kToneMap` (writes RGB8 to a buffer) and
-  `kToneMapSurf` (writes RGBA8 to the surface) call. The two paths cannot drift.
+  `__device__ inline tonemapPixel()` (`toneLinear`, then `encodePixel`) that both `kToneMap`
+  (writes RGB8 to a buffer) and `kToneMapSurf` (writes RGBA8 to the surface) call, and whose two
+  halves `-checkrastertone`'s `kToneProbe` runs. The paths cannot drift.
 - **The download was also the frame's fence and error check**; with it gone,
   `cudaStreamSynchronize(0)` takes over both jobs, and the profiling event that bracketed
   the download now honestly reports ~0.
@@ -13855,7 +13901,8 @@ build's compile, whose eviction of the file cache would otherwise make its walk 
 ("written" is the later of mtime and creation time, so a copy is as new as the copying):
 
 - a checkpoint, or an HDR sidecar (a `.pfm` beside an image of its stem, with its `.tone.txt`
-  note; a lone `.pfm` is an input), not written for a week — except a numbered sequence's,
+  note, which goes only with its PFM: `take` says whether it took a file; a lone `.pfm` is an
+  input), not written for a week — except a numbered sequence's,
   which loom resumes and re-develops exposure from and `grade_hdr.py` grades from, and which go
   with the frames;
 - the numbered frames of a sequence once a video beside them was modified after all of them

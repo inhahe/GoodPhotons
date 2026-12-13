@@ -244,3 +244,29 @@ def test_stabilize_exposure_develops_every_frame_at_the_shared_gain(tmp_path, mo
     shared = drive.stabilize_exposure(pngs, quiet=True, ftrace=tmp_path / "ftrace.exe")
     assert shared == 0.0123
     assert sorted(developed) == [(f"f{i}.png", repr(shared)) for i in range(3)]
+
+
+def test_stabilize_exposure_meters_each_frames_own_gain_not_a_recorded_lock(tmp_path, monkeypatch):
+    """A checkpoint whose render locked its exposure records the locked level, and `-topng` develops
+    at it unless told `-remeter` (0.475.4): the meter pass must ask for each frame's own gain, or the
+    shared anchor is the lock and the sequence's own exposures are never looked at."""
+    from loom import drive
+    own = [0.0101, 0.0123, 0.0150]
+    lock = 0.0456                                 # what each checkpoint records
+    pngs = []
+    for i in range(3):
+        p = tmp_path / f"f{i}.png"
+        p.write_bytes(b"")
+        Path(str(p) + ".ftbuf").write_bytes(b"")
+        pngs.append(p)
+
+    def fake_run(cmd, **kw):
+        png = Path(cmd[3])
+        if "-exposure-anchor" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        gain = own[pngs.index(png)] if "-remeter" in cmd else lock
+        return subprocess.CompletedProcess(cmd, 0, f"wrote {png.name}, auto-exposure={gain:.3g}\n", "")
+
+    monkeypatch.setattr(drive.subprocess, "run", fake_run)
+    shared = drive.stabilize_exposure(pngs, quiet=True, ftrace=tmp_path / "ftrace.exe")
+    assert shared == 0.0123

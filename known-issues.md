@@ -113,7 +113,49 @@ Eleven findings, all real, all fixed: four outside ftrace's C++ in 17b8c8c (loom
   `kAutoExposureTarget` in color.h, every auto-exposure site reads it, and `kToneShoulderDefault`
   is defined as it.
 
-## OPEN (2026-12-13): TOPNG-SKY — `-topng` of a mode A, B or C checkpoint leaves out the sky the camera sees
+## DONE (2026-12-13, 0.475.4): REVIEW-B15 — what the Opus and Fable (xhigh) reviews of 74ba258..737fd3a found
+
+Part 1 (245caf4) fixed loom's zero signs and `-window-min`; STABILIZE-DIGITS was fixed in d916528, and
+FTSL.md's comma sentence by c5aa125. The rest, all fixed in 0.475.4 (one, TODO-completed's "verbatim",
+dismissed by the user):
+
+- **`-topng -ev` dropped the camera equation's aperture factor** an absolute mode-B camera with an
+  f-number folds into its compensation, so the re-develop came out stops too bright (and loom's
+  `stabilize_exposure`, which repeats the render's `-ev`, would have overwritten frames so). The factor
+  is now its own field (`FilmTone::camEq`, `RenderCam::camEq`), recorded apart (`EXPOSURE` entry, the
+  `aperture` note key); `-ev` replaces the compensation alone.
+- **The record left out the auto-exposure level a lock developed the image at** (`exposure_lock`,
+  `-exposure-lock`, `-exposure-anchor`, a stereo pair), so a locked frame's `-topng` re-metered it. Now
+  recorded (`FilmTone::anchor`, through `recordedTone` and `writeFilm`'s `developed`), used by default;
+  `-exposure-anchor` still wins and `-remeter` meters the frame's own (loom's meter pass passes it). The
+  denoisers the render ran are recorded too (`DENOISER`) and applied by default; the command line's
+  `-denoise` / `-oidn` flags replace the recorded filter / OIDN and `-no-denoise` drops both. OIDN
+  reproduces only on the device kind the render's ran on, and guided only by guides the render saved
+  (REFERENCE, *What reproduces byte for byte*).
+- **`-topng -ev` was read with `atof`**: a typo or 0 replaced the compensation with none. Checked now as
+  `-shoulder` is (exit 2).
+- **`-denoise-shot -exposure e` wrote a note saying plain auto-exposure.** The note keeps the input's
+  record and adds the gain used (`FilmTone::gain`, the `gain` key), and the shot's one level where it
+  was not the frame's own, so developing the output again writes the same PNG.
+- **`writeFilm` wrote or removed the tone note even when the PFM write had failed**: only after it.
+- **`kToneProbe` encoded bytes its own way**: it and `tonemapPixel` share `encodePixel`, `toneLinear`
+  running once.
+- **Forward compatibility**: an unknown note key, `FTTONE01` flag bit or `FTDEVEL1` entry is passed over
+  (warned of) and the known part read (design.md, the checkpoint format).
+- **`tools/grade_hdr.py` ignored the note**: it reads each frame's, its flags replacing the parts they
+  name (`--no-absolute`, `--no-note` added).
+- **A third shortest-round-trip formatter** in `writeToneNote`: `groom::fmtNum`.
+- **`makeStageProgress` took a `std::function`** for a tone three of four callers held constant: a
+  `const FilmTone*`, the shared gather's kept current by `writeFrame`.
+- **`clean_outputs.py` took a note whose PFM it had kept** (tracked, cited, changed): `take` returns
+  whether it took the file, and a note goes only with its PFM (both rules).
+- **`check_shoulder.py` reused a stale checkpoint of camera `plain`**: rendered afresh every run.
+- **`-checkrastertone`'s channel check tested only the cyclic orders above the knee**: all six, on both
+  sides, each counted and required.
+- **`Builder::applyArrayCommas` deep-copied every level**: a level without a comma is walked as it is,
+  and one with a comma copies only the words it splits.
+
+## DONE (2026-12-13, 0.475.4): TOPNG-SKY — `-topng` of a mode A, B or C checkpoint left out the sky the camera sees
 
 **What.** Modes A, B and C checkpoint the pure photon film; the directly seen sky (an environment, a
 sun, a glow: `addEnvBackground`) is drawn on a copy at every write and never accumulated, so a resume
@@ -129,6 +171,16 @@ film's size again) as another tagged section, which `-topng` adds back; only for
 a sky. Or refuse (or warn) in `-topng` for a checkpoint marked as missing its sky, and leave loom to
 skip such frames. Measured: `scenes/envlight.ftsl` in mode B at 96x96, `-checkpoint`, then `-topng`
 of the checkpoint: 3578 of 9216 pixels differ from the render's PNG, by up to 146 levels.
+
+**Fixed (the first, the user's choice).** The checkpoint records what each write drew: a `SKY_VIEW` entry
+in its `FTDEVEL1` develop record (main.cpp, `writeDevelopSections`) holds `SkyView`'s float sums, its `K`
+and `K0`, its grow mask and the photons they were scaled to, written only when the camera sees a sky
+(`addEnvBackground` now says whether it drew anything); `-topng` draws it back over the film through the
+same loop the render's write uses (`addSkyView`), so the sums and their scaling are the same doubles. The
+shared model-B/A flight's checkpoints record each camera's. About 13 bytes a pixel on top of the film's
+32, only for a sky scene. `tools/check_shoulder.py` section 5: `-topng` of the checkpoint reproduces the
+render's PNG byte for byte in mode B, mode A and both cameras of a shared model-B flight; 0.475.3 failed
+all four (2518 to 6150 of 6912 pixels off, by up to 245 levels). On the measurement above: 0 of 9216.
 
 ## DONE (2026-12-13, loom): STABILIZE-DIGITS — loom's shared exposure anchor was read to three digits
 

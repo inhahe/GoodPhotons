@@ -578,23 +578,27 @@ def find(rules, days):
     out, taken = [], set()
 
     def take(rule, full):
+        """Take `full` under `rule`, unless it is tracked, cited, live, already taken, not listed, or changed
+        since it was listed. Returns whether it was taken: a file that belongs with another (a PFM's tone note)
+        is taken only with it."""
         r = key(rel(full))
         if r in tracked or r in keep or r in taken or r not in tree.stat:
-            return
+            return False
         nd = os.path.normcase(os.path.abspath(full))
         if any(nd.startswith(d + os.sep) for d in live):
-            return
+            return False
         # The rules read the listing (Tree), whose copy of a file still open for writing can lag the file's own:
         # what one takes is stat'ed afresh, and left for another run if it has changed since it was listed.
         try:
             st = os.stat(full)
         except OSError:
-            return
+            return False
         listed = tree.stat[r]
         if (st.st_size, st.st_mtime) != (listed.st_size, listed.st_mtime):
-            return
+            return False
         taken.add(r)
         out.append((rule, full, st.st_size))
+        return True
 
     def old(full):
         return age_stamp(tree.of(full)) < cutoff
@@ -635,6 +639,9 @@ def find(rules, days):
                 full = os.path.join(d, f)
                 take("frames", full)
                 for sfx in FRAME_SIBLINGS:
+                    # A PFM's tone note says how its image was developed from it: it goes only with its PFM.
+                    if sfx == ".tone.txt" and key(rel(full[:-4] + ".pfm")) not in taken:
+                        continue
                     take("frames", full[:-4] + sfx)
 
     for d, files in tree.dirs.items():
@@ -653,8 +660,8 @@ def find(rules, days):
             elif "pfm" in rules and low.endswith(".pfm") and old(full) \
                     and any(low[:-4] + e in names for e in IMAGE_EXT + (".png.ftbuf",)) \
                     and os.path.normcase(full[:-4] + ".png") not in sequence_frames:
-                take("pfm", full)
-                take("pfm", full[:-4] + ".tone.txt")   # the note of how its image was developed
+                if take("pfm", full):                       # the note of how its image was developed from
+                    take("pfm", full[:-4] + ".tone.txt")   # it, only with it: a kept PFM keeps its note
 
     if "pmap" in rules:
         oldest = pmap_oldest_read()

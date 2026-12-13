@@ -106,6 +106,10 @@ def build(t, procs):
     put("png/a/old.tone.txt", age_days=10); gone.add("png/a/old.tone.txt")  # ... and its tone note
     put("png/a/new.pfm", age_days=1); kept.add("png/a/new.pfm")
     put("png/a/new.tone.txt", age_days=1); kept.add("png/a/new.tone.txt")
+    # ... but a note goes only with its PFM: a cited PFM keeps its uncited note
+    put("png/c/ref.pfm", age_days=10); kept.add("png/c/ref.pfm")
+    put("png/c/ref.png", age_days=10); kept.add("png/c/ref.png")
+    put("png/c/ref.tone.txt", age_days=10); kept.add("png/c/ref.tone.txt")
     put("png/a/old.png", age_days=10); kept.add("png/a/old.png")            # a still: no rule
     put("png/a/studio_env.pfm", age_days=10); kept.add("png/a/studio_env.pfm")   # an input
     # an unassembled sequence keeps its checkpoints (loom resumes and re-develops by them) and
@@ -114,6 +118,8 @@ def build(t, procs):
 
     # frames: a video beside no other set, holding exactly as many, takes the set at any age
     gone.update(frames("png/fly", "fly", 10, sib=(".png.ftbuf", ".pfm", ".tone.txt")))
+    fly_cited = {"png/fly/fly003.pfm", "png/fly/fly003.tone.txt"}   # a cited frame's PFM keeps its note
+    gone.difference_update(fly_cited); kept.update(fly_cited)
     for k in range(10):
         put("png/fly/fly%03d.ftsl" % k, age_days=0.5); kept.add("png/fly/fly%03d.ftsl" % k)
     put("png/fly/fly_cam.png", age_days=0.5); kept.add("png/fly/fly_cam.png")
@@ -188,7 +194,9 @@ def build(t, procs):
 
     put("png/tracked.pfm", age_days=10); kept.add("png/tracked.pfm")       # a sidecar, of
     put("png/tracked.png", age_days=10); kept.add("png/tracked.png")       # this image
+    put("png/tracked.tone.txt", age_days=10); kept.add("png/tracked.tone.txt")   # its note, untracked
     put("notes.md", b"Repro: scraps/repro.py, data scraps/cited.npy, and `png/cited_frames/c000.pfm`."
+                    b" References: png/c/ref.pfm and png/fly/fly003.pfm."
                     b" Rig: `scraps/rig/`. Greys: scraps/g/grey_*.ftsl. Grooms: png/b/groom{1,2}_*.pfm."
                     b" Model: scraps/model.obj. Rig 2: scraps/rig2/* -- and scraps/CaseCited.npy."
                     b" A repr: scraps\\\\esc2\\\\x.npy is the input.")

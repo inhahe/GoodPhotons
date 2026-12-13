@@ -130,9 +130,11 @@ def _target_spp(extra_args: Sequence[str]) -> Optional[int]:
 # re-develop (``-topng``) must therefore repeat: the denoiser's, the exposure compensation
 # and the tone map's highlight shoulder. Each takes one value, except ``-denoise``, whose
 # amount is optional. Since 0.475.2 a checkpoint records the compensation and the knee its
-# render developed with (the camera's film and these flags alike), so ``-topng`` repeats them
-# unasked; they are still passed, for checkpoints from older builds, which record neither.
-# The denoiser's are recorded nowhere.
+# render developed with (the camera's film and these flags alike), and since 0.475.4 its
+# denoisers too, so ``-topng`` repeats them unasked; they are still passed, for checkpoints
+# from older builds, which record none or not all of them. (``-topng``'s ``-ev`` replaces
+# the compensation alone, not the aperture factor an absolute mode-B camera's record keeps
+# beside it, so repeating the render's ``-ev`` develops it as the render did.)
 _DEVELOP_FLAGS = {"-denoise-chroma", "-denoise-luma", "-denoise-levels", "-fireflies",
                   "-ev", "-exposure", "-shoulder"}
 
@@ -621,8 +623,12 @@ def _anchor_of(stdout: str) -> Optional[float]:
 
 def _frame_anchor(ftrace: Path, ftbuf: Path, png: Path,
                   develop_args: Sequence[str] = ()) -> Optional[float]:
-    """Develop one checkpoint with its OWN auto-exposure and report the gain chosen."""
-    r = subprocess.run([str(ftrace), "-topng", str(ftbuf), str(png), *develop_args],
+    """Develop one checkpoint with its OWN auto-exposure and report the gain chosen.
+
+    ``-remeter``: a checkpoint whose render locked its exposure (``exposure_lock``,
+    ``-exposure-anchor``) records the locked level, which ``-topng`` otherwise develops at
+    (0.475.4) -- the meter pass wants each frame's own."""
+    r = subprocess.run([str(ftrace), "-topng", str(ftbuf), str(png), "-remeter", *develop_args],
                        capture_output=True, text=True, cwd=str(repo_root()))
     if r.returncode != 0:
         return None

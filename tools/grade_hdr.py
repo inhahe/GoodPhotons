@@ -34,8 +34,19 @@ off` is the plain clip), and two exposure modes:
                  linear frame. `--anchor` reuses one frame's value for all of them, which is
                  what `exposure_lock` does inside the renderer.
 
+where expComp is the camera's compensation (its film's exposure/iso/shutter, or -ev) times the
+camera equation's aperture factor an absolute mode-B camera with an f-number takes.
+
 An approximation here (a 2.2 power, or a different percentile) would make graded frames
 subtly mismatch the renderer's own PNGs, which is worse than not having the tool.
+
+EACH FRAME'S TONE NOTE IS READ BY DEFAULT. A -hdr render writes `<stem>.tone.txt` beside a PFM
+whose image it developed other than at the defaults (main.cpp writeToneNote): the compensation,
+the knee, absolute exposure, the aperture factor, the auto-exposure level a lock developed it
+at, a fixed gain (-denoise-shot -exposure). Each is the default for that frame; a flag given on
+the command line replaces it (`--absolute` / `--no-absolute`, `--exp-comp`, `--anchor`,
+`--per-frame-auto`, `--shoulder`; any of the exposure ones drops a recorded fixed gain), and
+`--no-note` reads none. So a flat development with no flags reproduces the renderer's PNGs.
 
 USAGE
 -----
@@ -43,8 +54,8 @@ USAGE
     python tools/grade_hdr.py png/rain_fly --absolute --exp-comp 0.25 \
            --ev 0:0 240:0 280:-4.5 330:-4.5 370:0 --out png/rain_graded
 
-    # flat development, no ramp (reproduces the renderer's PNG)
-    python tools/grade_hdr.py png/rain_fly --absolute --exp-comp 0.25 --out png/check
+    # flat development, no ramp (reproduces the renderer's PNG: the notes say absolute, 0.25)
+    python tools/grade_hdr.py png/rain_fly --out png/check
 
 `--ev` takes `frame:stops` pairs; stops are EV offsets applied on top of the base exposure
 (negative = darker). Between keys the ramp is SMOOTHSTEP, not linear: a linear ramp has a
@@ -127,6 +138,53 @@ def auto_anchor(lin):
     return (0.9 / p99) if p99 > 0 else 1.0   # 0.9: color.h's kAutoExposureTarget
 
 
+# The keys of a tone note (main.cpp writeToneNote / readToneNote) and their defaults.
+NOTE_DEFAULTS = {"exposure": 0.0, "shoulder": 0.9, "absolute": 0.0, "aperture": 1.0, "anchor": 0.0, "gain": 0.0}
+_said_unknown = set()
+
+
+def tone_note_path(pfm_path):
+    return os.path.splitext(pfm_path)[0] + ".tone.txt"
+
+
+def read_tone_note(pfm_path):
+    """The tone note beside a PFM, as a dict of NOTE_DEFAULTS' keys, or None when there is none (the
+    render developed it at the defaults). Read as ftrace reads it: `key value` lines, `#` comments; a
+    key it does not know (a newer build's) is passed over with a warning; a known one that is not a
+    number, or a note without exposure, shoulder and absolute, is an error (ValueError)."""
+    path = tone_note_path(pfm_path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None
+    note, seen = dict(NOTE_DEFAULTS), set()
+    for line in lines:
+        words = line.split("#", 1)[0].split()
+        if not words:
+            continue
+        key = words[0]
+        if key not in NOTE_DEFAULTS:
+            if key not in _said_unknown:
+                _said_unknown.add(key)
+                print("warning: %s: unknown key %r (a newer build's?) passed over" % (path, key),
+                      file=sys.stderr)
+            continue
+        try:
+            if len(words) != 2:
+                raise ValueError
+            v = float(words[1])
+        except ValueError:
+            raise ValueError("%s: %r is not a key and a number" % (path, line))
+        if not np.isfinite(v):
+            raise ValueError("%s: %r is not a key and a number" % (path, line))
+        note[key] = v
+        seen.add(key)
+    if not {"exposure", "shoulder", "absolute"} <= seen:
+        raise ValueError("%s lacks one of exposure, shoulder, absolute" % path)
+    return note
+
+
 def smoothstep(t):
     t = np.clip(t, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
@@ -158,20 +216,25 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="directory of .pfm frames, or a single .pfm")
     ap.add_argument("--out", required=True, help="output directory for PNGs")
-    ap.add_argument("--absolute", action="store_true",
-                    help="absolute EV: exposure = 6.0 * --exp-comp (bypasses any anchor)")
-    ap.add_argument("--exp-comp", type=float, default=1.0,
-                    help="the camera's exposure compensation (film block `exposure`)")
-    ap.add_argument("--anchor", type=float, default=0.0,
+    ap.add_argument("--absolute", action=argparse.BooleanOptionalAction, default=None,
+                    help="absolute EV: exposure = 6.0 * --exp-comp (bypasses any anchor); "
+                         "--no-absolute auto-exposes. Default: the frame's note, else auto")
+    ap.add_argument("--exp-comp", type=float, default=None,
+                    help="the camera's exposure compensation (film block `exposure`); default: "
+                         "the frame's note, else 1")
+    ap.add_argument("--anchor", type=float, default=None,
                     help="auto mode: reuse this anchor for every frame (what exposure_lock "
-                         "does). 0 = derive it from the FIRST frame and hold it.")
+                         "does). 0 = derive it from the FIRST frame and hold it. Default: the "
+                         "level the frame's note records (a lock's), else 0")
     ap.add_argument("--per-frame-auto", action="store_true",
                     help="auto mode: re-derive the anchor per frame. Flickers; for stills.")
     ap.add_argument("--ev", nargs="*", default=[], metavar="FRAME:STOPS",
                     help="keyframed EV offsets, e.g. 0:0 280:-4.5 370:0")
-    ap.add_argument("--shoulder", type=shoulder_arg, default=0.9, metavar="K|off",
+    ap.add_argument("--shoulder", type=shoulder_arg, default=None, metavar="K|off",
                     help="the tone map's highlight knee, as ftrace's -shoulder / film `shoulder` "
-                         "(default 0.9; off = the plain clip)")
+                         "(default: the frame's note, else 0.9; off = the plain clip)")
+    ap.add_argument("--no-note", action="store_true",
+                    help="read no frame's tone note: develop at the flags and the defaults alone")
     args = ap.parse_args(argv)
 
     keys = []
@@ -193,23 +256,47 @@ def main(argv=None):
         return 1
     os.makedirs(args.out, exist_ok=True)
 
-    held = args.anchor if args.anchor > 0 else 0.0
+    held = args.anchor if args.anchor is not None and args.anchor > 0 else 0.0
+    # Any exposure flag says how to expose: a gain a note records (-denoise-shot -exposure) then goes.
+    exposure_flags = (args.absolute is not None or args.exp_comp is not None or args.anchor is not None
+                      or args.per_frame_auto)
+    said_note = False
     for path in files:
         lin = read_pfm(path)
         idx = frame_index(path)
-        if args.absolute:
-            base = ABS_EXPOSURE_GAIN * (args.exp_comp if args.exp_comp > 0 else 1.0)
+        try:
+            note = None if args.no_note else read_tone_note(path)
+        except ValueError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 1
+        if note is not None and not said_note:
+            said_note = True
+            print("reading each frame's tone note (%s ...); the flags given replace its part"
+                  % os.path.basename(tone_note_path(path)))
+        rec = note or NOTE_DEFAULTS
+        knee = args.shoulder if args.shoulder is not None else rec["shoulder"]
+        absolute = args.absolute if args.absolute is not None else rec["absolute"] != 0.0
+        c = args.exp_comp if args.exp_comp is not None else rec["exposure"]
+        comp = (c if c > 0 else 1.0) * rec["aperture"]     # FilmTone::compensation
+        if rec["gain"] > 0 and not exposure_flags:
+            base = rec["gain"]                  # a fixed gain, in place of all the rest
+        elif absolute:
+            base = ABS_EXPOSURE_GAIN * comp
         else:
             if args.per_frame_auto:
                 e_auto = auto_anchor(lin)
+            elif args.anchor is None and rec["anchor"] > 0:
+                e_auto = rec["anchor"]          # the level a lock developed it at
+                if held <= 0.0:
+                    held = e_auto
             else:
                 if held <= 0.0:
                     held = auto_anchor(lin)     # first frame sets it, as exposure_lock does
                 e_auto = held
-            base = e_auto * (args.exp_comp if args.exp_comp > 0 else 1.0)
+            base = e_auto * comp
         ev = ev_at(idx, keys)
         exposure = base * (2.0 ** ev)
-        rgb8 = np.clip(srgb_gamma(tone_shoulder(lin * exposure, args.shoulder)) * 255.0 + 0.5,
+        rgb8 = np.clip(srgb_gamma(tone_shoulder(lin * exposure, knee)) * 255.0 + 0.5,
                        0, 255).astype(np.uint8)
         out = os.path.join(args.out,
                            os.path.splitext(os.path.basename(path))[0] + ".png")
