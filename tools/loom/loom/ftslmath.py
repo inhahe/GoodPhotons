@@ -61,8 +61,9 @@ def _fmax(a: float, b: float) -> float:
 
 
 def _floor(x: float) -> float:
-    """C's ``floor``: inf and NaN pass through, where ``math.floor`` raises."""
-    return float(math.floor(x)) if math.isfinite(x) else x
+    """C's ``floor``: inf and NaN pass through, where ``math.floor`` raises, and a zero keeps its sign, which
+    ``math.floor``'s integer result drops (C's ``floor(-0.0)`` is -0.0)."""
+    return float(math.floor(x)) if math.isfinite(x) and x != 0.0 else x
 
 
 def _exp(x: float) -> float:
@@ -150,7 +151,7 @@ def _np_mod(a, b):
     out = _np.zeros(_np.broadcast(a, b).shape)
     _np.divide(a, b, out=out, where=nonzero)
     _np.floor(out, out=out)
-    _np.multiply(out, b, out=out)                 # b * floor(a / b); 0 where b is 0
+    _np.multiply(out, b, out=out, where=nonzero)  # b * floor(a / b); +0 where b is +-0, as FTSL's 0
     _np.subtract(a, out, out=out, where=nonzero)
     return out[()]
 

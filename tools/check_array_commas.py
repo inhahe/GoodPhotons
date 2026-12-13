@@ -78,7 +78,7 @@ def main():
     def render(tag, reflect):
         png = os.path.join(d, tag + ".png")
         code, out = run(tag, reflect, args=["-device", "cpu", "-spp", "2", "-hdr", "-no-meter", "-seed", "3",
-                                            "-o", png])
+                                            "-window-min", "-o", png])   # the repo's rule: a watchable preview
         if code != 0 or not os.path.exists(png[:-4] + ".pfm"):
             return None, out
         with open(png[:-4] + ".pfm", "rb") as f:

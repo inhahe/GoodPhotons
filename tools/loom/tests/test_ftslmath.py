@@ -27,8 +27,8 @@ TRANSCENDENTAL = {"sin", "cos", "tan", "exp", "log", "atan2", "pow", "^"}
 def _same(a: float, b: float, name: str) -> bool:
     if math.isnan(a) or math.isnan(b):
         return math.isnan(a) and math.isnan(b)
-    if a == b:
-        return True
+    if a == b:                                   # a zero's sign too: 1/x, atan2 and pow read it
+        return a != 0.0 or math.copysign(1.0, a) == math.copysign(1.0, b)
     return name in TRANSCENDENTAL and math.isfinite(a) and math.isclose(a, b, rel_tol=4e-16, abs_tol=0.0)
 
 
