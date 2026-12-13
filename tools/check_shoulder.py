@@ -78,7 +78,8 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      -topng of the PFM gives that PNG again; loom's stabilize_exposure re-tones a 3-frame sequence
      from its PFMs, and each frame's PNG is byte for byte a render of it with -exposure-anchor <the
      shared level>, its note that render's note, its PFM untouched; grade_hdr.py holds frames with no
-     note at the first one's level and says so once.
+     note at the level of the first lit one and says so once, a black frame before it showing at
+     exposure 1 and setting none (--anchor 0 too).
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
@@ -97,7 +98,8 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pfm import AOV_NAMES, read_pfm  # noqa: E402
+from pfm import read_pfm  # noqa: E402
+from sidecars import AOV_NAMES  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NL = chr(10)
@@ -668,16 +670,26 @@ def section5_0477(a, d, ck, sky, modeR, udir, uframes):
         shutil.rmtree(nn)
     os.makedirs(nn)
     for k, f in enumerate(uframes):
-        copy_set(os.path.join(udir, f), "%s/n%d" % (nn, k), (".pfm",))
+        copy_set(os.path.join(udir, f), "%s/n%d" % (nn, k + 1), (".pfm",))
+    # n0, before them: a black frame, as a fade-in from black starts -- under 1 % lit, it sets no level (batch 18's
+    # Opus 3 / Fable 3: it used to hold every later frame at exposure 1).
+    lin0 = read_pfm(nn + "/n1.pfm", top_down=False)
+    with open(nn + "/n0.pfm", "wb") as f:
+        f.write(b"PF\n%d %d\n-1.0\n" % (lin0.shape[1], lin0.shape[0]) + np.zeros(lin0.shape, "<f4").tobytes())
     r = subprocess.run([sys.executable, grade, nn, "--out", nn + "_out"], capture_output=True, text=True)
     expos = re.findall(r"exposure ([0-9.eE+-]+)", r.stdout)
     r2 = subprocess.run([sys.executable, grade, nn, "--out", nn + "_own", "--per-frame-auto"], capture_output=True,
                         text=True)
     own_expos = re.findall(r"exposure ([0-9.eE+-]+)", r2.stdout)
-    ck.say(r.returncode == 0 and r.stdout.count("has no tone note") == 1 and len(expos) == 3 and
-           len(set(expos)) == 1 and len(set(own_expos)) == 3,
-           "grade_hdr.py holds frames with no note at the first one's level, and says so once (exposures %s; "
-           "--per-frame-auto: %s)" % (expos, own_expos))
+    r3 = subprocess.run([sys.executable, grade, nn, "--out", nn + "_a0", "--anchor", "0"], capture_output=True,
+                        text=True)
+    a0_expos = re.findall(r"exposure ([0-9.eE+-]+)", r3.stdout)
+    ck.say(r.returncode == 0 and r.stdout.count("has no tone note") == 1 and "n1.pfm has no tone note" in r.stdout
+           and len(expos) == 4 and float(expos[0]) == 1.0 and len(set(expos[1:])) == 1 and expos[1] != expos[0] and
+           len(set(own_expos[1:])) == 3 and a0_expos == expos,
+           "grade_hdr.py holds frames with no note at the level of the first one with light in it, and says so once; "
+           "a black frame before it shows at exposure 1 and sets none, with --anchor 0 too (exposures %s; "
+           "--per-frame-auto: %s; --anchor 0: %s)" % (expos, own_expos, a0_expos))
 
 
 def main():

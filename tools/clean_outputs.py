@@ -112,13 +112,13 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".ppm")   # what `-o` writes, beside which
 CKPT_EXT = tuple(e + ".ftbuf" for e in IMAGE_EXT)   # its checkpoint, `-checkpoint`'s
 VIDEO_EXT = {".gif", ".mp4", ".webm", ".mov", ".avi", ".mkv"}
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pfm import AOV_SUFFIXES  # noqa: E402
+from sidecars import AOV_SUFFIXES, NOISY_GUIDES, TONE_NOTE  # noqa: E402  (the standard library's alone)
 
-# The guide and AOV images a render writes beside an image (-oidn-write-guides, -write-aovs: pfm.AOV_NAMES),
+# The guide and AOV images a render writes beside an image (-oidn-write-guides, -write-aovs: sidecars.AOV_NAMES),
 # and the marker that says its guides are noisy.
-AOV_SIBLINGS = AOV_SUFFIXES + (".guides-noisy.txt",)
+AOV_SIBLINGS = AOV_SUFFIXES + (NOISY_GUIDES,)
 SKY_SIDECAR = ".ftbuf.sky"   # the sky a checkpoint's writes drew (0.476.0-0.476.1): a dead format
-FRAME_SIBLINGS = (".png.ftbuf", ".pfm", ".tone.txt", ".ppm", ".jpg") + AOV_SIBLINGS
+FRAME_SIBLINGS = (".png.ftbuf", ".pfm", TONE_NOTE, ".ppm", ".jpg") + AOV_SIBLINGS
 MIN_FRAMES = 8
 FRAME_RE = re.compile(r"^(?P<stem>.*?)(?P<num>\d{2,})\.png$", re.IGNORECASE)
 # Directories whose files cite nothing of ours: environments, caches, CMake output, vendored code.
@@ -654,7 +654,7 @@ def find(rules, days):
                 take("frames", full)
                 for sfx in FRAME_SIBLINGS:
                     # A PFM's tone note says how its image was developed from it: it goes only with its PFM.
-                    if sfx == ".tone.txt" and key(rel(full[:-4] + ".pfm")) not in taken:
+                    if sfx == TONE_NOTE and key(rel(full[:-4] + ".pfm")) not in taken:
                         continue
                     take("frames", full[:-4] + sfx)
 
@@ -677,10 +677,11 @@ def find(rules, days):
                     and any(low[:-4] + e in names for e in IMAGE_EXT + CKPT_EXT) \
                     and os.path.normcase(full[:-4] + ".png") not in sequence_frames:
                 if take("pfm", full):                       # the note of how its image was developed from
-                    take("pfm", full[:-4] + ".tone.txt")   # it, only with it: a kept PFM keeps its note
-        # A render's guides and AOVs beside an image (or its PFM or checkpoint): read by -denoise-shot with the
-        # image's PFM, and by nothing else unasked, so they go once that PFM is not kept (by the pfm rule, or
-        # never written), when old themselves -- and a sequence's with its frames.
+                    take("pfm", full[:-4] + TONE_NOTE)     # it, only with it: a kept PFM keeps its note
+        # A render's guides and AOVs beside an image (or its checkpoint): read by -denoise-shot with the image's
+        # PFM, and by nothing else unasked, so they go once that PFM is not kept (by the pfm rule, or never
+        # written), when old themselves -- and a sequence's with its frames. Beside neither (a PFM alone, an
+        # input, say), they are kept, as that PFM is.
         if "pfm" not in rules:
             continue
         for f in files:
@@ -690,7 +691,7 @@ def find(rules, days):
                 continue
             full = os.path.join(d, f)
             stem, lstem = full[:-len(sfx)], low[:-len(sfx)]
-            if not old(full) or not any(lstem + e in names for e in IMAGE_EXT + CKPT_EXT + (".pfm",)) \
+            if not old(full) or not any(lstem + e in names for e in IMAGE_EXT + CKPT_EXT) \
                     or os.path.normcase(stem + ".png") in sequence_frames:
                 continue
             if lstem + ".pfm" in names and key(rel(stem + ".pfm")) not in taken:

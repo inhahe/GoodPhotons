@@ -32,6 +32,7 @@ off` is the plain clip), and two exposure modes:
                  through; the anchor and the path lock are bypassed. `gallery_rain` is this.
   * auto      -- eAuto = 0.9 / p99, where p99 is the 99th percentile of max(R,G,B) over the
                  linear frame: each frame's own, unless a lock set it (its note's `anchor`).
+                 A frame under 1 % lit (p99 0) asks for no level and shows at eAuto 1.
                  `--anchor` reuses one value for all of them, which is what `exposure_lock`
                  does inside the renderer.
 
@@ -48,12 +49,17 @@ loom's stabilize_exposure) developed it at, a fixed gain (-denoise-shot -exposur
 default for that frame; a flag given on the command line replaces it (`--absolute` /
 `--no-absolute`, `--exp-comp`, `--anchor`, `--per-frame-auto`, `--shoulder`; any of the exposure
 ones drops a recorded fixed gain), and `--no-note` reads none. A frame whose note records no level
-metered itself in the render, and is developed at its own level here too. A frame with NO note was
-written before 0.477.0, and nothing says whether a lock developed it: such frames are held at the
-first one's level, as `exposure_lock` holds a sequence (and as this tool held every frame before
-0.476), which it says (`--per-frame-auto` develops each at its own). So a flat development with no
-flags reproduces the renderer's PNGs, frame by frame, whether the sequence was locked, metered frame
-by frame, or both (a directory of the two).
+metered itself in the render, and is developed at its own level here too. So a flat development with
+no flags reproduces the renderer's PNGs, frame by frame, for every frame with a note, whether its
+sequence was locked, metered frame by frame, or both (a directory of the two).
+
+A frame with NO note was written before 0.477.0, and nothing says whether a lock developed it. Such
+frames are held at the level of the first of them with light in it, as `exposure_lock` holds a
+sequence (and as this tool held every frame before 0.476), which it says; one under 1 % lit before
+it sets no level and shows at exposure 1, as the renderer's lock passes over a near-black frame. That
+reproduces a note-less sequence locked at its first lit frame's level; note-less frames that metered
+themselves (stills, or a sequence rendered unlocked) come out at that frame's level, not each at its
+own as rendered -- `--per-frame-auto` develops each at its own.
 
 USAGE
 -----
@@ -77,7 +83,8 @@ import sys
 import zlib
 
 import numpy as np
-from pfm import AOV_SUFFIXES, read_pfm as _read_pfm  # noqa: E402
+from pfm import read_pfm as _read_pfm  # noqa: E402
+from sidecars import AOV_SUFFIXES  # noqa: E402
 
 ABS_EXPOSURE_GAIN = 6.0          # main.cpp: constexpr double ABS_EXPOSURE_GAIN
 
@@ -137,12 +144,13 @@ def write_png(path, rgb8):
         f.write(chunk(b"IEND", b""))
 
 
-def auto_anchor(lin):
-    """main.cpp: eAuto = 0.9 / p99, p99 over max(R,G,B)."""
+def auto_level(lin):
+    """main.cpp autoExposureOf: the auto-exposure level a frame asks for, 0.9 / p99 with p99 over max(R,G,B),
+    or 0 when it asks for none (under 1 % of it lit), which shows at exposure 1 and sets no lock's level."""
     lum = np.maximum(lin.max(axis=2), 0.0).ravel()
     k = int(0.99 * (lum.size - 1))
     p99 = np.partition(lum, k)[k]
-    return (0.9 / p99) if p99 > 0 else 1.0   # 0.9: color.h's kAutoExposureTarget
+    return (0.9 / p99) if p99 > 0 else 0.0   # 0.9: color.h's kAutoExposureTarget
 
 
 # The keys of a tone note (main.cpp writeToneNote / readToneNote) and their defaults.
@@ -171,8 +179,9 @@ def read_tone_note(pfm_path):
         if not words:
             continue
         key = words[0]
-        if key == "aovs" or key.startswith("aov."):
-            continue                            # which guide/AOV PFMs are the frame's (0.476.1): not ours to read
+        if key in ("aovs", "image") or key.startswith("aov."):
+            continue                            # which guide/AOV PFMs (0.476.1) and image file (0.478.0) are the
+                                                # frame's: not ours to read
         if key not in NOTE_DEFAULTS:
             if key not in _said_unknown:
                 _said_unknown.add(key)
@@ -233,10 +242,10 @@ def main(argv=None):
                          "the frame's note, else 1")
     ap.add_argument("--anchor", type=float, default=None,
                     help="auto mode: reuse this anchor for every frame (what exposure_lock "
-                         "does). 0 = derive it from the FIRST frame and hold it. Default: the "
-                         "level the frame's note records (a lock's), else the frame's own, as "
-                         "the render developed it; frames with no note (before 0.477.0), the "
-                         "first such frame's")
+                         "does). 0 = derive it from the first frame with light in it and hold it. "
+                         "Default: the level the frame's note records (a lock's), else the frame's "
+                         "own, as the render developed it; frames with no note (before 0.477.0), "
+                         "the first lit such frame's")
     ap.add_argument("--per-frame-auto", action="store_true",
                     help="auto mode: every frame at its own level, a lock's recorded one too. "
                          "Flickers where a lock held it still; for stills.")
@@ -270,7 +279,7 @@ def main(argv=None):
     os.makedirs(args.out, exist_ok=True)
 
     held = args.anchor if args.anchor is not None and args.anchor > 0 else 0.0
-    unnoted = 0.0                       # the level frames with no note are held at: the first one's
+    unnoted = 0.0                       # the level frames with no note are held at: the first lit one's
     # Any exposure flag says how to expose: a gain a note records (-denoise-shot -exposure) then goes.
     exposure_flags = (args.absolute is not None or args.exp_comp is not None or args.anchor is not None
                       or args.per_frame_auto)
@@ -297,24 +306,27 @@ def main(argv=None):
         elif absolute:
             base = ABS_EXPOSURE_GAIN * comp
         else:
+            # A frame that asks for no level (auto_level 0) shows at 1, and sets none of the levels held below.
             if args.per_frame_auto:
-                e_auto = auto_anchor(lin)
+                e_auto = auto_level(lin) or 1.0
             elif args.anchor is None and note is None and not args.no_note:
-                # Written before 0.477.0: nothing says whether a lock developed it. Held at the first such
-                # frame's level, as a lock holds a sequence.
+                # Written before 0.477.0: nothing says whether a lock developed it. Held at the level of the first
+                # such frame with light in it, as a lock holds a sequence.
                 if unnoted <= 0.0:
-                    unnoted = auto_anchor(lin)
-                    print("%s has no tone note (a render before 0.477.0): nothing says whether a lock developed "
-                          "it, so the frames without one are held at its level, %.6g, as exposure_lock holds a "
-                          "sequence (--per-frame-auto develops each at its own)" % (os.path.basename(path), unnoted))
-                e_auto = unnoted
+                    unnoted = auto_level(lin)
+                    if unnoted > 0.0:
+                        print("%s has no tone note (a render before 0.477.0): nothing says whether a lock developed "
+                              "it, so the frames without one are held at its level, %.6g, as exposure_lock holds a "
+                              "sequence (--per-frame-auto develops each at its own)"
+                              % (os.path.basename(path), unnoted))
+                e_auto = unnoted or 1.0
             elif args.anchor is None:
                 # As the render developed it: at the level a lock exposed it at, else at its own.
-                e_auto = rec["anchor"] if rec["anchor"] > 0 else auto_anchor(lin)
+                e_auto = rec["anchor"] if rec["anchor"] > 0 else (auto_level(lin) or 1.0)
             else:
                 if held <= 0.0:
-                    held = auto_anchor(lin)     # --anchor 0: the first frame sets it, as exposure_lock does
-                e_auto = held
+                    held = auto_level(lin)      # --anchor 0: the first lit frame sets it, as exposure_lock does
+                e_auto = held or 1.0
             base = e_auto * comp
         ev = ev_at(idx, keys)
         exposure = base * (2.0 ** ev)

@@ -8430,8 +8430,12 @@ as the one at fault.
   and taken as missing unless `-unrecorded-aovs`, which never overrides a record. Missing guides
   stop the shot, as they always did. `-denoise-shot` reads it per frame (`readToneNote`), as it
   writes one beside its own output (the input's, with `-exposure` as a `gain`, or the shot's
-  level, and `aovs 0`), and so does `tools/grade_hdr.py`, whose flags replace its parts and which
-  passes over the AOV keys. Mode P's dual-film
+  level, and `aovs 0`), and so does `tools/grade_hdr.py`, whose flags
+  replace its parts and which passes over the AOV and image keys; a frame with no note it holds at
+  the level of the first such frame with light in it (one under 1 % lit sets none and shows at 1, as
+  the lock's `autoExposureOf` 0 does). The names of the files beside an image, which the Python tools
+  share, are in `tools/sidecars.py`, standard library only (the every-build cleaner imports it).
+  Mode P's dual-film
   sidecar records none: nothing but its own resume develops it. **Forward compatibility** (both
   records): a reader passes over a note key, a `FTDEVEL1` entry or a `FTTONE01` flag bit it does
   not know (warning of the key and the flags) and develops with the part it knows; an entry's
@@ -13999,7 +14003,17 @@ kernels a change merely re-compiles can differ in the last bits (instruction sch
 multiply-adds) while the CPU stays bit-identical; a change meant to alter some renders shows
 them as differing cases, each with its mean change. build.bat replaces ftrace.exe, so the old
 binary is copied aside first (it runs from anywhere: no DLLs beside it). `render <label>` and
-`compare <a> <b>` are the halves. Output in png/check_bitid/<label>/.
+`compare <a> <b>` are the halves. Output in png/check_bitid/<label>/. `--devices cpu` (or `gpu`) runs
+the cases on that device alone, by each case's own `-device` -- which every case must name, so that
+none drops out of every selection unseen -- for when the GPU is lent out.
+
+**Holding a parser change to every scene** (`tools/parse_all_scenes.py`): loads each scene under
+scenes/ with `-parseonly`, six at a time, and records which load and what each says; `--against`
+a baseline says which changed and fails when one that loaded no longer does. A scene that fails
+beside the others is loaded again alone and that result stands -- the heaviest take gigabytes, and
+memory at the time must not decide -- but one that then loads is its own category, listed with the
+first error its parallel load said (`parallel_fail` in the JSON), and `--against` lists the scenes
+that joined or left it: a race between loads (a cache file two of them write) shows that way too.
 
 **Timing a change to the merges** (`tools/time_merge.py --old <exe>`): modes U, J, M and S on both
 devices, each merge at its own radius on a dense scene (mode M at 20 M photons on the GPU, where

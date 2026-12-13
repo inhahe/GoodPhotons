@@ -47,7 +47,8 @@ kernels across a change that moves a mode onto the RT cores, which the old build
 `compare` prints, per case, "identical", or how it differs: the pixels that changed, the
 largest change relative to the pixel, and the change of the image's mean -- and whether the PNG
 beside the PFM is byte-identical too, which it must be wherever the PFM is (the tone map's output).
---devices cpu (or gpu) runs only that device's cases: the halves of a run, when the GPU is lent out. --tol <rel> passes
+--devices cpu (or gpu) runs only the cases on that device (each case's own -device, which every case must name): the
+halves of a run, when the GPU is lent out. --tol <rel> passes
 a GPU case whose every pixel is within that relative tolerance: a GPU kernel the change only
 re-compiled can differ in the last bits (instruction scheduling, fused multiply-adds) -- 1e-3,
 say. The CPU cases are always held to bit identity. GPU modes M and S are not bit-deterministic
@@ -270,12 +271,25 @@ def with_rtcores(args, rt):
     return out + ["-rtcores", rt]
 
 
-DEVICES = ("cpu", "gpu")   # the cases' devices to run (--devices): a case's tag ends in its device
+DEVICES = ("cpu", "gpu")   # the cases' devices to run (--devices)
+
+
+def device_of(case):
+    """The device a case's arguments render on: its `-device`, which every case names (checked by cases_without_device,
+    so that no case is left out of every selection)."""
+    return case[case.index("-device") + 1] if "-device" in case else None
+
+
+def cases_without_device():
+    """The cases ("<scene> <tag>") that name no `-device cpu` or `-device gpu`: cases() selects by it, so such a case
+    would run under no --devices and vanish from the comparison. Empty when every case names one."""
+    return ["%s %s" % (name, tag) for name, modes in [("(the default)", MODES)] + sorted(SCENE_MODES.items())
+            for tag, case in modes if device_of(case) not in ("cpu", "gpu")]
 
 
 def cases(name):
-    """Scene `name`'s cases (tag, ftrace arguments), those of the devices in DEVICES."""
-    return [(tag, case) for tag, case in SCENE_MODES.get(name, MODES) if tag.rsplit("_", 1)[-1] in DEVICES]
+    """Scene `name`'s cases (tag, ftrace arguments), those whose device (device_of) is in DEVICES."""
+    return [(tag, case) for tag, case in SCENE_MODES.get(name, MODES) if device_of(case) in DEVICES]
 
 
 def render_all(exe, out, label, paths, log, rtcores=None):
@@ -299,8 +313,8 @@ def render_all(exe, out, label, paths, log, rtcores=None):
 
 
 def expected(paths):
-    """The images render_all makes of the scenes `paths` names, in order."""
-    return ["%s_%s.pfm" % (name, tag) for name in sorted(paths) for tag, _ in cases(name)]
+    """The images render_all makes of the scenes `paths` names, in order, each with its case: (file, tag, arguments)."""
+    return [("%s_%s.pfm" % (name, tag), tag, case) for name in sorted(paths) for tag, case in cases(name)]
 
 
 def compare(out, a, b, tol, log, paths):
@@ -308,7 +322,7 @@ def compare(out, a, b, tol, log, paths):
     directory may still hold another selection's images from an earlier run."""
     da, db = os.path.join(out, a), os.path.join(out, b)
     ok = True
-    for n in expected(paths):
+    for n, tag, case in expected(paths):
         pa, pb = os.path.join(da, n), os.path.join(db, n)
         missing = [lab for lab, f in ((a, pa), (b, pb)) if not os.path.exists(f)]
         if missing:
@@ -334,8 +348,7 @@ def compare(out, a, b, tol, log, paths):
         px = np.any(x != y, axis=-1)
         rel = float((np.abs(y - x) / np.maximum(np.abs(x), 1e-6)).max())
         mean = (y.sum() - x.sum()) / max(abs(x.sum()), 1e-30)
-        tag = "_".join(n[:-4].rsplit("_", 2)[-2:])         # "flat_M_gpu.pfm" -> "M_gpu"
-        allowed = max(tol if tag.endswith("_gpu") else 0.0,
+        allowed = max(tol if device_of(case) == "gpu" else 0.0,
                       NONDET_CASE.get(n[:-4], NONDET_FLOOR.get(tag, 0.0)))
         if rel <= allowed:
             log("  %-22s within %.0e: %d of %d pixels, largest change %.3g of the pixel; the PNG %s"
@@ -365,6 +378,9 @@ def main():
     DEVICES = tuple(x for x in a.devices.split(",") if x)
     if not DEVICES or any(x not in ("cpu", "gpu") for x in DEVICES):
         ap.error("--devices takes cpu, gpu or cpu,gpu")
+    unnamed = cases_without_device()
+    if unnamed:
+        ap.error("these cases name no -device cpu or gpu, so no --devices would run them: " + ", ".join(unnamed))
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
 

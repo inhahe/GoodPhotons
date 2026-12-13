@@ -16,12 +16,6 @@ import numpy as np
 # 1.2e-7 of a pixel: a sum in another order can round the other way.
 ORDER_TOL = 1e-5
 
-# The guide and AOV images a render writes beside an image as `<stem>.<name>.pfm` (-oidn-write-guides,
-# -write-aovs), in the order it writes them: main.cpp's kAovNames, which this list follows. The one list
-# tools/ reads them by.
-AOV_NAMES = ("albedo", "normal", "depth", "position", "prevposition", "motion", "motionfwd")
-AOV_SUFFIXES = tuple(".%s.pfm" % n for n in AOV_NAMES)
-
 
 def read_pfm(path, *, top_down):
     """The image at `path` as an (h, w, channels) float64 array: row 0 the image's top if

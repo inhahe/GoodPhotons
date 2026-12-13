@@ -29,7 +29,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from check_motion import read_pfm  # noqa: E402
-from pfm import AOV_SUFFIXES  # noqa: E402
+from sidecars import AOV_SUFFIXES  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NL = chr(10)

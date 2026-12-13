@@ -140,6 +140,8 @@ def build(t, procs):
             put("png/g/%s%s" % (stem, sfx), age_days=aov_age)
             (gone if go else kept).add("png/g/%s%s" % (stem, sfx))
     put("png/g/alone.albedo.pfm", age_days=10); kept.add("png/g/alone.albedo.pfm")   # beside no image: an input
+    for f in ("png/g/lone.pfm", "png/g/lone.albedo.pfm"):    # beside a PFM alone (an input), which stays: so do they
+        put(f, age_days=10); kept.add(f)
     # an unassembled sequence keeps its checkpoints (loom resumes and re-develops by them) and
     # its HDR frames (graded from them)
     kept.update(frames("png/seq", "seq", 9, age_days=10))
