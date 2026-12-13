@@ -26635,7 +26635,7 @@ on any machine with a GPU it was the **default** one, because `-device auto` pic
 for mode `R`: `ftrace scene -mode R -radcache` accepted the flag, rendered correctly, and
 used no cache, with a missing status line as the only evidence.
 - **the GPU backward kernel** (`bkRadianceHeroLoop`, `src/render_cuda.cu` ~8637/8661/8822) —
-  hence the `-device cpu` requirement. Porting it is logged in `open-work.md`.
+  hence the `-device cpu` requirement. Porting it is in `TODO.md` (the `-radcache` entry).
 - **the scalar `radiance()` path** in `src/backward.h`, taken when `heroC == 1`, or when the
   path enters participating media, GRIN, or the finite-lens camera. Only the hero-wavelength
   loop reads the cache.
@@ -35268,7 +35268,7 @@ of this one). When a load can fail, the failure must reach the caller *as* a fai
 **Two separate defects, and the second is the one that made it undiagnosable.**
 
 1. **The format was never implemented.** `README.md` (quick mesh viewer), the geometry
-   summary table and `open-work.md` C9 all listed `.stl` / `.ply` among the supported mesh
+   summary table and `open-work.md` C9 (now `TODO-completed.md` 10.5) all listed `.stl` / `.ply` among the supported mesh
    formats, but `src/ftsl.h`'s extension dispatch only ever branched on `.gltf`/`.glb`,
    `.fbx` and `.ftmesh` — **everything else fell through to the OBJ parser**. Fed a PLY,
    the OBJ parser found no line starting `v `/`f ` and returned zero triangles.

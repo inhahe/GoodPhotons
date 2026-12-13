@@ -643,7 +643,8 @@ stop paying by switching tabs.
 
 Open limitations and technical debt are tracked in `known-issues.md` — including
 the physical-lens camera's remaining gaps (inter-element flare/ghosting,
-shaped-iris bokeh).
+shaped-iris bokeh). What is planned, and in what order, is `TODO.md`, the one plan;
+finished work moves to `TODO-completed.md`.
 
 
 ## License

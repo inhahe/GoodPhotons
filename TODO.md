@@ -903,7 +903,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **"VCM vertex-merge needs a gather-side shading-normal reweight that M/S don't"** — the
   asymmetry is not understood.
 - [ ] **"`-radcache` is opt-in because it is *approximate*"** — residual on caustics/specular; not
-  deterministic across frames.
+  deterministic across frames. Also its item 4: the cache reaches one code path, not the GPU kernel nor the
+  scalar `radiance()` (a warning since 0.190.1; TODO-completed 10.5).
 - [ ] **"mode-R GPU GRIN has a small bent-region float-vs-double residual"**.
 - [ ] **"GRIN tech debt (Phase-1 semantics carried forward)"** — only primary rays bend, and the
   rest of that entry's list.
@@ -1294,6 +1295,39 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **"the ~11 % of cloud beams that a dispersive event disqualifies"** — check first: 0.257.0's
   per-member bundle weights may be this (then it is 5.7).
 
+Carried over 2026-12-13 from the retired planning files (`TODO-completed.md` section 10), checked against the
+code that day:
+- [ ] **MEDIUM-STACK-LEVELS** — nested and overlapping dielectrics stop at level 0 (and its warning before the
+  render, `priority_audit.h`). Left: levels 1 and 2, deferred at known-issues.md's ROADMAP section 7 entry,
+  and a count, per run, of the rays that crossed an ambiguous overlap (10.1 item (7)).
+- [ ] **KEYFRAME-CURVES** — FTSL's `_at` tracks are piecewise-linear: no tangents, interpolation types,
+  extrapolation or Euler filter (10.1 (11) step 2). Whether FTSL still needs them, now that loom drives
+  animation, is the user's call (QUESTIONS.md).
+- [ ] **MOVING-MEDIA** — media and volumes hold still under a shutter, and mode V renders only the frame's
+  instant (10.1 (11), what its step 3 left open).
+- [ ] **MESH-VERTEX-KEYS** — `mesh` motion keys naming same-topology vertex sources (a file a key, or a loom
+  blob), so a vertex-animated mesh moves within the shutter; today it stays at the instant
+  (tools/loom/DESIGN.md). With it, `movingRefused` (ftsl.h): `fur { on }`, `bald`, settle `collide` and a
+  medium's `bounds { object }` refuse a moving object (10.1 (11), "Decided 2026-11-03").
+- [ ] **CHARACTER-ANIM** — for animated characters: subdivision with displacement at render time, wrinkle
+  maps, native FTSL blendshapes (10.1 (11), "Later"; creature/todo.md P7 is their user).
+- [ ] **OIDN3-TEMPORAL** — OIDN 3's temporal model as a `-denoise-shot` strategy, once Intel releases it
+  (10.1 (11)).
+- [ ] **RECORD-CHANNEL-EXPR** — a record slot's right-hand side is an expression or a channel reference,
+  never a mix of the two: channel names inside expressions (10.3 section 5).
+- [ ] **EMITTER-PICK-TREE** — modes B, D and U (forward, BDPT, VCM) pick emitters from the power CDF
+  (bdpt.h, vcm.h, render_cuda_dev.cuh), where mode R walks the light tree; BDPT's and VCM's direct-light
+  connections could too. It is noted only inside a closed known-issues entry (many-lights, 10.5).
+- [ ] **SPEC-CONNECT-REST** — analytic specular camera connections cover planes and mirror spheres (0.188.0)
+  and a half mirror's transmitted side (0.451.3). Left: mirrored curved, smooth or instanced meshes, more
+  than `kMaxMirrorPlanes` (64) planes, mirror-in-mirror, modes A and C (known-issues, PARTLY FIXED; 10.5).
+  design.md still says only the reflected leg is built, stale since MODEB-PASSTHROUGH.
+- [ ] **VEC3-GRIDS** — Vec3 volume grids and sparse grid storage (known-issues, inside a MOSTLY DONE entry),
+  waiting on a Vec3 sample file and a use in the renderer (10.5, E4).
+- [ ] **LOOM-FTSL-READ** (parked) — loom reads a `.ftsl` back element by element (`parse_document`, a
+  round trip), not as a whole scene model (10.5); tools/loom/DESIGN.md's pointer to "§TODO J3c" now
+  leads nowhere.
+
 ### 4.7 Bookkeeping: entries whose heading still says OPEN for finished work
 
 Verify each against the code, then mark it DONE (or retitle it) in `known-issues.md`.
@@ -1319,6 +1353,12 @@ done (`PatOp::MatMulAdd`, GPU marching cubes, sweeps as an FTSL primitive), the 
 admin-locked counters, the one-off `build.bat` failure, the nvlddmkm teardown BSOD — a driver bug,
 mitigated — and BUGCHECK-INTSTEER, two blue screens from a driver corrupting kernel memory, ftrace
 ruled out; the MediaTek drivers updated and full kernel dumps on, should it recur), and data whose entries call it acceptable (the F-series SPDs, the material presets).
+
+Decided against by the user, from the retired `open-work.md` (`TODO-completed.md` 10.5, its Excluded list): **C9**
+Alembic (`.abc`) import, "don't do for now" (2026-07-24; a heavy SDK, and OBJ, glTF, FBX, STL and PLY
+suffice); **J3b item 4**, an N-D input domain for records, not scheduled (2026-07-25; entangled with the
+axis-labelled arrays, so doing it first would build a competing spelling). And not needed: **F7**, a
+`-serve` streaming path, only if the raymarch ever moves to a process of its own.
 
 ## 5. The paired-timing rule into `CLAUDE.md`
 

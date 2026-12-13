@@ -12551,7 +12551,7 @@ static int checkScatter() {
 }
 
 // Deterministic self-test for NAMED-INPUT BINDING BY SUBSTITUTION (src/pattern.h;
-// ROADMAP_records.md §3.2/§3.3). No scene file and no renderer — it pins the algebraic
+// TODO-completed.md 10.3 §3.2/§3.3). No scene file and no renderer — it pins the algebraic
 // properties the whole material-application feature rests on:
 //   (a) substitution is a pure SPLICE — binding an input to an expression gives the same
 //       number as textually inlining that expression, for every input;
@@ -12675,7 +12675,7 @@ static int checkBind() {
 }
 
 // Deterministic self-test for PER-PROPERTY ACCESS (`MATERIAL.slot` / `MATERIAL.slot(args)`;
-// ROADMAP_records.md §3.2). Unlike checkBind, which is pure algebra over pattern programs,
+// TODO-completed.md 10.3 §3.2). Unlike checkBind, which is pure algebra over pattern programs,
 // this one has to run the LOADER — the whole point of the feature is that a value site
 // resolves a reference to another material's slot, so the property under test is a property
 // of loading, not of substitution. Scenes are built in memory and compared against
@@ -21565,7 +21565,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     // The GPU case is the one that actually bites, because `-device auto` picks the GPU
     // for mode R on any machine that has one -- so the natural spelling `ftrace scene
     // -mode R -radcache` silently does nothing. Porting bkRadianceHeroLoop is open work
-    // (see open-work.md); until then this warning IS the feature's device story.
+    // (TODO.md, the `-radcache` entry); until then this warning IS the feature's device story.
     if (g_radCache) {
         const char* why = nullptr;
         if (g_whitted)

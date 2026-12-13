@@ -2189,7 +2189,7 @@ private:
     // A material is a bundle of slot->expression bindings, and is itself a FUNCTION:
     // its free-input set is the union of its slots' free inputs. Applying it at a use
     // site — `material gold(u=v, a=1)` — binds those inputs across the whole bundle at
-    // once (ROADMAP_records.md §3.3), which is §3.2's per-property rebinding lifted to
+    // once (TODO-completed.md 10.3 §3.3), which is §3.2's per-property rebinding lifted to
     // bundle granularity.
     //
     // Implemented as BINDING BY SUBSTITUTION. Every slot program is POSTFIX, so a
@@ -7400,7 +7400,7 @@ private:
         const auto it = movingNames_.find(name);
         if (it == movingNames_.end()) return false;
         fail(std::string(who) + " \"" + name + "\": " + it->second + ", and " + who +
-             " cannot follow a moving object yet (ROADMAP 11)");
+             " cannot follow a moving object yet (TODO.md MESH-VERTEX-KEYS)");
         return true;
     }
     // The material an object (or group, or a tagged material's mix) tagged `route` should shade
@@ -7666,7 +7666,7 @@ private:
     void stillWarning(const std::string& what) {
         if (!stillWarned_.insert(what).second) return;
         std::fprintf(stderr, "[ftsl] warning: %s in a moving group stays where it is at the frame's "
-                             "instant -- it cannot move yet (ROADMAP 11)\n", what.c_str());
+                             "instant -- it cannot move yet (TODO.md MOTION-LIGHT-RIGID)\n", what.c_str());
     }
 
     // How far blending two neighbouring keys may stray from the exact motion between them, as a
@@ -7897,7 +7897,7 @@ private:
                 std::fprintf(stderr, "[ftsl] warning: a spot, beam or aimed light in a moving group whose keys "
                                      "stretch it unevenly stays where it is at the frame's instant, with its "
                                      "surface -- under such keys a panel, a ball, a tube and an emissive mesh "
-                                     "move (ROADMAP 11)\n");
+                                     "move (TODO.md MOTION-LIGHT-RIGID)\n");
         }
         // Nothing takes the keys (every mover a light they would stretch): no set, so a scene where
         // nothing moves is not one with motion.

@@ -6446,7 +6446,7 @@ as the one at fault.
   a missing status line the only evidence. `runRender` now prints
   `[radcache] IGNORED: <reason>` at the same "device is resolved" moment as the existing
   `[medium]` warning, covering the GPU case, `-whitted`, `-direct-only` and the forward
-  modes. Porting the read site to the device is in `open-work.md`; the hard part there is
+  modes. Porting the read site to the device is in `TODO.md` (the `-radcache` entry); the hard part there is
   not the table (flat POD array, upload-after-update / read-only-during-chunk) but
   verification's per-thread `std::vector` of records, which needs an atomic-counter slab
   drained to the host each chunk.

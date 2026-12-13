@@ -1,4 +1,4 @@
-// Parametric records — a named FTSL data structure (see ROADMAP_records.md).
+// Parametric records — a named FTSL data structure (see TODO-completed.md 10.3).
 //
 // A record is a bank of per-channel look-up tables over a shared scalar domain
 // [lo,hi]. A per-hit driver scalar samples every channel at once; each channel whose

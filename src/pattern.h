@@ -104,7 +104,7 @@ enum class PatOp : int {
     // Grid cannot represent. `a` holds the scatter-table index; the arity is likewise
     // the scatter's own dimensionality.
     Scatter,
-    // ALBEDO input `a` — a *named input with no per-hit intrinsic* (ROADMAP_records.md
+    // ALBEDO input `a` — a *named input with no per-hit intrinsic* (TODO-completed.md 10.3
     // §3.2). Every other variable above is system-provided, so leaving one unbound means
     // "read it from the shading point", which is exactly "don't substitute". `a` has no
     // such source, so it is resolved at LOAD time instead — either to the expression a
@@ -1377,7 +1377,7 @@ inline bool tokenize(const std::string& s, std::vector<Tok>& out, std::string& e
 }  // namespace pattern_detail
 
 // ---------------------------------------------------------------------------
-// Named inputs: introspection + binding by substitution (ROADMAP_records.md §3.2/§3.3)
+// Named inputs: introspection + binding by substitution (TODO-completed.md 10.3 §3.2/§3.3)
 // ---------------------------------------------------------------------------
 // A property is an expression over NAMED INPUTS, and "nothing is ever closed": any
 // input can be rebound where the property is used. The mechanism is pure substitution,
@@ -1468,7 +1468,7 @@ inline std::vector<PatNode> patternSubstitute(const std::vector<PatNode>& prog,
 // `tex` publishes the scene's named image textures for `tex:<name>(u, v)` samples;
 // null (the default) makes any such sample a scope error — see PatTexScope.
 // `tables` does the same for the N-D datatypes `grid:<name>(…)` / `scatter:<name>(…)`.
-// `allowA` publishes the albedo input `a` (ROADMAP_records.md §3.2) — the one named input
+// `allowA` publishes the albedo input `a` (TODO-completed.md 10.3 §3.2) — the one named input
 // with no per-hit source, so it is only in scope where a material will resolve it at load
 // time. It is LAST in the list on purpose: defaulting to false keeps every existing call
 // site's scope exactly as it was, so only the handful of material-reachable sites opt in.

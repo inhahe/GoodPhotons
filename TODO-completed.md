@@ -705,6 +705,1983 @@ Mode D's per-frame noise falls as roughly `spp^-0.15`. The firefly framing was l
 **connection** residual that is shared BDPT machinery rather than anything mode-specific. Recorded
 in `known-issues.md`; no fix proposed, and it is not blocking anything.
 
+## 10. Retired plans (moved 2026-12-13)
+
+`TODO.md` is the project's only plan (the user's decision, 2026-12-13). The five planning files that ran
+beside it are kept here verbatim, their headings two levels down. What was still open in them, checked
+against the code that day, became entries in `TODO.md`, or its section 4.8 where the user had decided
+against it; the rest had shipped or been superseded. A reference elsewhere to one of them means its
+section here:
+
+- "ROADMAP (N)", "ROADMAP N", "ROADMAP item N" or "ROADMAP.md" item (N): section 10.1's item (N). So
+  "ROADMAP 11" is 10.1's "(11) Animation in the renderer", and its stages A-E are under "Decided
+  (2026-11-03)" there.
+- "ROADMAP_records" section X: section 10.3's section X.
+- open-work's IDs (C9, J3b, E4, F7, G3, G4, D1-D3): section 10.5.
+
+### 10.1 `ROADMAP.md` (the feature roadmap, last updated 2026-11-04)
+
+**Roadmap**
+
+Planned rendering features, ordered by how they build on each other. This file is
+forward-looking (what we intend to build); `known-issues.md` tracks bugs/tech-debt and
+`README.md` documents what already ships. Mark items **DONE** (with a date) as they land
+and migrate the user-facing description into `README.md`.
+
+---
+
+#### What exists today (the baseline these build on)
+
+Being precise, because the names overlap and it's easy to assume we have more than we do:
+
+- **Forward light tracing / photon *splatting*** — modes A/B/C. Photons are shot from the
+  lights; at each surface/emitter/volume vertex the path is **next-event connected to the
+  camera(s) and splatted** onto the film. A photon's flight is camera-independent until the
+  splat, so one photon flight can splat to **all cameras at once** (the shared multi-camera
+  pass, `main.cpp:1145`). **There is no stored photon map** — nothing is deposited into a
+  queryable spatial structure; energy goes straight onto the sensor. This is the
+  light-tracing half of BDPT, *not* Jensen-style photon mapping.
+- **Backward path tracer** — mode R. Camera-origin rays, unbiased, best specular/GI quality;
+  **shares no work across cameras** (each frame re-traces from scratch).
+- **BDPT** — mode D (`bdpt.h`). Full bidirectional **vertex connection** with balance-heuristic
+  MIS (Veach / PBRT-v3 structure). Has the connection strategies and the MIS machinery, but
+  **no vertex merging** (no density-estimation sampling technique).
+- **Composite** — mode P (forward light tracing + a camera-side path).
+- **Participating media** — homogeneous + heterogeneous (procedural `density` expression /
+  pattern fields), Henyey–Greenstein phase, delta/ratio tracking, box/sphere/implicit bounds,
+  multi-medium superposition. Full on forward (A/B/C) + BDPT (D); **global-homogeneous only**
+  on backward (R). Plus Beer–Lambert absorption inside dielectrics.
+
+**Triangle meshes already exist** (correction): `src/mesh.h` + `src/bvh.h` + `Tri` (geometry.h)
+give a working OBJ loader, a binned-SAH BVH, Möller–Trumbore intersection on **both CPU and GPU**,
+per-vertex UVs, per-face `usemtl` materials, and transforms — meshes render in **all** modes
+(A/B/C/R/D/P). What the mesh path *lacks* is **smooth per-vertex normals** (OBJ `vn` is dropped, so
+everything is flat-shaded — the biggest quality gap), plus glTF, instancing, emissive triangles,
+and normal maps. Item (5) is therefore scoped to those gaps, not a from-scratch primitive.
+
+**So we do NOT yet have:** a stored photon map, progressive photon mapping (PPM/SPPM), VCM/UPS
+merging, external volume-asset (VDB) import, or **smooth-shaded / glTF meshes**. Those are the
+items below.
+
+##### Dependency graph
+
+```
+        ┌──────────────────────────────────────────┐
+        │  (1) Photon map / view-independent cache   │   ← keystone
+        └──────────────────────────────────────────┘
+             │                         │
+             ▼                         ▼
+   (2) Progressive PM (PPM/SPPM)   (3) VCM / UPS
+                                   (needs BDPT ✔ + merging from (1))
+
+   (4) .vdb / NanoVDB volumes    ── independent, can land anytime
+   (5) Triangle-mesh primitive   ── independent, can land anytime
+```
+
+Item **(1) is the keystone**: it's the data structure that unlocks both progressive photon
+mapping and VCM's merging term, *and* it's the direct answer to "share GI work across hundreds
+of cameras while keeping backward-tracer quality." Build it first.
+
+---
+
+#### (1) Photon map / view-independent radiance cache — DONE (mode `M`)
+
+**Status.** Shipped as `-mode M` (`src/photonmap_render.h`): a forward photon pass deposits
+records into a uniform hash grid (`src/photonmap.h`), and a backward camera pass gathers by
+radius with optional one-bounce final gather (`-pmfg`). All five design steps are covered,
+including **step 5 — cross-camera reuse:** `runSharedPhotonMap` (`main.cpp`) builds the map
+**once** and calls `renderPhotonCamera` per camera, so a flythrough of a static scene pays the
+forward trace once and only re-gathers per frame (each frame's gather noise is independent).
+Runs on CPU and GPU (`dPhotonGather` in `render_cuda.cu`). This structure is also the base
+that PPM/SPPM (item 2, mode `S`) and VCM (item 3, mode `U`) build on. Original design below.
+
+**Goal.** A stored, **view-independent** spatial structure of photon records that a backward
+camera pass can query by radius (density estimation) — so light transport is computed once and
+reused, both across pixels within a frame and **across many camera frames of a static scene**
+(exactly the flythrough case: scene fixed, only the camera moves).
+
+**Why.** Three payoffs from one structure:
+1. **Share work across cameras with R-grade quality.** Build the map once; each camera does a
+   cheap backward **final-gather** pass against it instead of re-tracing full GI. This is the
+   "sharing *plus* backward specular quality" combination that plain photon splatting (A/B)
+   can't give and mode R doesn't share.
+2. Foundation for **PPM/SPPM** (item 2).
+3. Foundation for **VCM merging** (item 3).
+
+**Builds on.** The forward photon tracer already *generates* the photon flights — today it
+splats them; here it **also (or instead) deposits a record at each diffuse/volume vertex**.
+The backward tracer (R) already provides the camera pass we'll bolt final-gather onto.
+
+**Design sketch.**
+- **Photon record:** world position, power/throughput (spectral — single-wavelength per photon
+  in this renderer, so store λ + monochromatic power), incident direction, surface/volume flag.
+- **Acceleration structure:** a **uniform hash grid** (cell size ≈ query radius), *not* a
+  kd-tree — the hash grid is far friendlier to the CUDA backend (flat arrays, sortable by cell,
+  no pointer chasing) and is the standard choice for GPU PPM/VCM. Build = bin photons into cells,
+  sort/counting-sort by cell id, prefix-sum offsets.
+- **Radiance estimate:** at a camera-ray diffuse hit, gather photons within radius *r*, weight by
+  the BSDF and a kernel (constant or a smoothing kernel), divide by π r² × N_photons.
+- **Volumes:** a beam/point density estimate for the medium (photon-in-volume records) gives
+  volumetric caustics later; can be a follow-up.
+- **New mode:** e.g. `-mode M` ("photon-mapped final gather"): forward photon pass → backward
+  camera pass with one-bounce final gather into the map.
+
+**Steps.**
+1. Photon-record struct + a "deposit" path in `tracePhoton` (gated so A/B/C splat behavior is
+   unchanged when the map is off).
+2. Hash-grid build on CPU; then mirror to CUDA (`render_cuda.cu`).
+3. Range query + radiance estimate; validate against mode R on a diffuse Cornell box (equal-time
+   / equal-quality RMSE).
+4. Backward final-gather camera pass; wire `-mode M`.
+5. **Cross-camera reuse:** keep the built map resident and run the shared multi-camera final-gather
+   over all flythrough frames (build once, gather per frame). This is the concrete flythrough win.
+
+**Open questions.** Spectral density estimation (photons are monochromatic here — gather across a
+wavelength band or per-λ maps?); radius selection (fixed vs adaptive); how to keep the direct +
+specular components sharp (final gather only the *indirect* diffuse, trace direct + specular normally).
+
+---
+
+#### (2) Progressive photon mapping (PPM / SPPM) — **DONE 2026-07-12** (mode `S`)
+
+**Shipped** as `-mode S` (`src/sppm_render.h`): repeated bounded photon passes with a
+per-pixel shrinking gather radius (Hachisuka 2008/2009 shared-statistics form). Per-pixel
+`SPPMPixel` state (tau/radius/nAcc/directSum + a re-sampled visible point) lives across
+passes; each pass re-traces camera visible points (stochastic PPM), traces `-n` photons
+into a fresh bounded `PhotonMap`, gathers at the current radius, and applies the
+`R'² = R²(N+αM)/(N+M)` / flux-rescale update. `-n` = photons per pass, `-spp` = pass
+count (or a `-time`/`-noise`/`-forever` budget), `-sppmalpha` = shrink rate (default 0.7),
+initial radius from `-pmradius`/`-pmradiusfrac`. A single pass reduces algebraically to
+mode `M` (verified). Plugs into the existing progressive driver (`runSppProgressive`) by
+reporting `L·passes` so the divide-by-sppDone recovers the resolved radiance. CPU only.
+
+**Original plan below.**
+
+**Goal.** Converge the photon estimate without unbounded memory and without the bias of a fixed
+radius: run repeated photon passes and **shrink the density-estimation radius** over iterations
+(Hachisuka et al. 2008). **SPPM** (stochastic PPM) also draws fresh camera samples each pass, so
+it's robust for distributed effects (DOF, motion, glossy) and converges to the correct result.
+
+**Why.** Unbiased-in-the-limit convergence with bounded memory, and it **nails caustics and
+SDS paths** — the specular gold / glass focusing that pure path tracing (R) and even BDPT
+resolve slowly. Progressive = usable preview that keeps refining.
+
+**Builds on.** Item (1)'s photon map + a **progressive radius schedule** and **per-pixel
+statistics** (accumulated flux, current radius R_i, accumulated photon count N_i; the classic
+R_{i+1}² = R_i² (N_i + αM)/(N_i + M) update).
+
+**Steps.**
+1. Per-pixel PPM state buffers (flux, radius, photon count).
+2. Iteration loop: photon pass → gather → radius/flux update → repeat, with live progressive
+   output (fits the existing `-window` / `-interval` progressive infra).
+3. SPPM variant: re-sample camera subpaths each pass (shares the item-1 gather).
+4. Validate caustic convergence on a glass-sphere / metal scene vs a long mode-R reference.
+
+**Open questions.** α (radius-shrink rate) default; shared vs per-pixel radius; interaction with
+the checkpoint/resume system (forward modes only today).
+
+---
+
+#### (3) VCM / UPS (Vertex Connection and Merging / Unified Path Sampling) — ✅ DONE (mode `U`)
+
+**Status.** Implemented as render mode `U` in `src/vcm.h` (wired into `main.cpp`; CLI `-vcmalpha`,
+default `0.75`). Each pass traces a light subpath + a camera subpath per pixel and combines all
+BDPT connection strategies (emission, NEE, camera↔paired-light-vertex connection, connect-to-camera
+splat) with SPPM photon **merging** under one SmallVCM-style balance-heuristic weight (dVCM/dVC/dVM
+partial-MIS recursion). Progressive merge-radius shrink `r_i = R0·i^((alpha-1)/2)`; unbiased in the
+limit; CPU-threaded (per-thread light-vertex/splat buffers, a counting-sort hash grid rebuilt each
+pass). Single-wavelength handling: connections pair a camera path with its **own** light path
+(shared λ → exact); merges use the standard spectral-photon-mapping XYZ estimate (MIS pdfs are
+wavelength-independent so the balance weights stay a valid partition of unity).
+
+**Validated.** Absolute-exposure Cornell boxes (`scraps/cornell_diffuse_abs.ftsl`,
+`scraps/cornell_caustic_abs.ftsl`): mode `U` matches the mode `R` ground truth in absolute scale
+(diffuse mean ratio ≈1.009; caustic mean ratio ≈1.003 — unbiased) and, at equal wall-clock time,
+has **lower** RMSE-vs-`R` than SPPM both overall (3.93 vs 5.97) and in the caustic region
+(3.26 vs 5.31). Fixed a latent bug found during validation: built-in (`-scene`, non-`-in`) scenes
+never built a camera for modes `M`/`S`/`U` (they were absent from the `useCamera` list), leaving a
+zero camera — now included.
+
+**Goal.** Combine **BDPT vertex connections** (we have these — mode D) with **photon-map vertex
+merging** (density estimation reinterpreted as an extra *sampling technique*), all weighted
+together under **MIS** (Georgiev et al. 2012 "Light Transport Simulation with Vertex Connection
+and Merging"; Hachisuka et al. "Unifying Points, Beams, and Paths in Volumetric Light Transport"
+/ UPS). The single most robust unbiased estimator: connections handle what merging is bad at
+(and vice-versa), MIS picks the best per path.
+
+**Why.** Each technique covers the others' weak spots — diffuse GI, glossy interreflection,
+caustics, and SDS all in one estimator. This is the "have it all" mode.
+
+**Builds on.** **We already have the connection half** (BDPT + its MIS `MISWeight`) and **item (1)
+gives the merging half** (the photon map). VCM is largely *gluing these together*: add merging
+vertices as a strategy and extend the MIS weights to include the **merge densities** alongside the
+connection densities (the delicate part — the "vertex merging as sampling technique with its own
+pdf" accounting, including the acceptance-radius → pdf conversion and the number-of-photons factor).
+
+**Steps.**
+1. Reuse item (1)'s hash grid to store the light-subpath vertices per iteration.
+2. Add the **merge** strategy: for each camera-subpath vertex, gather nearby light-subpath
+   vertices and merge.
+3. Extend `MISWeight` (in `bdpt.h`) to fold the merge pdfs into the balance heuristic so
+   connections and merges are combined without double counting.
+4. Progressive radius (shared with item 2).
+5. Validate: VCM should match/beat both BDPT and SPPM on a scene with mixed caustics + diffuse GI
+   (e.g. the gallery's gold gyroid + glass) at equal time.
+
+**Open questions.** Full MIS derivation for this renderer's cosine-free volumetric phase densities
+(the BDPT notes already flag these — merging must stay consistent with them); CPU-first then GPU,
+or GPU from the start; memory budget for storing light vertices each pass.
+
+---
+
+#### (4) `.vdb` / external volume-asset support — ✅ DONE (`density vdb:<file>`)
+
+**Status.** Implemented. `medium { density vdb:cloud.nvdb  sigma_t … }` imports a NanoVDB
+FloatGrid as the heterogeneous density field. The single self-contained `NanoVDB.h` is vendored
+into `src/third_party/nanovdb/` and confined to ONE loader TU (`src/vdbgrid.cpp`); everywhere
+else sees only the NanoVDB-free `VdbGrid` POD (`src/vdbgrid.h`). On load the sparse grid is baked
+into a **dense float lattice** + a world→index affine (recovered by probing `indexToWorld`), so
+the *identical* trilinear sampler runs on CPU (`VdbGrid::sample`) and GPU (`dMedDensityAt` over an
+uploaded lattice). The grid's world AABB auto-seeds the medium bound and its peak the
+delta-tracking majorant. Validated: CPU and GPU renders of the imported fog sphere give
+**bit-identical energy balance** (absorbed 0.9454 / escaped 0.0542 / residual 0.0004). Test asset
+generator: `scraps/make_nvdb.cpp` → `scraps/cloud.nvdb`; probe scene `scraps/vdb_cloud.ftsl`.
+Only float grids; dense bake (safety-capped) — a native sparse device sampler and fp16/emission
+grids remain as follow-ups (see `known-issues.md`).
+
+**Goal.** Load external VDB volumes into the existing heterogeneous `medium` path so authored
+clouds/smoke/explosions (Houdini/Blender/EmberGen) can be rendered, not just procedural
+`density "expr"` fields.
+
+**Approach (decided).** Use **NanoVDB** — a single, header-only, **zero-dependency, CPU+CUDA
+-native** VDB reader (the standard renderer-side VDB path). It reads `.nvdb`; `.vdb → .nvdb` is a
+one-step conversion (Houdini / Blender / the `nanovdb`/`vdb_tool` CLIs). Chosen over (a) linking
+full **OpenVDB** — a heavy TBB/Blosc/zlib/boost dependency chain we don't want in the CUDA build —
+and (b) a from-scratch native `.vdb` parser, which is large *and un-validatable here* (no OpenVDB
+and no sample `.vdb` files in this environment, so I couldn't verify it). NanoVDB volumes can be
+generated with the same header, so the whole pipeline is testable end-to-end. A native `.vdb`
+front-end (validated against a downloaded official OpenVDB sample) can be added later if raw `.vdb`
+ingestion is ever required.
+
+**Builds on.** `Medium` already has the heterogeneous machinery: a density multiplier
+(`densityAt`, `scene.h:272`), a majorant (`densityMax`) for delta/ratio tracking, and box/sphere
+bounds. This slots a **grid-backed density sampler** in beside the existing pattern-program one.
+
+**Steps.**
+1. Vendor `NanoVDB.h` (+ its minimal headers) into `src/third_party/`.
+2. Add a grid-backed density to `Medium` (a NanoVDB grid handle, or a dense float grid sampled
+   trilinearly) + its world transform; `densityAt` samples the grid when present.
+3. FTSL grammar: `medium { density vdb:"cloud.nvdb"  sigma_t … albedo … g … }`; derive the medium
+   bounds and `densityMax` from the grid's active AABB + max value.
+4. CUDA: upload the grid buffer; sample on device (NanoVDB is CUDA-native).
+5. Test: generate a fog-sphere `.nvdb` with NanoVDB's own tools, render it (mode D for the general
+   case; mode B for a fast preview), verify against a matching procedural `density` field.
+
+**Open questions.** Dense-grid (simple, memory-heavy) vs NanoVDB sparse tree (native, GPU sampler)
+for the on-device representation; float vs fp16 grids; temperature/emission grids for fire (a
+follow-up); level-set vs fog-volume grid types.
+
+---
+
+#### (5) Triangle-mesh gaps: smooth normals, glTF, instancing
+
+**Already done** (don't rebuild): OBJ loading (`src/mesh.h`), a binned-SAH BVH (`src/bvh.h`),
+Möller–Trumbore intersection on **CPU and GPU**, per-vertex UVs, per-face `usemtl` materials, mesh
+transforms (translate/rotate/scale, composed through `group{}`), and rendering in **every** mode
+(A/B/C/R/D/P). The `mesh { file "asset.obj" … }` grammar exists. So a Fab/Megascans/Blender OBJ
+already drops into a scene, scaled/rotated as a transform. This item is the **remaining gaps**.
+
+**Goal.** Close the quality/format gaps so authored models look right and more formats load:
+1. **Smooth per-vertex normals** — ✅ **DONE** (2026-07-12). The OBJ loader now reads `vn`, `Tri`
+   stores three per-vertex shading normals (`n0/n1/n2`), and both the CPU and GPU `intersectTri`
+   barycentric-interpolate a shading normal at the hit (geometric normal kept as `hit.ng`). Normals
+   transform by the inverse-transpose of the mesh transform (`Affine::applyNormal`). A mesh without
+   `vn` falls each per-vertex normal back to the geometric normal in `Tri::finalize()`, so untouched
+   meshes stay exactly flat-shaded (bit-identical). ✅ **Forward-mode smooth shading FIXED
+   2026-07-15:** an earlier caveat noted the interpolated normal only smooth-shaded in the backward
+   reference mode `R`. Veach's shading-normal **adjoint correction** (`shadingAdjointCorr` in
+   `geometry.h`) is now applied to the light/particle throughput across the forward modes — `A/B/C`
+   (`render.h`), `D` (`bdpt.h`), and `U` (`vcm.h`), plus the GPU twins (`render_cuda.cu`) — so they
+   smooth-shade to match mode R. Modes `M`/`S` (photon-density gathers) needed **no** correction
+   (they already smooth-shade); the one gather-side patch was the VCM vertex-merge (`vmGatherCorr`).
+   Exactly 1 when `Ns==Ng`, so flat/analytic scenes stay bit-identical. See `known-issues.md`.
+   **Crease-angle auto-smoothing** is also ✅ **DONE**
+   (2026-07-15): `mesh { smooth [<deg>] }` (default `40°`) welds coincident positions and synthesizes
+   angle-weighted per-corner shading normals (Thürmer & Wüthrich) from adjacent faces under the
+   dihedral threshold — so a low-poly OBJ with no `vn` smooths its gentle facets while hard edges stay
+   crisp. Opt-in (flat by default). Validated visually: a 280-tri UV sphere's facet panels collapse to
+   a smooth gradient (mode R) with `smooth 60`, silhouette unchanged.
+2. **glTF/GLB** — ✅ **DONE** (2026-07-12). A second loader (`src/gltf.h` + a self-contained JSON
+   parser `src/third_party/json.h`) handles `.gltf` (embedded/external/base64 buffers) and `.glb`
+   (binary container), bakes the node transform hierarchy (matrix or TRS quaternion), reads
+   POSITION/NORMAL/TEXCOORD_0 + indexed or non-indexed triangles, and maps `pbrMetallicRoughness`
+   onto the spectral BSDFs (baseColor→upsampled reflectance, metallic→glossy tint, roughness→lobe).
+   Dispatched by extension in `addMesh`; `import_materials no` forces the FTSL material. *Not yet:*
+   textures, KHR extensions, skinning/morph, sparse accessors, animation.
+3. **Instancing** — ✅ **DONE** (2026-07-12). A two-level BVH (TLAS over instances → shared BLAS).
+   `mesh_asset "name" { file … }` loads a mesh once into local space as a `Blas` (its own tris + BVH,
+   `scene.h`); `mesh_instance { of "name"  translate/rotate/scale  [material …] }` adds a `MeshInstance`
+   (toWorld/toLocal affine + optional material override) as an extra leaf of `Scene::bvh`. `closestHit`/
+   `occluded` transform the ray into BLAS-local space and traverse the shared BLAS — the parametric `t`
+   is preserved because `Affine::applyDir` doesn't normalize, so local `t` == world `t` and the shared
+   `tMax` needs no rescaling. CPU shares geometry (N copies = N affines); the GPU expands instances to
+   world tris and rebuilds a flat BVH at upload (identical images, flat device memory — a follow-up).
+4. Follow-ups: emissive triangles (mesh area lights), tangent-space **normal maps**, and a watertight
+   ray–triangle test to kill grazing-edge cracks.
+
+**Why.** Smooth normals are the single biggest visual win — flat-shaded organic/curved meshes and
+faceted glass are the obvious "this looks CG" tell. glTF unlocks the bulk of freely-available assets
+(most Fab/Sketchfab/Blender exports). Instancing makes "shrink/enlarge/duplicate an asset" the cheap
+transform it should be.
+
+**Builds on.** The whole existing mesh path — `Tri` (geometry.h:15), `loadObj` (mesh.h:112),
+`intersectTri` (geometry.h:42, CPU) and its GPU mirror (`DTri` / device `intersectTri` in
+render_cuda.cu), and `addMesh` in ftsl.h.
+
+**Steps.**
+1. ✅ **DONE** — Added `Vec3 n0,n1,n2` to `Tri` (geometry.h) and `DVec3 n0,n1,n2` to `DTri`
+   (render_cuda.cu); parse OBJ `vn` in `loadObj` (index via the 3rd face field),
+   transform each by `Affine::applyNormal` (inverse-transpose), and fill the three `Tri` normals.
+   Both `intersectTri` (CPU + GPU) interpolate `hit.n = normalize(w0*n0+u*n1+v*n2)` and orient it
+   against the ray, keeping `hit.ng` geometric. `Tri::finalize()` falls absent normals back to `gn`
+   so non-`vn` meshes stay flat-shaded. ✅ **Forward modes now smooth-shade (2026-07-15):** Veach's
+   shading-normal **adjoint correction** (`shadingAdjointCorr`, `geometry.h`) is applied to the
+   light/particle throughput at every non-specular continuation and camera connection of the forward
+   modes — `A/B/C` (`render.h`), `D` (`bdpt.h`), `U` (`vcm.h`) + GPU twins (`render_cuda.cu`) — so
+   the forward tracer smooth-shades to match mode R (validated on `scraps/_smooth_on.ftsl` and
+   `scraps/_iso_sphere.ftsl`). Modes `M`/`S` needed no gather-side correction (already smooth); the
+   VCM vertex-merge needed a scoped `vmGatherCorr` (see `known-issues.md` tech-debt note). ✅ **Crease-angle
+   auto-smoothing DONE** (2026-07-15) — `mesh { smooth [<deg>] }` in `loadObj` (position-weld +
+   angle-weighted per-corner normals under the dihedral threshold); host-only, so the GPU `DTri`
+   picks it up for free. **Shading-normal geometric-hemisphere clamp + shadow-terminator
+   softening** — ✅ DONE (2026-07-15): `orientedGeoN()` (`geometry.h`) + the hemisphere gate now
+   wired into **every** NEE/connection site: the backward reference (`backward.h`
+   `neeLight`/`neeEnv`), the forward tracer's camera connection (`render.h` `connect`/`connectLens`),
+   `bdpt.h` (mode D), `vcm.h` (mode U), and the GPU twins (`render_cuda.cu` `connect`/`connectLens`,
+   `dConnectBDPT`, `bkNeeLight`) — stopping smoothed normals from leaking light through the geometric
+   back face (guarded by `!isTwoSidedMat` so glass transmission isn't killed). The hard cutoff is
+   replaced by **Chiang et al. 2019 softening** (`shadowTerminatorG` / `dShadowTerminatorG`), a smooth
+   [0,1] ramp that stays leak-free (exactly 0 behind the true geometry) but eliminates the terminator
+   facet slivers on low-poly smooth meshes — applied **uniformly to all modes including R** so they
+   stay mutually consistent. A `dot(Ng,Ns) >= 1-1e-7` short-circuit keeps flat/analytic scenes
+   bit-identical. Modes M/S need nothing (M reuses `neeLight`; SPPM does no NEE). Also fixed a
+   pre-existing **GPU mode-R** back-face light leak (its `bkNeeLight` lacked the gate its CPU twin
+   had). ✅ **DONE 2026-07-15** (see `known-issues.md`).
+2. ✅ **DONE** — glTF loader (`src/gltf.h`) + minimal JSON parser (`src/third_party/json.h`): parses
+   nodes/meshes/accessors/bufferViews/buffers (GLB BIN chunk, external `.bin`, base64 data URIs),
+   bakes node transforms (matrix or TRS), maps metallic-roughness → spectral BSDFs; `addMesh`
+   dispatches `.gltf`/`.glb` by extension. Validated: a metallic sphere + rotated diffuse cube scene
+   (both `.gltf` embedded-buffer and `.glb`) renders correctly on CPU (mode R) and GPU (mode B),
+   node transforms + materials + smooth normals all correct.
+3. Two-level BVH for instancing: keep per-mesh BLAS, add a TLAS over `{blasId, Affine}` instances;
+   `mesh_instance { of "name" translate … }` grammar; transform the ray into BLAS space at traversal.
+4. Validate: render a smooth sphere-mesh vs the analytic sphere (should match), a glass Stanford
+   bunny (smooth refraction, no facets), and an instanced grid (memory stays flat).
+
+**Open questions.** Whether to reuse an existing scene BVH/accel or give meshes their own two-level
+structure; shading-normal vs geometric-normal handling for transmission and shadow terminators;
+texture-format scope (PNG/EXR/JPG) and sRGB handling; how much glTF material model to map onto this
+renderer's spectral materials (metallic-roughness → the existing BSDFs); mesh memory budget on GPU.
+
+---
+
+#### Suggested build order
+
+1. **(4) `.vdb`/NanoVDB** — independent, self-contained, immediately useful, and a good warm-up
+   that touches the volume path without the MIS complexity.
+2. **(1) Photon map / radiance cache** — the keystone; also delivers the cross-camera flythrough
+   win on its own.
+3. **(2) PPM/SPPM** — progressive convergence + caustics on top of (1).
+4. **(3) VCM/UPS** — glue (1)'s merging to the existing BDPT connections under MIS; the capstone.
+
+**(5) Triangle mesh** is independent of the photon chain and can slot in wherever it's wanted — it's
+the enabler for using external/authored assets (Fab, Megascans, Blender), so prioritize it whenever
+polygon geometry is needed rather than treating it as part of the (1)→(3) sequence.
+
+GPU note for (1)–(3): prefer a **uniform hash grid** over a kd-tree throughout — it's the
+CUDA-friendly structure the shared photon/light-vertex passes all reuse.
+
+---
+
+#### User requests — 2026-07-14
+
+Five requests captured from a planning conversation. Status: **IN PROGRESS** /
+**TODO** / **NEEDS DECISION** (blocked on a question) / **DONE**.
+
+#### (6) Isosurface airtightness audit — ray-parity test — DONE 2026-07-14
+
+**Shipped** as `-check-airtight` (`src/airtight.h`, wired in `main.cpp`; chord count via
+`-check-airtight-rays`, default 4000). Fires random exterior→exterior chords through
+each isosurface's container and counts the boundary crossings the renderer's *own*
+marcher (`intersectImplicit`) reports — odd parity ⇒ leak. Also samples the container
+boundary for interior (f<0) area (the definitive open-cap signature on `open` surfaces)
+and runs a dense reference sampling to flag marcher overshoot even when parity stays
+even. Validated: a `capped` box-clipped gyroid and the CSG sphere-clipped showcase ball
+report `[OK]`; the same gyroid marked `open` is correctly flagged (≈49% odd-parity
+chords, 50% of boundary inside the solid). Documented in README under *Auditing the
+marched field directly*. Original request/analysis below.
+
+
+
+**Request.** A tool that detects whether an isosurface is air-tight *as the renderer
+actually marches it* (the analytic field), not just via a polygonised proxy like
+`-check-watertight`. Proposed method: shoot chords across the container bbox/sphere and
+flag any chord whose inside/outside **parity** is inconsistent (crosses the zero
+level-set an odd number of times between two exterior endpoints, or is inside the solid
+at a container face).
+
+**Answers to the questions raised:**
+- *Can an isosurface self-intersect?* No. The rendered surface is a level set {f = 0} of
+  a continuous scalar field; at every regular point (grad f ≠ 0) it is locally a smooth
+  manifold and cannot cross itself. Self-intersection is a *mesh* pathology (two
+  triangles passing through each other) — an analytic level set has no triangles to
+  cross. (grad f = 0 points can pinch/degenerate, but that's not self-intersection.)
+- *Would marching cubes catch everything?* No. MC samples the field on a finite grid, so
+  any leak/thin-wall/spike narrower than a cell is missed or mis-resolved — it audits a
+  *resampled copy*, not the marched field.
+- *Analytic test?* Not for arbitrary `expr` fields — no closed form for closedness of the
+  zero set. Monte-Carlo ray parity probes the exact field the renderer marches, so it's
+  the right pragmatic tool.
+
+**Leak risks it must catch:** (a) `contained_by` clipping the solid into an open cap
+(solid region touches a container face); (b) march overshoot from a wrong
+Lipschitz/`max_gradient` bound; (c) features thinner than the marcher step.
+
+**Plan.** New read-only `-check-airtight` audit in C++ (reuses the field evaluator so it
+probes the true marched field). For N random exterior→exterior chords across the
+container: densely sample f, count zero-crossings, compare crossing parity against the
+sign of f at both boundary endpoints; separately sample f on the container faces to
+catch the cap-clipping case. Report leak fraction + worst offenders. Non-destructive.
+
+#### (7) Nested / overlapping dielectrics (medium stack) — LEVEL 0 DONE
+
+**Request.** Replace the hardcoded exterior IOR 1.0 so glass-in-water and intersecting
+dielectrics are modeled correctly, for **all** modes.
+
+**Status.** Level 0 (priority field) is **implemented and validated across every
+integrator**: CPU modes R/A/B/C/D/M/S/U (`backward.h`, `render.h`, `bdpt.h`,
+`photonmap_render.h`, `sppm_render.h`, `vcm.h`) and the GPU forward/backward/BDPT/photon
+backends (`render_cuda.cu`). Each path now carries a tiny LIFO medium stack
+(`medium_stack.h`, device `DMediumStack`); at every dielectric hit the exterior IOR is
+taken from the enclosing (highest-priority) medium instead of hardcoded 1.0, and the
+lower-priority surface inside an overlap is suppressed (ray passes straight through).
+**Safe fallback:** the priority rule only fires when *both* sides of an interface carry an
+explicit priority (air/empty stack is always valid at IOR 1.0), so priority-free scenes
+render bit-identically to before. Validation: mode-R priority vs no-priority scenes differ
+across 33.6% of pixels; GPU matches the CPU reference to mean 1.3/255; modes C/M stay
+energy-conserving. The ahead-of-time missing-priority warning (below) is also implemented.
+
+Levels 1/2 (true physical stacking of co-located media / interpenetrating volumes) remain
+future opt-in tiers; Level 0 already fixes the common nested/overlap cases "for all modes"
+at essentially zero cost.
+
+**Decision (tiered — expose all three as options).** A convenience/speed/ability ladder:
+- **Level 0 — priority field (Schmidt & Budge 2002).** Integer `priority` per dielectric;
+  where solids overlap the highest priority wins that region, so each boundary hit deduces
+  the true from/to IOR from the two sides' priorities — no per-ray state. **Essentially
+  free** (a couple of int compares per hit). Covers nested gem-in-water + coatings. This is
+  the **default** fix. *Limitation:* can't stack genuinely co-located media (resolves
+  overlap by ranking, not physical stacking).
+- **Level 1 — per-path medium stack, nested only.** Each ray/photon path carries a tiny
+  LIFO of the media it is inside (push on entry, pop on exit). Trivial on CPU; on GPU the
+  cost is register/local-mem pressure → **low single-digit %** on scenes that use it.
+- **Level 2 — per-path stack with overlap support.** Same stack but allows interpenetrating
+  volumes, so each crossing must be resolved against all active media → GPU divergence →
+  **~5–15%** on affected scenes only.
+
+Default Level 0 (fixes the common cases "for all modes" at zero cost); scenes opt into
+Level 1/2 when they need true nesting/overlap. Only paths touching dielectrics pay anything.
+
+**Missing-priority warning (required).** If a place needs a priority definition and none is
+given, warn — both ahead-of-time and at render time:
+- *Ahead-of-time (scene analysis, cheap, primary UX):* pairwise-test dielectric bounding
+  volumes for overlap; if two overlap and either lacks an explicit `priority`, warn naming
+  both materials ("exterior IOR is ambiguous — add `priority N`"). Conservative
+  (bounds-overlap ⊇ surface-overlap) so it's a warning, not an error.
+- *At render time (definitive safety net):* when a refraction crosses an ambiguous overlap
+  (equal/undefined priorities), accumulate a per-material-pair counter and print one summary
+  at the end ("N rays hit ambiguous dielectric overlap X↔Y — set priorities").
+
+**Isosurface overlap detection (for the same warning).** Isosurfaces don't have plain box
+bounds — they're clipped to a `contained_by` container (box or sphere). Two ways to detect
+that two isosurfaces overlap / nest:
+- **Bounding-volume comparison (chosen for the warning):** compare the `contained_by`
+  boxes/spheres. Cheap, and *conservative in the right direction* — because each field is
+  clipped to its container, the surfaces can only overlap where the **containers** overlap,
+  so container-overlap never misses a real function-overlap. If one container sits inside
+  another, the functions almost certainly overlap somewhere, so warn. May over-warn
+  (containers overlap but the zero-sets happen not to), which is acceptable for a warning.
+- **Marching cubes (rejected for the warning):** mesh both fields and test mesh
+  intersection. More precise on false positives but expensive *and itself resolution-limited*
+  (can miss a thin overlap between grid cells) — the wrong trade for a cheap conservative
+  warning. Bounding-volume wins here.
+
+#### (8) Mesh/animation formats + OBJ-sequence → video — PARTIALLY DECIDED
+
+**Already shipped (correction):** `.obj` **and** `.gltf`/`.glb` import already work
+(roadmap item 5.2, done 2026-07-12) — static-mesh loading with node transforms,
+smooth normals, and PBR material mapping. So the new asks are the animation/video
+pipeline and the two heavy formats.
+- **OBJ-sequence → MP4 driver** — ✅ **DONE 2026-07-15** (`tools/obj_sequence_to_video.py`).
+  Self-contained Python: renders a sequence of per-frame OBJ files with ftrace (a template
+  scene with a `{obj}` placeholder substituted per frame) and encodes the frames to MP4 with
+  ffmpeg — no new C++ deps. Supports directory/glob frame input (natural sort), per-frame
+  `--time`/`--spp`/`--noise` budgets, `--resume`, `--start/--end/--step` sub-ranges,
+  `--encode-only`/`--no-encode`, `--write-template`, `--dry-run`, and `--crf/--codec/--pix-fmt`
+  encode controls. Validated end-to-end on a 5-frame rotating/growing-cube sequence (frames
+  differ as expected; H.264 yuv420p MP4 produced; resume + encode-only paths confirmed).
+  Documented in README ("Animated geometry (OBJ sequences) → video").
+- **FBX — DECIDED: vendor ufbx (MIT).** For a *renderer's import path* the proprietary
+  Autodesk FBX SDK offers nothing we'd use: its exclusive strengths are FBX *writing*,
+  evaluating **authored constraint rigs** (artist-built IK/aim/parent-constraint control
+  networks), and DCC round-tripping — all authoring concerns. An importer consumes the
+  **baked** result (geometry, normals/UVs, materials, skinning/blend-shapes, animation
+  curves), which **ufbx** (MIT, single-file, zero-dep) reads and samples itself. So vendor
+  ufbx into `src/third_party/` like the glTF/JSON headers — no Autodesk EULA, no manual
+  install. (Optional future: an SDK-backed build behind a compile flag only if ftrace ever
+  needs to *write* FBX or evaluate live rigs. Low priority.)
+- **Alembic (.abc)** — heavy SDK (Imath + HDF5/Ogawa). **Still open:** worth the build
+  weight, or is an OBJ/glTF/FBX sequence enough for animation? Defer until asked.
+
+**Start order:** OBJ-sequence → MP4 driver first, then ufbx FBX import. Alembic deferred.
+
+#### (9) Camera archetype presets — DONE 2026-07-14
+
+**Shipped.** `resolveCameraPreset()` (`src/ftsl.h`) + `preset <name>` in the camera-block
+parser (`readFilmExposure`, applies to `camera`/`camera_path`/`camera_orbit`/`camera_curve`
+alike). The preset pre-fills the `CamSpec` film size / focal length / f-stop **before** the
+block's own lines, so any dial can still be overridden after `preset <name>`, and the same
+preset serves a finite-lens sim (mode A/C) or a correct-FOV pinhole (R/B/U — aperture
+collapses to a point). Five archetypes ship (sensor mm / focal mm / f-stop): **cinema**
+(Super35 24.6×13.8, 35mm, f/2.1), **pocket** (1″ 13.2×8.8, 8.8mm, f/4), **portable**
+(full-frame 36×24, 35mm, f/1.8), **vintage** (35mm film, 50mm, f/3.5), **vintage-slr**
+(35mm film, 50mm, f/1.4). Aliases accepted (cine/compact/mirrorless/rangefinder/slr).
+Documented in README. Original decision below.
+
+**Request (clarified).** NOT props in the scene. Make **named camera preset objects**
+users can reference (like `material { preset gold }`), one per archetype in `cameras/`,
+each supplying physically-plausible optics. One preset serves both worlds: a finite-lens
+simulation in **mode A/C** and a correct-FOV **pinhole** in the backward modes (R/B/U) —
+same preset, aperture just collapses to a point where there's no DOF.
+
+**Mechanism (no new format needed).** The camera grammar already exposes the "knobs":
+`film { format|size }` (sensor mm), `lens <mm>` (focal length → fov), `fstop <N>`
+(aperture), `focus`, `zoom`, `film { iso shutter exposure }`, `projection`. A preset is
+pure shorthand — a `resolveCameraPreset(name, CamSpec&)` (mirroring the existing
+`resolveMaterialPreset` / `resolveLensPreset`) that pre-fills those same `CamSpec` fields
+from a table, *before* the user's own lines, so any dial can still be overridden after
+`preset <name>`.
+
+**Archetypes (specs confirmed from the reference photos in `cameras/`):**
+- **cinema** — lens reads "35 T2.1", body "4K" (Blackmagic-style cine): Super35 sensor,
+  35mm, ~T2.1 (f/2.1). Shallow, cinematic.
+- **pocket** — "RX0818" (Sony RX0-style rugged compact): 1" sensor (13.2×8.8mm), fixed
+  ~24mm-equiv wide, ~f/4 → deep DOF.
+- **portable** — white mirrorless w/ bright prime: full-frame 36×24, ~35mm, f/1.8.
+- **vintage** — purple folding rangefinder (FED/Zorki lineage): 35mm film 36×24, ~50mm,
+  f/3.5 collapsible.
+- **vintage-slr** — silver/black classic w/ big fast lens: 35mm film 36×24, ~50mm, ~f/1.4.
+
+**Plan.** Add `resolveCameraPreset`, wire `preset <name>` into the camera-block parser,
+ship the five archetypes, document in README. Self-contained; doesn't touch the meshes.
+
+#### (10) Re-render golden gyroid hero (`scenes/showcase.ftsl`) — DONE (2026-07-14)
+
+**Request.** Re-render the non-flyby golden gyroid hero, which previously read dark at
+the front because the fourth wall was blank (wall + front fill light have since been
+added).
+
+**Status.** Confirmed `scenes/showcase.ftsl` already has the closed front wall
+(`front (behind camera)`) and front fill light. Re-rendering with the live window to
+confirm the gold reads correctly head-on.
+
+---
+
+#### User requests — 2026-10-22
+
+Captured from a planning conversation that began "how do studios animate?" and ended with "we
+should start thinking about adding animation to our renderer". Status: **PLANNED** — nothing
+built yet.
+
+#### (11) Animation in the renderer: time samples, motion blur, motion vectors, temporal denoising — PLANNED
+
+**What already animates** (so this is not "add animation" from scratch):
+
+- **Camera**: `camera_path` (linear keyframes), `camera_orbit`, `camera_curve` (a Catmull-Rom path
+  whose `density` sets speed), with per-channel `<name>_at <t> <value>` tracks for fov, focus,
+  f-stop and orientation (FTSL.md). The `_at` tracks are **piecewise-linear**, so speed jumps at
+  every key.
+- **Moving geometry**: loom emits **one `.ftsl` per frame** — the RenderMan-RIB pattern studios
+  used for decades — with transforms, materials and fields driven by its signals;
+  `tools/obj_sequence_to_video.py` renders baked OBJ sequences; `-anim`/`-loom` scrub a drive live.
+- **Cross-frame reuse for camera-only motion**: mode M/J flybys build one photon map, or share
+  one light side, across all of a flyby's frames.
+- **Denoising**: `-denoise` (edge-aware à-trous chroma filter, SVGF-style but spatial only) and
+  `-oidn` (Intel OIDN 2.5.1 with albedo/normal guides). Both work **one frame at a time**, so
+  residual noise flickers in an animation.
+
+**What is missing**, in the order it should be built — each step needs the one before it:
+
+1. **Motion samples in the scene description.** Today nothing in a frame's scene says where an
+   object was a moment earlier, and motion blur and motion vectors both need exactly that. Let a
+   frame's FTSL carry **N samples across the shutter interval** — at least shutter-open and
+   shutter-close — for group transforms, cameras, lights and mesh/curve vertex positions. This
+   keeps ftrace's load-time baking and bit-reproducibility: the samples are static data loaded
+   with the frame, not simulation state flowing through the renderer, so the creature layer stays
+   "emit only" (creature/todo.md P0) and frames stay independently renderable. Loom emits the
+   extra sample(s) per frame. Whole-shot time-sampled curves in FTSL (USD-style, one file per
+   shot) are a later option, worth it only if per-frame emission becomes a bottleneck.
+2. **Real keyframe curves for the `_at` tracks** — and for any new animated channel. Each key: time,
+   value, in/out tangents, and an interpolation type: step, linear, auto/spline, clamped (no
+   overshoot past neighbouring keys), flat (ease in/out), broken (different in and out slopes).
+   Between keys a cubic Bézier in the (time, value) plane, evaluated by solving its time cubic for
+   the curve parameter (tangent handles constrained so time stays monotonic). Extrapolation before
+   the first and after the last key: constant, linear, cycle, cycle-with-offset, oscillate.
+   Rotations need an Euler filter, or quaternion tracks, or they flip at ±180°. Independent of 1,
+   and can land in parallel. Grammar goes in FTSL.md when built.
+3. **Motion blur.** Each light/camera path gets **one time** in the shutter interval, shared by all
+   its vertices and by its camera connection; time becomes one more dimension of the sampler,
+   beside wavelength. Geometry moves linearly per primitive between its motion samples, and the
+   BVH bounds each primitive's swept box — the standard approach, and the one that fits load-time
+   baking. Meshes, curves (fur) and spheres first; isosurfaces and volumes later. Exposure versus
+   blur: film `shutter` today is an exposure multiplier, and physically the exposure time *is* the
+   blur interval, but blur must be **opt-in** (e.g. a camera `shutter_open`/`shutter_close` as
+   fractions of a frame) so every existing scene that sets `shutter` for exposure renders
+   bit-identically. **Cross-frame reuse breaks with moving geometry**: the mode M/J shared light
+   side is valid only while nothing moves, so the shared route must refuse (or rebuild per frame)
+   when a scene carries motion samples, and light paths must carry their time into the maps.
+   CPU and GPU together, as every other feature.
+4. **Motion vectors and depth** as outputs of the guide pass `-oidn` already traces (albedo,
+   normal). Velocity from the shutter samples, scaled to a frame interval, is the standard
+   approximation; exact vectors need the neighbouring frames' positions. Every temporal denoiser
+   needs them, so this gates step 5.
+5. **Temporal denoising.**
+   - **OptiX's temporal denoiser** — available now, NVIDIA-only (fine on the 4090): needs the flow
+     image and the previous denoised frame; needs only OptiX's headers, the runtime ships with the
+     driver.
+   - **OIDN 3** — kernel-prediction temporal model with a real-time mode (previous denoised frame,
+     backward motion vectors, depth) and a final-quality mode (adds future frames and forward
+     motion vectors); scheduled for the second half of 2026 and not released as of 2026-10-22. It
+     would drop into the existing `-oidn` path.
+   - **Make `-denoise` temporal**: SVGF's own temporal half (reprojecting accumulated history
+     through the motion vectors) is the part our spatial-only chroma filter lacks, and it would tame
+     the frame-to-frame chroma flicker of single-wavelength samples that RGB-trained denoisers
+     treat as detail.
+   RenderMan's denoiser (Disney Research's kernel-predicting network, which reads two frames either
+   side) is closed and its weights proprietary; the published architecture is reproducible, but
+   its training data — terabytes of production frames — is the asset, so it is not a realistic
+   target to copy.
+
+**Later, for animated characters** (ties to creature/todo.md P7 and P13): subdivision surfaces with
+render-time displacement; **wrinkle maps** — displacement or normal maps faded in by the same
+weights that drive blendshapes; and native blendshapes in FTSL, whose weighted sum can be
+evaluated exactly at any time in the shutter, making them the easiest deforming motion blur.
+
+**Start order:** 1 and 2 in parallel → 3 → 4 → 5 (OptiX first; OIDN 3 when it ships; temporal
+`-denoise` alongside).
+
+##### Decided (2026-11-03): loom as a first-class shot source, native deformers
+
+The user asked for motion blur, an optional temporal ("motion") denoiser offering every strategy,
+true animation with loom first class, and mesh deformation by distance falloff, radial basis
+functions and an elastic surface. Decisions taken with the user:
+
+- **Loom runs beside ftrace, not inside it.** ftrace renders a whole shot from a loom `.py`
+  (`ftrace -shot shot.py -frames A B`), holding one loom process over the `loomlink::Link`
+  transport the viewer and `-anim` already use (newline JSON, binary `ftmesh` blobs), and asking
+  it for each frame's scene *with its motion keys*. One ftrace process for the shot: one GPU
+  context and upload cache, and the frame-to-frame state a temporal denoiser needs. Embedding
+  CPython was rejected: it ties ftrace.exe to one Python and NumPy build and lets a Python crash
+  take the render down, for gains (latency, zero-copy) that do not matter — loom emits a frame in
+  0.4 ms and 2.8 KB (`jumping_jack`, measured). fastpy is not a dependency: there is nothing to
+  speed up, and a fastpy-compiled loom would be an executable the same pipe can talk to.
+- **Deformers are native to ftrace** (FTSL operators on a mesh, CPU and later GPU), with loom
+  animating their handles: they must be evaluated at every motion key on the same base mesh (motion
+  blur needs vertex correspondence) and on 100k+-vertex meshes.
+- **Elastic comes in both forms.** *Quasi-static* (as-rigid-as-possible: the surface follows its
+  handles like rubber, no momentum) is a pure function of the handles at a time, so frames stay
+  independent and blur stays exact. *Dynamic* (inertia, jiggle, overshoot) is a simulation stepped
+  through time; it is baked once, in frame order, into a cache the frames then read, so a frame
+  stays independently renderable once the cache exists.
+- **Temporal denoising offers every available strategy**, chosen by flag: OptiX's temporal model
+  (now), our own SVGF-style temporal accumulation in front of `-denoise`, and OIDN 3's temporal
+  model when it ships (still unreleased 2026-11-03: GitHub's latest is 2.5.1, the one ftrace
+  uses). A comparison shot scores each against a converged reference, on error and on
+  frame-to-frame flicker.
+
+**The time model.** Times are in *frames*, relative to the frame's own instant (0). A scene's
+moving objects carry **motion keys** spread evenly over the scene's `motion_interval a b`
+(Arnold's convention: each object chooses its own key count, at least 2), and geometry moves
+linearly between adjacent keys. A camera's opt-in `shutter_open` / `shutter_close` (default: no
+blur; `film { shutter }` stays an exposure multiplier, so every existing scene renders
+bit-identically) sets the times paths are drawn from. Each path — camera path, light path, BDPT
+subpath pair — draws **one time**, from its own salted stream so a scene without motion draws
+nothing and is unchanged, and every vertex and connection of the path is evaluated at it.
+
+**FTSL** (grammar to FTSL.md when built): a `motion { key { … } key { … } }` block on a `group`,
+a `mesh_instance` or a `camera`, each `key` holding what that block's keys vary — a transform for a
+group or an instance, a pose for a camera — and on a `mesh`, keys naming same-topology vertex
+sources (`file`, or a loom `blob`). Baked group children (triangles, spheres, curves, lights) turn
+into per-vertex motion; an instance keeps one BLAS and interpolates its transform per ray.
+
+**Build order:** (A) motion keys in the scene core, swept bounds in the BVH, CPU closest-hit /
+occlusion at a path's time, the camera shutter, and the loom shot protocol emitting keys; (B)
+motion blur through every estimator, CPU then GPU, with the routes that share light-side data
+across paths of different times (photon maps, beams, VCM merges, shared multi-camera passes)
+either carrying time or refusing; (C) motion vectors and depth in the guide pass; (D) the
+temporal denoisers and their comparison; (E) the deformers: falloff, RBF, quasi-static elastic,
+dynamic elastic with its cache.
+
+**Stage A, scene core (0.404.0, done):** `scene { motion_interval a b }`, a group's
+`motion { key { … } … }`, a camera's `shutter_open` / `shutter_close`, and blur in mode R and W on
+the CPU (design.md → *Motion keys and the shutter*; `tools/check_motion.py`). Two departures from
+the plan above, both for the better: a group's keys are **one shared transform set** per group
+rather than per-vertex copies (memory per group, not per vertex × key), and the authored keys are
+interpolated as translate/rotate/scale/shear and resampled every 5° of turn, so a rotation arcs.
+Per-vertex motion remains the route for deforming meshes (stage E, and mesh keys). **Loom emits
+keys (done):** `Motion` / `Scene.emit(motion=)` / `render_range(motion=)` sample every moving
+transform and sphere at the keys around each frame (rotations unwrapped), and `Camera(shutter=)`
+writes the shutter. **`ftrace -shot` (0.405.0, done):** it hands a loom file's timeline to
+`python -m loom.shot`, which renders each frame with the same binary (resumable, stoppable with
+`ftrace -stop`). Each frame is its own process, about 0.6 s of start-up measured; rendering a
+shot in one process (extending `-serve` with a per-frame output and resume, keeping the GPU
+context, the asset cache and one live window) is open — the temporal denoiser of stage D can
+work either way, from each frame's saved guides.
+
+**Stage B, in progress.** *Modes D, A, B and C (0.407.0, done):* each BDPT sample and each forward
+photon draws one time, the analytic specular connections follow their sphere or plane, shared
+multi-camera flights group cameras by shutter, and the exposure meter blurs as the render does.
+*Modes M, S, U and J (0.414.0, done):* they share photons, beams or merges across paths, so
+each of their passes (S, U) or epochs (M, J) takes one time spread over the shutter
+(`g_passMotionU`, `passTime`). M and J take an epoch a 64th of a fixed -spp (or a sample,
+under 64), or a few samples under a clock. A camera moving over a still
+scene keeps M's and S's maps timeless and poses each gather sample. *Mode P (0.415.0,
+done):* each backward sample is split by its own first hit at its own time, and no pixel is
+classified. Only V renders the instant now, and the GPU. *Camera motion (0.408.0, done):* a camera's
+`motion { key { eye look_at up fov_y } }`, and every frame of a camera path with a shutter
+keyed from a Catmull-Rom through the path's frames; loom writes a moving `Camera`'s keys. *The camera's lens (0.424.0, done):* a zoom at a fixed f-number keeps its f-number across the shutter, and keys rack the focus, f-number and aperture.
+*Moving isosurfaces, curves and mesh instances (0.409.0, done):* the ray carried back to the
+instant, the hit carried out. *Moving lights and emissive meshes (0.410.0, done):* rigid only,
+sampled at the instant and carried out, with a timed light tree. *The GPU, modes R and W
+(0.418.0, done):* every primitive kind moving (rigid keys, deformers, riding groups), the camera
+and the lights too, each path at its own time; agrees with the CPU block for block. *Mode D on the
+GPU (0.419.0, done):* each sample's subpaths at one time, a moving light's subpath carried out,
+the sun's disc widened to the swept bounds and its walk started at the scene's haze; the device's
+haze now ends at the instant's sphere, as the host's does. *Modes A, B and C on the GPU (0.420.0,
+done):* each photon and its splats at one time, a moving camera posed per splat, moving mirrors
+and glass met where they are (a mixed mirror plane by its parts), the blurred sky drawn on the
+host meanwhile. *Modes S, U and J on the GPU (0.421.0, done):* each pass (S, U) or epoch (J) at
+one time, carried to the device in the scene (`DMotion::passU`), the camera posed there; a still
+scene's moving camera in S posed per pixel. *Mode M on the GPU (0.422.0, done):* a moving scene's
+lone camera in the device refresh loop's timed epochs; a camera moving over a still scene gathers
+the one map, each sample posed. *Mode P on the GPU (0.423.0, done):* the backward layer files each
+sample by its own first event into two films, the forward layer makes no splat the camera side
+draws. *Aimed area lights (0.425.0, done):* an aimed panel moves, its face and lean turning with
+it in every estimator. *Lights that scale (0.426.0, done):* under a similarity every light, under
+any affine a flat panel or an emissive mesh, its area carried in every density. *Deforming glowing
+meshes (0.427.0, done):* each light sample taken on its triangle as the keys have it at the path's
+time, the triangle's area then in every density, on both devices. *Stretched balls and tubes
+(0.428.0, done):* a sphere or tube light an uneven scale or its keys stretch is an emissive mesh.
+*Several mode-M cameras of a moving scene on the GPU (0.429.0, done):* each gathers alone, its
+maps redrawn at times of its own shutter. *A blurred shared forward flight on the GPU (0.430.0,
+done):* every camera posed at each photon's time, each one's sky drawn on the host meanwhile.
+Open: an uneven stretch of a spot, beam or aimed light.
+
+**Stage C, motion vectors and depth (0.411.0, done):** `-write-aovs` writes the guide pass's
+albedo and normal and, from one ray through each pixel's centre at the frame's instant, depth,
+world position, the point's position a frame earlier, and its motion vectors a frame back and
+forward (each point carried by its own keys, seen by the camera a frame away: a path's
+neighbouring frame or a keyed camera's keys carried out). `tools/check_aovs.py`.
+
+**Stage D, temporal denoisers (0.412.0, done):** `-denoise-shot svgf|optix|oidn|none` over a shot
+rendered with `-hdr -write-aovs`. The methods are an SVGF-style accumulator (`temporal.h`),
+OptiX's TEMPORAL_AOV model (built in when the OptiX headers are in `external/optix-dev`), and OIDN
+frame by frame. `tools/temporal_compare.py` is the comparison shot (error and flicker against a
+converged reference): on its 24 frames at 8 spp, OIDN 0.0031 / 0.039, OptiX 0.0055 / 0.039, SVGF
+0.0082 / 0.032, the noisy shot 0.086 / 0.270. SVGF needed two things the paper does not have: a
+history clamp, so a still floor kept no ghost of the light it had before a rolling ball's contact
+shadow reached it, and three à-trous passes where real time takes five. Without them it scored
+0.0206. OIDN 3's temporal model is still unreleased (2.5.1 is the latest, checked 2026-11-03); it
+joins as a method when it ships.
+
+**Stage E, deformers (0.413.0, done):** a mesh's `deform falloff | rbf | elastic { handle { … } }`
+blocks (FTSL.md §8.4.1; `deform.h`, `ftsl.h applyDeformers`), evaluated at every motion key on the
+same rest mesh, so each triangle carries its corners at each key (`Tri::vkeys`,
+`Scene::vertexKeys`) and the shutter blurs the deformation exactly. The guide pass and
+`-export-tris` carry it too. The rbf's affine part spans the handles' own principal axes, so
+handles on a flat sheet are well posed. The dynamic elastic (ARAP with inertia, `elastic_cache.h`)
+is baked through a shot by `-bake-elastic`, frame by frame into a cache each frame reads. A
+resumed bake writes byte for byte what one bake writes. loom's `DeformedMesh` / `Falloff` / `Rbf`
+/ `Elastic(dynamic=Dynamics(…))` animate the handles, and its shot runner bakes before it
+renders. `tools/check_deform.py`. Since 0.417.0 handles are in the mesh's own coordinates, and a
+deforming mesh rides any group, a moving one too. Since 0.418.0 the GPU renders them, and since
+0.427.0 a glowing one lights the scene from its shape at each time.
+
+### 10.2 `ROADMAP_heroroom.md` (the hero-room showcase build, 2026-07)
+
+**Hero Room / Showcase scene — build roadmap**
+
+The showcase **still** *and* **flyby** scene (`scenes/gallery.ftsl` → settled →
+`scenes/gallery_settled.ftsl`). Check items off (`[x]`) as they land. Source of truth
+for requirements: `heroroom.txt`.
+
+#### Asset audit (done first, per "tell me if you can't find any element")
+- [x] `klein_staged.obj` — exists (`scraps/klein_staged.obj`).
+- [x] Brass CSG cluster / algebraic heart / brass dumbbell-ring — inline defs exist in the old `gallery.ftsl`; reused.
+- [x] Golden gyroid — the existing k=10 lattice def; reused.
+- [x] Glass sphere — native sphere.
+- [x] Mirror material — `preset chrome` (Cr).
+- [x] Iridescent materials — `morpho`, `oil-slick`, `beetle`, `nacre`, `soap-bubble`, `anodized-ti`.
+- [x] Arc-lamp spectrum — **no literal xenon CSV**; project's own conclusion (`data/README.md`)
+      is that `blackbody 6000` (`preset:bb6000`) is a faithful visible-range xenon short-arc
+      model (verified vs Osram XBO / Ushio UXL). Using `spd blackbody 6000`.
+- [x] **MISSING: `gyref_gyroid_adaptive` mesh** — does not exist anywhere (only stale
+      rendered PNGs in `png/gyref/`). Substituting a **native isosurface gyroid** (cleaner
+      refraction than a mesh) in clear high-IOR `diamond` for real coloured caustics.
+- [x] `Xenon_short_arc_1.jpg` — present, reference only (user may Meshy a 3D bulb later).
+
+#### Room
+- [x] Rebuild **wider than long** (10 m wide x 7 m deep x 3.4 m tall).
+- [x] Keep every object in a **central x band** (x≈3.5–6.2) so the pinhole lens doesn't
+      elongate anything near the side walls.
+- [x] Closed box: floor / ceiling / back(teal) + two coloured side walls (terracotta/sage)
+      + front wall behind camera.
+
+#### Lighting
+- [x] **One** small bulb only — no area light. A single **sphere light** r=0.05 in a socket.
+- [x] Give it the **xenon-arc spectrum** (`spd blackbody 6000`).
+
+#### Objects (each on a museum stand; all pybullet-settled EXCEPT the cloud)
+- [x] Gold gyroid — the existing one; **close-up, plain view**, front-centre (NOT settled: threaded).
+- [x] Clear high-IOR gyroid (gyref substitute, `diamond`) — throws **coloured caustics** (NOT settled: lattice).
+- [x] Glass sphere — the fly-through orb (NOT settled: analytic rest).
+- [x] Klein bottle (`klein_staged.obj`) — **clear glass** (settled).
+- [x] Algebraic heart — **tilted**, iridescent (`morpho`) (settled).
+- [x] Brass CSG cluster (settled).
+- [x] Brass dumbbell-ring (settled).
+- [x] At least one **mirrored** object (chrome ring, `preset chrome`).
+- [x] A **second iridescent** object — `oil-slick` thin-film (different model/colour than the morpho heart).
+- [x] **Museum stands**: 9 isosurface stands, each with varied part dimensions AND material/colour
+      (marble/granite/walnut/slate/sandstone/basalt/travertine/socketmat).
+
+#### Cloud
+- [x] Isosurface-fog cloud (3-lobe noise medium), hanging near the ceiling in the
+      **back-left** of the room.
+
+#### Flyby (30 fps, smooth, self-closing)
+- [x] Camera path is a **closed loop** (centripetal Catmull-Rom, `closed`); the closure joint
+      is as smooth as the rest (approach point moved outside the clip sphere).
+- [x] Path **threads the gold gyroid** channel — validated by dense spline sampling (0 strut
+      hits, worst |g|=0.550 > 0.45) and raster fly-through frames.
+- [x] Path **passes through the glass sphere** (control point 6.20 1.40 3.50, dead-centre).
+- [x] Enough frames for **30 fps, a few seconds** (144 frames, smooth tangent-look motion).
+- [~] Use **photon mapping / stored map** — GPU shared photon-map path (build once, gather all
+      144 frames), `-savemap gallery/hero_map.ftpmap`. (Render in progress.)
+
+#### Verification
+- [ ] Still: raster + a real photon-mapped render frame — confirm all pieces read.
+- [ ] Flyby: render frames + assemble; confirm the gyroid thread + glass pass + seamless loop.
+
+### 10.3 `ROADMAP_records.md` (parametric records, design and build plan, 2026-07)
+
+**Parametric records — design & build plan**
+
+A new FTSL data structure: a **named record over a scalar domain** whose channels
+are named after real material slots, sampled by a per-hit driver scalar, with
+nearest / linear / smooth interpolation, and composed into materials via ordered
+last-write-wins `from` imports plus dot-style overrides.
+
+Status: **design locked (2026-07-18), not yet implemented.** This file is the
+authoritative spec until the feature lands; fold any change here first, then build.
+
+---
+
+#### 1. Motivation
+
+Materials today are static: one `material "steel" { … }` fixes every slot. To vary
+a slot across a surface you reach for a `pattern` (a scalar field) bound to a single
+property, or a `type mix` blend of two whole materials. There is no way to say
+"as this scalar sweeps 0→1, walk this material through a *curated sequence* of slot
+values" — e.g. a mirror whose tint and roughness ramp along a hand-picked palette.
+
+A **parametric record** is that curve bank: a bundle of per-channel LUTs over a
+shared 1-D domain. A driver scalar (any per-hit expression) indexes all channels at
+once; each channel's sampled value fills the like-named material slot. It doubles as
+the "1-D colormap / lookup table" idea (channels can be spectra) and as a general
+named array whose dimensions are addressable by name.
+
+Key philosophy the user set:
+- **Name by destination.** Channels are named after the real slot they'll fill
+  (`reflect`, `roughness`, `ior`, …). No alias table — the user names things after
+  the actual keywords.
+- **Everything lenient.** A channel name that matches no slot is not an error — it's
+  just not auto-bound (still addressable by dot). A slot with no matching channel is
+  left at default. Extra data is ignored, missing data is ignored.
+- **Driver is a pure expression.** No `pattern:`/`texture:`/`vdb:` prefixes and no
+  bare pattern-name references in the driver. The driver is an ordinary pattern-VM
+  expression over intrinsics `x y z nx ny nz r u v f` plus functions (incl.
+  `noise(x,y,z)`, POV funcs). If you want noise you write `noise(4*x,4*y,4*z)`
+  explicitly — the coords are visible, never hidden.
+
+---
+
+#### 2. Locked syntax
+
+##### 2.1 Declaration (top-level, same scope as `material` / `spectrum`)
+
+```
+funny_mirror = range 0-1 [
+    reflect    spectrum:steel  spectrum:gold  spectrum:copper
+    roughness  0.0  p:0.7 0.4  1.0
+    mirror     spectrum:silver spectrum:chrome        # a non-slot channel: legal, just not auto-bound
+    interp     smooth
+]
+```
+
+- **Header:** `NAME = range LO-HI [ … ]`. `NAME` is a new top-level identifier;
+  `range LO-HI` is the driver domain `[LO,HI]`. (Grammar note: reuse the existing
+  `NAME = …` top-level statement path — the same one `spectrum NAME = …` uses — with
+  a `range` keyword after `=` selecting the record form, and `[ … ]` as the body.)
+- **Channels:** one per line, `channelname stop stop stop …`. Channel names are
+  arbitrary identifiers; auto-binding later is by exact match to a real slot keyword.
+- **Stops:** constants **or** expressions (v1) **or** `spectrum:<ref>` colours.
+  - Uniform spacing across `[LO,HI]` is assumed.
+  - A `p:<pos>` prefix pins the following stop to domain position `<pos>`.
+  - Unspecified stops redistribute evenly: the first/last anchor to `LO`/`HI`, and
+    each interior run of unpinned stops spreads evenly between its pinned neighbours.
+  - Colours (`spectrum:` refs / rgb) interpolate in **linear RGB**, then
+    Jakob–Hanika upsample the interpolated RGB back to a reflectance spectrum.
+- **`interp nearest|linear|smooth`** (per record; default `linear`).
+  `smooth` = monotone cubic Hermite (Fritsch–Carlson) — no overshoot.
+
+##### 2.2 Direct use (inline, in a geometry block's material field)
+
+Extend the geometry `material <name>` field to also accept `<record>(<driver>)`:
+
+```
+sphere { center 0 0 0  radius 1  material funny_mirror(u) }
+sphere { center 2 0 0  radius 1  material funny_mirror(noise(4*x,4*y,4*z)) }
+```
+
+The driver is a **pure pattern expression** (intrinsics + functions). Every channel
+whose name matches a real slot fills that slot at the driven scalar; non-matching
+channels and unfilled slots are ignored.
+
+##### 2.3 Named instance + overrides (a real `material "name" { … }` block)
+
+Overrides live in a normal material block, as an **ordered statement list**:
+
+```
+material "m" {
+    from funny_mirror(u)              # bulk import: fill every slot matching a channel, driver = u
+    from other_rec(r)                 # a second import; on conflict the LATER from wins
+    reflect   = transmit              # single slot <- another of THIS material's channels
+    roughness = sin(v*3.14159)        # single slot <- an expression
+    reflect   = funny_mirror.mirror   # single slot <- a named channel of any record (incl. non-slot names)
+}
+sphere { center 0 0 0  radius 1  material m }
+```
+
+**Semantics — ordered, last-write-wins:**
+- The block is a list of statements evaluated top→bottom.
+- `from R(driver)` bulk-assigns every slot whose name matches one of `R`'s channels,
+  sampled with that `from`'s own driver. Multiple `from`s are allowed; a later `from`
+  re-assigning a slot overrides an earlier one.
+- `slot = <expr | channelref>` assigns one slot; overrides any preceding `from` or
+  assignment to that slot.
+- **Last write to a slot wins**, regardless of whether the writer was a `from` or an
+  explicit assignment. Each `from` may carry a different driver, so different channel
+  groups can be driven by different scalars.
+- Right-hand side forms: an expression; a bare slot/channel name = "this material's
+  <name> channel"; `RECORD.channel` = a named channel of any record; `RECORD.channel[i]`
+  or `self.channel[i]` = the i-th stop selector.
+
+---
+
+#### 3. Data model (C++)
+
+A record compiles to a POD-friendly bank of per-channel LUTs, GPU-portable like
+`pattern`/`ProcTexture`.
+
+**General model (the spec).** A record is a driver domain `[LO,HI]` crossed with a
+list of named **channels**; each channel outputs a value of arbitrary **arity**
+`D≥1`, so a single record freely mixes per-row output dimensionality — an arity-1
+roughness curve and an arity-3 rgb curve live side by side, each named, each
+interpolated along the shared driver. A stop is therefore a `D`-tuple of component
+programs, and interpolation (Nearest/Linear/Smooth) runs **per-component**. The
+current `scalar` and `spectrum`/`rgb` channels are just the `D==1` and `D==3`
+instances of this one thing; a `spectrum`/`rgb` channel is the `D==3` case tagged
+for **colour-space** interpolation (linear-RGB lerp + Jakob–Hanika upsample) instead
+of raw per-component lerp.
+
+```
+enum class RecInterp { Nearest, Linear, Smooth };
+enum class RecSpace  { Linear, Colour };  // per-component lerp vs colour-correct(3)
+
+struct RecStop {
+    double pos;                            // domain position in [LO,HI] after redistribution
+    // D component programs (constant or expression), one per output dimension;
+    // each is evaluated per-hit, then components interpolate independently.
+    std::vector<std::vector<PatNode>> comp;
+    // colour fast-path: a stop authored `spectrum:<name>` / `rgb r g b` caches its
+    // scene spectrum-table index (or an upsampled rgb); -1 = plain component stop.
+    int    spectrum = -1;
+};
+struct RecChannel {
+    std::string name;                      // arbitrary; matched to a slot keyword at bind time
+    int         arity;                     // D: output dimensionality (1 scalar, 3 rgb/spectrum, …)
+    RecSpace    space;                     // Linear (raw lerp) or Colour (D==3 colour-correct)
+    std::vector<RecStop> stops;            // sorted by pos
+    // precomputed monotone-cubic tangents (Fritsch–Carlson) when interp==Smooth,
+    // one tangent series per component.
+    std::vector<std::vector<double>> mTangent;
+};
+struct Record {
+    std::string name;
+    double lo = 0.0, hi = 1.0;
+    RecInterp interp = RecInterp::Linear;
+    std::vector<RecChannel> channels;
+};
+```
+
+**What ftrace materializes today.** ftrace implements exactly two arities — the
+scalar channel (`arity==1`, `space==Linear`) and the colour channel
+(`arity==3`, `space==Colour`) — which is why the shipped C++ carries the narrower
+`enum ChanKind { Scalar, Spectrum }` with a single `expr` / `int spectrum` per stop.
+That is the concrete v1 realisation of the general model above, not a different
+model: `Scalar` ≡ `(arity 1, Linear)`, `Spectrum` ≡ `(arity 3, Colour)`. Other
+arities (a 2-vector, a 4-tuple) are valid in the spec and are where **loom** — the
+authoring superset — carries the fully-general form (loom channels already hold
+scalar-or-vector-of-any-dim values; see §J3 in `TODO.md`). If a real ftrace need for
+a non-{1,3} arity appears, widen `ChanKind` toward the general `struct` above.
+
+- Stored in `Scene` alongside `patterns` (a `std::vector<Record>` + name→index map).
+- A **channel sample** at driver value `d`: clamp `d` to `[lo,hi]`, locate the stop
+  interval, then Nearest/Linear/Smooth-interpolate **per component**. Component
+  programs evaluate against the per-hit `PatCtx` first, then interpolate. A
+  `Colour`-space (rgb/spectrum) channel interpolates in linear RGB then Jakob–Hanika
+  upsamples the result.
+- A **material driven by a record** carries: the record index, the compiled driver
+  program (`std::vector<PatNode>`), and a slot→channel binding table (built by
+  name-match, overridable). At shade time each bound slot = channel-sample(driver).
+
+##### 3.0 The type lattice (values · channels · records) — *target, not v1*
+
+The whole authoring model reduces to **three value kinds and two containers**, with
+one-way promotions between adjacent levels. This is the canonical vocabulary the rest
+of §3 uses; the C++ `Record`/`RecChannel`/`RecStop` above are its concrete v1 slice.
+
+**Values** (a value has no driver — it's a fixed quantity):
+
+- **`number`** — a scalar. Its own type, *not* a degenerate spectrum: most quantities
+  (roughness, IOR magnitude, blend weights, exponents, the `.5`/`a` in `.5*a`) are
+  inherently scalar and would be meaningless as a colour.
+- **`vector`** — a fixed-arity tuple of numbers (`1 1 1` = a position/scale/normal).
+  Just numbers; **no** colour meaning on its own.
+- **`spectrum`** — a colour: a curve over **wavelength λ**. `rgb .5 .5 .6`,
+  `blackbody 6500`, `preset:D65`, `file:steel.csv` are all just ways of *writing one*.
+  A spectrum has **no driver** — it is a value, not a mapping. (`rgb .5 .5 .6` is
+  already "an array over λ"; that internal λ-axis is orthogonal to any driver axis and
+  is never flattened into it.)
+
+**Containers:**
+
+- **`channel`** — a mapping **from a driver input to any type in the system**: a value
+  (number/vector/spectrum), *or another channel*, *or a record*. A channel→channel
+  (`u → (v → spectrum)`) is exactly a **multi-input** function by currying, so
+  "several named inputs" (§3.2) is not a separate feature — it falls out of a channel
+  containing a channel. The only fixed part is "it maps *from* a driver"; the result
+  is unrestricted. (This is the same "channel" as `RecChannel` above — a record column
+  *is* a driver→value mapping; the name is deliberately shared.)
+- **`record`** — a bundle of **co-driven** channels: one declared `range`/driver
+  sweeps every channel at once. The shared driver is the point of bundling (one `u`
+  walks colour, roughness and displacement together), so a record is not "any channels
+  in a bag" but "channels over a common input."
+
+**Promotions are one-way, adjacent-level, and are what make the simple form typecheck
+in the richer slot:**
+
+- `number` → `spectrum`: a scalar in a colour slot lifts to a flat grey SPD, so
+  `reflect = .5` is legal. The reverse never holds — a `spectrum` is **not** a
+  `number` and can't fill a roughness slot. (A `vector` lifts to a `spectrum` only via
+  an explicit colour keyword: `rgb 1 1 1` / `hsv …` — bare `1 1 1` stays a vector.)
+- any value → **constant `channel`**: a value in a channel slot lifts to the
+  zero-variation channel that ignores its driver (the §3.2 "bare constant is the
+  degenerate curve").
+- a single `channel` → **one-channel `record`**.
+
+So every simpler thing is the degenerate/constant member of the next container up,
+which is precisely why you can write the plain form and have it validate where the
+richer one was expected.
+
+**Slot-type vs value-expression are distinct.** A material property has two separable
+parts: the **slot** (named by the leading type/slot keyword — `reflect`, `spectrum`,
+`roughness`) declares *what type must come out*; the **value** is an **expression over
+named inputs** that produces it. The value is *always* an expression — a constant
+(`rgb …`), an open array (`[…]`), an applied channel (`[…](u)`), or a formula
+(`a*.5`) are all one tier, never distinct "kinds" of property. Consequences:
+
+- A bare array `[…]` is **driver-*open*, not implicitly-`u`**: its driver is unbound,
+  filled by the slot's default input or by the consumer (§3.2). Sealing it as
+  `[…](u)` is a *different* object (a function of `u`); leaving it bare hands the
+  driver to the consumer. There is no hidden default driver.
+- Because the value is just an expression over named inputs, both `spectrum = u*.5`
+  and `spectrum = a*.5` are legal and mean different, sensible things (half the
+  surface-`u` coord vs half the albedo). Allowing one *does* imply allowing the other
+  — and that's the intended §3.2 "nothing is closed," not a problem to forbid.
+- The value never needs to self-describe its destination: the **LHS slot keyword**
+  names the output (`reflect = […]` vs `color = […]`). A standalone array is therefore
+  **polymorphic data** — a bare list of stops — that the *assignment* pins to a slot,
+  so the same array is reusable across colour/scalar/displacement slots.
+
+##### 3.1 Generalized stop grammar (arbitrary-arity, flexible delimiters) — *target, not v1*
+
+Once a channel outputs an arbitrary-arity `D`-tuple (§3), each **stop** is itself a
+`D`-tuple of components, and the channel is a *list* of stops — a small nested-array
+structure. The general grammar descends that hierarchy (channel → stops → components)
+with three delimiters that form a **precedence ladder**, not a free-order set:
+
+> **whitespace binds like `×` (tightest), comma binds like `+` (looser), brackets
+> `[ ]` are parentheses (explicit override).**
+
+So `1 1 1, 2 2 2` parses exactly like `(1·1·1) + (2·2·2)` → two groups of three. At
+every level, the *weakest separator present* defines that level's split, and the next
+level down uses the next-weakest; brackets force an explicit level anywhere. This makes
+**structure fully recoverable from the delimiters alone** — the channel's declared arity
+is used only to *validate* the parsed shape (and to allow the bare-scalar `D=1` case
+with no delimiters). All of these equivalences fall straight out of the ladder:
+
+```
+1 1 1                 ≡  [1 1 1]                         # 3-vector; bracketing one level is idempotent
+1 1 1, 2 2 2, 3 3 3   ≡  [1 1 1] [2 2 2] [3 3 3]         # 3 stops of 3 components each
+tint  [rgb 0 0 0, 0 1 0, 1 1 1]                          # tagged rgb channel, 3 stops
+tint  rgb [0 0 0] [0 1 0] [1 1 1]                        # same, explicit per-stop brackets
+```
+
+The three ladder delimiters are exactly **`[ ]`, comma, and whitespace** — *parens `( )`
+are not a grouping delimiter here*; they are reserved for expression grouping and the
+function-application / rebinding surface of §3.2 (`prop(2)`, `gold.color(u=x)`,
+`sin(v)`).
+
+The subtlety that keeps it consistent: **whitespace separates *siblings* at the current
+level** — when the siblings are scalars you get a vector; when they are already-bracketed
+groups, whitespace concatenates them as a list of groups. Comma is just a *weaker*
+sibling separator that opens a new outer level. An optional leading tag
+(`rgb`/`spectrum`/…) fixes the channel's colour space and arity for validation; without
+a tag the arity is whatever the delimiters produced.
+
+**Position pins stay orthogonal to the ladder.** A stop may carry a leading
+`POS:` prefix (`.2:0 0 0` = the group `0 0 0` pinned at driver position 0.2). `POS:` is
+recognised as a prefix on a comma-group *before* the `+`/`×` split, so the colon never
+competes with whitespace/comma/bracket.
+
+**An additive superset, not a breaking change — and not yet in ftrace.** The generalized
+ladder grammar is a *strict backward-compatible superset* of the current whitespace form:
+a channel line is dispatched on whether it contains a top-level comma, so every existing
+comma-free line keeps its exact current meaning (`reflect spectrum:steel spectrum:gold
+spectrum:copper` = three colour stops, `rough 0 0 0` = three scalar stops), and only a
+line that *introduces* a top-level comma opts into ladder parsing (`tint 0 0 0, 1 1 1` =
+two arity-3 vector stops; a lone vector stop takes a trailing comma, `tint 0 0 0,`). No
+existing record reparses differently. ftrace's *own* tokenizer (`src/ftsl.h`) still does
+*not* treat `,` as a delimiter (a comma accretes into the preceding bareword) and makes
+**every whitespace-word its own stop**, so today an rgb curve inside a record is written
+as `reflect spectrum:steel spectrum:gold spectrum:copper` (one `:`-ref per stop), **never**
+as inline `rgb r g b` triples. Teaching ftrace the superset requires only (a) a
+comma-aware tokenizer pass and (b) the per-line comma dispatch above — purely additive.
+Until then it lives in **loom** (the authoring superset, §J3b in `TODO.md`), which
+parses/emits the unified grammar (`loom/record.py` — one `parse`/`emit` pair, comma
+dispatch). Inline-colour channels are authored with a leading `rgb`/`hsv`/`hsl` **tag**
+(`reflect  rgb 0.55 0.57 0.60, 0.90 0.75 0.30`), and `Record.lower_colours()` /
+`lower_ftsl()` **lower** them down to the `spectrum:`-ref form ftrace understands —
+synthesising one deduped `spectrum "<name>" = rgb r g b` decl per unique colour
+(`hsv`/`hsl` converted to rgb) and rewriting the channel to `spectrum:<name>` refs.
+
+##### 3.2 Binding, access, and override — *target, not v1*
+
+A material property is an **expression over named inputs**, and access is *always
+continuous* — there is no separate discrete stop-selector operator. (An array
+`[0 0 0, 1 1 1]`, a pinned array `[0 0 0, .5:1 1 1]`, a formula `a*.5`, and a bare
+constant `.5` are all just expressions that resolve to a value over the driver domain; a
+constant "index" is simply a constant argument, `color(2)`, so the shipped discrete
+`R.chan[i]` form is subsumed.)
+
+A **bare constant is the degenerate curve** — a zero-variation function over the whole
+domain: `reflect "reflect" = .5` ≡ `[.5]` ≡ `[.5 .5]`, so `gold.reflect(u)` is legal and
+returns `.5` for every `u` (it simply ignores its driver). The consequence: **sampling
+never fails on type grounds** — a consumer may always write `gold.prop(x)` without knowing
+whether the author wrote a constant, an array, or a formula. "Constant vs array vs
+function" is purely an *authoring* convenience, never a *usage* wall.
+
+An **input** is one of:
+
+- **system-provided, with a default at the shading point** — `a` (albedo), `u`/`v`
+  (surface coords), the per-hit intrinsics, etc.; or
+- **unbound** — no default; the consumer must supply it at access time.
+
+**Nothing is ever closed.** Any named input can be rebound where the property is used —
+`gold.reflectance(a=x)` rebinds a *system* input exactly the way `gold.color(u=x)`
+rebinds an author-named one. The only difference between the property forms is **whether
+the driver is bound to a defaultable input or left for the consumer**:
+
+```
+spectrum "color"   = [0 0 0, 1 1 1]      # driver UNBOUND. `gold.color` alone is underdetermined;
+                                          #   consumer must drive it: gold.color(x)
+spectrum "color"   = [0 0 0, 1 1 1](u)   # bound to u (defaults from geometry).
+                                          #   gold.color works; gold.color(u=x) rebinds
+reflect "reflect"  = .5*a                 # bound to a (defaults from albedo).
+                                          #   gold.reflect works; gold.reflect(a=x) rebinds
+```
+
+The last two are the **same mechanism** — a different bound input and an array-vs-formula
+body. Access is uniform:
+
+- `gold.prop` — evaluate with every referenced input at its default *(valid only if all
+  referenced inputs have defaults; a property with an unbound driver requires an
+  argument)*.
+- `gold.prop(x)` — bind the property's driver positionally.
+- `gold.prop(name=x)` — rebind a specific named input.
+
+**Purity note.** Writing `(u)` seals the array *inside* a function of `u`: the array is a
+black box reachable only through the input, so `[…](u)` is genuinely a different object
+from the bare `[…]`, not "data with a default binding." To let the consumer reach the
+array you omit `(u)` (they drive it with `gold.color(x)`); to give a default *and* still
+allow indexing you include `(u)` and they reach it via `gold.color(u=x)`.
+
+**Naming is optional.** The **leading type/slot keyword identifies the property**; the
+quoted name is only an external dot-handle. Write `spectrum "color" = …` to get
+`gold.color` access, or just `spectrum = …` anonymously (still bound to its slot by the
+keyword). You name a property only when you want to refer to it; omitting the name never
+affects input binding (below), since input variables and property dot-handles are
+different namespaces.
+
+*(This whole section is the loom/J3b authoring superset. Shipped ftrace exposes the two
+constant accessors `R.chan[i]` / `R(const)` from Stage 5a and drives records by the fixed
+per-hit/`t` scope model; the uniform named-input rebinding surface above is the
+generalized target, not v1.)*
+
+##### 3.3 Materials as parameterized bundles — *target, not v1*
+
+A **material is a bundle of slot→expression bindings**, and it is itself a function: its
+**free-input set is the union of its properties' free inputs**. Given
+
+```
+material "gold" = [ spectrum "color"    = [0 0 0, 1 1 1](u),
+                    reflect  "reflect"  = .5*a ]
+```
+
+`gold` exposes the inputs `{u, a}`. **Applying** the material binds those inputs across
+the whole bundle at once, at the use site:
+
+```
+material = gold(u=v, a=1)      # bind u<-v, a<-1
+material = gold(u=v a=1)       # identical — the argument list uses the same ladder (comma == space)
+material = gold(u=v)           # partial: a stays at its system default (albedo)
+```
+
+This is §3.2's per-property rebinding (`gold.color(u=x)`) lifted to **bundle granularity**
+— several inputs bound in one call. Each `name=expr` RHS is evaluated in the *consumer's*
+scope (so `u=v` feeds the consumer's surface coord `v` into gold's `u`), under the same
+scope-check shipped in Stage 5a. Unbound inputs fall back to their system defaults;
+inputs with no default and no binding are an error at the use site.
+
+**Positional application** follows the per-property rule but guards the multi-input case:
+`gold(v)` is allowed **only when the material has exactly one free input** (matching the
+shipped `material NAME(driver)` inline form); a material with several free inputs
+**requires named arguments** (`gold(u=v, a=1)`), since positional order is fragile. The
+argument — positional or the RHS of a `name=…` binding — is an **arbitrary expression**
+in the consumer's scope, not just a bare variable: `gold(v*2)` ≡ `gold(u=v*2)` binds the
+sole free input to `v*2`, exactly as a per-property `gold.prop(v*2)` (§3.2) would.
+
+*(Loom/J3b authoring superset — shipped ftrace has only the single-driver
+`material NAME(driver)` inline form.)*
+
+---
+
+#### 4. Build stages
+
+1. **Tokenizer `[` `]` + declaration parse & data model.** Add `LBracket`/`RBracket`
+   tokens. Parse `NAME = range LO-HI [ … ]` into `Record` (channels, stops, stop
+   position redistribution, `interp`). No shading yet — just load, validate, and a
+   round-trip unit test. Reject only structural errors (bad `range`, empty body);
+   unknown channel names are NOT errors.
+2. **Channel eval → material slots.** Implement channel-sample (Nearest/Linear/Smooth
+   incl. Fritsch–Carlson tangents; scalar-expr stops; spectrum RGB-lerp + Jakob–Hanika).
+   Wire a record into a material's slots by name-match. CPU only.
+3. **Driver binding.** Compile the driver expression (reuse `compilePatternExpr`), add
+   the inline `material NAME(driver)` form to the geometry material field. End-to-end
+   CPU render of §2.2.
+4. **`from` / override block.** Parse the ordered statement list in `material "m" { … }`
+   (`from R(d)`, `slot = expr/channelref`, selectors `R.chan[i]`), apply last-write-wins.
+5. **All-scope value sites.** Allow record-driven values anywhere a value is read
+   (not just material slots) where it makes sense. Split into two sub-stages:
+   - **5a — record refs as values (scope-checked).** Accept record references
+     anywhere the value parser reads a spectrum or a scalar, in two *constant* forms:
+     `R.chan[i]` (i-th stop selector) and `R(const)` (sample at a constant driver).
+     Plus a **free-variable scope check**: every value site publishes the set of
+     driver variables that are *in scope* there (a per-hit surface site publishes
+     `x y z nx ny nz r u v f`; a load-time constant site — a light SPD, a camera
+     scalar, a top-level spectrum — publishes the empty set). A driver expression is
+     validated against that set and it is an **error** to reference an out-of-scope
+     variable (e.g. `R(u)` in a light's SPD, where `u` has no meaning). This is the
+     general rule that answers "can a light have a `from`?" — a light *may* carry a
+     record ref, but only a constant one; a per-hit driver there is rejected because
+     its variables aren't in scope, not because lights are special-cased.
+   - **5b — camera-curve `t`-driver (DONE).** A second varying context besides
+     per-hit surface intrinsics: a `camera_curve` / `camera_path` sweeps a flyby
+     parameter `t`∈[0,1] as it expands into discrete `CamSpec` frames at load time
+     (paralleling the existing `ScalarTrack` keyframe mechanism for roll/fov/zoom/
+     fstop/focus). 5b publishes `t` as the in-scope driver variable for camera-scalar
+     sites so a record can drive fov/roll/zoom/fstop/focus along the flyby
+     (records-as-keyframe-tracks). Syntax: `<scalar>_from RECORD.channel[(driver)]`
+     where `<scalar>` ∈ {`fov`,`roll`,`zoom`,`fstop`,`focus`}; the driver defaults to
+     the raw timeline `t` and may be any expression in `t` (e.g. `zoom.fov(t*t)` for
+     ease-in). A record track wins over an `_at` keyframe track, which wins over the
+     authored base constant. **Scope model (leak-free, one flag + `patternHasFreeVars`
+     reuse):** `t` is gated behind an `allowT` parameter that only camera `_from`
+     sites pass to `tokenize`/`compilePatternExpr`; surface/constant sites leave it
+     false so `t` hard-errors ("only in scope inside a camera_curve record track"),
+     and the driver is additionally checked with `patternHasFreeVars` to reject
+     surface vars ("only the flyby timeline `t` is in scope here"). The record stops
+     themselves must be constant (no surface vars). Camera scalars are consumed at
+     load time (baked into `CamSpec`), so this is CPU-only by construction — no GPU
+     path needed (`dPatternEval` carries a `VarT`→0 case only for exhaustiveness).
+     Validated frame-for-frame identical: `scenes/_cam5b_rec.ftsl` (`fov_from
+     zoom.fov`, a `60→30` linear record) vs `scenes/_cam5b_trk.ftsl` (`fov_at 0 60 /
+     fov_at 1 30` keyframe track) render bit-identical across all 5 flyby frames
+     (0.000%, max 0.0). Everything outside these two varying contexts (per-hit
+     surface; per-frame curve `t`) is load-time constant and admits only the constant
+     record forms from 5a.
+6. **GPU parity.** Upload the record LUTs + driver programs; device channel-sample
+   mirroring the CPU path (bake like `ProcTexture`). Verify CPU/GPU bit/visual parity.
+   Split into 6a/6b mirroring the 5a reflect/scalar split:
+   - **6a — reflect slot (DONE).** Constant `selStop` bindings bake into the device
+     material's `reflect[]`; per-hit driven bindings upload the baked JH coeff LUT
+     (`DScene::recCoeff`) + driver program (`DScene::recDrivers`) and sample on-device
+     via `dRecordReflect`/`dReflectSlot`/`dDiffuseRho` (twins of `recordReflectBound`).
+     Forward-only: `cudaForwardSupported` accepts reflect records; `cudaBdptSupported`
+     rejects *all* record bindings because the BDPT connection BSDF (`dBsdfF`) has no
+     per-hit `DHit` to evaluate a driver. Validated on `scenes/_record_bind.ftsl`.
+   - **6b — scalar slot (roughness) (DONE).** Scalar stops evaluate per-hit (they may
+     reference hit vars), so they are NOT baked to a LUT: each stop's compiled `expr`
+     program uploads via `DScene::recScalarStops` (`DRecScalarStop{pos,exprOff,exprN}`)
+     + the shared `recDrivers` program pool, and `dRecSampleScalar` mirrors `recSampleScalar`
+     exactly (recLocate → nearest/linear/monotone-cubic Fritsch–Carlson, evaluating each
+     bounding stop at the hit first). `DMaterial.recRoughMode` (−1/0/1/2) routes
+     `dMatRoughness` → `dRecordRoughness`; `cudaForwardSupported` now accepts roughness
+     records. Validated on `scenes/_record_rough.ftsl` (driven `rough(u)`/`rough(noise)`)
+     and `scenes/_record_override.ftsl` (mode-0 direct-expr roughness). This change also
+     completed 6a's routing in the backward-reference megakernel (mirror/grating/
+     halfmirror/glossy reflect reads → `dReflectSlot`). BDPT still CPU-only.
+
+Each stage: build (`cmake --build build_cuda2 --config Release --target ftrace`, then
+`cp build_cuda2/bin/ftrace.exe ftrace.exe`), add tests, validate with a windowed
+render, commit at green. Update `FTSL.md` (grammar), `README.md` (feature), and
+`docs/scene-language.md` as the observable surface grows.
+
+---
+
+#### 5. Open / deferred
+
+- Using channel names directly inside expressions (so an expression could reference
+  another channel's sampled value) — desired "in the future", not v1.
+- **Multi-dimensional *input* domain** (non-scalar drivers — a single array
+  addressed by several named driver *axes*, not one `range` scalar) — still deferred;
+  ftrace v1 keeps one `range` domain / one driver. This is the loom-side superset
+  (§J3b in `TODO.md`); revisit for ftrace only if a real need appears.
+  - *Note — distinct from output arity, which is NOT deferred:* per-channel output
+    dimensionality is fully general in the spec (§3) — each channel outputs an
+    arbitrary-arity `D`-tuple, and records already mix arities (scalar curve beside
+    rgb curve). ftrace materializes `D∈{1,3}` today; loom carries all arities. The
+    only thing still 1-D is the driver *input* domain above.
+- **Generalized stop grammar** (arbitrary-arity `D`-tuple stops with interchangeable
+  `[ ]` / `,` / whitespace delimiters down the channel → stops → components hierarchy;
+  §3.1) — *the spec's target form, deferred in ftrace.* Today ftrace's tokenizer isn't
+  comma-aware and every whitespace-word is its own stop, so inline `rgb r g b` triples
+  inside a record aren't parseable — colour stops must be `spectrum:<name>` refs.
+  Enabling the general grammar is a real tokenizer + parser change; until then it lives
+  in loom (§J3b), which may author the flexible form and lower `D=3` channels to the
+  `spectrum:`-ref form ftrace understands. The delimiter **precedence ladder**
+  (whitespace `×` < comma `+` < brackets = parens) that makes stop structure recoverable
+  from delimiters alone is specified in §3.1.
+- **Uniform named-input binding / rebinding surface** (§3.2) — properties as expressions
+  over named inputs (system-provided-with-default like `a`/`u`/`v`, or unbound),
+  continuous-only access (`prop`, `prop(x)`, `prop(name=x)`), any input rebindable at the
+  use site — *deferred, loom-side (§J3b).* Shipped ftrace exposes only the two constant
+  accessors `R.chan[i]` / `R(const)` (Stage 5a) under the fixed per-hit / camera-`t`
+  scope model; the generalized rebinding surface is the target, not v1.
+
+### 10.4 `sprint-roadmap.md` (the autonomous sprint of 2026-07-13)
+
+**Sprint Roadmap — autonomous work batch (started 2026-07-13)**
+
+Four prioritized items pulled from `known-issues.md` / `ROADMAP.md`, to be worked
+top-to-bottom autonomously. This file tracks status and, importantly, any **decisions
+the user needs to make** (see the log at the bottom) so work can continue on other
+items while a decision is pending.
+
+Status legend: ⬜ not started · 🔨 in progress · ✅ done · ⏸ blocked (see decisions log)
+
+---
+
+#### 0. `light cylinder` emits no illumination — ✅ NOT A BUG (misdiagnosis), 2026-07-13
+**Source:** `known-issues.md` → Open bugs (now moved to Resolved).
+Re-tested: the cylinder light **does** illuminate, on both CPU (mode R) and GPU (mode B).
+The original report misread the normal ~1e-14 auto-exposure (the stock Cornell box is
+8.87e-14) as "zero light." With no explicit `power` the raw blackbody emitter surface is
+astronomically bright and dominates the content-based auto-exposure, crushing the
+genuinely-lit wall to near-black — and a `light sphere` in the same scene does exactly the
+same. Controlled absolute-`power` test: cylinder vs sphere wall-region means match
+(21.33 vs 19.65 at power 4000; CPU 21.33 ≈ GPU 21.60). Fix applied: `known-issues.md`
+entry moved to Resolved with the explanation; `scraps/cyl_test.ftsl` updated to use
+`power 4000` so it demonstrates the (correct) lit wall.
+
+#### 1. GPU instancing expands instances to world tris — ✅ DONE 2026-07-13
+**Source:** `known-issues.md` → Tech debt.
+CPU has a true two-level BVH (`mesh_asset`/`mesh_instance` share one BLAS). The GPU
+`buildUploadScene` (`render_cuda.cu`) expands every instance into world-space triangles
+and rebuilds one flat BVH → device memory scales with total instanced tris; a scene that
+fits on CPU can OOM on GPU. Images are correct today; this is a memory/scaling fix.
+**Proper fix:** device two-level BVH — per-BLAS node/tri/primIdx pools + an instance
+table (toLocal affine + blasId + matOverride) + an instance-leaf branch in device
+`traverseClosest`/`traverseAny` that transforms the ray into BLAS space (parametric `t`
+preserved). Touches the hottest device kernel.
+**Done when:** an instanced scene renders bit-identical to today with device memory flat
+in instance count, validated CPU↔GPU.
+
+#### 2. Mode P not progressive; R/D no disk resume — ✅ DONE 2026-07-13
+**Source:** `known-issues.md` → Tech debt.
+Mode `P` (composite) doesn't do progressive output; modes `R`/`D` have no `.ftbuf`-style
+disk resume (forward modes A/B/C already checkpoint/resume). 
+**Done when:** `P` produces periodic progressive writes like A/B/C, and `R`/`D` write a
+resumable checkpoint sidecar honored by `-resume`.
+**Done:** `runCompositeProgressive` (`main.cpp`) makes `P` progressive — classify pixels
+once, alternate forward/backward batches into two SUM films, re-fit the scale and re-blend
+every `-interval`, with a dual-film `FTPCM02` checkpoint. `R`/`D` disk-resume via
+`runSppProgressive` reusing the single-film `Checkpoint` keyed on spp (mode byte in the
+guard blocks cross-mode loads). `SppProgress::sampleBase` decorrelates resumed samples
+(CPU seed offset / GPU seed-base XOR). Validated: `R` 58 196→116 545 spp and `D`
+1016→2052 spp both track 100/√spp exactly; `P` 36.2 M/4636 spp→56.5 M/7228 spp with the
+diffuse residual falling 0.0281→0.0226. `-resume`/`-checkpoint`/`-time`/`-noise`/`-forever`
+gates extended to `P`; dead `renderComposite` wrapper removed; docs updated.
+
+#### 3. Photon map / view-independent radiance cache (keystone) — ✅ DONE 2026-07-13
+**Source:** `ROADMAP.md` item (1).
+Stored, view-independent spatial structure of photon records queried by a backward
+camera pass — computes light transport once and reuses it across pixels and across many
+camera frames of a static scene. Uniform hash grid (CUDA-friendly). New mode `-mode M`.
+Unlocks PPM/VCM's merging term (already built as S/U, but those bake their own maps; this
+is the shared reusable cache) and the cross-camera flythrough win.
+**Note:** modes `S` (SPPM) and `U` (VCM) already exist and internally build hash grids.
+**Done when:** `-mode M` matches mode `R` on a diffuse Cornell box (equal-quality RMSE),
+and the built map is reused across a multi-camera flythrough (build once, gather per frame).
+**Done:** Mode `M` and its cross-camera shared-map path already existed in the codebase
+(`tracePhotonPass`/`renderPhotonCamera`/`photonGather` in `photonmap_render.h`;
+`runSharedPhotonMap` in `main.cpp`); this item **validated both done-criteria**.
+(a) *Radiance match:* on the pure-diffuse Cornell box (`scraps/cornell_diffuse.ftsl`,
+both auto-exposed identically to 2.43e-13), un-tone-mapping both images to raw radiance
+gives **M/R = 0.990 global**, diffuse-mask (both-unclipped) **relRMSE 4.7%**, **Pearson
+r = 0.9980**, thirds top 0.989 / mid 0.996 / bot 0.980 — mode M reproduces mode R's
+radiance solution. (b) *Cross-camera reuse:* `runSharedPhotonMap` built **one** map
+(11.4 M photons from 8 M emitted, ~2.3 s) and gathered all 3 frames of a dolly flythrough
+(`scraps/m3_fly.ftsl`), with dolly0 ≈ dolly2 by symmetry — build-once/gather-per-frame
+confirmed. **Caveat logged as tech debt:** mode M does a *direct density query* at the
+first diffuse hit, not a true secondary-hemisphere final gather (README/roadmap wording
+corrected; a real final-gather pass noted as a future enhancement in `known-issues.md`).
+
+---
+
+#### Decisions needed from the user
+_(none yet — will append here if a fork needs a human call; work continues on other items meanwhile)_
+
+#### Progress log
+- 2026-07-13: roadmap created; starting item 0.
+- 2026-07-13: item 0 closed as NOT-A-BUG (see above). Cylinder light verified correct on
+  CPU (R) and GPU (B) via controlled absolute-power tests. Docs + repro scene updated.
+  Starting item 1 (GPU two-level BVH for instancing).
+- 2026-07-13: item 1 DONE. Implemented a device two-level BVH in `render_cuda.cu`
+  (`DBlas`/`DInstance` + shared `blasTris`/`blasNodes`/`blasPrim` pools, `blasClosest`/
+  `blasOccluded`, instance-leaf branch in `closestHit`/`occluded`, `Scene::bvh` uploaded
+  verbatim). Validated with `scraps/instance_test.ftsl` (4 tori, one shared 16 384-tri
+  BLAS): GPU (B) ≈ CPU (R) at Pearson r=0.996; implicit scene unregressed. Device geometry
+  memory now flat in instance count. known-issues.md entry marked DONE. Starting item 2
+  (mode P progressive + R/D disk resume).
+- 2026-07-13: item 2 DONE. Mode `P` is now progressive (`runCompositeProgressive`): classify
+  once, alternate forward/backward batches into two persistent SUM films, re-fit scale + re-
+  blend every interval, dual-film `FTPCM02` checkpoint. `R`/`D` disk-resume via
+  `runSppProgressive` (single-film spp-keyed `Checkpoint`, mode byte in guard). Resume seed
+  decorrelation via `SppProgress::sampleBase`. Validated on GPU (cornell): R/D noise tracks
+  100/√spp exactly across resume, P residual falls 0.0281→0.0226; cross-mode guard rejects a
+  mismatched checkpoint. Clean build, no warnings. Starting item 3 (photon map / radiance
+  cache — mode M already exists; verifying against done-criteria).
+- 2026-07-13: item 3 DONE. Mode M and its cross-camera shared-map reuse already existed;
+  this item validated both done-criteria. Radiance match on the diffuse Cornell box:
+  M/R=0.990 global, diffuse-mask relRMSE 4.7%, Pearson r=0.9980 (thirds 0.989/0.996/0.980),
+  auto-exposures identical (2.43e-13). Cross-camera reuse: `runSharedPhotonMap` builds one
+  map (11.4 M photons, ~2.3 s) and gathers a 3-frame flythrough. Discovered mid-validation
+  that the scene must be passed with `-in <file>` (a positional arg is silently ignored and
+  the built-in cornell — with a dispersive glass sphere — is used instead), which had
+  contaminated an earlier M-vs-R compare; redone on the true diffuse box. Docs corrected to
+  describe mode M as a direct density query (not a secondary final gather); the true final
+  gather logged as a future enhancement in known-issues.md. **All four sprint items done.**
+
+### 10.5 `open-work.md` (the short list of open work, 2026-08)
+
+**Open work — the short list**
+
+`TODO.md` is ~4000 lines and is now mostly a *record of what shipped*: entries there are
+long prose blocks whose opening paragraph reads like a plan but whose later
+`**STATUS (date) … DONE**` sub-paragraph says it landed. That makes "what's actually left?"
+expensive to answer.
+
+**This file is the actionable extract, as of 2026-08-15 (ftrace v0.186.0).** It carries only
+work that is genuinely undone *and* not explicitly ruled out. `TODO.md` remains the
+authoritative design text — every item below names its section/item ID there, and the full
+rationale, prior art and scoping live in that entry, not here.
+
+> **Status, 2026-08-15: section 1 is empty — nothing is both unblocked and undone.**
+> The O (procedural noise), P2/P3 (fur), C (mesh/VDB), E, K, F and B batches have all
+> landed; §J3b's only remaining item is the one the user excluded. What is left is
+> section 2 (waiting on *you*, not on code) and the standing exclusions at the bottom.
+> The one piece of *new* work identified since is not a TODO.md item at all but a
+> `known-issues.md` entry: **many-lights importance sampling** (a light BVH / Conty–Kulla
+> tree, optionally ReSTIR DI on top), logged when mesh area lights shipped in v0.186.0.
+>
+> **Update 2026-08-16 (v0.187.0):** the emitter-level light tree has landed on both
+> devices (75.9 s → 2.7 s GPU / 524.7 s → 7.0 s CPU on the 256-light benchmark, unbiased).
+> What remains of that entry is the *mesh-triangle* level, using the tree for
+> forward/BDPT/VCM emitter selection, and ReSTIR DI — see section 1.
+>
+> **Update 2026-08-16 (v0.188.0):** forward mode `B`'s black-mirror gap is now partly
+> closed — flat mirror panels and mirror spheres image via analytic specular camera
+> connections. Mirrored *meshes*, mirror-in-mirror, the 64-plane cap and the finite-lens
+> modes `A`/`C` remain; they are the second entry in section 1.
+>
+> **Update 2026-08-16 (v0.190.0):** the world-space diffuse radiance cache (`-radcache`,
+> `src/radcache.h`) shipped for mode `R` on the CPU. It is opt-in and approximate — see the
+> first `known-issues.md` entry for the measured bias. What it leaves open is the third
+> entry in section 1: the GPU kernel and the scalar `radiance()` path have no cache, and a
+> `-radcache` run on the GPU is a silent no-op that should at minimum become an error.
+
+Keep the two in sync: when an item below lands, mark it DONE in **both** files (or delete it
+here and record the DONE in `TODO.md`). When a new open item appears in `TODO.md`, add it here.
+
+Excluded by explicit decision — see the bottom of this file, and don't re-litigate them
+without asking.
+
+---
+
+#### 1. Unblocked — nothing external is stopping these
+
+##### Many-lights importance sampling — a light BVH, then optionally ReSTIR DI  *(ftrace)*
+*Not a TODO.md item — logged in `known-issues.md` (first Open entry) when mesh area lights
+shipped in v0.186.0. The only genuinely open, unblocked engineering work as of 2026-08-15.*
+
+> **PARTLY DONE 2026-08-16 (v0.187.0): the emitter-level tree shipped, on both devices.**
+> `src/lighttree.h` + `src/lighttree_build.h` + `Scene::buildLightTree`, consumed by
+> `BackwardRenderer::pickEmitters` and `dPickEmitters`. The 256-panel benchmark below went
+> **75.9 s → 2.7 s** on the GPU and **524.7 s → 7.0 s** on the CPU (which needed a second
+> fix: the per-sample emitter-SPD table, now factored over distinct spectra — see the
+> `lighttree.h` module entry in `design.md`). Unbiased: `-no-lighttree` reproduces the old
+> binary bit-for-bit on a 10-scene corpus, and the deliberately hard 40 m-corridor case
+> lands within 0.07 % of its reference. Flags: `-no-lighttree` / `-lighttree` /
+> `-light-split` / `-light-samples`.
+>
+> **Still open, which is why this entry stays in section 1:** (a) forward/BDPT/VCM still
+> select an emitter from the power CDF (`selectEmitter`, `render_cuda.cu`) — the tree is
+> already built and uploaded, so this is a small change; (b) a **mesh** emitter's own
+> triangles are still sampled uniformly by area, which is the occlusion problem the
+> paragraph below measures, and is the phase the tree was designed to extend into (descend
+> from an emitter leaf into that emitter's triangle tree); (c) ReSTIR DI, unstarted.
+
+Emitter selection is a **power CDF** and, within an emitter, the draw is **uniform** (by area
+for `Mesh`, by surface for quad/cylinder). Neither consults the shading point, so any part of
+a light that is backfacing or shadowed still spends its share of the NEE budget and returns
+zero. Measured in a controlled A/B (`scraps/occl_one.ftsl` vs `scraps/occl_two.ftsl`): an
+emitter half of which is permanently occluded costs **1.31× the noise at equal spp**, and the
+factor grows with the number of independently-visible patches. A compact convex emitter is
+fine — a 2304-tri emissive sphere matches the analytic cone-sampled `light sphere` exactly —
+so this is specifically about occlusion and orientation diversity.
+
+**Bigger, and separately measured (2026-08-15):** the backward renderer does not *select* an
+emitter at all — `BackwardRenderer::neeLight` (`src/backward.h:709`) and its CUDA mirrors
+(`src/render_cuda.cu:7419/7466/7506`) **split over every emitter at every non-specular
+vertex**. Same room, same total 20 000 lm, mode R 256 spp 256² (`scraps/gen_manylights.py`):
+1 light 0.4 s, 16 lights 3.3 s, 64 lights 15.1 s, 256 lights **75.9 s** — all at an identical
+6.25 % noise. 190× the cost for the same image. That is the largest known avoidable cost in
+mode R, and the same light tree fixes it (select one importance-weighted emitter, or a few
+via adaptive splitting, instead of all N).
+
+Fix: a Conty–Kulla adaptive light tree (Arnold / Cycles / PBRT-v4) built to serve **both**
+levels — a tree over emitters whose mesh-emitter leaves descend into that emitter's own
+triangle tree — returning a selection pdf so `emitterGeom`'s `pdf_area` becomes
+`pdfSelect / triArea`. Self-contained: `samplePoint` + the pdf in `emitterGeom`/BDPT, not the
+transport; needs a device mirror. ReSTIR DI is the larger follow-on. See the known-issues
+entry for the full write-up and the measurement scenes.
+
+##### Analytic specular camera connections — the rest of the mirrors  *(ftrace)*
+*Not a TODO.md item — the remainder of the `known-issues.md` entry opened when the flat-panel
+and mirror-sphere connectors shipped in v0.188.0.*
+
+> **PARTLY DONE 2026-08-16 (v0.188.0).** Forward mode `B` used to render **every** mirror pure
+> black: a specular vertex has a delta BSDF, so its pinhole connection pdf is zero and
+> `tracePhoton` skipped the camera connect. Two analytic connectors now construct that vertex
+> deterministically — `connectSpecularPlane` (exact eye-unfolding across a plane) and
+> `connectSpecularSphereMirror` (Alhazen scan + bisection, ray-differential geometry factor),
+> both with CUDA twins. Mirror-box agreement with the mode-`R` reference went 0.00028 → 1.0078
+> against a 1.0060 outside-box control, GPU matching CPU. See `design.md`, *Analytic specular
+> camera connections*.
+
+**Still open, in rough order of value:**
+* **Mirrored meshes.** `Scene::buildMirrorPlanes()` collects only *coplanar* world-space mirror
+  triangles, so a curved or faceted mirrored mesh — `gallery_rain`'s chrome ring is the
+  standing example — is not collected and still renders black. Wants either a per-triangle
+  connector or a curved-mesh Alhazen solve generalising the sphere's. Instanced / BLAS mirrors
+  are likewise skipped.
+* **Lift the 64-plane cap.** `kMaxMirrorPlanes = 64` exists because the per-photon-vertex loop
+  is O(#mirror surfaces) with no spatial index. The planes already carry AABBs; indexing them
+  removes both the cap and the linear scan.
+* **Mirror-in-mirror.** One specular vertex per connection today; a chain of two unfoldings
+  would cover the common hall-of-mirrors case.
+* **A `halfmirror`'s transmitted side.** Only the reflected leg is built, so whatever is
+  behind a beamsplitter stays black — measured at a 19 % deficit on
+  `scenes/_mirror_mats_fwd.ftsl` before that scene grew its black backing. The fix is the
+  mirror-image of the plane connector: unfold *through* the plane rather than across it.
+* **Modes `A`/`C`.** Pinhole-only — `lensMode`/`forwardCatch` return early, so the finite-lens
+  physical camera still shows black mirrors. Needs the connection integrated over the aperture
+  rather than through a point.
+
+##### `-radcache` reaches only one code path — the GPU kernel and the scalar `radiance()` have no cache  *(ftrace)*
+*Not a TODO.md item — logged when the radiance cache shipped in v0.190.0. See the first
+`known-issues.md` entry for the measured accuracy picture and the reasons it is opt-in.*
+
+The world-space diffuse radiance cache (`src/radcache.h`) is read from exactly one place:
+`BackwardRenderer::radianceHeroLoop` in `src/backward.h`, on the CPU, in mode `R`. Everything
+else silently ignores `-radcache`. Two of those gaps are worth closing; the third is a
+statement to make, not code to write.
+
+* **The GPU backward kernel.** `bkRadianceHeroLoop` (`src/render_cuda.cu`, ~8637 / 8661 /
+  8822) is the device twin of the loop that reads the cache, and it has no read site. This is
+  why `-device cpu` is currently mandatory (a `-radcache` run on the GPU renders correctly and
+  reports nothing, which is the worst kind of no-op — it looks like it worked). The table
+  itself ports cleanly: it is a flat open-addressed array of POD cells with a 64-bit key, so
+  the natural shape is upload-after-update / read-only-during-chunk, with the update pass
+  staying on the host between chunks. What does *not* port trivially is reader verification —
+  `radBank->vals.push_back` is a per-thread `std::vector`, and the device needs either a
+  bump-allocated append buffer or an atomic-counter slab, drained back to the host each chunk.
+  **The silence is fixed (v0.190.1); the port is not.** `runRender` now prints
+  `[radcache] IGNORED: the GPU backward megakernel has no cache -- pass -device cpu` at the
+  point the device is resolved, alongside the existing `[medium]` warning. This mattered more
+  than it sounds: `-device auto` picks the GPU for mode `R` on any machine that has one, so
+  the natural spelling `ftrace scene -mode R -radcache` was doing *nothing at all* on the
+  development machine, correctly and without complaint. The warning is the feature's device
+  story until the kernel gains a read site.
+* **The scalar `radiance()` path** in `src/backward.h`. Taken whenever `heroC == 1`, and
+  whenever a path enters participating media, a GRIN medium, or the finite-lens camera. The
+  read placement is the same (after this vertex's NEE, before the continuation roulette) and
+  the partition argument is identical, so this is mostly a transcription — but the media case
+  needs thought: a cell records radiance leaving a *surface*, and a path that terminates into
+  it from inside a medium must still carry the medium's transmittance along the tail it did
+  not trace, which the cell does not know about. Simplest correct answer is to keep the cache
+  read disabled while `inMedium` and enable it only on the surface-to-surface segments.
+* **Modes other than `R`.** Forward `A`/`B`/`C`, BDPT, VCM and SPPM have no cache and are not
+  obviously improved by one (their vertices are light-side, so the "what lies beyond this
+  vertex" quantity a cell stores is the wrong quantity). No work planned; recorded so the
+  absence reads as a decision rather than an oversight.
+
+##### ~~K1 remainder — user-supplied named RGB→spectral mapping~~  **DONE 2026-07-28 (v0.90.0)**
+*TODO.md §K, item K1 — now closed.*
+
+Shipped as `upsample "<name>" { expr "f(r, g, b, w)" }`, named by the colon head
+`rgb:<name> r g b` (also `hsv:`/`hsl:`). The body is a pattern-VM expression over a vocabulary
+disjoint from the surface one (`r` is RED here, not radius — surface names are rejected by
+name), plus `spec:<spectrum>(w)`, which is what makes a *measured basis* expressible rather
+than only closed-form arithmetic. Pinned by `-checkupsample` section (h); scene
+`scenes/_upsample.ftsl`; loom twins `NamedSpectrum`/`Upsample`/`UserSpec`/`is_colour_space`.
+
+##### ~~Array-literal formals + keyword rebind — `[0 1](a)` … `(a=u)`~~  **DONE 2026-07-28 (v0.91.0)**
+*TODO.md "DECISION — color-vector / array syntax" — now closed; see the increment-2 remainder
+STATUS there.*
+
+The v0.73.0 deferral was stale in both directions. The feature itself had already arrived with
+the §3.3 material bundles (v0.87.0) and §3.2 per-property access (v0.89.0) — `[0 1](a)` compiled
+to a program with a free `a`, and `mat(a=u)` / `src.reflect(a=u)` / `src.reflect(u)` rebound it —
+but nothing pinned it, and the one genuinely open spelling was still a raw lexer error.
+
+Pinned semantics: a literal's axes are anonymous and bind by **position**, so its "formals" are
+just the driver names in its own tuple (which is what a rebind substitutes; hence the simultaneous
+2-D swap `(u=v, v=u)` transposes). `formal=driver` *inside* a literal's own call is refused with
+both working spellings named, generated `__arrN` blocks are re-attributed to the authoring site,
+the unsaturated message now names the `(a)` deferral route, loom's `values.py` refuses the same
+spelling, and `-checkarray` + `scenes/_array_formal.ftsl` pin the identities (with explicit
+non-vacuity checks).
+
+##### ~~Composing array literals — `[0 1]([0.2 0.8](u))`~~  **DONE 2026-07-28 (v0.100.0)**
+*TODO.md "DECISION — color-vector / array syntax", composition STATUS — now closed. This was
+the last unimplemented arm of that section's grammar sketch (`coord = NAME | NUMBER | value`).*
+
+The blocker was the **lexer**, not the loader: `splitCallArgs` already tracked bracket depth, but
+`PARENWORD`'s interior class excluded `[` / `]`, so the inner literal's brackets split the token.
+Widening the class is safe because the terminal's balance guarantee rests entirely on `(` / `)`
+staying excluded. Composition nests to any depth, works on one axis of a multi-axis call, and works
+as a term inside coordinate arithmetic; a composed literal emits only a `grid` (no `pattern`
+wrapper), since `grid:__arrN(coords)` is already a legal expression term. Brackets inside a call are
+captured but not balance-checked by the lexer, so the loader re-parses the argument text and reports
+a malformed inner literal against the author's source. Pinned by `-checkarray` section (h).
+
+##### ~~`NAME axistuple` at a value site — `reflect grid:ramp(u)`~~  **DONE 2026-07-28 (v0.101.0)**
+*Corrected a wrong claim in TODO.md's increment-2 `Deferred:` clause — now closed by that
+section's table-call STATUS block.*
+
+A **value site is not an expression site**: the slot readers only recognised `pattern:<name>`, so
+`reflect grid:ramp(u)` was "unrecognized spectrum expression". The two per-hit readers
+(`bindScalarPattern`, `patternedSpectrumParam`) now route a `grid:` / `scatter:` head through
+`Builder::tableCallPattern`, which compiles it with the ordinary `compilePatternExpr` and appends
+to `scene.patterns` — the slot holds exactly the index a hand-written one-line `pattern` wrapper
+would have produced. The two load-time-constant readers (`dblParam`, `evalSpectrum`) refuse,
+naming the slots that can take a per-hit value. Only the **scoped** spelling is accepted, since a
+bare `ramp(u)` already means a material-bundle application; a call-less `grid:ramp` is refused with
+the `(u)` to add. A composed array literal works inside a table call too
+(`grid:ramp([0.2 0.8](u))`), which needed `WORD`'s balanced-group alternative widened to match
+`PARENWORD`'s body. Pinned by `-checkarray` section (i).
+
+##### ~~N4a — bit-exact host-vs-device sweep of the mode-W sample lattices~~  **DONE 2026-08-05 (v0.137.0)**
+*TODO.md §N item N4 — now closed, both parts.*
+
+Shipped as `ftrace -checklattice`: structural contracts for the digit-scrambled radical inverse
+(bijectivity, `π(0)=0`, grid-permutation, low-spp coverage, `rot05`, `gridUV` tiling, "sample 0 is
+the canonical outcome"), then a bit-pattern comparison of **2 169 156** values — 65 732 sample
+indices × 33 lattice columns — host against device. It found a real divergence on its first run:
+nvcc contracts `r += digit * f` into an FMA and MSVC doesn't, so 1.6 % of values differed by 1 ULP.
+Fixed with `__dmul_rn` / `__dadd_rn`; logged in `known-issues.md`.
+
+##### ~~N5 — re-measure spectral vs `-rgb` at mode W's 1 spp, then judge an RGB mode W~~  **DONE 2026-08-05 (v0.138.0)**
+*TODO.md §N item N5 — measured and declined.*
+
+The verdict is **no**, by a much wider margin than the recorded 1.27–1.7× reasoning suggested —
+because that figure is a **mode-R** number and does not transfer to mode W. Re-measured on the
+RTX 4090: mode R's spectral penalty has actually *widened* (1.61× Cornell, 2.30× gyroids), but a
+`-heroc` sweep shows it is entirely **bundle width** — a spectral render at C=1 costs exactly what
+the RGB kernel costs on Cornell, so the fixed cost of being spectral measures as zero. Mode W,
+being traversal-bound (4×4 shadow rays per light per hit), is nearly flat in bundle width: on a
+15-second frame the full 8-wavelength default costs **2.7%** over one wavelength, versus 61%/46%
+in mode R. So a second hand-written RGB megakernel could win ~1–2%, in exchange for a permanent
+bit-exactness obligation (now *tested*, via `-checklattice`) and `cudaBackwardRGBSupported`'s scope
+gate blanking the deterministic preview on media / thin-film / gratings / multilayer / layered /
+fluorescence / textured albedo. Not built.
+
+Also confirmed `-rgb`'s one structural edge is closed: spectral mode W is 1-spp-clean on the
+Cornell SF10 sphere at **0.82 pp** chroma error (reproducing N1's 0.80 pp). And it turned up a real
+bug — see below.
+
+##### ~~`-mode W -heroc 1` silently reproduced the de-hero collapse~~  **DONE 2026-08-05 (v0.138.0)**
+*Found while measuring N5.*
+
+`-heroc 1` turns the hero bundle off, so mode W's fixed spectral quadrature collapses to one
+wavelength — and on a dispersive scene that isn't approximate, it's flatly wrong: the Cornell SF10
+sphere renders **46.85 pp** off in chroma (a flat green ball), with nothing printed. The viewer
+absorbs this by accumulating passes (`wNeedSpp`); a batch `-spp 1` render has nothing to average.
+`warnWhittedHeroCollapse` now names the offending material class. `whittedNeedsBundle` scans only
+materials attached to geometry, and calls a dielectric dispersive only if its `ior` Spectrum
+actually varies over 400–700 nm, so a constant-IOR dielectric doesn't nag. Print-only; the mode-W
+image is byte-identical to 0.137.0.
+
+##### ~~O — procedural-texture / noise roadmap~~  **DONE 2026-08-10 (O1–O8 complete)**
+*TODO.md §O (the "third bullet point" batch, user-greenlit 2026-08-07) — now closed.*
+
+- **O2** vector noise for domain warping — v0.158.0 (`dnoisex/y/z`, `dturbx/y/z`).
+- **O1** cellular / Worley / Voronoi — v0.159.0 (`worley`/`worley2`/`worleyd`/`worleyid`).
+- **O3** non-stationary randomness — 2026-08-10, all four sub-items.
+- **O4** anisotropic / flow-aligned noise — v0.165.0 (`gabor(...)`).
+- **O5** blue noise / sparse-convolution placement — v0.166.0.
+- **O6** reaction–diffusion — v0.167.0 (`texture "n" { reaction { … } }`).
+- **O7** by-example synthesis / stochastic tiling — v0.170.0 (Heitz–Neyret).
+- **O8** band-limiting / antialiasing — v0.168.0 (stage 1) + v0.169.0 (stage 2).
+
+##### ~~P2 / P3 — fur follow-ons~~  **DONE (P3 v0.174.0, P2 v0.178.0)**
+*TODO.md §P (P1 shipped v0.150.0: the native `curve` primitive; the `fur` groom generator
+shipped v0.152.0) — now closed.*
+
+- **P3** fiber BCSDF — v0.174.0, all four stages: Marschner R/TT/TRT core (v0.171.0), scene +
+  renderer wiring (v0.172.0), Yan's double-cylinder medulla (v0.173.0), Zinke dual
+  scattering (v0.174.0).
+- **P2** sub-pixel variance + aggregate-BSDF LOD — v0.178.0: the fiber density/orientation
+  grid (v0.175.0) then the aggregate volumetric far tier, incl. `-fur-volume`.
+
+##### ~~J3b — loom N-D / generalized-grammar superset~~  **effectively closed**
+*TODO.md §J3b.* Items 1 (arbitrary channel arity), 2 (generalized stop grammar / delimiter
+ladder) and 3 (uniform named-input binding, parts a–d) all shipped, in ftrace as well as
+loom (v0.86.0 / v0.87.0 / v0.57.0). The checkbox stays open only because of **item 4**
+(N-D record *input* domain), which the user put out of scope on 2026-07-25 — see the
+exclusions table. Nothing here is actionable without reversing that decision.
+
+---
+
+#### 2. Blocked on a user decision, not on code
+
+##### D1 / D2 / D3 — hero-room showcase renders  *(ftrace)*
+*TODO.md §D.*
+
+Gated on **your sign-off**, by design: D2/D3 don't proceed until you've personally verified — in
+the interactive rasterizer flyby-definition tool (the camera_curve editor) — that you like the
+room composition and the camera path. That's a human aesthetic call, and the point of the gate
+is not to burn expensive photon-map renders on a room/flyby that hasn't been approved.
+
+- **D1** *(in progress)* — flyby photon-map render: GPU shared photon-map path (build once,
+  gather all 144 frames), `-savemap gallery/hero_map.ftpmap`.
+- **D2** — verify still: raster + one real photon-mapped frame; confirm all pieces read.
+- **D3** — verify flyby: render frames + assemble; confirm the gyroid thread, the glass pass and
+  a seamless loop.
+
+Once you say "I like it", D2/D3 unblock.
+
+##### E4 — Vec3 volume grids  *(loom)*
+*TODO.md §E4, "Still open".*
+
+Blocked on **validation data**: none of the four real OpenVDB sample files on hand carry a Vec3
+grid, so there's nothing to check a decoder against. Compounding it, there's **no downstream
+consumer** — ftrace supports scalar float grids only, so a Vec3 read would serve loom-internal
+use alone. Everything else in E4 shipped (write side, read codecs incl. half/ZIP/blosc, rotated
+`AffineMap`, NanoVDB `.nvdb` ingest, and the read→transform→write capability the item was
+actually about).
+
+Also listed there as still open: sparse *storage* (sparse-source *reads* already work).
+
+---
+
+#### 3. Open but with no current driver
+
+##### ~~E2 slice 3b — the editor's LIVE channel + binding panel~~  **DONE 2026-07-28 (v0.95.0)**
+*TODO.md §E2 — E2 is now closed end to end.*
+
+Slices 1–2 landed 2026-07-24 (config model + the live-value channel: `collect_slots`,
+`SceneDriver`, `LiveSession`/`serve_live`). Slice 3a landed 2026-07-28 (v0.94.0): `ftrace
+-anim <sidecar.json>` makes the fly editor edit loom's N-D *drive*.
+
+Slice 3b closed the interactive half:
+- **live values** — `ftrace -anim <sidecar> -loom <scene.py>` spawns
+  `python -X utf8 -u -m loom.anim <scene.py> --config <sidecar>` and pushes a `frame` message per
+  scrub position (frames latest-wins on one slot; `points`/`bindings`/`dims` on a FIFO that is
+  drained first and never drops). Loom samples the curve — ftrace sends control points and asks by
+  parameter `t` — so the preview cannot drift from the video loom renders. The returned `.ftsl`
+  replaces the scene wholesale, so the viewport shows the *bound scene variables* moving, not just
+  the camera. Verified with a deliberately static camera: identical eye/dir at every scrub point,
+  and the ball still breathes (`ball_r` 0.20 → 0.95 → 0.20).
+- **binding panel** — a fourth panel row: channel combo → slot combo (fed by `slots`, pick-only,
+  `(none)` first), Bind / Unbind, a `chans:` grow/shrink box, and a live status readout
+  (`ch 0 → ball_r | live — 4 baked, 2 ms`). Save writes the edited dims *and* bindings back to the
+  sidecar; shrinking dims drops the bindings on the vanished channels, matching what loom does.
+
+Name-keyed incremental re-tessellation (instead of the wholesale scene swap) is a later,
+*measured* optimization — a cost/continuity question about derived state (`plight`, `prims`, GPU
+baked triangles, the resident RGB session), not a semantics one.
+
+##### ~~J3c second half — `.ftsl` → loom Element tree~~  **DONE 2026-07-28 (v0.93.0)**
+*TODO.md §J3c — now closed, both halves.*
+
+The **emitter-reconciliation** half shipped 2026-07-26: the unused-key warning
+(`Stmt::used` → `collectUnusedKeys` → an `[ftsl] warning` from `loadSource`) turned a silent
+drift into a loud one, and the audit came back clean on all 11 element kinds and all 78
+checked-in scenes, fixing real drift on the way (`Isosurface` couldn't emit
+`samples`/`accuracy`/`refine`/`uv`; a misplaced `priority`; 6 dead `contained_by` lines).
+
+The **reader** half shipped 2026-07-28. It is not emit's inverse — it can't be, since loom
+bakes Signals at a clock — so the property proven instead is **round-trip fidelity**:
+`parse_document(src).emit(ctx)` reproduces the source byte for byte (layout, alignment,
+comments, blank lines, and the text *between* elements), which is what an editor actually
+needs. Faithful kinds build their real class; baked kinds fall back to the new
+layout-preserving `loom/block.py` (`Block`/`Stmt`/`Document`). All 11 loom-emitted kinds
+round-trip byte-identically, 65 of 97 corpus files parse and 64 of those re-emit exactly (the
+other 32 are full-ftrace-language forms `ftsl.epeg` deliberately doesn't model — see the
+scope-boundary note in TODO.md §J3c and loom's `design.md` §8b), 1243 loom tests green.
+
+##### ~~loom `Grid` has no `.ftsl` emitter — grids can only be sampled in Python~~  **DONE 2026-08-05 (loom-only, no `VERSION` bump)**
+*Noticed 2026-07-28 while auditing the loom element emitters.*
+
+ftsl has first-class **`grid { shape / lo / hi / outside / data }`** and
+**`scatter { dim / power / eps / data }`** dataset blocks (loaded in Pass 1a, `src/ftsl.h`
+`addGrid`/`addScatter`) sampled from any pattern expression as `grid:<name>(c0, …)` /
+`scatter:<name>(c0, …)` (`PatOp::Grid`/`PatOp::Scatter`, `src/pattern.h`). loom had the
+datasets and the interpolators but **no path from one to the other**: `grid(X, Y)` raised,
+and a grid-driven field could only reach `.ftsl` fully baked per frame.
+
+Fixed as designed, and extended to `Scatter` — leaving one dataset renderable and its sibling
+not would have been exactly the asymmetry that becomes debt later:
+
+- **`GridSample` / `ScatterSample`** (`loom/spatial.py`) — new `SpatialExpr` leaves.
+  `Grid.__call__`/`Scatter.__call__` are now dual-tier: a temporal query still builds the
+  `GridField`/`ScatterField` Signal, a query containing any `SpatialExpr` builds the
+  renderable leaf. `emit()` writes the table call; `eval_np()` is a vectorised port of
+  `patGridSample`/`patScatterSample`, so the raster preview, the temporal field and the
+  render all agree (checked to ~1e-15 against loom's own interpolators).
+- **`GridDecl` / `ScatterDecl`** (`loom/scene.py`) — the companion blocks, values (and a
+  scatter's positions) baked at `ctx.clock`. `Scene.add` collects them automatically via
+  `SpatialExpr.table_decls()`, deduped by name, explicit declaration wins — the same
+  mechanism `Image` → `Texture` already used.
+- **Placement folds into the query.** ftsl's `grid` block has no transform, so a
+  `.transformed()` dataset inverse-maps the *coordinates* instead. `Transform.inverse_apply`
+  and the new `inverse_apply_spatial` now share one body (`_inverse_map(c, d, wrap)`), so the
+  two tiers cannot drift.
+- **Honest refusals** where ftrace cannot follow: vector-valued datasets (`PatGrid` stores
+  scalar floats), `interp="cubic"` (`patGridSample` is N-linear only), `on_outside="raise"`
+  (a renderer cannot throw per-sample) and > 4 axes (`PAT_ND_MAX_DIM`).
+
+Verified: 48 new tests in `tools/loom/tests/test_grid_term.py` (1328 loom tests green), and
+ftrace loads and renders the emitted `.ftsl` with no warnings — an A/B render against an
+all-constant grid moves the two table-driven channels while the deliberately-constant channel
+stays at ratio exactly 1.000.  The rendered image also carries the field itself: dividing each
+grid-driven channel by the constant one cancels the cosine shading that otherwise dominates the
+eye, leaving R/B spanning 1.00–1.77 and G/B spanning 1.10–1.57 across the sphere — the wider
+red spread is exactly what the narrower green albedo range (`0.15 + 0.6*g`) predicts.
+
+##### FUTURE — loom full `.ftsl` read support  *(loom; large)*
+*TODO.md, the `FUTURE` bullet under §J3c.*
+
+The bigger version of the above: a complete `.ftsl` → `Scene` reader (not just per-element
+round-trip) — the whole-file `scene { … }` wrapper rule plus a `Scene` builder that reassembles
+textures/patterns/records/materials/geometry/lights/camera into a live `Scene`, plus the lossy
+cases (`mesh { file … }` → a lightweight `MeshRef` that re-emits the same block; `medium`,
+`pattern`, `camera_curve`).
+
+Explicitly parked: *"the grammar's real job is ftrace's parser — so this waits until a concrete
+editor need exists."* The motivating consumer would be an editor/GUI (load an existing `.ftsl`,
+manipulate in loom's object model, re-emit).
+
+##### ~~F4 item 2 — re-tessellation when rotating into a parameter dimension~~  **DONE 2026-07-28 (v0.92.0)**
+*TODO.md §F4 item (2) — now closed, which closes §F4 entirely.*
+
+The loom half had been done since 2026-07-24 (`ViewerSession`/`serve_viewer` + the
+`python -m loom.viewer <scene.py>` CLI). The C++ half shipped as `-loom <scene.py>` alongside
+`-viewer`: `LoomLink` holds the child process, `LoomBridge` is one worker thread with a
+**one-slot** pending job so `post()` overwrites anything unstarted (latest-wins — a fast drag
+costs one bake of the final value, and the UI never blocks). A **Live (loom)** panel exposes
+the clock, one typed control per declared keyword param, `auto` / `re-derive now`, and
+`posted / baked` counters; marking a continuous param the **sweep axis** makes a right-drag on
+any 3-D pane rotate into that dimension. Each bake returns a sidecar *and* an `.ftsl`, so
+Curves/Fields/Meshes and F7's Render pane all refresh, preserving orbit/zoom/tab/DAG layout.
+
+Two real bugs surfaced during validation and were fixed (written up in `known-issues.md`): the
+imgui #7543 `EndGroup()` change corrupting imnodes node rects into a multi-gigabyte
+`PrimReserve`, and the DAG pane re-packing itself from degenerate measurements when clipped to
+zero height.
+
+---
+
+#### Excluded — explicitly ruled out, listed so they aren't rediscovered
+
+Full reasoning in `TODO.md` at each item. Don't pick these up without asking.
+
+| Item | Status |
+|---|---|
+| **C9** Alembic (`.abc`) import | **DON'T DO FOR NOW** (user, 2026-07-24). Heavy SDK; OBJ/glTF/FBX/STL/PLY suffice. |
+| **J3b item 4** N-D record *input* domain | **NOT SCHEDULED** (user, 2026-07-25). Also entangled with the axis-labelled-array work — doing it first would build a competing spelling. |
+| **G3** `PatOp::MatMulAdd` intrinsic | Skip for now (2026-07-18). Deferred on **Amdahl**, not opcode mix: field eval is only 7–12% of end-to-end. Revisit past ~800 pattern nodes. |
+| **G4** GPU marching cubes | Deferred. Measured 2026-07-27: a res-160 export was 55% *ASCII OBJ write*, not marching — so a free GPU march capped at 1.8×. G4b fixed the writer instead (2.5×). Revisit only for repeated/batch export or res ≥ 384. |
+| **F7** `-serve` streaming path | Only needed if the raymarch is ever pushed to a separate process. |
+| Mode-R / hero wavefront scheduler | Hero forces the megakernel there; single-λ by design. |
+| GPU SPPM / GPU photon paths | No current demand. |
+
+---
+
 ## Recently finished (one line each; measurements in `known-issues.md`, architecture in `design.md`)
 
 - **A1 — the coat's exit interface (v0.323.0).** A coated body's albedo becomes

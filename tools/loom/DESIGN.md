@@ -657,7 +657,7 @@ inverse-mapping the world query into the dataset's local frame.
 
 ### 8a. Parametric records (`Record`) — a loom twin of the FTSL record
 A **`Record`** (`record.py`) mirrors ftrace's parametric record (`src/record.h`,
-`ROADMAP_records.md`): a bank of named per-channel curves over a shared scalar driver
+`TODO-completed.md` 10.3): a bank of named per-channel curves over a shared scalar driver
 domain `[lo, hi]`, sampled `nearest`/`linear`/`smooth`. Each **channel** is named
 after a destination slot and holds ordered **stops**; a channel is either *scalar*
 (`D==1`; numeric-literal or pattern-expression stops) or *colour* (`D==3`;
@@ -675,7 +675,7 @@ redistribute evenly between anchors exactly as ftrace does.
   superset (J3b).
 
 **Ladder parser (`ladder.py`, J3b item 2).** The generalized stop grammar
-(`ROADMAP_records.md` §3.1) authors arbitrary-arity nested values with a delimiter
+(`TODO-completed.md` 10.3 §3.1) authors arbitrary-arity nested values with a delimiter
 *precedence ladder* — **whitespace binds like `×`, comma like `+`, brackets are parens**
 — so `1 1 1, 2 2 2` parses like `(1·1·1)+(2·2·2)` and structure is recoverable from the
 delimiters alone. `parse_ladder(str)` → nested `list`/`str` tree (leaves are raw tokens);

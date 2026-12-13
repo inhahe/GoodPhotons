@@ -9,7 +9,7 @@
 // Acceleration structure: a UNIFORM HASH GRID (cell size = gather radius), not a
 // kd-tree. The flat-array grid is the CUDA-friendly structure the shared photon /
 // light-vertex passes reuse (build = bin into cells, counting-sort by cell id,
-// prefix-sum offsets). See ROADMAP.md §(1).
+// prefix-sum offsets). See TODO-completed.md 10.1, item (1).
 //
 // Spectral note: photons are monochromatic here (one wavelength sampled per photon
 // from the emitter SPD, carried as a scalar power `beta`). The camera-side estimate

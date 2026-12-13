@@ -145,3 +145,23 @@ returns. CLAUDE.md forbids `taskkill /F` on any ftrace, so I have left it runnin
 kernels in flight (it is in the host-side compile), which is the case CLAUDE.md's rule guards against.
 
 Your answer (yes, kill it / no, wait): **yes** (2026-12-10). By then it had exited on its own; nothing was killed.
+
+---
+
+## 10. KEYFRAME-CURVES: does FTSL still need smooth keyframe curves?
+
+FTSL's `_at` tracks (a camera's fov, focus, f-stop and orientation, keyed by time) are piecewise-linear: the
+speed jumps at every key, and there are no tangents, interpolation types, extrapolation or Euler filter. The
+retired roadmap planned them (its item 11, step 2), before loom became the way to animate a scene: loom's
+signals are smooth curves of any shape, emitted into each frame's scene, and `camera_curve` already flies a
+smooth (Catmull-Rom) path.
+
+- **(a)** Build them: `_at` tracks gain an interpolation per track (linear, smooth, stepped) with
+  tangents, so a scene written by hand animates smoothly without loom.
+- **(b)** Leave FTSL's tracks linear: smooth animation is loom's job, and `_from` record tracks already
+  offer `interp smooth` for a camera scalar.
+
+My recommendation: **(b)**: a record track's `smooth` and loom cover it, and a second curve system in FTSL
+would be one more thing to keep in step with loom's.
+
+Your answer:
