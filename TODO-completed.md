@@ -2672,8 +2672,8 @@ Full reasoning in `TODO.md` at each item. Don't pick these up without asking.
 
 | Item | Status |
 |---|---|
-| **C9** Alembic (`.abc`) import | **DON'T DO FOR NOW** (user, 2026-07-24). Heavy SDK; OBJ/glTF/FBX/STL/PLY suffice. |
-| **J3b item 4** N-D record *input* domain | **NOT SCHEDULED** (user, 2026-07-25). Also entangled with the axis-labelled-array work — doing it first would build a competing spelling. |
+| **C9** Alembic (`.abc`) import | ~~**DON'T DO FOR NOW** (user, 2026-07-24). Heavy SDK; OBJ/glTF/FBX/STL/PLY suffice.~~ Back in the plan 2026-12-13 as TODO.md 37e (ANIM-ASSETS), the user leaving it to Claude: animation import makes the sim-cache format worth an Ogawa-only build, after USD. |
+| **J3b item 4** N-D record *input* domain | ~~**NOT SCHEDULED** (user, 2026-07-25). Also entangled with the axis-labelled-array work — doing it first would build a competing spelling.~~ Asked for 2026-12-13: TODO.md 38 (RECORD-ND), in the axis-labelled arrays' spelling, which now exists. |
 | **G3** `PatOp::MatMulAdd` intrinsic | Skip for now (2026-07-18). Deferred on **Amdahl**, not opcode mix: field eval is only 7–12% of end-to-end. Revisit past ~800 pattern nodes. |
 | **G4** GPU marching cubes | Deferred. Measured 2026-07-27: a res-160 export was 55% *ASCII OBJ write*, not marching — so a free GPU march capped at 1.8×. G4b fixed the writer instead (2.5×). Revisit only for repeated/batch export or res ≥ 384. |
 | **F7** `-serve` streaming path | Only needed if the raymarch is ever pushed to a separate process. |

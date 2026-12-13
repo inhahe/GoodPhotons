@@ -420,11 +420,40 @@ Each names the section its line is in.
     e. **Alembic (.abc)**: the format of baked vertex caches (cloth, fluid, rigid sims), so it suits a
        renderer well: per-frame points, no rig to evaluate. The official library (BSD) with the Ogawa
        backend only (no HDF5), plus Imath. Read PolyMesh/SubD with their time samples, xforms, UVs and
-       normals.
+       normals. (Excluded 2026-07-24 for the SDK's weight, when static formats were the need; back in
+       2026-12-13, the user leaving it to me: animation makes the sim-cache format worth its build, Ogawa-only
+       keeps that moderate. After USD (d): if USD's time-sampled points already carry the user's caches,
+       ask before building it.)
     f. **Collada (.dae) and the long tail** (3DS, older formats): only if asked, or through Assimp (BSD) as
        one catch-all importer for formats with no dedicated loader, its animation through the same (a).
     Each format: REFERENCE.md and FTSL.md document what is read and what is not (as gltf.h's header does
     now), and a check renders a posed frame of each test asset against its reference.
+
+38. **RECORD-ND** (asked 2026-12-13; reverses the 2026-07-25 exclusion of J3b item 4) — multi-axis record
+    inputs in FTSL. A record today (FTSL.md 7.5) is a bank of channels over ONE scalar domain
+    (`grad = range 0-1 [ … ]`), sampled by one driver. Let a record span several named axes, each with
+    its own domain, so one table varies with two or more drivers at once: a palette over (height,
+    wetness), a material over (u, t), a lens table over (zoom, focus).
+    - **One spelling with arrays.** The July note warned that doing this apart from the axis-labelled
+      arrays would build a competing spelling. Those arrays exist now: an inline literal's nesting is its
+      shape and its sample call takes one coordinate per axis (`[[a b][c d]](u, v)`), a named formal leaves an
+      axis for the user (`[0 1](a)` … `mat(a=u)`), and commas follow one rule (0.475.3). A multi-axis
+      record uses the same: its axes declared in order with their domains (e.g.
+      `wear = range height 0-2, wetness 0-1 [ … ]`), each channel's stops nested one level per axis as
+      an inline array's are, pins (`p:`) per axis, `interp` per axis or for all, and a call that names
+      or orders its drivers as an array's does (`wear(height=y, wetness=f)`, `wear.reflect(y, f)`).
+      A one-axis record is exactly today's.
+    - **Sampling:** separable per axis (N-linear for `linear`, the monotone cubic per axis for `smooth`,
+      `nearest` per axis), the same code a `grid` uses where it can be; colour channels interpolate
+      in linear RGB as now. CPU and GPU, byte-identical to a `grid` of the same samples for `linear`.
+    - **Everywhere a record is read:** material slot bindings, `from REC(driver)` bindings, record
+      tracks on a `camera_curve` (several drivers, e.g. `progress` and `t`), patterns.
+    - **loom:** `loom/record.py` parses and emits the same form (it already holds the generalized
+      stop grammar), so a multi-axis record round-trips.
+    - **Checks:** a 2-axis record against the equivalent `grid` and inline array (byte for byte,
+      `linear`), against a hand-computed bilinear/bicubic value at chosen points, every existing record
+      scene unchanged (`tools/parse_all_scenes.py`, `tools/check_bitid.py`), and the errors (a stop count
+      that does not match the axes' shape, a driver for an axis that does not exist) named.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
