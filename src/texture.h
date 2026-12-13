@@ -20,6 +20,8 @@
 #include <cmath>
 #include <string>
 #include <vector>
+
+#include "contentid.h"   // TextureStore's keys
 #include <array>
 #include <algorithm>
 #include <numeric>
@@ -447,16 +449,37 @@ struct Texture {
     // branch here for a case that cannot occur.
     bool loadMemory(const unsigned char* data, size_t n, const std::string& what,
                     std::string& err) {
+        int pw = 0, ph = 0;
+        std::vector<unsigned char> px;
+        if (!decode8(data, n, what, pw, ph, px, err)) return false;
+        expand8(pw, ph, px.data());
+        return true;
+    }
+
+    // The decode itself, apart from `encoding`: the image's 8-bit pixels (3 a texel, row-major, top-left first)
+    // into `px`, its size into `pw` x `ph`. What a store keeps of a decoded image (TextureStore): an eighth of
+    // `rgb`'s size, and the codec's work, where expand8 is a table lookup.
+    static bool decode8(const unsigned char* data, size_t n, const std::string& what, int& pw, int& ph,
+                        std::vector<unsigned char>& px, std::string& err) {
         if (!data || n == 0) { err = "empty image payload (" + what + ")"; return false; }
         if (n > (size_t)INT32_MAX) { err = "image too large to decode (" + what + ")"; return false; }
         int nc = 0;
-        unsigned char* px = stbi_load_from_memory(data, (int)n, &w, &h, &nc, 3);
-        if (!px) {
+        unsigned char* raw = stbi_load_from_memory(data, (int)n, &pw, &ph, &nc, 3);
+        if (!raw) {
             err = "stb_image: " + std::string(stbi_failure_reason() ? stbi_failure_reason()
                                                                    : "decode failed") +
                   " (" + what + ")";
             return false;
         }
+        px.assign(raw, raw + (size_t)pw * ph * 3);
+        stbi_image_free(raw);
+        return true;
+    }
+
+    // `rgb` (and the size) from 8-bit pixels (decode8's), read under `encoding`.
+    void expand8(int pw, int ph, const unsigned char* px) {
+        w = pw;
+        h = ph;
         // An 8-bit source has only 256 distinct values per channel, so this table is EXACT:
         // entry i is srgbToLinear(i * (1/255)), the same expression the per-texel path used,
         // and every texel gets back the identical double. What it removes is the pow() -- a
@@ -476,8 +499,6 @@ struct Texture {
         rgb.resize((size_t)w * h);
         for (size_t i = 0; i < (size_t)w * h; ++i)
             rgb[i] = Vec3{lut[px[i * 3]], lut[px[i * 3 + 1]], lut[px[i * 3 + 2]]};
-        stbi_image_free(px);
-        return true;
     }
 
   private:
@@ -580,3 +601,30 @@ struct Texture {
         return true;
     }
 };
+
+// Decoded images kept from one load to another by their bytes (a -serve server's frame cache, ftsl::FrameCache):
+// a loader takes the 8-bit pixels of an image whose bytes are these where the store holds them, and decodes and
+// offers them otherwise. A decode is a pure function of the bytes, so a texture made from the store is the one
+// made afresh. The hashing is the store's.
+struct TextureStore {
+    virtual ~TextureStore() = default;
+    virtual ContentKey imageKey(const unsigned char* bytes, size_t n) = 0;
+    // Copied into `pw` x `ph` and `px` (Texture::decode8's) where held, else false.
+    virtual bool takeImage(const ContentKey& key, int& pw, int& ph, std::vector<unsigned char>& px) = 0;
+    virtual void keepImage(const ContentKey& key, int pw, int ph, const std::vector<unsigned char>& px) = 0;
+};
+
+// Texture::loadMemory, through `store` where there is one (a decode it holds is taken, one it does not is offered).
+inline bool loadMemoryThrough(Texture& tex, const unsigned char* data, size_t n, const std::string& what,
+                              std::string& err, TextureStore* store) {
+    if (!store) return tex.loadMemory(data, n, what, err);
+    const ContentKey key = store->imageKey(data, n);
+    int pw = 0, ph = 0;
+    std::vector<unsigned char> px;
+    if (!store->takeImage(key, pw, ph, px)) {
+        if (!Texture::decode8(data, n, what, pw, ph, px, err)) return false;
+        store->keepImage(key, pw, ph, px);
+    }
+    tex.expand8(pw, ph, px.data());
+    return true;
+}

@@ -284,6 +284,11 @@ Each names the section its line is in.
        geometry 5.2 s (the mesh files 3.6 of it), the scene build's rest 1.1, fur 0.65, media 0.55, texture
        blocks 0.3. Next: **2 mesh files and their textures** (file identity by bytes), then fur and texture
        blocks; a frame where anything moves misses the BVH and near data, which is stage c's.
+       **Step 2a done (0.474.6):** a glTF image's decode by its bytes (TextureStore, texture.h), kept as stb's
+       8-bit pixels: gallery_rain's doll decodes in 0.45 s rather than 1.35-1.6 in a second frame, and in 0.7 s
+       in the first (8 images for 27 textures). Left of step 2: the colour maps' spectral fit (0.5-0.6 s a frame;
+       its coefficients are 24 bytes a texel, so the store wants them compact -- by the decode's distinct
+       colours), the mesh files' geometry, FTSL texture blocks.
     c. **The still part built once**: a frame's scene split into what matches the last frame's and what does
        not, the still part's BVH, device upload and OptiX GAS kept and the rest rebuilt (rigid movers as
        instances: a transform and the top level a frame). The still flyby is this with nothing moving.

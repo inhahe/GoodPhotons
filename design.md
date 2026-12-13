@@ -12693,7 +12693,10 @@ product afresh:
 - the world BVH, by the primitive boxes it is built over (`Scene::buildBvh`);
 - the primitives' near data, by the primitive counts, `eps`, and every primitive's box and feature size
   (`Scene::buildPrimNear`; the neighbour query reads only those, as the tree it walks holds each box,
-  and its atomic min is order-free).
+  and its atomic min is order-free);
+- a glTF image's decode, by the image's bytes (`gltfimpl::decodeGltfImage` through `TextureStore`,
+  texture.h): stb's 8-bit pixels (`Texture::decode8`), an eighth of the decoded texture's size, which
+  the loader reads under the map's encoding (`expand8`, a table lookup) as it would its own decode.
 
 The scene reaches the cache through `AccelStore` (scene.h), which names a key (`ContentKey`, contentid.h)
 but leaves the hashing to the store, out of a header the device code includes. A key is made once a

@@ -6907,7 +6907,8 @@ private:
             {
                 detail::AssetTimer _at;
                 if (loadGltf(into, file.c_str(), id, x, importMats, gerr, skipMats,
-                             (main && keepSectionsRef()) ? &gltfSecs : nullptr, importMetal) == 0
+                             (main && keepSectionsRef()) ? &gltfSecs : nullptr, importMetal,
+                             frameCache) == 0
                     && !gerr.empty()) {
                     fail("mesh: " + gerr); return false;
                 }
@@ -7210,7 +7211,7 @@ private:
             {
                 detail::AssetTimer _at;
                 if (loadGltf(L.scene, file.c_str(), id, xf, importMats, gerr, skipMats, nullptr,
-                             importMetal) == 0
+                             importMetal, frameCache) == 0
                     && !gerr.empty()) {
                     fail("mesh_asset: " + gerr); return false;
                 }

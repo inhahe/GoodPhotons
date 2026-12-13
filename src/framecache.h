@@ -8,7 +8,9 @@
 // the key matches rather than make it again:
 //   - an included file's parsed Blocks (expandIncludes), by the file's resolved path and bytes;
 //   - the world BVH (Scene::buildBvh), by the primitive boxes it is built over;
-//   - the primitives' near data (Scene::buildPrimNear), by every primitive's box and size and the scene's eps.
+//   - the primitives' near data (Scene::buildPrimNear), by every primitive's box and size and the scene's eps;
+//   - a glTF image's decode (gltfimpl::decodeGltfImage), by the image's bytes: stb's 8-bit pixels, which the
+//     loader reads under its encoding (Texture::expand8).
 // A key is made once a product (the producer hands it back to take and keep), its inputs read in runs on as many
 // threads as there are. A hit COPIES the product into the new scene, and a product is copied into the cache as it
 // is offered: later passes write into what they hold (the loader marks every statement it reads, Stmt::used), so
@@ -44,7 +46,7 @@
 
 namespace ftsl {
 
-class FrameCache : public AccelStore {
+class FrameCache : public AccelStore, public TextureStore {
 public:
     // `verify`: FTRACE_CACHE_VERIFY's comparisons, above.
     explicit FrameCache(bool verify) : verify_(verify) {}
@@ -60,12 +62,14 @@ public:
         drop(includes_, rendered);
         drop(bvhs_, rendered);
         drop(nears_, rendered);
+        drop(images_, rendered);
     }
     // Everything, at once: what a frame that ran out of host memory gives back.
     void clear() {
         includes_.clear();
         bvhs_.clear();
         nears_.clear();
+        images_.clear();
     }
 
     // An included file's parsed Blocks (before its own includes are expanded), by the key of its resolved path and
@@ -111,12 +115,27 @@ public:
         put(nears_, key, nearData, "the near data");
     }
 
+    ContentKey imageKey(const unsigned char* bytes, size_t n) override {
+        return ContentHasher("image/1").span(bytes, n).key();
+    }
+    bool takeImage(const ContentKey& key, int& pw, int& ph, std::vector<unsigned char>& px) override {
+        const Image8* im = find(images_, key);
+        if (!im) return false;
+        pw = im->w;
+        ph = im->h;
+        px = im->px;
+        return true;
+    }
+    void keepImage(const ContentKey& key, int pw, int ph, const std::vector<unsigned char>& px) override {
+        put(images_, key, Image8{pw, ph, px}, "an image's decode");
+    }
+
     // For FTRACE_LOADSTATS: this frame's hits and misses, and what the cache holds.
     std::string summary() const {
         char buf[320];
         int n = std::snprintf(buf, sizeof buf, "%d hit(s), %d miss(es) this frame; holding %zu include(s), "
-                              "%zu BVH(s), %zu near data, %.0f MB", hits_, misses_, includes_.size(), bvhs_.size(),
-                              nears_.size(), (double)bytes() / (1024.0 * 1024.0));
+                              "%zu BVH(s), %zu near data, %zu image(s), %.0f MB", hits_, misses_, includes_.size(),
+                              bvhs_.size(), nears_.size(), images_.size(), (double)bytes() / (1024.0 * 1024.0));
         if (verify_ && n > 0 && (size_t)n < sizeof buf)
             std::snprintf(buf + n, sizeof buf - (size_t)n, "; verified %d hit(s), %d FAILED", verified_, failed_);
         return buf;
@@ -138,6 +157,10 @@ private:
     };
     template <class T>
     using Store = std::map<ContentKey, Entry<T>>;
+    struct Image8 {   // Texture::decode8's
+        int w = 0, h = 0;
+        std::vector<unsigned char> px;
+    };
 
     // The key of a product read as `head` and then `chunks` runs, run `i` written to a sink by `chunk(i, sink)`: each
     // run hashed on its own thread, then the head and the runs' hashes in order. None where a stop cut it short.
@@ -268,6 +291,7 @@ private:
         return a.primIdx == b.primIdx && a.nodes.size() == b.nodes.size() &&
                (a.nodes.empty() || std::memcmp(a.nodes.data(), b.nodes.data(), a.nodes.size() * sizeof(BvhNode)) == 0);
     }
+    static bool same(const Image8& a, const Image8& b) { return a.w == b.w && a.h == b.h && a.px == b.px; }
     static bool same(const std::vector<float>& a, const std::vector<float>& b) {
         return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
     }
@@ -300,6 +324,7 @@ private:
         for (const auto& kv : bvhs_)
             n += kv.second.value.nodes.size() * sizeof(BvhNode) + kv.second.value.primIdx.size() * sizeof(int);
         for (const auto& kv : nears_) n += kv.second.value.size() * sizeof(float);
+        for (const auto& kv : images_) n += kv.second.value.px.size();
         for (const auto& kv : includes_)
             for (const Block& b : kv.second.value) n += footprint(b);
         return n;
@@ -308,6 +333,7 @@ private:
     Store<std::vector<Block>> includes_;
     Store<Bvh> bvhs_;
     Store<std::vector<float>> nears_;
+    Store<Image8> images_;
     unsigned frame_ = 0;
     int hits_ = 0, misses_ = 0;
     int verified_ = 0, failed_ = 0;   // FTRACE_CACHE_VERIFY's comparisons this frame, and those that differed
@@ -411,6 +437,14 @@ inline bool FrameCache::selfTest() {
            "near data kept is not taken as kept");
     expect(!fc.takePrimNear(*fc.nearKey(inputsOf(nearMoved)), nearTook), "near data is taken for other inputs");
     const ContentKey nearK = *fc.nearKey(inputsOf(nearIn));
+    const std::vector<unsigned char> imgBytes = {1, 2, 3, 4, 5}, imgPx = {9, 8, 7, 6, 5, 4};
+    fc.keepImage(fc.imageKey(imgBytes.data(), imgBytes.size()), 2, 1, imgPx);
+    int imW = 0, imH = 0;
+    std::vector<unsigned char> imPx;
+    expect(fc.takeImage(fc.imageKey(imgBytes.data(), imgBytes.size()), imW, imH, imPx) && imW == 2 && imH == 1 &&
+               imPx == imgPx, "an image's decode kept is not taken as kept");
+    expect(!fc.takeImage(fc.imageKey(imgBytes.data(), imgBytes.size() - 1), imW, imH, imPx),
+           "an image's decode is taken for other bytes");
 
     // Eviction. A rendered frame keeps what it used; a failed one drops only what it made; one that asked
     // nothing keeps everything.

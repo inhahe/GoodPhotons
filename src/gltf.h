@@ -422,9 +422,10 @@ inline thread_local double g_texDecodeMs = 0.0;
 // an image codec, the other a Jakob-Hanika fit whose dedup pass is serial.
 inline thread_local double g_texFitMs = 0.0;
 
+// `store`: where a decode is taken from and offered to by the image's bytes (a -serve server's frame cache), or null.
 inline bool decodeGltfImage(const Doc& doc, const minijson::Value* imagesArr,
                             int imageIdx, const std::string& baseDir,
-                            TexEncoding enc, Texture& out, std::string& err) {
+                            TexEncoding enc, Texture& out, std::string& err, TextureStore* store) {
     // Whole-function scope: the decode is the body, and an early-out costs nothing to time.
     const auto _texT0 = std::chrono::steady_clock::now();
     struct TexT { const std::chrono::steady_clock::time_point& t0;
@@ -448,14 +449,14 @@ inline bool decodeGltfImage(const Doc& doc, const minijson::Value* imagesArr,
         if (bv.buffer < 0 || bv.buffer >= (int)doc.buffers.size()) { err = "bad buffer in " + what; return false; }
         const std::vector<uint8_t>& buf = doc.buffers[bv.buffer];
         if (bv.offset + bv.length > buf.size()) { err = "truncated " + what; return false; }
-        return out.loadMemory(buf.data() + bv.offset, bv.length, what, err);
+        return loadMemoryThrough(out, buf.data() + bv.offset, bv.length, what, err, store);
     }
     if (const minijson::Value* uri = img.find("uri"); uri && uri->isString()) {
         std::vector<uint8_t> bytes;
         if (!resolveBufferUri(uri->str, baseDir, bytes) || bytes.empty()) {
             err = "cannot resolve image uri: " + uri->str; return false;
         }
-        return out.loadMemory(bytes.data(), bytes.size(), what, err);
+        return loadMemoryThrough(out, bytes.data(), bytes.size(), what, err, store);
     }
     err = what + " has neither bufferView nor uri";
     return false;
@@ -496,11 +497,13 @@ struct GltfSection {
 // (a mesh block's `import_metal mix`), 0 by the map's mean (`import_metal mean`), -1 as the
 // `-import-metal` flag says (gltfimp::metalMixImport), which is the default for every mesh that
 // does not choose.
+// `texStore`: where the images' decodes are taken from and offered to by their bytes (a -serve server's frame
+// cache), or null.
 inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& xf,
                     bool importMaterials, std::string& err,
                     const std::vector<std::string>& skipMaterials = {},
                     std::vector<GltfSection>* sections = nullptr,
-                    int metalMix = -1) {
+                    int metalMix = -1, TextureStore* texStore = nullptr) {
     const bool honourMetal = metalMix < 0 ? gltfimp::metalMixImport : metalMix == 1;
     using namespace gltfimpl;
     const auto _gltfT0 = std::chrono::steady_clock::now();
@@ -792,7 +795,7 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
         Texture tex;
         const TexEncoding enc = (role == TexRole::Color) ? TexEncoding::sRGB : TexEncoding::Linear;
         std::string terr;
-        if (!decodeGltfImage(doc, imagesArr, src, baseDir, enc, tex, terr)) {
+        if (!decodeGltfImage(doc, imagesArr, src, baseDir, enc, tex, terr, texStore)) {
             std::fprintf(stderr, "[gltf] %s: %s (texture ignored)\n", authored.c_str(), terr.c_str());
             return -1;
         }
