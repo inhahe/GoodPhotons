@@ -14081,6 +14081,36 @@ static void setGuide(std::shared_ptr<const dguide::Images> g) {
     std::lock_guard<std::mutex> lk(g_guideMu);
     g_guide = std::move(g);
 }
+// The guide files written beside the image of the camera being rendered (GuideScope::writeGuideFiles),
+// for a mode whose film they fit (not A or C): what a checkpoint records of them (GUIDEKEY), so that -topng
+// denoises with the files it finds beside the image only when they are these. `key` is
+// dguide::Images::key. When the render's OIDN is guided, these ARE its guides: GuideScope writes the
+// set it publishes.
+struct GuideFiles {
+    int        W = 0, H = 0;   // 0: none
+    bool       clean = true;   // deterministic (dguide::Images::clean; the .guides-noisy.txt marker's say)
+    ContentKey key;
+};
+static GuideFiles g_guideFiles;
+static GuideFiles currentGuideFiles() {
+    std::lock_guard<std::mutex> lk(g_guideMu);
+    return g_guideFiles;
+}
+static void setGuideFiles(const GuideFiles& f) {
+    std::lock_guard<std::mutex> lk(g_guideMu);
+    g_guideFiles = f;
+}
+
+// The denoisers a film went through on its way to its image, as filmToLinear reports them and a checkpoint
+// records them for -topng (DENOISER): what ran, not what was asked for -- an OIDN call that failed did not.
+struct DenoiseRecord {
+    bool            filter = false;       // -denoise's filter (g_denoise), with `params`
+    denoise::Params params;
+    bool            oidn = false;         // -oidn, with `oidnOpts`
+    bool            oidnGuided = false;   // ... guided by the camera's albedo and normal (GuideScope)
+    oidnrt::Options oidnOpts;
+    bool any() const { return filter || oidn; }
+};
 
 // The -oidn flags, shared like parseDenoiseFlag's: `-oidn`, `-oidn-noguides`,
 // `-oidn-write-guides`, `-oidn-guide-spp <n>`, `-oidn-quality high|balanced|fast`,
@@ -14140,12 +14170,16 @@ static bool oidnStartup() {
     return true;
 }
 
+// What oidnApply did to an image.
+enum class OidnRan { No, Colour, Guided };
 // Denoise `lin` (W x H, film row order) with OIDN, guided by the current camera's guides when
 // they are this size. A failure leaves the image as it was and is printed (the first, then
 // every 100th): a run hours into a flyby should lose one frame's denoise, not the run.
-static void oidnApply(std::vector<Vec3>& lin, int W, int H) {
+// Returns what ran: nothing (a failure, or an empty image), the colour alone, or OIDN guided.
+// FTRACE_OIDN_FAIL=<n> (a test's) makes every call from the n-th on (1 the first) fail.
+static OidnRan oidnApply(std::vector<Vec3>& lin, int W, int H) {
     const size_t N = (size_t)W * H;
-    if (lin.size() != N || N == 0) return;
+    if (lin.size() != N || N == 0) return OidnRan::No;
     std::shared_ptr<const dguide::Images> g = g_oidnGuides ? currentGuide() : nullptr;
     if (g && (g->W != W || g->H != H)) {
         // Inside runRender every film is the camera's size, so this is a -topng guide given
@@ -14169,15 +14203,22 @@ static void oidnApply(std::vector<Vec3>& lin, int W, int H) {
             q[0] = (float)p.x; q[1] = (float)p.y; q[2] = (float)p.z;
         }
     std::string err;
-    if (!oidnrt::denoise(c.data(), g ? g->albedoUp.data() : nullptr,
-                         g ? g->normalUp.data() : nullptr, W, H, g && g->clean,
-                         g ? g->id : 0, g_oidnOpts, err)) {
+    static const long long failFrom = [] {
+        const char* e = std::getenv("FTRACE_OIDN_FAIL");
+        return (e && *e) ? std::atoll(e) : 0LL;
+    }();
+    static std::atomic<long long> calls{0};
+    const bool failNow = failFrom > 0 && ++calls >= failFrom;
+    if (failNow) err = "FTRACE_OIDN_FAIL says this call fails";
+    if (failNow || !oidnrt::denoise(c.data(), g ? g->albedoUp.data() : nullptr,
+                                    g ? g->normalUp.data() : nullptr, W, H, g && g->clean,
+                                    g ? g->id : 0, g_oidnOpts, err)) {
         static std::atomic<int> fails{0};
         const int k = fails++;
         if (k % 100 == 0)
             std::fprintf(stderr, "[oidn] %s -- this image is NOT denoised (failure %d)\n",
                          err.c_str(), k + 1);
-        return;
+        return OidnRan::No;
     }
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
@@ -14185,6 +14226,7 @@ static void oidnApply(std::vector<Vec3>& lin, int W, int H) {
             lin[(size_t)(H - 1 - y) * W + x] =
                 Vec3{std::max(0.0, (double)q[0]), std::max(0.0, (double)q[1]), std::max(0.0, (double)q[2])};
         }
+    return g ? OidnRan::Guided : OidnRan::Colour;
 }
 
 // Tone-map a film into an 8-bit RGB buffer (W*H*3, row 0 = image top; +y flipped to
@@ -14196,12 +14238,18 @@ static void oidnApply(std::vector<Vec3>& lin, int W, int H) {
 // gamma-encoded or clamped. This is the buffer the 8-bit tone map starts from and the
 // buffer `-hdr` writes out; sharing it is what keeps the PFM sidecar an exact record of
 // the PNG's input rather than a second, subtly different reduction of the same film.
-static std::vector<Vec3> filmToLinear(const Film& f, double N) {
+// `ran`, if given, receives the denoisers that ran on it (what a checkpoint written beside the
+// image records): an OIDN call that failed leaves the image, and the record, without it.
+static std::vector<Vec3> filmToLinear(const Film& f, double N, DenoiseRecord* ran = nullptr) {
     const int W = f.resX, H = f.resY;
     std::vector<Vec3> lin((size_t)W * H);
     double norm = 1.0 / (N * cieYIntegral());
     for (size_t i = 0; i < lin.size(); ++i)
         lin[i] = xyzToLinearSrgb(f.xyz[i] * norm);
+    DenoiseRecord dn;
+    dn.filter = g_denoise;
+    dn.params = g_denoiseParams;
+    dn.oidnOpts = g_oidnOpts;
     // Denoise BEFORE the auto-exposure anchor is measured, not after: the p99 anchor is
     // an order statistic over the luminances, so leaving the fireflies in would let a
     // handful of lucky paths set the exposure for the whole image and darken everything
@@ -14210,9 +14258,13 @@ static std::vector<Vec3> filmToLinear(const Film& f, double N) {
     // With -oidn as well, the firefly clamp goes FIRST and the chroma filter after: a lone
     // lucky path is what a learned denoiser handles worst (it spreads it into a blob rather
     // than removing it), and the chroma pass, if asked for, refines its output.
+    // An OIDN that failed leaves the clamp and the filter after it: together they are the filter alone
+    // (denoise::apply clamps first), which is how the record then has it.
     if (g_oidn) {
         if (g_denoise) denoise::clampFireflies(lin, W, H, g_denoiseParams.fireflies);
-        oidnApply(lin, W, H);
+        const OidnRan o = oidnApply(lin, W, H);
+        dn.oidn = o != OidnRan::No;
+        dn.oidnGuided = o == OidnRan::Guided;
         if (g_denoise) {
             denoise::Params p = g_denoiseParams;
             p.fireflies = 0.0;
@@ -14221,6 +14273,7 @@ static std::vector<Vec3> filmToLinear(const Film& f, double N) {
     } else if (g_denoise) {
         denoise::apply(lin, W, H, g_denoiseParams);
     }
+    if (ran) *ran = dn;
     return lin;
 }
 
@@ -14301,18 +14354,41 @@ static FilmTone recordedTone(const FilmTone& tone, double lockIn) {
     else if (lockIn > 0.0)          t.anchor = lockIn;
     return t;
 }
+// How a written image was developed from its film, as a record of it holds it: its tone (recordedTone)
+// and the denoisers that ran on it (filmToLinear). writeFilm reports it; a checkpoint written beside the
+// image records it (writeCheckpoint).
+struct Developed {
+    FilmTone      tone;
+    DenoiseRecord dn;
+};
+// The whole of `s` one finite number (blanks after it allowed, nothing else), into `out`; false, `out`
+// untouched, otherwise -- so a typo (`2,5`, `2x`) is caught rather than read as the number it starts
+// with, as atof reads it. Every number a flag or a saved file gives the exposure is read by it.
+static bool parseFiniteNumber(const char* s, double& out) {
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s) return false;
+    while (*end && std::isspace((unsigned char)*end)) ++end;
+    if (*end || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+// An `-ev` / `-exposure` value, the render's and -topng's alike, into `comp`: a compensation above 0
+// (2 is a stop brighter), or 0 or below for none from the command line -- the camera's own in a render,
+// the recorded one in -topng. Anything that is not one number is an error, said under `flag`, and false.
+static bool parseCompArg(const char* flag, const char* s, double& comp) {
+    if (parseFiniteNumber(s, comp)) return true;
+    std::fprintf(stderr, "error: %s takes a number: an exposure compensation above 0 (2 is a stop brighter), "
+                         "or 0 or below for the camera's own -- not '%s'\n", flag, s);
+    return false;
+}
 // A `-shoulder` value (the render's, -topng's, -denoise-shot's), into `k`: `off`, or a knee
 // in (0, 1), 1 being off as well -- the film block's own rule. Anything else is an error, said
 // here under the name `flag`, and false.
 static bool parseShoulderArg(const char* flag, const char* s, double& k) {
     double v = -1.0;
-    if (!std::strcmp(s, "off")) {
-        v = 1.0;
-    } else {
-        char* end = nullptr;
-        const double x = std::strtod(s, &end);
-        if (end != s && *end == '\0') v = x;
-    }
+    if (!std::strcmp(s, "off")) v = 1.0;
+    else                        parseFiniteNumber(s, v);   // else -1, refused below
     if (!toneShoulderKneeOk(v)) {
         std::fprintf(stderr, "error: %s takes a knee above 0 and below 1 (0.9 is the default), "
                              "or `off` -- not '%s'\n", flag, s);
@@ -14445,14 +14521,15 @@ static bool writePfm(const std::string& path, int W, int H, const std::vector<Ve
     });
 }
 
+static std::string sidecarStemFor(const std::string& imagePath);   // below, with pfmPathFor
+
 // The note beside a -hdr PFM, `<stem>.tone.txt`, of how the image beside it was developed from it
 // (FilmTone): a PFM has nowhere to say, and -denoise-shot, which develops PFMs, reads it
 // (readToneNote). Written only for a tone other than the default and removed otherwise, so a
 // default render writes what it always did and no note outlives the tone it describes -- the rule
 // GuideScope's `.guides-noisy.txt` marker keeps.
 static std::string toneNotePath(const std::string& pfmPath) {
-    const size_t dot = pfmPath.size() >= 4 ? pfmPath.size() - 4 : pfmPath.size();   // pfmPathFor's .pfm
-    return pfmPath.substr(0, dot) + ".tone.txt";
+    return sidecarStemFor(pfmPath) + ".tone.txt";
 }
 // The note's lines are `key value`: exposure, shoulder and absolute always, and aperture, anchor and
 // gain (0.475.4) only where they are not the default, so a note an older build can read stays one.
@@ -14538,7 +14615,7 @@ static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string
 // missing, not a colour PFM, or short, with `err` saying which.
 static bool readPfm(const std::string& path, int& W, int& H, std::vector<Vec3>& out,
                     std::string& err) {
-    std::ifstream fi(path, std::ios::binary);
+    std::ifstream fi(assetbytes::toPath(path), std::ios::binary);
     if (!fi) { err = "cannot open " + path; return false; }
     int comp = 0;
     std::vector<float> buf;
@@ -14558,27 +14635,70 @@ static std::string pfmPathFor(const std::string& path) {
         return path + ".pfm";
     return path.substr(0, dot) + ".pfm";
 }
+// The stem of the sidecars beside an image: `<stem>.pfm` (-hdr), `<stem>.tone.txt`, and the guides and
+// AOVs `<stem>.albedo.pfm`, `.normal.pfm`, ..., `.guides-noisy.txt` -- the image's path less its
+// extension (pfmPathFor's rule). GuideScope writes the guides by it and -topng and -denoise-shot find
+// them by it.
+static std::string sidecarStemFor(const std::string& imagePath) {
+    const std::string p = pfmPathFor(imagePath);
+    return p.substr(0, p.size() - 4);
+}
+// Whether two paths name the same file, by their absolute, normalised spelling (case-folded on Windows);
+// neither need exist.
+static bool samePath(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    std::wstring x = std::filesystem::absolute(assetbytes::toPath(a), ec).lexically_normal().wstring();
+    std::wstring y = std::filesystem::absolute(assetbytes::toPath(b), ec).lexically_normal().wstring();
+#ifdef _WIN32
+    for (std::wstring* z : {&x, &y})
+        for (wchar_t& c : *z) c = (wchar_t)::towlower((wint_t)c);
+#endif
+    return x == y;
+}
+
+// The guides a render saved beside an image, read back from `<stem>.albedo.pfm` and `.normal.pfm` and
+// sealed for the denoiser (their key, dguide::Images::key, made so), or null with `err` saying why. Their
+// `clean` is left to the caller, which knows whether a record or the .guides-noisy.txt marker says.
+static std::shared_ptr<dguide::Images> readGuideFiles(const std::string& stem, std::string& err) {
+    auto gd = std::make_shared<dguide::Images>();
+    int wa = 0, ha = 0, wn = 0, hn = 0;
+    if (!readPfm(stem + ".albedo.pfm", wa, ha, gd->albedo, err) ||
+        !readPfm(stem + ".normal.pfm", wn, hn, gd->normal, err))
+        return nullptr;
+    if (wa != wn || ha != hn) {
+        err = stem + ".albedo.pfm is " + std::to_string(wa) + "x" + std::to_string(ha) + " but .normal.pfm is " +
+              std::to_string(wn) + "x" + std::to_string(hn);
+        return nullptr;
+    }
+    gd->W = wa; gd->H = ha;
+    dguide::seal(*gd);
+    return gd;
+}
 
 // -oidn's guides for ONE camera, alive for the length of its render: runRender makes one on
 // entry, which renders the guides and publishes them to filmToLinear, and its destructor
 // withdraws them, so nothing rendered afterwards is denoised against this camera's edges.
 // Modes A and C get none: their film is the finite-aperture lens's, blurred out of focus,
 // and a pinhole guide would hand the denoiser sharp edges the image does not have.
+// The files it writes beside the image (-oidn-write-guides, -write-aovs) are published too
+// (setGuideFiles), for the checkpoints written meanwhile to record -- but only where they fit the
+// film, so a mode A or C render's -write-aovs images are written and not recorded.
 struct GuideScope {
     GuideScope(const Scene& scene, const Camera& cam, int W, int H, char mode,
                const std::string& outPath) {
         const bool denoise = g_oidn && g_oidnGuides;
         if (!denoise && !g_writeAovs) return;
+        const bool lens = mode == 'A' || mode == 'C';
         // -write-aovs alone, or a mode the denoiser takes no guides for: the images, written and
         // not published.
-        if (!denoise || mode == 'A' || mode == 'C') {
+        if (!denoise || lens) {
             if (g_writeAovs) {
                 auto g = dguide::render(scene, cam, W, H, g_oidnGuideSide, /*aovs*/true);
-                if (g.W > 0) writeGuideFiles(g, W, H, outPath);
+                if (g.W > 0 && writeGuideFiles(g, W, H, outPath) && !lens) publishFiles(g);
             }
             if (!denoise) return;
         }
-        if (mode == 'A' || mode == 'C') {
+        if (lens) {
             static bool said = false;
             if (!said) {
                 said = true;
@@ -14596,19 +14716,21 @@ struct GuideScope {
                     g_oidnGuideSide * g_oidnGuideSide,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                     g->clean ? "" : " -- the lens pupil is sampled, so they are not marked clean");
-        if (g_oidnWriteGuides || g_writeAovs) writeGuideFiles(*g, W, H, outPath);
+        if ((g_oidnWriteGuides || g_writeAovs) && writeGuideFiles(*g, W, H, outPath)) publishFiles(*g);
         for (auto* v : {&g->position, &g->prevPosition, &g->motionBack, &g->motionFwd})
             std::vector<Vec3>().swap(*v);           // written: not held for the render's length
         std::vector<float>().swap(g->depth);
         setGuide(std::move(g));
         active = true;
     }
-    // The guides as PFMs beside `outPath`: <stem>.albedo/.normal/.depth/.position/.prevposition/
-    // .motion/.motionfwd.pfm (depth in all three channels; a motion vector's x, y and 0).
-    static void writeGuideFiles(const dguide::Images& g, int W, int H, const std::string& outPath) {
-        const std::string stem = pfmPathFor(outPath).substr(0, pfmPathFor(outPath).size() - 4);
+    // The guides as PFMs beside `outPath` (sidecarStemFor): <stem>.albedo/.normal/.depth/.position/
+    // .prevposition/.motion/.motionfwd.pfm (depth in all three channels; a motion vector's x, y and 0).
+    // True when the albedo and the normal, the two the denoiser reads, were both written.
+    static bool writeGuideFiles(const dguide::Images& g, int W, int H, const std::string& outPath) {
+        const std::string stem = sidecarStemFor(outPath);
         std::vector<Vec3> depth3(g.depth.size());
         for (size_t i = 0; i < g.depth.size(); ++i) depth3[i] = Vec3{g.depth[i], g.depth[i], g.depth[i]};
+        int denoiserReads = 0;
         for (const auto& [suffix, img] : {std::pair<const char*, const std::vector<Vec3>*>
                                               {".albedo.pfm", &g.albedo},
                                           {".normal.pfm", &g.normal},
@@ -14619,12 +14741,16 @@ struct GuideScope {
                                           {".motionfwd.pfm", &g.motionFwd}}) {
             if (img->size() != (size_t)W * (size_t)H) continue;
             const std::string p = stem + suffix;
-            if (writePfm(p, W, H, *img)) std::printf("wrote %s\n", p.c_str());
-            else std::fprintf(stderr, "warning: could not write %s\n", p.c_str());
+            if (writePfm(p, W, H, *img)) {
+                std::printf("wrote %s\n", p.c_str());
+                if (img == &g.albedo || img == &g.normal) ++denoiserReads;
+            } else {
+                std::fprintf(stderr, "warning: could not write %s\n", p.c_str());
+            }
         }
         // A PFM has nowhere to say its guides are noisy, and -topng -oidn-guides must not
         // then treat them as clean: a marker beside them says so (and its absence, clean).
-        const std::string noisy = stem + ".guides-noisy.txt";
+        const std::filesystem::path noisy = assetbytes::toPath(stem + ".guides-noisy.txt");
         if (!g.clean) {
             std::ofstream mk(noisy);
             mk << "The guides beside this file were traced through a physical lens, whose "
@@ -14634,12 +14760,21 @@ struct GuideScope {
             std::error_code ec;
             std::filesystem::remove(noisy, ec);   // a stale one from an earlier lens render
         }
+        return denoiserReads == 2;
     }
-    ~GuideScope() { if (active) setGuide(nullptr); }
+    ~GuideScope() {
+        if (active) setGuide(nullptr);
+        if (filesActive) setGuideFiles(GuideFiles{});
+    }
     GuideScope(const GuideScope&) = delete;
     GuideScope& operator=(const GuideScope&) = delete;
 private:
+    void publishFiles(const dguide::Images& g) {
+        setGuideFiles(GuideFiles{g.W, g.H, g.clean, g.key});
+        filesActive = true;
+    }
     bool active = false;
+    bool filesActive = false;
 };
 
 // Returns true on success, false if the image encoder failed. Callers that own the
@@ -14665,22 +14800,24 @@ static void warnAbsDark(const char* path, double evUnder) {
 // `linOut`, if given, receives the scene-linear (denoised) buffer the image was made from, for a
 // live-window repaint of the same film in the same report (liveWindowUpdate's `lin`).
 // `tone` is the camera's (FilmTone): the exposure compensation, knee and absolute exposure the
-// image is developed with. `developed`, if given, receives it as a record holds it (recordedTone:
-// with the level a lock exposed it at), which the -hdr PFM's note records and a checkpoint written
-// beside the image must.
+// image is developed with. `developed`, if given, receives how the image was developed as a record
+// holds it (Developed: the tone with the level a lock exposed it at, recordedTone, and the denoisers
+// that ran), which the -hdr PFM's note records the tone of and a checkpoint written beside the image
+// records whole.
 static bool writeFilm(const char* path, const Film& f, double N, const FilmTone& tone,
                       bool quiet = false, double* lockAnchor = nullptr,
-                      std::vector<Vec3>* linOut = nullptr, FilmTone* developed = nullptr) {
+                      std::vector<Vec3>* linOut = nullptr, Developed* developed = nullptr) {
     const int W = f.resX, H = f.resY;
     const bool absolute = tone.absolute && !(tone.gain > 0.0);
     const FilmTone rec = recordedTone(tone, (lockAnchor && *lockAnchor > 0.0) ? *lockAnchor : 0.0);
-    if (developed) *developed = rec;
     double eAuto = 0.0, exposure = 0.0;
     AbsDark dk;
-    std::vector<Vec3> lin;
+    DenoiseRecord dn;
+    std::vector<Vec3> lin = filmToLinear(f, N, &dn);
+    if (developed) *developed = Developed{rec, dn};
     std::vector<uint8_t> img = filmToRgb8(f, N, tone, lockAnchor,
-                                          &eAuto, &exposure, absolute ? &dk : nullptr,
-                                          (g_writeHdr || linOut) ? &lin : nullptr);
+                                          &eAuto, &exposure, absolute ? &dk : nullptr, nullptr, &lin);
+    if (!g_writeHdr && !linOut) std::vector<Vec3>().swap(lin);   // not held through the encode
     struct HandOver {   // on every return, so a failed write still spares the repaint the work
         std::vector<Vec3>& from; std::vector<Vec3>* to;
         ~HandOver() { if (to) *to = std::move(from); }
@@ -14745,16 +14882,11 @@ struct ExposureAnchorFile {
     std::string writePath;     // non-empty = save the resolved anchor here (once the meter has it, and at exit)
     double      saved = 0.0;   // the anchor save() last wrote: saving it again writes nothing
 
-    // Parse a WHOLE string as a finite positive double. The trailing-junk check is what
-    // keeps a filename like "12frames.txt" from being mistaken for the number 12.
+    // A WHOLE string as a finite positive number (parseFiniteNumber). The trailing-junk check is
+    // what keeps a filename like "12frames.txt" from being mistaken for the number 12.
     static bool asNumber(const std::string& s, double& out) {
-        if (s.empty()) return false;
-        const char* p = s.c_str();
-        char* end = nullptr;
-        double v = std::strtod(p, &end);
-        if (end == p) return false;
-        while (*end && std::isspace((unsigned char)*end)) ++end;
-        if (*end || !(v > 0.0) || !std::isfinite(v)) return false;
+        double v = 0.0;
+        if (!parseFiniteNumber(s.c_str(), v) || !(v > 0.0)) return false;
         out = v;
         return true;
     }
@@ -17002,7 +17134,8 @@ static void enableAnsiTerminal() {
 }
 // `tone` is the camera's (FilmTone). The thumbnail is always auto-exposed, an absolute-exposure
 // frame too (`tone.absolute` is not read): it shows the render converging, as the live window shows
-// a frame its absolute exposure leaves black (AbsDark).
+// a frame its absolute exposure leaves black (AbsDark). The level is then times the compensation
+// (FilmTone::compensation, the aperture factor's included), as every other reader of the tone has it.
 static void ansiPreview(const Film& f, double N, const FilmTone& tone, const char* status) {
     const int W = f.resX, H = f.resY;
     const int gw = std::min(W, 72);                   // thumbnail width in characters
@@ -17027,7 +17160,7 @@ static void ansiPreview(const Film& f, double N, const FilmTone& tone, const cha
     std::vector<double> sorted = lum; std::sort(sorted.begin(), sorted.end());
     double p99 = sorted.empty() ? 0.0 : sorted[(size_t)(0.99 * (sorted.size() - 1))];
     double eAuto = (p99 > 0) ? kAutoExposureTarget / p99 : 1.0;
-    double exposure = eAuto * (tone.expComp > 0.0 ? tone.expComp : 1.0);
+    double exposure = eAuto * tone.compensation();
 
     const double knee = tone.knee;
     auto px = [&](int gx, int gy, int& r, int& g, int& b) {
@@ -17151,6 +17284,10 @@ struct SkyView {
     // the pixel from its backward layer.
     std::vector<unsigned char> specSeen;
     bool specAt(size_t pix) const { return !specSeen.empty() && specSeen[pix]; }
+    // The sky sidecar these sums were last saved to by this process (saveSkySidecar; empty: none), and
+    // their key then: a checkpoint written with them unchanged names that file instead of writing it again.
+    std::string savedTo;
+    ContentKey  savedKey;
     // The factor pixel `pix`'s sum takes to stand for N photons: N over its own count.
     double scaleAt(size_t pix, long long N) const {
         return (double)N / (double)(grow.empty() || grow[pix] ? K : K0);
@@ -19815,7 +19952,7 @@ static void readRadCacheSection(std::istream& in, bool adopt = true) {
 // before it.
 static constexpr char kLightEpochTag[8] = {'F','T','L','S','E','P','O','1'};
 
-// ---- how the film was developed, sections of a .ftbuf sidecar (0.475.2, 0.475.4) ------------------
+// ---- how the film was developed, sections of a .ftbuf sidecar (0.475.2, 0.475.4, 0.476.0) ---------
 // What -topng needs to develop the film as its render did instead of at the defaults (DevelopRecord).
 // Two sections, the last before the version trailer and after the light-epoch section, so the builds
 // before them, which read the sections in order and stop, still find theirs; their readers find them
@@ -19831,68 +19968,184 @@ static constexpr char kLightEpochTag[8] = {'F','T','L','S','E','P','O','1'};
 //     DENOISER  the denoisers filmToLinear ran (u32 flags: 1 -denoise's filter, 2 -oidn, 4 OIDN guided
 //               by the camera's albedo and normal; u32 the filter's levels; f64 its luma, chroma,
 //               fireflies and trust; i32 OIDN's quality and device). Written when one ran.
-//     SKY_VIEW  the sky the write drew over the film (addEnvBackground, modes A, B and C; the film
-//               holds the photons alone): i32 width and height, i64 the photons its sums were scaled
-//               to, SkyView's K and K0, u32 1 when a grow mask follows, u32 0, the XYZ sums (float,
-//               three a pixel), then the mask (a byte a pixel). Written when the camera sees a sky.
+//     GUIDEKEY  (0.476.0) the guide files written beside the image (GuideFiles): i32 width and height,
+//               u32 1 when they are clean, u32 0, and their content key (two u64). Written when there
+//               are some.
+//     SKY_FILE  (0.476.0) the sky the write drew over the film (addEnvBackground, modes A, B and C; the
+//               film holds the photons alone): i32 width and height, i64 the photons its sums were scaled
+//               to, and the content key (two u64) of the sums, which are in a sidecar of their own beside
+//               the checkpoint, `<checkpoint>.sky` (saveSkySidecar), rewritten only when they change --
+//               not with every checkpoint, which they would make some 37 % bigger at each -interval.
+//               Written when the camera sees a sky.
+//     SKY_VIEW  (0.475.4; read, no longer written) SKY_FILE's sky with its sums in the entry: i32 width
+//               and height, i64 the photons, SkyView's K and K0, u32 1 when a grow mask follows, u32 0,
+//               the XYZ sums (float, three a pixel), then the mask (a byte a pixel).
+// A sky sidecar is `FTSKY01\n`, then i32 width and height, i64 K and K0, u32 1 when a grow mask follows,
+// u32 0, then the sums and the mask as SKY_VIEW holds them; its key is a ContentHasher's over all of it
+// but the magic (skySidecarKey).
 // FORWARD COMPATIBILITY, the rule every reader here keeps: an entry it does not know it steps over by
 // its length; from an entry longer than it expects it takes the fields it knows (fields are only ever
 // added at an entry's end); a FTTONE01 flag bit it does not know it ignores. So a later build adds to
 // the record without this one misreading it: this one develops with the part it knows.
+// SAFETY, the rule every reader here keeps too: a count the record gives (an entry's length, a size, a
+// pixel count) is held to the bytes left and to the film's size before anything is sized from it, so a
+// damaged or crafted record is said and passed over, never a crash.
 static constexpr char kToneTag[8] = {'F','T','T','O','N','E','0','1'};
 static constexpr std::streamoff kToneSectionBytes = 32;
 static constexpr char kDevelopTag[8] = {'F','T','D','E','V','E','L','1'};
 static constexpr char kDevExposure[8] = {'E','X','P','O','S','U','R','E'};
 static constexpr char kDevDenoiser[8] = {'D','E','N','O','I','S','E','R'};
+static constexpr char kDevGuides[8] = {'G','U','I','D','E','K','E','Y'};
+static constexpr char kDevSkyFile[8] = {'S','K','Y','_','F','I','L','E'};
 static constexpr char kDevSkyView[8] = {'S','K','Y','_','V','I','E','W'};
-static constexpr uint64_t kDevExposureBytes = 24, kDevDenoiserBytes = 48, kDevSkyHeadBytes = 40;
+static constexpr char kSkySidecarMagic[8] = {'F','T','S','K','Y','0','1','\n'};
+static constexpr uint64_t kDevExposureBytes = 24, kDevDenoiserBytes = 48, kDevGuidesBytes = 32,
+                          kDevSkyFileBytes = 32, kDevSkyHeadBytes = 40;
+static constexpr size_t kSkySidecarHeadBytes = 32;
 
-// The denoisers a film went through on its way to its image (filmToLinear), as a checkpoint records
-// them for -topng (DENOISER).
-struct DenoiseRecord {
-    bool            filter = false;       // -denoise's filter (g_denoise), with `params`
-    denoise::Params params;
-    bool            oidn = false;         // -oidn, with `oidnOpts`
-    bool            oidnGuided = false;   // ... guided by the camera's albedo and normal (GuideScope)
-    oidnrt::Options oidnOpts;
-    bool any() const { return filter || oidn; }
+// What a sidecar records of how its film was developed (FTTONE01, FTDEVEL1), as readDevelopRecord finds it.
+struct DevelopRecord {
+    bool           tone = false;       // FTTONE01 was there (0.475.2 on): `t` is the render's
+    FilmTone       t;
+    bool           denoised = false;   // a DENOISER entry was there: `dn` is what the render ran
+    DenoiseRecord  dn;
+    GuideFiles     guides;             // GUIDEKEY: the guide files beside the image (W 0: none)
+    bool           sky = false;        // a sky entry was there and its sums were read: `view`, scaled to
+    SkyView        view;               //   `skyN` photons
+    long long      skyN = 0;
+    std::streamoff start = 0;          // where the record's sections begin (`trailer` when there are none)
+    std::streamoff trailer = 0;        // where the version trailer begins (the file's end without one)
 };
-// The denoisers filmToLinear runs now on a film of W x H: what a write just made went through.
-static DenoiseRecord denoiseInForce(int W, int H) {
-    DenoiseRecord d;
-    d.filter = g_denoise;
-    d.params = g_denoiseParams;
-    d.oidn = g_oidn;
-    d.oidnOpts = g_oidnOpts;
-    if (g_oidn && g_oidnGuides) {
-        const std::shared_ptr<const dguide::Images> g = currentGuide();
-        d.oidnGuided = g && g->W == W && g->H == H;   // oidnApply's own test
+
+// The sky sidecar beside the checkpoint `ckPath`.
+static std::string skySidecarPath(const std::string& ckPath) { return ckPath + ".sky"; }
+// A sky sidecar's header (all of it but the magic) for `v`.
+static std::array<char, kSkySidecarHeadBytes> skySidecarHead(const SkyView& v) {
+    std::array<char, kSkySidecarHeadBytes> h{};
+    const int32_t r[2] = {v.rx, v.ry};
+    const long long k[2] = {v.K, v.K0};
+    const uint32_t g[2] = {v.grow.empty() ? 0u : 1u, 0u};
+    std::memcpy(h.data(), r, sizeof r);
+    std::memcpy(h.data() + 8, k, sizeof k);
+    std::memcpy(h.data() + 24, g, sizeof g);
+    return h;
+}
+// The key a sky sidecar is named by: its bytes after the magic -- `head`, then `v`'s sums and mask.
+static ContentKey skySidecarKey(const std::array<char, kSkySidecarHeadBytes>& head, const SkyView& v) {
+    ContentHasher h("ftsky/1");
+    h.bytes(head.data(), head.size()).bytes(v.sum.data(), v.sum.size() * sizeof(float));
+    if (!v.grow.empty()) h.bytes(v.grow.data(), v.grow.size());
+    return h.key();
+}
+// `view`'s sums into the sidecar beside the checkpoint `ckPath` (skySidecarPath), and their key into
+// `key`: written only when they are not what this process last wrote there (SkyView::savedTo) or that
+// file is gone, so a sky that stops changing -- a pinhole's, summed once from 64 points a pixel; a lens's
+// once its count reaches 4096 -- is written once however often its checkpoint is. False when it could
+// not be written.
+static bool saveSkySidecar(const std::string& ckPath, SkyView& view, ContentKey& key) {
+    const std::string path = skySidecarPath(ckPath);
+    const auto head = skySidecarHead(view);
+    key = skySidecarKey(head, view);
+    const uintmax_t bytes = 8 + head.size() + view.sum.size() * sizeof(float) + view.grow.size();
+    std::error_code ec;
+    if (view.savedTo == path && view.savedKey == key &&
+        std::filesystem::file_size(assetbytes::toPath(path), ec) == bytes && !ec)
+        return true;
+    const bool ok = filereplace::writeReplacing(path, [&](std::ostream& o) -> bool {
+        o.write(kSkySidecarMagic, 8);
+        o.write(head.data(), (std::streamsize)head.size());
+        o.write((const char*)view.sum.data(), (std::streamsize)(view.sum.size() * sizeof(float)));
+        if (!view.grow.empty()) o.write((const char*)view.grow.data(), (std::streamsize)view.grow.size());
+        return (bool)o;
+    });
+    if (ok) { view.savedTo = path; view.savedKey = key; }
+    return ok;
+}
+// A sky record's sums for a film of W x H (W, H > 0) -- `rx` x `ry`, K and K0, and a grow mask when `grow`,
+// as SKY_VIEW and a sky sidecar hold them -- read from `in`, where `left` bytes of the record remain, into
+// `view`. The size is held to the film's and the sums to the bytes left before anything is sized. False,
+// `view` untouched and `why` saying why, when they cannot be read.
+static bool readSkySums(std::istream& in, uint64_t left, int W, int H, int32_t rx, int32_t ry, long long K,
+                        long long K0, bool grow, SkyView& view, std::string& why) {
+    if (rx != W || ry != H) {
+        why = "is " + std::to_string(rx) + "x" + std::to_string(ry) + ", the film " + std::to_string(W) + "x" +
+              std::to_string(H);
+        return false;
     }
-    return d;
+    if (!(K0 > 0 && K0 <= K)) { why = "has sample counts no sky has"; return false; }
+    const uint64_t px = (uint64_t)W * (uint64_t)H;   // the film's, which is allocated: no overflow below
+    if (left < px * 12 + (grow ? px : 0)) { why = "is shorter than its sums"; return false; }
+    SkyView v;
+    v.rx = rx; v.ry = ry; v.K = K; v.K0 = K0;
+    v.sum.resize((size_t)px * 3);
+    in.read((char*)v.sum.data(), (std::streamsize)(px * 12));
+    if (grow) {
+        v.grow.resize((size_t)px);
+        in.read((char*)v.grow.data(), (std::streamsize)px);
+    }
+    if (!in) { why = "cannot be read"; return false; }
+    view = std::move(v);
+    return true;
+}
+// The sums of the sky sidecar beside the checkpoint `ckPath`, for a film of W x H, into `view` when their
+// key is `key`: false, `view` untouched and `why` saying why, when it is missing, damaged, or not the sky the
+// checkpoint was written with.
+static bool readSkySidecar(const std::string& ckPath, int W, int H, const ContentKey& key, SkyView& view,
+                           std::string& why) {
+    const std::string path = skySidecarPath(ckPath);
+    std::ifstream in(assetbytes::toPath(path), std::ios::binary | std::ios::ate);
+    if (!in) { why = path + " is missing"; return false; }
+    const std::streamoff size = in.tellg();
+    in.seekg(0);
+    char magic[8] = {0};
+    std::array<char, kSkySidecarHeadBytes> head{};
+    in.read(magic, 8);
+    in.read(head.data(), (std::streamsize)head.size());
+    if (!in || size < (std::streamoff)(8 + head.size()) || std::memcmp(magic, kSkySidecarMagic, 8) != 0) {
+        why = path + " is not a sky sidecar";
+        return false;
+    }
+    int32_t r[2];
+    long long k[2];
+    uint32_t g[2];
+    std::memcpy(r, head.data(), sizeof r);
+    std::memcpy(k, head.data() + 8, sizeof k);
+    std::memcpy(g, head.data() + 24, sizeof g);
+    SkyView v;
+    std::string w;
+    if (!readSkySums(in, (uint64_t)(size - 8 - (std::streamoff)head.size()), W, H, r[0], r[1], k[0], k[1],
+                     (g[0] & 1u) != 0, v, w)) {
+        why = path + " " + w;
+        return false;
+    }
+    if (!(skySidecarKey(head, v) == key)) {
+        why = path + " is not the sky the checkpoint was written with (a later render's?)";
+        return false;
+    }
+    v.savedTo = path;
+    v.savedKey = key;
+    view = std::move(v);
+    return true;
 }
 
-// What a sidecar records of how its film was developed (FTTONE01, FTDEVEL1).
-struct DevelopRecord {
-    bool          tone = false;       // FTTONE01 was there (0.475.2 on): `t` is the render's
-    FilmTone      t;
-    bool          denoised = false;   // a DENOISER entry was there: `dn` is what the render ran
-    DenoiseRecord dn;
-    bool          sky = false;        // a SKY_VIEW entry was there: `view`, scaled to `skyN` photons
-    SkyView       view;
-    long long     skyN = 0;
+// A SKY_FILE entry's say: the film's size, the photons the sums are scaled to, and the sky sidecar's key.
+struct SkyFileRef {
+    int32_t    rx = 0, ry = 0;
+    long long  skyN = 0;
+    ContentKey key;
 };
 
 // The record's sections, FTDEVEL1 (when it holds an entry) and FTTONE01, at `o`, which the version
-// trailer follows. `tone` is the image's (recordedTone), `dn` its denoisers, `sky` (null: none) the sky
-// its write drew, scaled to `skyN` photons.
-static void writeDevelopSections(std::ostream& o, const FilmTone& tone, const DenoiseRecord& dn,
-                                 const SkyView* sky, long long skyN) {
+// trailer follows. `dev` is how the image was developed (writeFilm's), `guides` the guide files beside it
+// (W 0: none), `sky` (null: none) the sky its write drew, its sums saved beside the checkpoint.
+static void writeDevelopSections(std::ostream& o, const Developed& dev, const GuideFiles& guides,
+                                 const SkyFileRef* sky) {
+    const FilmTone& tone = dev.tone;
+    const DenoiseRecord& dn = dev.dn;
     const bool exposure = tone.camEq != 1.0 || tone.anchor > 0.0;
-    const uint64_t px = sky ? (uint64_t)sky->rx * (uint64_t)sky->ry : 0;
-    const bool grow = sky && !sky->grow.empty();
-    const uint64_t skyBytes = kDevSkyHeadBytes + px * 12 + (grow ? px : 0);
+    const bool guided = guides.W > 0;
     const uint64_t total = (exposure ? 16 + kDevExposureBytes : 0) + (dn.any() ? 16 + kDevDenoiserBytes : 0) +
-                           (sky ? 16 + skyBytes : 0);
+                           (guided ? 16 + kDevGuidesBytes : 0) + (sky ? 16 + kDevSkyFileBytes : 0);
     const auto head = [&](const char* tag, uint64_t n) { o.write(tag, 8); o.write((const char*)&n, 8); };
     if (exposure) {
         head(kDevExposure, kDevExposureBytes);
@@ -19909,16 +20162,22 @@ static void writeDevelopSections(std::ostream& o, const FilmTone& tone, const De
         o.write((const char*)p, sizeof p);
         o.write((const char*)q, sizeof q);
     }
+    if (guided) {
+        head(kDevGuides, kDevGuidesBytes);
+        const int32_t s[2] = {guides.W, guides.H};
+        const uint32_t f[2] = {guides.clean ? 1u : 0u, 0u};
+        const uint64_t k[2] = {guides.key.lo, guides.key.hi};
+        o.write((const char*)s, sizeof s);
+        o.write((const char*)f, sizeof f);
+        o.write((const char*)k, sizeof k);
+    }
     if (sky) {
-        head(kDevSkyView, skyBytes);
+        head(kDevSkyFile, kDevSkyFileBytes);
         const int32_t r[2] = {sky->rx, sky->ry};
-        const long long n[3] = {skyN, sky->K, sky->K0};
-        const uint32_t g[2] = {grow ? 1u : 0u, 0u};
+        const uint64_t k[2] = {sky->key.lo, sky->key.hi};
         o.write((const char*)r, sizeof r);
-        o.write((const char*)n, sizeof n);
-        o.write((const char*)g, sizeof g);
-        o.write((const char*)sky->sum.data(), (std::streamsize)(px * 12));
-        if (grow) o.write((const char*)sky->grow.data(), (std::streamsize)px);
+        o.write((const char*)&sky->skyN, 8);
+        o.write((const char*)k, sizeof k);
     }
     if (total) { o.write((const char*)&total, 8); o.write(kDevelopTag, 8); }
     // FTTONE01: the whole compensation, so a build that knows no EXPOSURE entry develops it right.
@@ -19930,12 +20189,14 @@ static void writeDevelopSections(std::ostream& o, const FilmTone& tone, const De
     o.write((const char*)&flags, 8);
 }
 
-// The record of the sidecar `in` (`size` bytes), into `r`: false, `r` the defaults, when it has none (a
-// sidecar written before 0.475.2) or its tone holds no knee a render could have used. An entry that
-// cannot be read is said and passed over.
-static bool readDevelopRecord(std::istream& in, std::streamoff size, DevelopRecord& r) {
+// The record of the checkpoint `in` (`size` bytes, the file `ckPath`, of a film of W x H), into `r`: false,
+// `r` the defaults (its `start` and `trailer` aside), when it has none (a sidecar written before 0.475.2) or
+// its tone holds no knee a render could have used. An entry that cannot be read is said and passed over.
+static bool readDevelopRecord(std::istream& in, std::streamoff size, const std::string& ckPath, int W, int H,
+                              DevelopRecord& r) {
     r = DevelopRecord{};
-    const std::streamoff at = trailerStart(in, size) - kToneSectionBytes;
+    r.trailer = r.start = trailerStart(in, size);
+    const std::streamoff at = r.trailer - kToneSectionBytes;
     if (at < 0) return false;
     char tag[8] = {0};
     double comp = 0.0, knee = 0.0;
@@ -19955,6 +20216,7 @@ static bool readDevelopRecord(std::istream& in, std::streamoff size, DevelopReco
                              "build's?): it develops with the ones it does\n", (unsigned long long)flags);
     r.tone = true;
     r.t = FilmTone{comp, knee, (flags & 1u) != 0};
+    r.start = at;
     // The container, if one sits just before.
     if (at < 16) { in.clear(); return true; }
     uint64_t total = 0;
@@ -19964,22 +20226,23 @@ static bool readDevelopRecord(std::istream& in, std::streamoff size, DevelopReco
     if (!in || std::memcmp(tag, kDevelopTag, 8) != 0 || total > (uint64_t)(at - 16)) { in.clear(); return true; }
     const std::streamoff end = at - 16;
     std::streamoff pos = end - (std::streamoff)total;
-    const auto said = [](const char* what) {
-        std::fprintf(stderr, "[topng] the develop record's %s entry cannot be read: passed over\n", what);
+    r.start = pos;
+    const auto said = [](const std::string& what) {
+        std::fprintf(stderr, "[topng] the develop record's %s: passed over\n", what.c_str());
     };
     while (pos + 16 <= end) {
         uint64_t n = 0;
         in.seekg(pos);
         in.read(tag, 8);
         in.read((char*)&n, 8);
-        if (!in || n > (uint64_t)(end - pos - 16)) { said("last"); break; }
+        if (!in || n > (uint64_t)(end - pos - 16)) { said("last entry runs past its end"); break; }
         const std::streamoff body = pos + 16;
         pos = body + (std::streamoff)n;
         if (!std::memcmp(tag, kDevExposure, 8) && n >= kDevExposureBytes) {
             double v[3] = {0, 0, 0};
             in.read((char*)v, sizeof v);
             if (!in || !std::isfinite(v[0]) || !(v[1] > 0.0) || !std::isfinite(v[1]) ||
-                !(v[2] >= 0.0) || !std::isfinite(v[2])) { said("EXPOSURE"); continue; }
+                !(v[2] >= 0.0) || !std::isfinite(v[2])) { said("EXPOSURE entry cannot be read"); continue; }
             r.t.expComp = v[0]; r.t.camEq = v[1]; r.t.anchor = v[2];
         } else if (!std::memcmp(tag, kDevDenoiser, 8) && n >= kDevDenoiserBytes) {
             uint32_t w[2] = {0, 0};
@@ -19994,7 +20257,7 @@ static bool readDevelopRecord(std::istream& in, std::streamoff size, DevelopReco
                              q[1] == (int32_t)oidnrt::Device::Cuda;
             bool ok = !!in && qOk && dOk && w[1] >= 1 && w[1] <= 8;
             for (double x : p) ok = ok && std::isfinite(x) && x >= 0.0;
-            if (!ok) { said("DENOISER"); continue; }
+            if (!ok) { said("DENOISER entry cannot be read"); continue; }
             r.denoised = true;
             r.dn.filter = (w[0] & 1u) != 0;
             r.dn.oidn = (w[0] & 2u) != 0;
@@ -20004,6 +20267,31 @@ static bool readDevelopRecord(std::istream& in, std::streamoff size, DevelopReco
             r.dn.params.fireflies = p[2]; r.dn.params.trust = p[3];
             r.dn.oidnOpts.quality = (oidnrt::Quality)q[0];
             r.dn.oidnOpts.device = (oidnrt::Device)q[1];
+        } else if (!std::memcmp(tag, kDevGuides, 8) && n >= kDevGuidesBytes) {
+            int32_t s[2] = {0, 0};
+            uint32_t f[2] = {0, 0};
+            uint64_t k[2] = {0, 0};
+            in.read((char*)s, sizeof s);
+            in.read((char*)f, sizeof f);
+            in.read((char*)k, sizeof k);
+            if (!in || s[0] != W || s[1] != H) { said("GUIDEKEY entry is not this film's"); continue; }
+            r.guides = GuideFiles{s[0], s[1], (f[0] & 1u) != 0, ContentKey{k[0], k[1]}};
+        } else if (!std::memcmp(tag, kDevSkyFile, 8) && n >= kDevSkyFileBytes) {
+            int32_t rr[2] = {0, 0};
+            long long skyN = 0;
+            uint64_t k[2] = {0, 0};
+            in.read((char*)rr, sizeof rr);
+            in.read((char*)&skyN, 8);
+            in.read((char*)k, sizeof k);
+            std::string why;
+            if (!in || skyN < 0 || rr[0] != W || rr[1] != H) { said("SKY_FILE entry is not this film's"); continue; }
+            if (!readSkySidecar(ckPath, W, H, ContentKey{k[0], k[1]}, r.view, why)) {
+                std::fprintf(stderr, "[topng] the render's sky: %s, so it is developed without the sky\n",
+                             why.c_str());
+                continue;
+            }
+            r.skyN = skyN;
+            r.sky = true;
         } else if (!std::memcmp(tag, kDevSkyView, 8) && n >= kDevSkyHeadBytes) {
             int32_t rr[2] = {0, 0};
             long long nn[3] = {0, 0, 0};
@@ -20011,20 +20299,14 @@ static bool readDevelopRecord(std::istream& in, std::streamoff size, DevelopReco
             in.read((char*)rr, sizeof rr);
             in.read((char*)nn, sizeof nn);
             in.read((char*)g, sizeof g);
-            const uint64_t px = (rr[0] > 0 && rr[1] > 0) ? (uint64_t)rr[0] * (uint64_t)rr[1] : 0;
-            const bool grow = (g[0] & 1u) != 0;
-            if (!in || px == 0 || nn[0] < 0 || nn[1] <= 0 || nn[2] < 0 ||
-                n < kDevSkyHeadBytes + px * 12 + (grow ? px : 0)) { said("SKY_VIEW"); continue; }
-            r.view.rx = rr[0]; r.view.ry = rr[1];
-            r.view.K = nn[1]; r.view.K0 = nn[2];
-            r.skyN = nn[0];
-            r.view.sum.resize((size_t)px * 3);
-            in.read((char*)r.view.sum.data(), (std::streamsize)(px * 12));
-            if (grow) {
-                r.view.grow.resize((size_t)px);
-                in.read((char*)r.view.grow.data(), (std::streamsize)px);
+            std::string why = "cannot be read";
+            if (!in || nn[0] < 0 ||
+                !readSkySums(in, n - kDevSkyHeadBytes, W, H, rr[0], rr[1], nn[1], nn[2], (g[0] & 1u) != 0, r.view,
+                             why)) {
+                said("SKY_VIEW entry " + why);
+                continue;
             }
-            if (!in) { r.view = SkyView{}; said("SKY_VIEW"); continue; }
+            r.skyN = nn[0];
             r.sky = true;
         }
         // Any other tag, or a known one shorter than this build reads: a later build's, passed over.
@@ -20094,13 +20376,29 @@ static std::string pathWithSuffix(const std::string& path, const char* suffix) {
     return path.substr(0, dot) + suffix + path.substr(dot);
 }
 
-// `tone` is the FilmTone the image written beside it was developed with, as a record holds it
-// (writeFilm's `developed`), and `sky` (null: none) the sky that write drew over `c`'s film, scaled to
-// `c.N` photons: both recorded for -topng (writeDevelopSections), with the denoisers in force.
+// `dev` is how the image written beside it was developed (writeFilm's `developed`), and `sky` (null:
+// none) the sky that write drew over `c`'s film, scaled to `c.N` photons: both recorded for -topng
+// (writeDevelopSections), the sky's sums in their own sidecar (saveSkySidecar, which writes them only
+// when they changed), with the guide files GuideScope wrote beside the image (currentGuideFiles). A sky
+// sidecar the new checkpoint does not name is removed once it is written, as a stale tone note is.
 static bool writeCheckpoint(const std::string& outPath, const Checkpoint& c,
-                            uint64_t guard, char mode, const FilmTone& tone,
-                            const SkyView* sky = nullptr) {
-    return filereplace::writeReplacing(checkpointPath(outPath), [&](std::ostream& o) -> bool {
+                            uint64_t guard, char mode, const Developed& dev,
+                            SkyView* sky = nullptr) {
+    const std::string ck = checkpointPath(outPath);
+    SkyFileRef skyRef;
+    bool skyKept = false;
+    if (sky) {
+        skyKept = saveSkySidecar(ck, *sky, skyRef.key);
+        if (skyKept) {
+            skyRef.rx = sky->rx; skyRef.ry = sky->ry; skyRef.skyN = c.N;
+        } else {
+            std::fprintf(stderr, "[checkpoint] could not write %s: the checkpoint records no sky, so -topng "
+                                 "develops it without one\n", skySidecarPath(ck).c_str());
+        }
+    }
+    GuideFiles guides = currentGuideFiles();
+    if (guides.W != c.film.resX || guides.H != c.film.resY) guides = GuideFiles{};
+    const bool ok = filereplace::writeReplacing(ck, [&](std::ostream& o) -> bool {
         const char magic[8] = {'F','T','B','U','F','0','1','\n'};
         int32_t rx = c.film.resX, ry = c.film.resY, m = (int32_t)(unsigned char)mode;
         o.write(magic, 8);
@@ -20114,10 +20412,59 @@ static bool writeCheckpoint(const std::string& outPath, const Checkpoint& c,
         o.write((const char*)c.film.hits.data(), c.film.hits.size() * sizeof(double));
         if (!writeRadCacheSection(o)) return false;
         writeLightEpochSection(o, c.lightEpochs);
-        writeDevelopSections(o, tone, denoiseInForce(rx, ry), sky, c.N);
+        writeDevelopSections(o, dev, guides, skyKept ? &skyRef : nullptr);
         writeVersionTrailer(o);
         return (bool)o;
     });
+    if (ok && !skyKept) {
+        std::error_code ec;
+        std::filesystem::remove(assetbytes::toPath(skySidecarPath(ck)), ec);
+    }
+    return ok;
+}
+
+// The checkpoint `ckPath`, its record `rec` (readDevelopRecord's) replaced by `dev` -- how its image was just
+// developed again -- with the guides and the sky `rec` names kept: what -topng does when it writes over the
+// checkpoint's own image, so the record goes on describing the image on disk. Everything before the record
+// (the film and the sections after it) and the version trailer after it (the build that rendered the film)
+// are copied as they are; the sky's sums stay in their sidecar (saveSkySidecar names the same file, or writes
+// one for a 0.475.4 checkpoint's SKY_VIEW). Through filereplace, so a failure leaves the checkpoint as it was.
+static bool rewriteDevelopRecord(const std::string& ckPath, DevelopRecord& rec, const Developed& dev) {
+    std::string tail;   // the trailer, held before anything is written: filereplace may write in place
+    std::streamoff size = 0;
+    {
+        std::ifstream in(assetbytes::toPath(ckPath), std::ios::binary | std::ios::ate);
+        if (!in) return false;
+        size = (std::streamoff)in.tellg();
+        if (rec.start < 0 || rec.start > rec.trailer || rec.trailer > size) return false;
+        tail.resize((size_t)(size - rec.trailer));
+        in.seekg(rec.trailer);
+        in.read(tail.data(), (std::streamsize)tail.size());
+        if (!in) return false;
+    }
+    SkyFileRef sky;
+    if (rec.sky) {
+        if (!saveSkySidecar(ckPath, rec.view, sky.key)) return false;
+        sky.rx = rec.view.rx; sky.ry = rec.view.ry; sky.skyN = rec.skyN;
+    }
+    const bool ok = filereplace::writeReplacing(ckPath, [&](std::ostream& o) -> bool {
+        std::ifstream src(assetbytes::toPath(ckPath), std::ios::binary);   // closed before the replace
+        std::vector<char> buf((size_t)1 << 22);
+        for (std::streamoff at = 0; at < rec.start; ) {
+            const std::streamsize n = (std::streamsize)std::min<std::streamoff>(rec.start - at, (std::streamoff)buf.size());
+            if (!src.read(buf.data(), n)) return false;
+            o.write(buf.data(), n);
+            at += n;
+        }
+        writeDevelopSections(o, dev, rec.guides, rec.sky ? &sky : nullptr);
+        o.write(tail.data(), (std::streamsize)tail.size());
+        return (bool)o;
+    });
+    if (ok && !rec.sky) {
+        std::error_code ec;
+        std::filesystem::remove(assetbytes::toPath(skySidecarPath(ckPath)), ec);
+    }
+    return ok;
 }
 
 // Load a checkpoint for resume. Returns false (leaving `c` untouched) if the sidecar
@@ -20330,18 +20677,22 @@ static bool readCompositeCheckpoint(const std::string& outPath, int res, int res
 //     before 0.475.2 records none and is developed at the defaults. A trailing
 //     `-ev <c>` replaces the compensation, which is how you re-develop a finished render
 //     brighter without paying for it again, `-shoulder` the knee, `-exposure-anchor` and
-//     `-remeter` the level, and the denoisers' flags (or `-no-denoise`) the denoisers.
+//     `-remeter` the level, each denoiser flag the part of the recorded denoisers it names,
+//     and `-no-denoise` all of them. Written over the checkpoint's own image, the record is
+//     rewritten to describe the new one.
 //   * .ftsl — NOT handled here (it is a scene, not an image): render it with -in.
 
 // -topng's command line, beyond its input and output (main parses it, convertToPng applies it).
 struct TopngArgs {
-    std::optional<double> ev;     // -ev/-exposure: replaces the compensation asked for (not the aperture factor)
+    std::optional<double> ev;     // -ev/-exposure above 0: replaces the compensation asked for (not the
+                                  //   aperture factor); 0 or below, the recorded one stays
     std::optional<double> knee;   // -shoulder: replaces the knee
     bool anchorGiven = false;     // -exposure-anchor: its level replaces the recorded one
     bool remeter = false;         // -remeter: the frame's own auto-exposure instead of the recorded level
     bool noDenoise = false;       // -no-denoise: none of the denoisers the render ran
-    bool cliFilter = false;       // a -denoise flag was given: its filter replaces the recorded one
-    bool cliOidn = false;         // an -oidn flag was given: its OIDN replaces the recorded one
+    // The -denoise and -oidn flags given, each with its values, in order (main checked them): applied on top
+    // of the recorded denoisers by parseDenoiseFlag / parseOidnFlag, so each replaces only what it names.
+    std::vector<std::string> denoiseFlags;
     std::string guideStem;        // -oidn-guides <stem>: the guides to denoise with
 };
 
@@ -20408,8 +20759,12 @@ static std::string describeDenoisers(const DenoiseRecord& d) {
 // when it starts at 0. Re-developing a directory of .ftbuf checkpoints through one
 // anchor is how a finished but flickering sequence is repaired WITHOUT re-rendering —
 // the checkpoints still hold the raw linear film, so only the tone map has to be redone.
-// Returns the exit code: 0, 1 when it cannot read the input or write the PNG, 2 when the denoiser the
-// development needs cannot run.
+// Written over the checkpoint's own image (`<out>.ftbuf` is the input), the record goes on describing
+// what is on disk: the checkpoint's record is rewritten with how this image was developed
+// (rewriteDevelopRecord), and a -hdr PFM the render left beside the image is rewritten with its tone
+// note, so a later -topng, -denoise-shot or grade_hdr.py with no flags develops this image again.
+// Returns the exit code: 0, 1 when it cannot read the input or write the PNG (or that record), 2 when
+// the denoiser the development needs cannot run or the guides named cannot be read.
 static int convertToPng(const std::string& inPath, const std::string& outPath, const TopngArgs& args,
                         double* lockAnchor = nullptr) {
     if (endsWithCI(inPath, ".ppm")) {
@@ -20425,7 +20780,7 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
         return 0;
     }
     if (endsWithCI(inPath, ".ftbuf")) {
-        std::ifstream in(inPath, std::ios::binary);
+        std::ifstream in(assetbytes::toPath(inPath), std::ios::binary);
         if (!in) { std::fprintf(stderr, "error: cannot open %s\n", inPath.c_str()); return 1; }
         char magic[8]; in.read(magic, 8);
         if (!in || std::memcmp(magic, "FTBUF01\n", 8) != 0) {
@@ -20442,6 +20797,13 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
             std::fprintf(stderr, "error: %s header malformed\n", inPath.c_str());
             return 1;
         }
+        // The film the header promises, held to the bytes there before it is sized.
+        const uint64_t px = (uint64_t)rx * (uint64_t)ry;
+        if (px > (uint64_t(1) << 40) ||
+            !checkpointHasBytes(in, (std::streamoff)(px * (sizeof(Vec3) + sizeof(double))))) {
+            std::fprintf(stderr, "error: %s truncated\n", inPath.c_str());
+            return 1;
+        }
         Film f; f.resX = rx; f.resY = ry; f.alloc();
         in.read((char*)f.xyz.data(),  (std::streamsize)(f.xyz.size()  * sizeof(Vec3)));
         in.read((char*)f.hits.data(), (std::streamsize)(f.hits.size() * sizeof(double)));
@@ -20450,7 +20812,8 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
         // of its part.
         in.seekg(0, std::ios::end);
         DevelopRecord rec;
-        readDevelopRecord(in, (std::streamoff)in.tellg(), rec);
+        readDevelopRecord(in, (std::streamoff)in.tellg(), inPath, rx, ry, rec);
+        in.close();                                // rewriteDevelopRecord may replace the file
         FilmTone tone = rec.t;
         const bool cliTone = args.ev || args.knee || args.anchorGiven || args.remeter;
         if (rec.tone && !tone.plain()) {
@@ -20473,76 +20836,110 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
             std::printf("[topng] -exposure-anchor is not used: the render's exposure is absolute, "
                         "a fixed gain\n");
         // The sky the render's write drew over the film, which the checkpoint holds without it.
-        if (rec.sky) {
-            if (rec.view.rx != rx || rec.view.ry != ry) {
-                std::fprintf(stderr, "[topng] the record's sky is %dx%d, the film %dx%d: developed without "
-                                     "it\n", rec.view.rx, rec.view.ry, rx, ry);
-            } else {
-                addSkyView(f, rec.view, rec.skyN);
-            }
+        if (rec.sky) addSkyView(f, rec.view, rec.skyN);
+        // The denoisers: the render's (none with -no-denoise), then the command line's flags on top of them,
+        // each replacing the part it names -- `-oidn-device cpu` the device and not the recorded quality,
+        // `-fireflies 3` the clamp and not the recorded chroma. main checked the flags already.
+        g_denoise = false; g_denoiseParams = denoise::Params{};
+        g_oidn = false; g_oidnGuides = true; g_oidnOpts = oidnrt::Options{};
+        const bool recorded = rec.denoised && !args.noDenoise;
+        if (recorded) {
+            g_denoise = rec.dn.filter;
+            g_denoiseParams = rec.dn.params;
+            if (rec.dn.oidn) { g_oidn = true; g_oidnGuides = rec.dn.oidnGuided; g_oidnOpts = rec.dn.oidnOpts; }
         }
-        // The denoisers: the render's, each unless the command line names its own, none with -no-denoise.
-        if (rec.denoised && !args.noDenoise) {
+        if (!args.denoiseFlags.empty()) {
+            std::vector<char*> av;
+            for (const std::string& s : args.denoiseFlags) av.push_back(const_cast<char*>(s.c_str()));
+            const int ac = (int)av.size();
+            for (int i = 0; i < ac; ++i)
+                if (!parseDenoiseFlag(ac, av.data(), i) && parseOidnFlag(ac, av.data(), i) != 1) return 2;
+        }
+        if (!args.guideStem.empty()) { g_oidn = true; g_oidnGuides = true; }
+        const bool lensMode = m == 'A' || m == 'C';
+        if (g_oidn && g_oidnGuides && lensMode && args.guideStem.empty()) {
+            std::printf("[oidn] mode %c images through the finite lens, so it is denoised without guides\n", (char)m);
+            g_oidnGuides = false;
+        }
+        if (rec.denoised)
             std::printf("[topng] the render denoised it: %s%s\n", describeDenoisers(rec.dn).c_str(),
-                        (args.cliFilter || args.cliOidn) ? " (the command line replaces its part)" : "");
-            if (!args.cliFilter) { g_denoise = rec.dn.filter; g_denoiseParams = rec.dn.params; }
-            if (!args.cliOidn && rec.dn.oidn) {
-                g_oidn = true;
-                g_oidnGuides = rec.dn.oidnGuided || !args.guideStem.empty();
-                g_oidnOpts = rec.dn.oidnOpts;
-            }
-        } else if (rec.denoised) {
-            std::printf("[topng] -no-denoise: not the render's %s\n", describeDenoisers(rec.dn).c_str());
+                        args.noDenoise ? " (-no-denoise: not these)" : "");
+        if (!args.denoiseFlags.empty() || !args.guideStem.empty()) {
+            DenoiseRecord now;
+            now.filter = g_denoise; now.params = g_denoiseParams;
+            now.oidn = g_oidn; now.oidnGuided = g_oidn && g_oidnGuides; now.oidnOpts = g_oidnOpts;
+            std::printf("[topng] denoising with %s (the command line's flags on %s)\n",
+                        now.any() ? describeDenoisers(now).c_str() : "nothing",
+                        recorded ? "the render's" : "the defaults");
         }
         if (g_oidn && !oidnStartup()) return 2;
+        const std::string image = inPath.substr(0, inPath.size() - 6);   // the checkpoint's own image
         if (g_oidn && g_oidnGuides) {
-            // The guides: -oidn-guides', else the ones the render saved beside its image
-            // (-oidn-write-guides, -write-aovs), whose stem the checkpoint's own is.
-            std::string stem = args.guideStem;
-            const bool recorded = rec.denoised && rec.dn.oidnGuided && !args.noDenoise;   // its OIDN was guided
-            if (stem.empty()) {
-                const std::string img = inPath.substr(0, inPath.size() - 6);
-                const std::string guess = pfmPathFor(img).substr(0, pfmPathFor(img).size() - 4);
+            // Guides: -oidn-guides', else the ones the render wrote beside its image, if the record names them
+            // (GUIDEKEY) and they are still those -- a later render to the same -o, or a damaged file, leaves
+            // others there -- else none. The render's OIDN, where it was guided, was guided by these: GuideScope
+            // writes the set it publishes.
+            const bool renderGuided = recorded && rec.dn.oidn && rec.dn.oidnGuided;
+            const char* notRender = renderGuided ? ", so the image will not be the render's" : "";
+            std::string err;
+            std::shared_ptr<dguide::Images> gd;
+            if (!args.guideStem.empty()) {
+                gd = readGuideFiles(args.guideStem, err);
+                if (!gd) { std::fprintf(stderr, "error: -oidn-guides: %s\n", err.c_str()); return 2; }
+                // Deterministic, as -oidn-write-guides writes them, unless the render left the marker
+                // GuideScope writes for guides that were not (a physical lens's pupil).
                 std::error_code ec;
-                if (std::filesystem::exists(assetbytes::toPath(guess + ".albedo.pfm"), ec) &&
-                    std::filesystem::exists(assetbytes::toPath(guess + ".normal.pfm"), ec))
-                    stem = guess;
-            }
-            if (!stem.empty()) {
-                auto gd = std::make_shared<dguide::Images>();
-                int wa = 0, ha = 0, wn = 0, hn = 0;
-                std::string gerr;
-                if (!readPfm(stem + ".albedo.pfm", wa, ha, gd->albedo, gerr) ||
-                    !readPfm(stem + ".normal.pfm", wn, hn, gd->normal, gerr)) {
-                    std::fprintf(stderr, "error: -oidn-guides: %s\n", gerr.c_str());
-                    return 2;
+                gd->clean = !std::filesystem::exists(assetbytes::toPath(args.guideStem + ".guides-noisy.txt"), ec);
+                if (lensMode)
+                    std::fprintf(stderr, "warning: -oidn-guides: a mode %c render images through the finite lens and "
+                                         "is denoised without guides, which are a pinhole's\n", (char)m);
+                else if (renderGuided && rec.guides.W > 0 && !(gd->key == rec.guides.key))
+                    std::fprintf(stderr, "warning: -oidn-guides: %s.albedo/.normal.pfm are not the guides the "
+                                         "render used%s\n", args.guideStem.c_str(), notRender);
+            } else if (rec.guides.W > 0) {
+                const std::string stem = sidecarStemFor(image);
+                gd = readGuideFiles(stem, err);
+                if (gd && !(gd->key == rec.guides.key)) {
+                    err = stem + ".albedo/.normal.pfm are not the guides the render wrote (a later render's?)";
+                    gd = nullptr;
                 }
-                if (wa != wn || ha != hn) {
-                    std::fprintf(stderr, "error: -oidn-guides: %s.albedo.pfm is %dx%d but .normal.pfm "
-                                         "is %dx%d\n", stem.c_str(), wa, ha, wn, hn);
-                    return 2;
+                if (gd) {
+                    gd->clean = rec.guides.clean;
+                    std::printf("[oidn] guided by the guides the render saved, %s.albedo/.normal.pfm\n", stem.c_str());
+                } else {
+                    std::fprintf(stderr, "warning: %s: denoising the colour alone%s\n", err.c_str(), notRender);
                 }
-                gd->W = wa; gd->H = ha;
-                // Deterministic, as -oidn-write-guides writes them, unless the render left the
-                // marker GuideScope writes for guides that were not (a physical lens's pupil).
-                gd->clean = !std::filesystem::exists(stem + ".guides-noisy.txt");
-                dguide::seal(*gd);
-                setGuide(std::move(gd));
-                if (args.guideStem.empty())
-                    std::printf("[oidn] guided by the guides the render saved, %s.albedo/.normal.pfm\n",
-                                stem.c_str());
-            } else if (recorded) {
-                std::printf("[oidn] the render's OIDN was guided by its camera's albedo and normal, which it "
-                            "did not save (-oidn-write-guides) and -topng cannot render: denoising the colour "
-                            "alone, so the image will not be the render's\n");
+            } else if (renderGuided) {
+                std::fprintf(stderr, "warning: the render's OIDN was guided by its camera's albedo and normal, and "
+                                     "its checkpoint names no guides it saved beside the image (-oidn-write-guides; "
+                                     "one written before 0.476.0 names none): denoising the colour alone%s "
+                                     "(-oidn-guides <stem> names guides to use)\n", notRender);
             } else {
-                std::printf("[oidn] -topng has no camera to render guides from: denoising the colour "
-                            "alone (pass -oidn-guides <stem> for a render's saved guides)\n");
+                std::printf("[oidn] -topng has no camera to render guides from, and the render saved none: "
+                            "denoising the colour alone (-oidn-guides <stem> names guides to use)\n");
             }
+            if (gd) setGuide(std::move(gd));
+        }
+        // Over the checkpoint's own image: the PFM the render left beside it, and its note, are rewritten too.
+        const bool own = samePath(checkpointPath(outPath), inPath);
+        if (own) {
+            std::error_code ec;
+            if (std::filesystem::exists(assetbytes::toPath(pfmPathFor(outPath)), ec)) g_writeHdr = true;
         }
         // writeFilm prints the "wrote <out> ..." line, including the comp when != 1.
-        return writeFilm(outPath.c_str(), f, (double)std::max<long long>(Nph, 1), tone,
-                         /*quiet*/false, lockAnchor) ? 0 : 1;
+        Developed dev;
+        if (!writeFilm(outPath.c_str(), f, (double)std::max<long long>(Nph, 1), tone,
+                       /*quiet*/false, lockAnchor, nullptr, &dev))
+            return 1;
+        if (own) {
+            if (!rewriteDevelopRecord(inPath, rec, dev)) {
+                std::fprintf(stderr, "error: could not rewrite %s's record of how its image was developed: it "
+                                     "still describes the image before this one\n", inPath.c_str());
+                return 1;
+            }
+            std::printf("[topng] %s records how %s is now developed\n", inPath.c_str(), outPath.c_str());
+        }
+        return 0;
     }
     std::fprintf(stderr,
         "error: -topng converts .ppm and .ftbuf inputs; got '%s'.\n"
@@ -21202,7 +21599,7 @@ static int runSppProgressive(
             if (wantSave) {
                 // The converged/stopping frame owns the exposure anchor; intermediate frames
                 // auto-expose independently (they only refine, never lock the anchor).
-                FilmTone developed;
+                Developed developed;
                 writeOk = writeFilm(outPath.c_str(), *shown, (double)totalSpp, tone,
                                     /*quiet*/preview, done ? exposureAnchor : nullptr,
                                     wantWin ? &shownLin : nullptr, &developed);
@@ -24326,7 +24723,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     auto writeOut = [&](bool announceCheckpoint, bool quiet = false, bool useAnchor = true) {
         Film disp = acc.film;                        // display copy (+ direct sky view)
         const bool drewSky = useCamera && !forwardCatch && addEnvBackground(disp, scene, cam, acc.N, sky);
-        FilmTone developed;
+        Developed developed;
         writeOk = writeFilm(outPath.c_str(), disp, (double)acc.N, tone, quiet,
                   useAnchor ? exposureAnchor : nullptr, nullptr, &developed);
         if (wantCheckpoint) {
@@ -25404,16 +25801,13 @@ static int run(int argc, char** argv) {
         std::string convAnchorArg;
         for (int i = 4; i < argc; ++i) {
             if ((!std::strcmp(argv[i], "-exposure") || !std::strcmp(argv[i], "-ev")) && i + 1 < argc) {
-                // Checked as -shoulder is: a typo must not quietly become no compensation at all.
-                const char* s = argv[++i];
-                char* end = nullptr;
-                const double v = std::strtod(s, &end);
-                if (end == s || *end != '\0' || !(v > 0.0) || !std::isfinite(v)) {
-                    std::fprintf(stderr, "error: -topng: %s takes a compensation above 0 (2 is a stop "
-                                         "brighter, 1 none) -- not '%s'\n", argv[i - 1], s);
-                    return 2;
-                }
-                targs.ev = v;
+                // The render's parser and meaning: a typo is an error, 0 or below the recorded compensation
+                // (the render's own), so a render's flags can be handed on as they are.
+                const std::string flag = std::string("-topng: ") + argv[i];
+                double v = 0.0;
+                if (!parseCompArg(flag.c_str(), argv[++i], v)) return 2;
+                if (v > 0.0) targs.ev = v;
+                else         targs.ev.reset();
             }
             else if (!std::strcmp(argv[i], "-shoulder") && i + 1 < argc) {
                 double k = 0.0;
@@ -25432,14 +25826,15 @@ static int run(int argc, char** argv) {
                 // The guides a render saved with -oidn-write-guides (<stem>.albedo.pfm,
                 // <stem>.normal.pfm). There is no camera here to render them from.
                 targs.guideStem = argv[++i];
-                g_oidn = true;
             }
             else if (!std::strcmp(argv[i], "-hdr"))   // the developed linear image as a PFM too
                 g_writeHdr = true;
-            else if (parseDenoiseFlag(argc, argv, i)) targs.cliFilter = true;
-            else if (const int ro = parseOidnFlag(argc, argv, i); ro != 0) {
+            else if (const int at = i, ro = parseDenoiseFlag(argc, argv, i) ? 1 : parseOidnFlag(argc, argv, i);
+                     ro != 0) {
+                // Checked here, so a bad value is refused (and said) before anything is read; convertToPng
+                // applies them again on top of the recorded denoisers.
                 if (ro < 0) return 2;
-                if (std::strcmp(argv[i], "-write-aovs") != 0) targs.cliOidn = true;
+                for (int k = at; k <= i; ++k) targs.denoiseFlags.push_back(argv[k]);
             }
             else {
                 std::fprintf(stderr, "error: -topng: '%s' is not one of its flags, or its value is "
@@ -25457,7 +25852,7 @@ static int run(int argc, char** argv) {
                                      "it only applies to a .ftbuf's linear film\n", flag);
             };
             if (g_denoise)          ignored("-denoise");
-            if (g_oidn)             ignored("-oidn");
+            if (g_oidn || !targs.guideStem.empty()) ignored("-oidn");
             if (targs.ev)           ignored("-ev");
             if (targs.knee)         ignored("-shoulder");
             if (targs.anchorGiven)  ignored("-exposure-anchor");
@@ -26358,7 +26753,10 @@ static int run(int argc, char** argv) {
         // every CPU forward tracer via Renderer::heroSplit's default initialiser, so it
         // needs no plumbing through the renderer entry points (see hero.h).
         else if (!std::strcmp(argv[i], "-herosplit")) hero::gSplit = true;
-        else if ((!std::strcmp(argv[i], "-exposure") || !std::strcmp(argv[i], "-ev")) && i + 1 < argc) exposureCli = std::atof(argv[++i]);
+        else if ((!std::strcmp(argv[i], "-exposure") || !std::strcmp(argv[i], "-ev")) && i + 1 < argc) {
+            const char* flag = argv[i];
+            if (!parseCompArg(flag, argv[++i], exposureCli)) return 1;   // -topng's parser and meaning
+        }
         else if (!std::strcmp(argv[i], "-camera") && i + 1 < argc) cameraSel = argv[++i];
         else if (!std::strcmp(argv[i], "-frames") && i + 2 < argc) {
             framesLo = std::atoll(argv[++i]); framesHi = std::atoll(argv[++i]);
@@ -32158,7 +32556,7 @@ static int run(int argc, char** argv) {
                 std::unique_ptr<GuideScope> guides;
                 if (final && (g_oidn || g_writeAovs))
                     guides = std::make_unique<GuideScope>(scene, rc.cam, rc.res, rc.resY, groupMode, op);
-                FilmTone developed;
+                Developed developed;
                 if (!writeFilm(op.c_str(), disp, (double)accN, toneOf(rc), quiet, nullptr, nullptr, &developed))
                     sharedWriteFail = true;
                 if (wantCheckpoint) {
@@ -33703,17 +34101,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
             return 2;
         }
         // The denoised frame must not land on the render it is made from.
-        const auto same = [](const std::string& a, const std::string& b) {
-            std::error_code ec;
-            std::wstring x = std::filesystem::absolute(assetbytes::toPath(a), ec).lexically_normal().wstring();
-            std::wstring y = std::filesystem::absolute(assetbytes::toPath(b), ec).lexically_normal().wstring();
-#ifdef _WIN32
-            for (std::wstring* z : {&x, &y})
-                for (wchar_t& c : *z) c = (wchar_t)::towlower((wint_t)c);
-#endif
-            return x == y;
-        };
-        if (same(pfmPathFor(out), pfmPathFor(in)) || same(out, pfmPathFor(in))) {
+        if (samePath(pfmPathFor(out), pfmPathFor(in)) || samePath(out, pfmPathFor(in))) {
             std::fprintf(stderr, "error: -denoise-shot: %s would overwrite the render it denoises (%s): give "
                                  "the output another name or directory\n", out.c_str(), pfmPathFor(in).c_str());
             return 2;
@@ -33723,7 +34111,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
             const std::filesystem::path dir = assetbytes::toPath(out).parent_path();
             if (!dir.empty()) std::filesystem::create_directories(dir, ec);
         }
-        const std::string stem = pfmPathFor(in).substr(0, pfmPathFor(in).size() - 4);
+        const std::string stem = sidecarStemFor(in);
         temporal::Frame f;
         int w = 0, h = 0;
         std::vector<Vec3> depth3;

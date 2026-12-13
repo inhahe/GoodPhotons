@@ -85,6 +85,78 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-13): DSHOT-STALE-AOVS — `-denoise-shot` denoises against guide/AOV PFMs nothing ties to the frame
+
+**What.** `-denoise-shot` reads `<stem>.albedo.pfm`, `.normal.pfm` (and for svgf/optix `.depth`, `.position`,
+`.prevposition`, `.motion`) beside each frame's `-hdr` PFM (main.cpp `runDenoiseShot`) without checking they
+were written by the render that wrote the PFM. A frame re-rendered to the same `-o` with `-hdr` but without
+`-write-aovs` leaves the earlier render's AOVs beside its new PFM, and the shot is denoised against the old
+geometry's edges and motion. The same gap `-topng` had (REVIEW-B16, item 2), which 0.476.0 closed for the
+checkpoint by recording the guides' content key (`GUIDEKEY`); a PFM's only record is its tone note, which a
+render with the default tone does not write. Found while fixing that.
+
+**Fix, which needs a decision.** Either (a) a render that writes no guides removes the guide and AOV files
+beside its `-o`, as a render with the default tone removes a stale tone note -- but that deletes files the user
+may have wanted kept; or (b) the tone note gains a `guides <key>` line (written whenever guide files are, so a
+note is then written for a default tone too) that `-denoise-shot` checks the AOVs against, refusing or warning
+on a mismatch -- which cannot catch the stale case for a render before 0.476.0 or one with no note.
+
+## DONE (2026-12-13, 0.476.0): REVIEW-B16 — what the Opus and Fable (xhigh) reviews of 737fd3a..21ee8be found
+
+Part 1 (692e851) moved a loom test above its `__main__` guard. Opus's `values.py` `side_by_side` finding was
+dismissed: a comma's role is decided by all the runs of a value, as it is for plain numbers. The rest, fixed in
+0.476.0 (each checked by `tools/check_shoulder.py` section 5, `tools/check_clean_outputs.py` or loom's
+`tests/test_drive.py`, and each check seen to fail without its fix):
+
+- **`-ev` meant two things.** The render read it with `atof` (`-ev 2,5` was 2) and took 0 or below for the
+  camera's own compensation; `-topng` refused both, so loom could not stabilize a sequence rendered with
+  `-ev 0`. One parser now (`parseCompArg` over `parseFiniteNumber`, which `ExposureAnchorFile::asNumber` and
+  `parseShoulderArg` use too): a typo an error in both, 0 or below the camera's own (authored / recorded).
+- **Guides `-topng` found beside a checkpoint were trusted blindly**: a failure to read one was fatal (naming
+  `-oidn-guides`, a flag the user never gave), paths mixed `toPath` and narrow, an earlier render's guides
+  were used for a later render's checkpoint, and a mode A/C checkpoint was denoised with the pinhole guides
+  GuideScope withholds from it. Now the checkpoint records the guide files its render wrote (`GUIDEKEY`: their
+  size, cleanliness and content key, `dguide::Images::key`), `-topng` uses them only when they hash to that
+  key and the mode takes guides, an unreadable one is a warning, and every path goes through `toPath`. One
+  stem helper (`sidecarStemFor`) for GuideScope, `-topng`, `-denoise-shot` and the tone note.
+- **`tools/grade_hdr.py` held frame 0's level for every frame without a lock's level**, though each metered
+  itself: such a frame is now developed at its own level, so a flagless run reproduces locked, self-metered and
+  mixed directories (measured: the old script was off by up to 157 levels on a self-metered frame). It also
+  skips the guide and AOV PFMs beside the frames.
+- **One denoise flag on `-topng` replaced the whole recorded configuration** with defaults plus that flag (and
+  its test read `argv[i]` past the value): `convertToPng` now seeds the denoisers from the record and runs the
+  command line's flags on top, so each replaces only what it names.
+- **The SKY_VIEW reader computed `px*12` in uint64 unguarded**: a crafted size wrapped the check and the resize
+  threw. Every count in the develop record is now held to the film's size and the bytes left before anything
+  is sized (`readSkySums`), and `-topng` holds the film header itself to the file's size.
+- **`denoiseInForce` recorded what was asked, not what ran**: `filmToLinear` reports the denoisers it ran
+  (`oidnApply` returns whether OIDN ran, guided or not), `writeFilm` hands them on in its `Developed`, and a
+  write whose OIDN call failed records no OIDN (`FTRACE_OIDN_FAIL=<n>`, a test hook, makes the calls fail).
+- **`ansiPreview` multiplied by `expComp` alone**, so the `-preview` thumbnail of an absolute mode-B camera with
+  an f-number was ~81x too bright since 0.475.4: it takes `compensation()`. Every other `FilmTone` reader
+  already did.
+- **loom's meter pass wrote over the frame's own PNG**: it meters into a scratch PNG, deleted at once.
+- **Every periodic checkpoint of a camera seeing a sky rewrote its whole SkyView** (~40 % more bytes a write).
+  The sums are a sidecar, `<checkpoint>.sky`, rewritten only when they change (a pinhole's: once); the
+  checkpoint's `SKY_FILE` entry names them by content key. Measured at 3840x2160 in mode B on the GPU
+  (scenes/envlight's sky, a pinhole): 0.475.4 wrote 364953799 bytes a checkpoint; 0.476.0 writes 265420991,
+  and its 99532840-byte sidecar once over all five writes of a 45 s render.
+- **loom never saved guides**, so stabilizing an `-oidn` sequence overwrote guided frames with colour-only ones,
+  and `-topng`'s warning was swallowed: `render_range` adds `-oidn-write-guides` when it stabilizes a guided
+  OIDN render, and `stabilize_exposure` prints `-topng`'s warnings, each once, quiet or not.
+- **loom passed `-remeter` to any binary**: it reads `ftrace -version`, leaves `-remeter` (and the record's
+  denoisers) to 0.475.4 and later, passes the render's develop flags only to older ones, and says what an
+  older binary cannot do.
+- **After `stabilize_exposure` each frame's record still said its own level**: `-topng` written over a
+  checkpoint's own image rewrites the checkpoint's record (`rewriteDevelopRecord`) and the `-hdr` PFM and note
+  beside it, so they describe the PNG on disk; a flagless `-topng`, `grade_hdr.py` or `-denoise-shot` then
+  develops the stabilized frame.
+- **The array walker in `src/ftsl.h`** (a template and three pairs of overloads) is one path: each level a
+  vector of `ArrayItem`s pointing at the raw items, no copy. `tools/parse_all_scenes.py` and
+  `tools/check_array_commas.py` gave the same results before and after.
+- **VERSION**: 0.475.3 (a change in what FTSL text means) and 0.475.4 (flags and a checkpoint container) were
+  patch bumps where minor ones were due; this one is 0.476.0.
+
 ## DONE (2026-12-13, 0.475.2): REVIEW-0475 — what the Opus (xhigh) review of fa8a064..de3d126 found
 
 Eleven findings, all real, all fixed: four outside ftrace's C++ in 17b8c8c (loom's numpy import, its

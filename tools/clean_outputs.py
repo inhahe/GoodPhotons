@@ -17,16 +17,22 @@ modification time says):
           interrupted render, extends a finished one, or re-develops it (`-topng`) -- all within
           hours of the render, not weeks. A numbered sequence's checkpoints are the exception:
           loom resumes a sequence by them (`render_range(skip_existing=True)`) and re-develops
-          its exposure from them, so they stay until the frames rule takes the sequence.
+          its exposure from them, so they stay until the frames rule takes the sequence. The sky
+          sidecar a checkpoint names (`.png.ftbuf.sky`) goes only with it, whatever its own age
+          (it is written when the sky changes, often once, at a render's start); one whose
+          checkpoint is gone goes by its age.
   pfm     A `-hdr` sidecar under png/ or gallery/ older than --days: a .pfm beside the image (or
           checkpoint) of the same stem, written for a comparison that has since been made, with
           the `.tone.txt` note beside it (how the image was developed from it). A .pfm alone is
           an input (an environment map, a reference) and stays; a numbered sequence's go with its
           frames, since a sequence is graded from them (tools/grade_hdr.py) until its video is
-          made.
+          made. The guides and AOVs beside an image (`.albedo.pfm`, `.normal.pfm`, `.depth.pfm`,
+          ..., `.guides-noisy.txt`), older than --days themselves, go once neither the image's
+          checkpoint (`-topng` denoises with them) nor its PFM (`-denoise-shot` does) is kept.
   frames  The numbered frames under png/ (`<name>000.png` ..., at least 8 of them) of a set
-          already assembled into a video beside them, with each frame's .ftbuf, .pfm (and its
-          .tone.txt note), .ppm and .jpg -- at any age. The video must have been modified after every frame was written
+          already assembled into a video beside them, with each frame's .ftbuf (and its sky
+          sidecar), .pfm (and its .tone.txt note), guides and AOVs, .ppm and .jpg -- at any age.
+          The video must have been modified after every frame was written
           (its modification time: a copy of an old video is as old as its content) and either be named for
           the set (`<name>.mp4` for `<name>000.png`) and hold at least as many frames, or be
           beside no other set and hold exactly as many (a flyby's own directory, whose video
@@ -104,7 +110,12 @@ DUMP_EXT = {".txt", ".csv", ".json", ".html"}
 SCRAPS_DATA_SIZE = 1 * MB
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".ppm")   # what `-o` writes, beside which `-hdr` puts a .pfm
 VIDEO_EXT = {".gif", ".mp4", ".webm", ".mov", ".avi", ".mkv"}
-FRAME_SIBLINGS = (".png.ftbuf", ".pfm", ".tone.txt", ".ppm", ".jpg")
+# The guide and AOV images a render writes beside an image (-oidn-write-guides, -write-aovs: main.cpp
+# GuideScope::writeGuideFiles), and the marker that says its guides are noisy.
+AOV_SIBLINGS = (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".position.pfm", ".prevposition.pfm",
+                ".motion.pfm", ".motionfwd.pfm", ".guides-noisy.txt")
+SKY_SIDECAR = ".png.ftbuf.sky"   # the sky a checkpoint's write drew (main.cpp saveSkySidecar)
+FRAME_SIBLINGS = (".png.ftbuf", SKY_SIDECAR, ".pfm", ".tone.txt", ".ppm", ".jpg") + AOV_SIBLINGS
 MIN_FRAMES = 8
 FRAME_RE = re.compile(r"^(?P<stem>.*?)(?P<num>\d{2,})\.png$", re.IGNORECASE)
 # Directories whose files cite nothing of ours: environments, caches, CMake output, vendored code.
@@ -653,15 +664,41 @@ def find(rules, days):
             full = os.path.join(d, f)
             if "ftbuf" in rules and low.endswith(".ftbuf") and old(full) \
                     and os.path.normcase(full[:-len(".ftbuf")]) not in sequence_frames:
-                take("ftbuf", full)
+                # The sky its writes drew, which it names: only with it. Written when the sky changed,
+                # so it is often far older than the checkpoint, which still reads it.
+                if take("ftbuf", full):
+                    take("ftbuf", full + ".sky")
+            elif "ftbuf" in rules and low.endswith(".ftbuf.sky") and old(full) \
+                    and low[:-len(".sky")] not in names \
+                    and os.path.normcase(full[:-len(".ftbuf.sky")]) not in sequence_frames:
+                take("ftbuf", full)                         # its checkpoint is gone: nothing reads it
             # A `-hdr` sidecar: a .pfm beside the image (or checkpoint) of the same stem. A .pfm
             # alone is an input (an environment map, a reference), and a sequence's frames go
             # with the sequence, for grading (tools/grade_hdr.py) until its video is made.
-            elif "pfm" in rules and low.endswith(".pfm") and old(full) \
+            elif "pfm" in rules and low.endswith(".pfm") and not low.endswith(AOV_SIBLINGS) and old(full) \
                     and any(low[:-4] + e in names for e in IMAGE_EXT + (".png.ftbuf",)) \
                     and os.path.normcase(full[:-4] + ".png") not in sequence_frames:
                 if take("pfm", full):                       # the note of how its image was developed from
                     take("pfm", full[:-4] + ".tone.txt")   # it, only with it: a kept PFM keeps its note
+        # A render's guides and AOVs beside an image: read by -topng with its checkpoint and by -denoise-shot with
+        # its PFM, so they go with the last of the two (by the pfm rule), when old themselves -- and a sequence's
+        # with its frames.
+        if "pfm" not in rules:
+            continue
+        for f in files:
+            low = f.lower()
+            sfx = next((s for s in AOV_SIBLINGS if low.endswith(s)), None)
+            if sfx is None:
+                continue
+            full = os.path.join(d, f)
+            stem, lstem = full[:-len(sfx)], low[:-len(sfx)]
+            if not old(full) or not any(lstem + e in names for e in IMAGE_EXT + (".png.ftbuf",)) \
+                    or os.path.normcase(stem + ".png") in sequence_frames:
+                continue
+            # A checkpoint or PFM the rules above kept still reads them.
+            if any(lstem + e in names and key(rel(stem + e)) not in taken for e in (".png.ftbuf", ".pfm")):
+                continue
+            take("pfm", full)
 
     if "pmap" in rules:
         oldest = pmap_oldest_read()

@@ -37,6 +37,7 @@
 #include <vector>
 #include "camera.h"
 #include "color.h"
+#include "contentkey.h"
 #include "medium_stack.h"
 #include "parallel.h"
 #include "render.h"
@@ -78,9 +79,13 @@ struct Images {
     // to this guide set, so the denoiser uploads them once rather than at every write.
     std::vector<float> albedoUp, normalUp;
     uint64_t id = 0;
+    // Those two images' content (their size and floats), which a checkpoint records of the guides
+    // written beside its image and -topng checks the files it finds there against: the same floats
+    // whether made here or read back from the PFMs, which hold exactly these floats.
+    ContentKey key;
 };
 
-// Fill `g`'s denoiser-side copies and id. Call once the images are final.
+// Fill `g`'s denoiser-side copies, id and key. Call once the images are final.
 inline void seal(Images& g) {
     static std::atomic<uint64_t> nextId{1};
     const size_t N = (size_t)g.W * (size_t)g.H;
@@ -97,6 +102,8 @@ inline void seal(Images& g) {
     pack(g.albedo, g.albedoUp);
     pack(g.normal, g.normalUp);
     g.id = nextId.fetch_add(1);
+    g.key = ContentHasher("oidn-guides/1").pod((int32_t)g.W).pod((int32_t)g.H)
+                .span(g.albedoUp).span(g.normalUp).key();
 }
 
 // Spectrum -> linear sRGB for a REFLECTANCE (a value in [0,1] per wavelength): K samples of

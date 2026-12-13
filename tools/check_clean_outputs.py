@@ -112,12 +112,34 @@ def build(t, procs):
     put("png/c/ref.tone.txt", age_days=10); kept.add("png/c/ref.tone.txt")
     put("png/a/old.png", age_days=10); kept.add("png/a/old.png")            # a still: no rule
     put("png/a/studio_env.pfm", age_days=10); kept.add("png/a/studio_env.pfm")   # an input
+    # a checkpoint's sky sidecar goes with it, whatever its own age (written once, at a render's start), and
+    # one whose checkpoint is gone by its age
+    put("png/a/old.png.ftbuf.sky", age_days=30); gone.add("png/a/old.png.ftbuf.sky")
+    put("png/a/new.png.ftbuf.sky", age_days=30); kept.add("png/a/new.png.ftbuf.sky")
+    put("png/a/orphan.png.ftbuf.sky", age_days=10); gone.add("png/a/orphan.png.ftbuf.sky")
+    put("png/a/orphan2.png.ftbuf.sky", age_days=1); kept.add("png/a/orphan2.png.ftbuf.sky")
+    # the guides and AOVs beside an image go, when old, once neither its checkpoint nor its PFM is kept
+    for stem, ck_age, pfm_age, aov_age, go in (("x", 1, None, 10, False),    # its checkpoint stays
+                                               ("y", 10, None, 10, True),    # its checkpoint goes
+                                               ("z", None, 1, 10, False),    # its PFM stays
+                                               ("v", 10, 10, 10, True),      # both go
+                                               ("w", None, None, 1, False)):  # young itself
+        put("png/g/%s.png" % stem, age_days=10); kept.add("png/g/%s.png" % stem)
+        for sfx, age in ((".png.ftbuf", ck_age), (".pfm", pfm_age)):
+            if age is not None:
+                put("png/g/%s%s" % (stem, sfx), age_days=age)
+                (gone if age > 7 else kept).add("png/g/%s%s" % (stem, sfx))
+        for sfx in (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".guides-noisy.txt"):
+            put("png/g/%s%s" % (stem, sfx), age_days=aov_age)
+            (gone if go else kept).add("png/g/%s%s" % (stem, sfx))
+    put("png/g/alone.albedo.pfm", age_days=10); kept.add("png/g/alone.albedo.pfm")   # beside no image: an input
     # an unassembled sequence keeps its checkpoints (loom resumes and re-develops by them) and
     # its HDR frames (graded from them)
     kept.update(frames("png/seq", "seq", 9, age_days=10))
 
     # frames: a video beside no other set, holding exactly as many, takes the set at any age
-    gone.update(frames("png/fly", "fly", 10, sib=(".png.ftbuf", ".pfm", ".tone.txt")))
+    gone.update(frames("png/fly", "fly", 10, sib=(".png.ftbuf", ".png.ftbuf.sky", ".pfm", ".tone.txt",
+                                                    ".albedo.pfm", ".normal.pfm")))
     fly_cited = {"png/fly/fly003.pfm", "png/fly/fly003.tone.txt"}   # a cited frame's PFM keeps its note
     gone.difference_update(fly_cited); kept.update(fly_cited)
     for k in range(10):

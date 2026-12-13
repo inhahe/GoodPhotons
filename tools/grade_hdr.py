@@ -31,8 +31,9 @@ off` is the plain clip), and two exposure modes:
   * absolute  -- exposure = ABS_EXPOSURE_GAIN (6.0) * expComp. Scene power flows straight
                  through; the anchor and the path lock are bypassed. `gallery_rain` is this.
   * auto      -- eAuto = 0.9 / p99, where p99 is the 99th percentile of max(R,G,B) over the
-                 linear frame. `--anchor` reuses one frame's value for all of them, which is
-                 what `exposure_lock` does inside the renderer.
+                 linear frame: each frame's own, unless a lock set it (its note's `anchor`).
+                 `--anchor` reuses one value for all of them, which is what `exposure_lock`
+                 does inside the renderer.
 
 where expComp is the camera's compensation (its film's exposure/iso/shutter, or -ev) times the
 camera equation's aperture factor an absolute mode-B camera with an f-number takes.
@@ -46,7 +47,10 @@ the knee, absolute exposure, the aperture factor, the auto-exposure level a lock
 at, a fixed gain (-denoise-shot -exposure). Each is the default for that frame; a flag given on
 the command line replaces it (`--absolute` / `--no-absolute`, `--exp-comp`, `--anchor`,
 `--per-frame-auto`, `--shoulder`; any of the exposure ones drops a recorded fixed gain), and
-`--no-note` reads none. So a flat development with no flags reproduces the renderer's PNGs.
+`--no-note` reads none. A frame whose note records no lock's level -- or that has no note --
+metered itself in the render, and is developed at its own level here too. So a flat development
+with no flags reproduces the renderer's PNGs, frame by frame, whether the sequence was locked,
+metered frame by frame, or both (a directory of the two).
 
 USAGE
 -----
@@ -73,6 +77,9 @@ import numpy as np
 from pfm import read_pfm as _read_pfm  # noqa: E402
 
 ABS_EXPOSURE_GAIN = 6.0          # main.cpp: constexpr double ABS_EXPOSURE_GAIN
+# The guide and AOV images a render writes beside a frame (main.cpp GuideScope::writeGuideFiles).
+AOV_SUFFIXES = (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".position.pfm", ".prevposition.pfm",
+                ".motion.pfm", ".motionfwd.pfm")
 
 
 def read_pfm(path):
@@ -225,9 +232,11 @@ def main(argv=None):
     ap.add_argument("--anchor", type=float, default=None,
                     help="auto mode: reuse this anchor for every frame (what exposure_lock "
                          "does). 0 = derive it from the FIRST frame and hold it. Default: the "
-                         "level the frame's note records (a lock's), else 0")
+                         "level the frame's note records (a lock's), else the frame's own, as "
+                         "the render developed it")
     ap.add_argument("--per-frame-auto", action="store_true",
-                    help="auto mode: re-derive the anchor per frame. Flickers; for stills.")
+                    help="auto mode: every frame at its own level, a lock's recorded one too. "
+                         "Flickers where a lock held it still; for stills.")
     ap.add_argument("--ev", nargs="*", default=[], metavar="FRAME:STOPS",
                     help="keyframed EV offsets, e.g. 0:0 280:-4.5 370:0")
     ap.add_argument("--shoulder", type=shoulder_arg, default=None, metavar="K|off",
@@ -247,8 +256,9 @@ def main(argv=None):
     keys.sort()
 
     if os.path.isdir(args.src):
+        # The frames' own PFMs, not the guides and AOVs beside them (-oidn-write-guides, -write-aovs).
         files = sorted(os.path.join(args.src, n) for n in os.listdir(args.src)
-                       if n.lower().endswith(".pfm"))
+                       if n.lower().endswith(".pfm") and not n.lower().endswith(AOV_SUFFIXES))
     else:
         files = [args.src]
     if not files:
@@ -285,13 +295,12 @@ def main(argv=None):
         else:
             if args.per_frame_auto:
                 e_auto = auto_anchor(lin)
-            elif args.anchor is None and rec["anchor"] > 0:
-                e_auto = rec["anchor"]          # the level a lock developed it at
-                if held <= 0.0:
-                    held = e_auto
+            elif args.anchor is None:
+                # As the render developed it: at the level a lock exposed it at, else at its own.
+                e_auto = rec["anchor"] if rec["anchor"] > 0 else auto_anchor(lin)
             else:
                 if held <= 0.0:
-                    held = auto_anchor(lin)     # first frame sets it, as exposure_lock does
+                    held = auto_anchor(lin)     # --anchor 0: the first frame sets it, as exposure_lock does
                 e_auto = held
             base = e_auto * comp
         ev = ev_at(idx, keys)

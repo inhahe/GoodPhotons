@@ -52,7 +52,22 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      directly reproduces in modes B and A and in the shared model-B flight (it is recorded apart
      from the photon film); a note key, a tone flag bit and a record entry from a later build are
      passed over; a PFM that cannot be written leaves no note; tools/grade_hdr.py develops a frame
-     by its note (compensation, gain) and with `--no-note` does not.
+     by its note (compensation, gain) and with `--no-note` does not. Since 0.476.0: `-ev` is one
+     parser for the render and -topng (a typo refused by both, 0 or below the camera's own
+     compensation in both); guides beside an image are used only when its checkpoint names them
+     (a truncated one is a warning, an earlier render's or another view's are not used, a mode A
+     film takes none, a path that is not ASCII reads them); each denoise flag replaces only what it
+     names (`-fireflies 3` keeps a recorded chroma, `-oidn-device cpu` a recorded quality); a write
+     whose OIDN failed (FTRACE_OIDN_FAIL) records none; crafted records (a sky, inline or in its
+     sidecar, of a size whose sums' byte count wraps in 64 bits, or of 2^31 x 2^31 pixels; a sidecar
+     cut short, or whose sums are not the ones the checkpoint names; an inline sky with zero sample
+     counts; an entry or a record that runs past the file; an oversized film header) are passed over
+     or refused, never a crash; the `-preview`
+     thumbnail of an absolute fstop-8 camera takes the aperture factor; a
+     pinhole's sky sidecar is written once over many checkpoint writes; -topng over a checkpoint's
+     own image rewrites its record and note, so a flagless -topng, grade_hdr.py and -denoise-shot
+     develop the new image; grade_hdr.py with no flags reproduces a directory of self-metered and
+     locked frames; loom's stabilize_exposure leaves every frame's record describing its PNG.
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
@@ -60,6 +75,9 @@ Exits 1 on any failure.
 """
 import argparse
 import os
+import re
+import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -102,13 +120,13 @@ def write(path, text):
         f.write(text.strip() + NL)
 
 
-def run(exe, args, out=None, wait_png=None):
+def run(exe, args, out=None, wait_png=None, env=None):
     """Run `exe args`, its output in `<out>.log` (or `<wait_png>.log`). With `wait_png`, a raster
-    preview that stays in its viewer once `[raster] done` is logged is stopped with -stop. Returns
-    (exit code, log text)."""
+    preview that stays in its viewer once `[raster] done` is logged is stopped with -stop. `env`: its
+    environment, if not this one's. Returns (exit code, log text)."""
     log = (wait_png or out or os.path.join(ROOT, "scraps", "_check_shoulder")) + ".log"
     with open(log, "w", encoding="utf-8") as lf:
-        p = subprocess.Popen([exe] + args, stdout=lf, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([exe] + args, stdout=lf, stderr=subprocess.STDOUT, env=env)
     t0 = time.time()
     while p.poll() is None:
         if wait_png:
@@ -131,7 +149,8 @@ def png(path):
 
 def fresh(*paths):
     for p in paths:
-        for q in (p, p + ".ftbuf", os.path.splitext(p)[0] + ".pfm", os.path.splitext(p)[0] + ".tone.txt"):
+        for q in (p, p + ".ftbuf", p + ".ftbuf.sky", os.path.splitext(p)[0] + ".pfm",
+                  os.path.splitext(p)[0] + ".tone.txt"):
             if os.path.exists(q):
                 os.remove(q)
 
@@ -198,6 +217,363 @@ def version_of(exe):
 def tone_note(png_path):
     """The tone note a -hdr render writes beside its PFM (main.cpp writeToneNote)."""
     return os.path.splitext(png_path)[0] + ".tone.txt"
+
+
+def copy_set(src, dst, sfxs):
+    """`src` + each suffix to `dst` + it (the files that are there)."""
+    for s in sfxs:
+        if os.path.exists(src + s):
+            shutil.copyfile(src + s, dst + s)
+
+
+def develop_record(blob):
+    """A checkpoint's develop record (main.cpp writeDevelopSections): (where its entries begin, [(tag, body)],
+    where FTTONE01 begins)."""
+    t = blob.rfind(b"FTTONE01")
+    if blob[t - 8:t] != b"FTDEVEL1":
+        return t, [], t
+    total = int.from_bytes(blob[t - 16:t - 8], "little")
+    start = pos = t - 16 - total
+    entries = []
+    while pos + 16 <= t - 16:
+        n = int.from_bytes(blob[pos + 8:pos + 16], "little")
+        entries.append((bytes(blob[pos:pos + 8]), bytes(blob[pos + 16:pos + 16 + n])))
+        pos += 16 + n
+    return start, entries, t
+
+
+def with_record(blob, entries, total=None):
+    """`blob` with its develop record's entries replaced: (tag, body) or (tag, length field, body), the
+    container's byte count `total` if given (else the true one)."""
+    start, _, t = develop_record(blob)
+    body = b"".join(e[0] + (e[1] if len(e) == 3 else len(e[-1])).to_bytes(8, "little") + e[-1] for e in entries)
+    cont = (body + (len(body) if total is None else total).to_bytes(8, "little") + b"FTDEVEL1") if entries else b""
+    return blob[:start] + cont + blob[t:]
+
+
+THUMB_RE = re.compile(r"\x1b\[38;2;(\d+);(\d+);(\d+)m\x1b\[48;2;(\d+);(\d+);(\d+)m")
+
+
+def last_thumbnail(log, rows):
+    """The last `-preview` thumbnail in a log (main.cpp ansiPreview): its pixels, top row first, h x w x 3."""
+    lines = [THUMB_RE.findall(l) for l in log.splitlines()]
+    lines = [l for l in lines if l][-rows:]
+    if len(lines) < rows:
+        return None
+    img = []
+    for cells in lines:
+        img.append([[int(c) for c in cell[:3]] for cell in cells])
+        img.append([[int(c) for c in cell[3:]] for cell in cells])
+    return np.array(img, dtype=np.int64)
+
+
+def expected_thumbnail(lin, comp, knee=KNEE):
+    """ansiPreview's thumbnail of the film whose -hdr PFM is `lin` (film rows, bottom first), auto-exposed
+    and times `comp` (FilmTone::compensation): h x w x 3 bytes, top row first."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    from grade_hdr import srgb_gamma, tone_shoulder
+    H, W = lin.shape[:2]
+    gw = min(W, 72)
+    gh = max(2, int(round(H / W * gw)))
+    gh += gh % 2
+    grid = np.zeros((gh, gw, 3))
+    for gy in range(gh):
+        for gx in range(gw):
+            x0, x1 = gx * W // gw, max(gx * W // gw + 1, (gx + 1) * W // gw)
+            y0, y1 = gy * H // gh, max(gy * H // gh + 1, (gy + 1) * H // gh)
+            grid[gy, gx] = lin[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0)
+    lum = np.sort(np.maximum(grid.max(axis=2), 0.0).ravel())
+    p99 = lum[int(0.99 * (lum.size - 1))]
+    e = (0.9 / p99 if p99 > 0 else 1.0) * comp
+    v = tone_shoulder(grid[::-1] * e, knee)
+    return np.clip(srgb_gamma(v) * 255.0 + 0.5, 0, 255).astype(np.int64)
+
+
+def note_keys(png_path):
+    """The `key value` lines of the tone note beside `png_path`'s PFM, as a dict of strings."""
+    p = tone_note(png_path)
+    if not os.path.exists(p):
+        return {}
+    return dict(l.split("#")[0].split()[:2] for l in open(p, encoding="utf-8").read().splitlines()
+                if len(l.split("#")[0].split()) >= 2)
+
+
+def section5_0476(a, d, ck, four, sky, ldir, frames, modeR, modeB):
+    """Section 5's checks of 0.476.0 (the review of 737fd3a..21ee8be): guides tied to their render, each
+    denoise flag on top of the record, a damaged record passed over, an OIDN that failed recorded so, the
+    -preview thumbnail's compensation, the sky's sidecar, -topng over a frame's own image keeping its record,
+    and grade_hdr.py's and loom's development of a sequence as rendered."""
+    print("-- 0.476.0 --")
+    tools = os.path.join(ROOT, "tools")
+    grade = os.path.join(tools, "grade_hdr.py")
+
+    def worst(x, y):
+        return int(np.abs(x.astype(int) - y.astype(int)).max()) if x is not None and y is not None else 999
+
+    def topng(ckpt, out, *flags, env=None):
+        fresh(out)
+        return run(a.exe, ["-topng", ckpt, out] + list(flags), out=out, env=env)
+
+    # --- guides: used by -topng only when they are the ones the render wrote (their key, GUIDEKEY), never for
+    # a mode A or C film; a guide file it cannot read is a warning, the image then developed without guides.
+    moved = d + "/moved.ftsl"
+    write(moved, BOX + NL + 'camera "moved" { eye 0.2 0.6 2.0   look_at 0.5 0.4 0.5   up 0 1 0   fov_y 45  '
+                            'film { res 128 96 } }')
+    src = "%s/re_dn_oidn" % d                      # rendered above: -oidn -oidn-write-guides -checkpoint
+    have_oidn = png(src + ".png") is not None
+    guides = (".albedo.pfm", ".normal.pfm")
+    if not have_oidn:
+        print("(no OIDN here: the guide checks are skipped)")
+    else:
+        cut = d + "/re_cut"
+        copy_set(src, cut, (".png", ".png.ftbuf") + guides)
+        with open(cut + ".albedo.pfm", "r+b") as fh:
+            fh.truncate(100)
+        rc, log = topng(cut + ".png.ftbuf", cut + "_topng.png")
+        topng(cut + ".png.ftbuf", cut + "_colour.png", "-oidn-noguides")
+        ck.say(rc == 0 and "error" not in log and "will not be the render's" in log and
+               same(png(cut + "_topng.png"), png(cut + "_colour.png")),
+               "a saved guide file -topng cannot read: a warning, and the colour alone (exit %d)" % rc)
+        # A later render to the same -o, with -oidn and no -oidn-write-guides: the first one's guides stay beside
+        # it, and are not this render's.
+        st = d + "/re_stale.png"
+        render(a.exe, four, st, ["-camera", "plain", "-checkpoint", "-oidn", "-oidn-write-guides"] + modeR)
+        render(a.exe, moved, st, ["-camera", "moved", "-checkpoint", "-oidn"] + modeR)
+        rc, log = topng(st + ".ftbuf", st[:-4] + "_topng.png")
+        ck.say(rc == 0 and "guided by the guides the render saved" not in log and "names no guides" in log,
+               "guides an earlier render left beside a later one's image are not used (exit %d)" % rc)
+        # Guide files replaced by another render's: their key is not the one recorded.
+        sw = d + "/re_swap.png"
+        render(a.exe, moved, sw, ["-camera", "moved", "-checkpoint", "-oidn", "-oidn-write-guides"] + modeR)
+        copy_set(src, sw[:-4], guides)
+        rc, log = topng(sw + ".ftbuf", sw[:-4] + "_topng.png")
+        topng(sw + ".ftbuf", sw[:-4] + "_colour.png", "-oidn-noguides")
+        ck.say(rc == 0 and "not the guides the render wrote" in log and
+               same(png(sw[:-4] + "_topng.png"), png(sw[:-4] + "_colour.png")),
+               "guide files that are not the render's (another view's): not used, and said (exit %d)" % rc)
+        # Mode A: its film images through the finite lens, and -write-aovs' pinhole guides beside it are not used.
+        ma = d + "/re_modeA.png"
+        render(a.exe, four, ma, ["-camera", "plain", "-mode", "A", "-device", "cpu", "-n", "400000",
+                                 "-checkpoint", "-write-aovs"])
+        rc, log = topng(ma + ".ftbuf", ma[:-4] + "_oidn.png", "-oidn", "-oidn-device", "cpu")
+        topng(ma + ".ftbuf", ma[:-4] + "_colour.png", "-oidn", "-oidn-device", "cpu", "-oidn-noguides")
+        ck.say(os.path.exists(ma[:-4] + ".albedo.pfm") and rc == 0 and "guided by" not in log and
+               same(png(ma[:-4] + "_oidn.png"), png(ma[:-4] + "_colour.png")),
+               "a mode A checkpoint: -topng -oidn does not take the pinhole guides beside it (exit %d)" % rc)
+        # A path that is not ASCII: the guides found and read through the same path form.
+        u = os.path.join(d, "guïdes")
+        os.makedirs(u, exist_ok=True)
+        copy_set(src, u + "/f", (".png", ".png.ftbuf") + guides)
+        rc, log = topng(u + "/f.png.ftbuf", u + "/f_topng.png")
+        ck.say(rc == 0 and "guided by the guides the render saved" in log and same(png(u + "/f_topng.png"), png(src + ".png")),
+               "under a directory that is not ASCII, -topng reads the saved guides and reproduces the render (exit %d)" % rc)
+
+    # --- each denoise flag replaces what it names, on top of the record.
+    c5 = d + "/re_chroma5.png"
+    img, _ = render(a.exe, four, c5, ["-camera", "plain", "-checkpoint", "-denoise-chroma", "5"] + modeR)
+    ref, _ = render(a.exe, four, d + "/re_chroma5_ff3.png", ["-camera", "plain", "-denoise-chroma", "5",
+                                                              "-fireflies", "3"] + modeR)
+    topng(c5 + ".ftbuf", c5[:-4] + "_ff3.png", "-fireflies", "3")
+    got = png(c5[:-4] + "_ff3.png")
+    ck.say(same(ref, got) and not same(ref, img), "-topng -fireflies 3 of a -denoise-chroma 5 render is a render "
+           "with both (%s)" % ("byte-identical" if same(ref, got) else describe(ref, got)))
+    if have_oidn:
+        q = d + "/re_oidn_fast.png"
+        img, _ = render(a.exe, four, q, ["-camera", "plain", "-checkpoint", "-oidn", "-oidn-write-guides",
+                                         "-oidn-quality", "fast", "-oidn-device", "cpu"] + modeR)
+        topng(q + ".ftbuf", q[:-4] + "_cpu.png", "-oidn-device", "cpu")
+        topng(q + ".ftbuf", q[:-4] + "_high.png", "-oidn-quality", "high")
+        ck.say(same(img, png(q[:-4] + "_cpu.png")) and not same(img, png(q[:-4] + "_high.png")),
+               "-topng -oidn-device cpu of an -oidn-quality fast render keeps the quality: its PNG (%s)" % (
+                   "byte-identical" if same(img, png(q[:-4] + "_cpu.png")) else describe(img, png(q[:-4] + "_cpu.png"))))
+        # An OIDN call that failed (FTRACE_OIDN_FAIL: every one) leaves the image undenoised, and the record says
+        # so: -topng with no flags is the render's PNG, which -no-denoise's is too.
+        ff = d + "/re_oidnfail.png"
+        fresh(ff)
+        rc, log = run(a.exe, ["-in", four, "-o", ff, "-window-min", "-camera", "plain", "-checkpoint", "-oidn",
+                              "-oidn-write-guides"] + modeR, out=ff, env=dict(os.environ, FTRACE_OIDN_FAIL="1"))
+        topng(ff + ".ftbuf", ff[:-4] + "_topng.png")
+        topng(ff + ".ftbuf", ff[:-4] + "_raw.png", "-no-denoise")
+        mine, raw = png(ff[:-4] + "_topng.png"), png(ff[:-4] + "_raw.png")
+        ck.say("NOT denoised" in log and same(png(ff), raw) and same(png(ff), mine),
+               "a write whose OIDN call failed records no OIDN: -topng is its undenoised PNG (%s)" % (
+                   "byte-identical" if same(png(ff), mine) else describe(png(ff), mine)))
+
+    # --- a damaged or crafted record is passed over, never a crash (every count held to the bytes left).
+    base = d + "/re_sky_B.png.ftbuf"
+    blob = open(base, "rb").read()
+    start, entries, t = develop_record(blob)
+    sky_e = [e for e in entries if e[0] == b"SKY_FILE"]
+    rest = [e for e in entries if e[0] != b"SKY_FILE"]
+    W, H = struct.unpack("<ii", blob[8:16])
+    crafted = d + "/crafted.png.ftbuf"
+
+    def develop(data, sidecar=None):
+        with open(crafted, "wb") as f:
+            f.write(data)
+        if os.path.exists(crafted + ".sky"):
+            os.remove(crafted + ".sky")
+        if sidecar is not None:
+            with open(crafted + ".sky", "wb") as f:
+                f.write(sidecar)
+        rc, log = topng(crafted, d + "/crafted_topng.png")
+        return rc, log, png(d + "/crafted_topng.png")
+
+    have_side = len(sky_e) == 1 and os.path.exists(base + ".sky")
+    ck.say(have_side, "the sky camera's checkpoint names its sky sidecar (SKY_FILE) and the sidecar is beside it")
+    _, _, nosky = develop(with_record(blob, rest))
+    side = open(base + ".sky", "rb").read() if have_side else b""
+    _, _, withsky = develop(blob, side)
+    ck.say(nosky is not None and same(withsky, png(d + "/re_sky_B.png")) and not same(nosky, withsky),
+           "a copy of it with its sidecar develops the render's PNG, and without its sky entry another")
+    huge = 0x7FFFFFFF
+    # A size whose sums' byte count, 12 a pixel, wraps in 64 bits to `wrap` (found by search): the 0.475.4
+    # reader held only that wrapped count to the bytes there, then sized the sums from the true one.
+    wx, wy, wrap = 2147437316, 715843327, 3132368
+    cases = [
+        ("an inline SKY_VIEW of %d x %d pixels, whose sums' size wraps" % (wx, wy), with_record(blob, rest + [
+            (b"SKY_VIEW", struct.pack("<iiqqqII", wx, wy, 400000, 64, 64, 0, 0) + b"\0" * wrap)]), None),
+        ("an inline SKY_VIEW of 2^31 x 2^31 pixels", with_record(blob, rest + [
+            (b"SKY_VIEW", struct.pack("<iiqqqII", huge, huge, 400000, 64, 64, 0, 0))]), None),
+        ("an inline SKY_VIEW shorter than its sums", with_record(blob, rest + [
+            (b"SKY_VIEW", struct.pack("<iiqqqII", W, H, 400000, 64, 64, 0, 0) + b"\0" * 12)]), None),
+        ("an entry whose length runs past the record", with_record(blob, rest + [(b"EXPOSURE", 1 << 62, b"")]), None),
+        ("a record whose byte count runs past the file", with_record(blob, rest, total=(1 << 64) - 1), None),
+    ]
+    if have_side:
+        cases += [
+            ("a SKY_FILE whose sidecar claims %d x %d pixels, whose sums' size wraps" % (wx, wy), blob,
+             side[:8] + struct.pack("<iiqqII", wx, wy, 64, 64, 0, 0) + b"\0" * wrap),
+            ("a SKY_FILE whose sidecar claims 2^31 x 2^31 pixels", blob,
+             side[:8] + struct.pack("<ii", huge, huge) + side[16:]),
+            ("a SKY_FILE whose sidecar is cut short", blob, side[:len(side) // 2]),
+            ("a SKY_FILE whose sidecar's sums are not the ones it names", blob,
+             side[:40] + (np.frombuffer(side[40:40 + W * H * 12], dtype="<f4") * 2).astype("<f4").tobytes() +
+             side[40 + W * H * 12:]),
+            ("an inline SKY_VIEW whose sample counts are 0", with_record(blob, rest + [
+                (b"SKY_VIEW", struct.pack("<iiqqqII", W, H, 400000, 0, 0, 0, 0) + side[40:40 + W * H * 12])]), None),
+        ]
+    for what, data, sidecar in cases:
+        rc, log, got = develop(data, sidecar)
+        ck.say(rc == 0 and same(got, nosky), "%s: passed over, the film developed without its sky (exit %d%s)" % (
+            what, rc, "" if same(got, nosky) else ", " + describe(got, nosky)))
+    rc, log, got = develop(blob[:8] + struct.pack("<ii", huge, huge) + blob[16:], side)
+    ck.say(rc == 1 and "truncated" in log, "a film header of 2^31 x 2^31 pixels: refused as truncated (exit %d)" % rc)
+
+    # --- the -preview thumbnail takes the whole compensation, the aperture factor's included.
+    pv = d + "/preview.ftsl"
+    write(pv, BOX.replace("spd preset:bb6500 }", "spd preset:bb6500  power 100 }") + NL +
+          'camera "f8p" { %s  lens 50  fstop 8  film { res 128 96  exposure 40 } }' % VIEW)
+    out = d + "/re_preview.png"
+    fresh(out)
+    rc, log = run(a.exe, ["-in", pv, "-o", out, "-window-min", "-preview", "-hdr"] + modeB, out=out)
+    keys = note_keys(out)
+    thumb = last_thumbnail(log, 27)
+    if rc == 0 and thumb is not None and "aperture" in keys:
+        comp = float(keys.get("exposure", "0")) or 1.0
+        want = expected_thumbnail(read_pfm(out[:-4] + ".pfm", top_down=False), comp * float(keys["aperture"]))
+        diff = np.abs(thumb - want) if thumb.shape == want.shape else None
+        ck.say(diff is not None and diff.max() <= 2, "the -preview thumbnail of an absolute mode-B camera at fstop 8 "
+               "is auto-exposed times its compensation and aperture factor (aperture %s; worst %s levels off)" % (
+                   keys["aperture"], diff.max() if diff is not None else "?"))
+    else:
+        ck.say(False, "the -preview render of camera f8p (exit %d) gave no thumbnail or no aperture in its note" % rc)
+
+    # --- the sky's sums are a sidecar, written when they change: a pinhole's once, however many checkpoints.
+    sk = d + "/re_sky_side.png"
+    fresh(sk)
+    rc, log = run(a.exe, ["-in", sky, "-o", sk, "-window-min", "-device", "cpu", "-camera", "s1", "-mode", "B",
+                          "-time", "6", "-interval", "1", "-n", "200000", "-checkpoint"], out=sk)
+    film = W * H * 32
+    writes = log.count("wrote %s" % sk.replace("/", os.sep)) + log.count("wrote %s" % sk)
+    ok = os.path.exists(sk + ".ftbuf.sky") and os.path.exists(sk + ".ftbuf")
+    ck.say(ok and os.path.getsize(sk + ".ftbuf") < film + 4096 and
+           os.path.getmtime(sk + ".ftbuf.sky") < os.path.getmtime(sk + ".ftbuf") - 1.5,
+           "a pinhole's sky is written once beside its checkpoint, not with each of its %d writes (checkpoint %d "
+           "bytes, the film %d; sidecar %d bytes)" % (writes, os.path.getsize(sk + ".ftbuf") if ok else -1, film,
+                                                      os.path.getsize(sk + ".ftbuf.sky") if ok else -1))
+    rc, _ = topng(sk + ".ftbuf", sk[:-4] + "_topng.png")
+    ck.say(same(png(sk), png(sk[:-4] + "_topng.png")), "... and -topng of the last checkpoint is its PNG, the sky drawn")
+
+    # --- -topng over a checkpoint's own image rewrites its record (and the -hdr PFM's note) to match.
+    if frames:
+        lk = os.path.join(ldir, frames[-1])[:-4]
+        od = d + "/own_lock"
+        os.makedirs(od, exist_ok=True)
+        own = od + "/f0000"
+        copy_set(lk, own, (".png", ".png.ftbuf", ".pfm", ".tone.txt"))
+        rc, log = run(a.exe, ["-topng", own + ".png.ftbuf", own + ".png", "-exposure-anchor", "0.0123"], out=own + "_a")
+        ck.say(rc == 0 and note_keys(own + ".png").get("anchor") == "0.0123" and "records how" in log,
+               "-topng -exposure-anchor over a locked frame's own image: its note says the new level (exit %d)" % rc)
+        rc, _ = topng(own + ".png.ftbuf", od + "/again.png")
+        ck.say(same(png(own + ".png"), png(od + "/again.png")) and not same(png(own + ".png"), png(lk + ".png")),
+               "... and -topng of its checkpoint with no flags develops that image again (%s)" % (
+                   "byte-identical" if same(png(own + ".png"), png(od + "/again.png"))
+                   else describe(png(own + ".png"), png(od + "/again.png"))))
+        subprocess.run([sys.executable, grade, own + ".pfm", "--out", od + "/graded"], capture_output=True, text=True)
+        ck.say(worst(png(od + "/graded/f0000.png"), png(own + ".png")) <= 1,
+               "... and grade_hdr.py with no flags (%d level off)" % worst(png(od + "/graded/f0000.png"), png(own + ".png")))
+        os.makedirs(od + "_shot", exist_ok=True)
+        run(a.exe, ["-denoise-shot", "none", od + "/f%04d.pfm", od + "_shot/f%04d.png", "0", "0"], out=od + "_shot/f")
+        ck.say(worst(png(od + "_shot/f0000.png"), png(own + ".png")) <= 1,
+               "... and -denoise-shot none (%d level off)" % worst(png(od + "_shot/f0000.png"), png(own + ".png")))
+        run(a.exe, ["-topng", own + ".png.ftbuf", own + ".png", "-remeter"], out=own + "_r")
+        topng(own + ".png.ftbuf", od + "/again_r.png")
+        ck.say(same(png(own + ".png"), png(od + "/again_r.png")) and "anchor" not in note_keys(own + ".png"),
+               "... and after -remeter over it, its own level, which the record and note then say")
+    so = d + "/own_sky"
+    copy_set(d + "/re_sky_B", so, (".png", ".png.ftbuf", ".png.ftbuf.sky"))
+    side0 = open(so + ".png.ftbuf.sky", "rb").read() if os.path.exists(so + ".png.ftbuf.sky") else None
+    run(a.exe, ["-topng", so + ".png.ftbuf", so + ".png", "-ev", "2"], out=so + "_a")
+    topng(so + ".png.ftbuf", so + "_again.png")
+    ck.say(same(png(so + ".png"), png(so + "_again.png")) and not same(png(so + ".png"), png(d + "/re_sky_B.png")) and
+           side0 is not None and open(so + ".png.ftbuf.sky", "rb").read() == side0,
+           "-topng -ev 2 over a sky frame's own image: the record follows, its sky (the sidecar) kept as it was")
+
+    # --- grade_hdr.py develops each frame at the level its render did: a lock's, else its own; a directory of
+    # both reproduces. And loom's stabilize_exposure leaves every frame's record describing its PNG.
+    unl = d + "/unlock.ftsl"
+    write(unl, BOX + NL + 'camera_path "free" { look_at 0.5 0.45 0.5  up 0 1 0  fov_y 40  frames 3\n'
+          '  film { res 128 96 }\n  key 0 0.5 0.55 2.2\n  key 1 0.1 0.8 1.4\n}')
+    udir = d + "/unlock_free"
+    if os.path.isdir(udir):
+        shutil.rmtree(udir)
+    rc, _ = run(a.exe, ["-in", unl, "-o", d + "/unlock.png", "-camera", "free", "-window-min", "-checkpoint",
+                        "-hdr"] + modeR, out=d + "/unlock")
+    uframes = sorted(f[:-4] for f in os.listdir(udir) if f.endswith(".png")) if os.path.isdir(udir) else []
+    mixed = d + "/grade_mixed"
+    if os.path.isdir(mixed):
+        shutil.rmtree(mixed)
+    os.makedirs(mixed)
+    pairs = [(os.path.join(udir, f), "u%d" % k) for k, f in enumerate(uframes)] + \
+            [(os.path.join(ldir, f[:-4]), "l%d" % k) for k, f in enumerate(frames)]
+    for s, n in pairs:
+        copy_set(s, mixed + "/" + n, (".png", ".pfm", ".tone.txt"))
+    subprocess.run([sys.executable, grade, mixed, "--out", mixed + "_out"], capture_output=True, text=True)
+    errs = [worst(png("%s_out/%s.png" % (mixed, n)), png("%s/%s.png" % (mixed, n))) for _, n in pairs]
+    ck.say(len(uframes) == 3 and len(errs) == 6 and max(errs) <= 1, "grade_hdr.py with no flags develops a "
+           "directory of frames that metered themselves and locked ones as their renders did (worst levels "
+           "off, frame by frame: %s)" % errs)
+    sys.path.insert(0, os.path.join(tools, "loom"))
+    from loom import drive
+    stab = d + "/stab"
+    if os.path.isdir(stab):
+        shutil.rmtree(stab)
+    os.makedirs(stab)
+    spngs = []
+    for k, f in enumerate(uframes):
+        copy_set(os.path.join(udir, f), "%s/s%d" % (stab, k), (".png", ".png.ftbuf", ".pfm", ".tone.txt"))
+        spngs.append("%s/s%d.png" % (stab, k))
+    shared = drive.stabilize_exposure(spngs, quiet=True, ftrace=a.exe, anchor_file=stab + "/anchor.txt")
+    agree = []
+    for k, p in enumerate(spngs):
+        topng(p + ".ftbuf", "%s/again%d.png" % (stab, k))
+        agree.append(same(png(p), png("%s/again%d.png" % (stab, k))))
+    subprocess.run([sys.executable, grade, stab, "--out", stab + "_graded"], capture_output=True, text=True)
+    gerr = [worst(png("%s_graded/s%d.png" % (stab, k)), png(p)) for k, p in enumerate(spngs)]
+    ck.say(shared is not None and all(agree) and len(agree) == 3 and max(gerr) <= 1,
+           "loom's stabilize_exposure: afterwards each frame's checkpoint and note describe its PNG -- -topng with "
+           "no flags develops it again (%s), grade_hdr.py too (worst %s levels off)" % (agree, gerr))
 
 
 def main():
@@ -525,12 +901,25 @@ def main():
                "grade_hdr.py develops -denoise-shot's output at its note's gain (up to %d level off)" %
                worst(png(gdir + "_gain/f0000.png"), g1))
 
-        # -topng -ev is checked as -shoulder is: a typo, or 0, is refused rather than taken for none.
+        # -ev, the render's and -topng's: one checked parser (a typo is refused, not read as the number it
+        # starts with) and one meaning (0 or below: the camera's own compensation, the render's authored one,
+        # -topng's recorded one), so a render's flags can be handed to -topng as they are (0.476.0).
         bad = "%s/re_bad_ev.png" % d
-        for v in ("2x", "abc", "0", "-1"):
+        for v in ("2x", "abc", "2,5"):
             fresh(bad)
             rc, _ = run(a.exe, ["-topng", "%s/re_ev.png.ftbuf" % d, bad, "-ev", v], out=bad)
             ck.say(rc == 2 and not os.path.exists(bad), "-topng -ev %s is refused (exit %s)" % (v, rc))
+        for v in ("0", "-1"):
+            o = "%s/re_ev_topng_ev%s.png" % (d, v)
+            fresh(o)
+            rc, _ = run(a.exe, ["-topng", "%s/re_ev.png.ftbuf" % d, o, "-ev", v], out=o)
+            ck.say(rc == 0 and same(png(o), png("%s/re_ev.png" % d)), "-topng -ev %s develops at the recorded "
+                   "compensation: the render's own PNG (exit %s)" % (v, rc))
+        img, _ = render(a.exe, four, "%s/re_ev_render0.png" % d, ["-camera", "ev", "-ev", "0"] + modeR)
+        ck.say(same(img, png("%s/re_ev.png" % d)), "a render's -ev 0 is the camera's own compensation (%s)" % (
+            "byte-identical" if same(img, png("%s/re_ev.png" % d)) else describe(img, png("%s/re_ev.png" % d))))
+        img, log = render(a.exe, four, "%s/re_ev_render_typo.png" % d, ["-camera", "ev", "-ev", "2,5"] + modeR)
+        ck.say(img is None and "-ev takes a number" in log, "a render's -ev 2,5 is refused, not read as 2")
 
         # The camera equation's aperture factor (absolute exposure, mode B, an f-number) is recorded apart
         # from the compensation: -topng -ev replaces the compensation alone, as a render's -ev does. (Mode B's
@@ -566,7 +955,7 @@ def main():
             for f in os.listdir(ldir):
                 os.remove(os.path.join(ldir, f))
         rc, log = run(a.exe, ["-in", lockf, "-o", d + "/lock.png", "-camera", "dolly", "-window-min",
-                              "-checkpoint"] + modeR, out=d + "/lock")
+                              "-checkpoint", "-hdr"] + modeR, out=d + "/lock")
         frames = sorted(f for f in os.listdir(ldir) if f.endswith(".png")) if os.path.isdir(ldir) else []
         ck.say(rc == 0 and len(frames) == 3, "the locked path rendered its 3 frames (%s)" % ", ".join(frames))
         for k, f in enumerate(frames):
@@ -674,6 +1063,8 @@ def main():
         ck.say("could not write" in log and not os.path.exists(tone_note(out)),
                "a -hdr render whose PFM cannot be written writes no tone note beside it")
         os.rmdir(blocker)
+
+        section5_0476(a, d, ck, four, sky, ldir, frames, modeR, modeB)
 
 
     print("PASS" if ck.ok else "FAILED")

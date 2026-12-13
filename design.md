@@ -6424,9 +6424,18 @@ as the one at fault.
   only when it holds an entry: `<tag 8><u64 n><n bytes>` entries, then the entries' byte count
   and the tag. Its entries are `EXPOSURE` (the compensation and the aperture factor apart, and
   the auto-exposure level a lock exposed the image at), `DENOISER` (the denoisers filmToLinear
-  ran, `DenoiseRecord`) and `SKY_VIEW` (the sky a mode A/B/C write drew over the photon film:
-  `SkyView`'s float sums, K, K0, grow mask, and the photons they were scaled to). `-topng` finds
-  both from the end (`readDevelopRecord`), so it develops the film as the render did;
+  ran -- what ran, which it reports, not what was asked: `DenoiseRecord`), `GUIDEKEY` (0.476.0:
+  the guide files GuideScope wrote beside the image, their size, cleanliness and content key,
+  `GuideFiles`) and `SKY_FILE` (0.476.0: the sky a mode A/B/C write drew over the photon film,
+  by the content key of its sums and the photons they were scaled to). The sums themselves --
+  `SkyView`'s floats, K, K0 and grow mask -- are a sidecar of their own, `<checkpoint>.sky`
+  (`FTSKY01\n`, `saveSkySidecar`), written only when they differ from what the process last
+  wrote there: a pinhole's sky is summed once (64 points a pixel), so its sidecar is written once
+  however often the checkpoint is, where 0.475.4's inline `SKY_VIEW` entry (still read) made
+  every `-interval` write about 37 % bigger (measured at 3840x2160: 265 MB of film and 100 MB of sky
+  each write, against 265 MB and the sidecar once); a lens's grows with the photons
+  up to 4096 a pixel and is rewritten while it does. A checkpoint that names no sky removes a
+  stale sidecar once it is written. `-topng` finds both sections from the end (`readDevelopRecord`), so it develops the film as the render did;
   `sectionsTail` steps back over them and then the epoch section. They come after the epoch
   section so the builds before them, which read in order and stop, still find theirs, and
   `FTTONE01` stays last and whole so 0.475.2-3 still develop a 0.475.4 checkpoint's tone.
@@ -6434,7 +6443,18 @@ as the one at fault.
   entry is stepped over by its length, an entry longer than the reader expects gives up the
   fields it knows (fields only ever grow at an entry's end), and an unknown `FTTONE01` flag bit
   is ignored with a warning -- so a later build can add to the record without an earlier one
-  misreading it. The `.tone.txt` note beside a `-hdr` PFM keeps the same rule for its keys.)
+  misreading it. The `.tone.txt` note beside a `-hdr` PFM keeps the same rule for its keys.
+  **Safety** (0.476.0) is the other: every count the record gives -- an entry's length, the
+  container's, a guide set's or a sky's size, the film header's own -- is held to the bytes left
+  and to the film's size before anything is sized from it, so a damaged or crafted record is said
+  and passed over, never a crash (`tools/check_shoulder.py` section 5 feeds it crafted ones).
+  **The record follows a re-develop** (0.476.0): `-topng` written over the checkpoint's own
+  image rewrites the record with how that image was developed (`rewriteDevelopRecord`: the bytes
+  before the record and the version trailer copied as they are, the guides and the sky kept) and,
+  where a `-hdr` PFM sits beside the image, that PFM and its note, so the record always describes
+  the image on disk -- which is what lets loom's `stabilize_exposure` re-develop a sequence at a
+  shared level and leave every later flagless `-topng`, `-denoise-shot` and `grade_hdr.py`
+  developing it at that level.)
   Three details carry the design. **Sparse**, because
   the default table is 262 144 cells (~82 MB) and would otherwise be rewritten every
   `-interval`; occupancy is a tiny fraction of that (36 cells on a Cornell box, 8.7 k on
@@ -8303,17 +8323,24 @@ as the one at fault.
   same way — the tone map hard-clipped with no shoulder, which is *why* the anchor is forced
   to track the moving top of the histogram (fixed in 0.475.0: the highlight shoulder, below).
   **Repair path for already-rendered sequences** — `loom.stabilize_exposure(pngs)`
-  (`tools/loom/loom/drive.py`) develops each `<frame>.png.ftbuf` once with `-topng -remeter` to
+  (`tools/loom/loom/drive.py`) develops each `<frame>.png.ftbuf` once with `-topng -remeter`, into
+  a scratch PNG it deletes (the frame's own is not touched until the shared level is known), to
   read back the anchor that frame *would* have chosen (scraped from the
   `auto-exposure=<v>` line; `-remeter` because a locked frame's checkpoint records the lock's
   level, which `-topng` otherwise develops at), takes the **median** across the sequence, and re-develops
-  every frame at it. Median rather than "first frame wins" because on `pastel_jack_ring`
+  every frame at it, over its own PNG -- which since 0.476.0 rewrites the frame's checkpoint record
+  and `-hdr` note too, so they describe the stabilized image. Median rather than "first frame wins" because on `pastel_jack_ring`
   frame 0's anchor sat at the **93rd percentile** — 0.502× the median, a full stop — so
   the obvious rule would have darkened the whole movie. It is a pure post-pass over
   checkpoints (milliseconds a frame, no photons re-flown), and `render_range(...,
-  stabilize=True)` (the default) runs it after the last frame. Every re-develop passes the
-  render's own develop flags (`_develop_args`: `-denoise` and its knobs, `-ev`, `-shoulder`), so a
-  denoised sequence is not overwritten by undenoised frames.
+  stabilize=True)` (the default) runs it after the last frame, having had a guided-OIDN render
+  save its guides (`-oidn-write-guides`), which the re-develop needs to repeat that denoise. It asks
+  the binary its version (`ftrace_version`) and adapts: `-remeter` only from 0.475.4 (an older
+  checkpoint records no lock's level), and the render's own develop flags (`_develop_args`:
+  `-denoise` and its knobs, `-ev`, `-shoulder`) only before 0.475.4, whose checkpoints do not
+  record the denoisers -- a later `-topng` applies flags on top of the record, where `-denoise 2`
+  would double a chroma the render's `-denoise 2` already doubled. `-topng`'s stderr is printed,
+  each warning once (`_Warnings`), quiet or not.
 - **The tone map's highlight shoulder (0.475.0).** The 8-bit tone map is exposure → shoulder →
   `srgbGamma` → round/clamp. The shoulder, `toneShoulder(r, g, b, k)` in `color.h` beside
   `srgbGamma`, is a knee `k` on the exposed pixel's brightest channel `m`: at or below `k` the
@@ -8359,7 +8386,9 @@ as the one at fault.
   `expComp`/`absolute` they took; `makeStageProgress` takes a pointer to one its caller keeps
   current (the shared GPU gather's `gatherTone`, which `writeFrame` moves on with `gatherFrame`).
   `main`'s `toneOf(rc)` makes a camera's (`RenderCam::exposure` and `camEq`;
-  `FilmTone::compensation()` is their product, which the raster previews read too); every write
+  `FilmTone::compensation()` is their product, which every exposing reader takes -- `filmToRgb8`, the
+  raster previews and `ansiPreview`'s `-preview` thumbnail, which until 0.476.0 took `expComp` alone
+  and so showed an absolute mode-B camera with an f-number some 81x too bright); every write
   takes the tone of the camera it writes, and every repaint the tone of the frame on screen. It
   replaced a global (`g_toneShoulder`) that a dozen sites set and restored, whose correctness hung
   on call order. The explorer's traced previews take the seed camera's; `-topng` and
@@ -8372,12 +8401,22 @@ as the one at fault.
   (`recordedTone`: the lock's level as the write found it), which its PFM's note and the checkpoint
   written beside the image take. **What records it.** A `.ftbuf` (`FTTONE01` and `FTDEVEL1`, see
   the checkpoint format above), so `-topng` with no flags writes the render's own PNG byte for
-  byte -- with the denoisers it ran (`DenoiseRecord`, from `denoiseInForce` at the write) and the
-  sky its write drew (modes A, B, C; `addSkyView` draws it back) -- and loom's
-  `stabilize_exposure` re-develops a sequence with each camera's film; `-remeter` meters the frame
-  instead of a recorded level, `-no-denoise` drops the recorded denoisers, and the command line's
-  `-denoise` / `-oidn` flags replace the recorded filter / OIDN. A checkpoint from before 0.475.2
-  develops at the defaults, one from 0.475.2-3 with its tone alone. A `-hdr` PFM has nowhere to
+  byte -- with the denoisers that ran on it (`DenoiseRecord`: `filmToLinear` reports them, and
+  `oidnApply` whether OIDN ran, guided or not, so a write whose OIDN call failed records none;
+  `writeFilm` hands them on in its `Developed` beside the tone) and the sky its write drew (modes
+  A, B, C; `addSkyView` draws it back) -- and loom's `stabilize_exposure` re-develops a sequence
+  with each camera's film; `-remeter` meters the frame instead of a recorded level, `-no-denoise`
+  drops the recorded denoisers, and each `-denoise` / `-oidn` flag on the command line replaces
+  the part of them it names (`convertToPng` seeds `g_denoise*` / `g_oidn*` from the record, then
+  runs the flags, which `main` checked, through `parseDenoiseFlag` / `parseOidnFlag` again). Guides
+  for a guided OIDN: the ones GuideScope wrote beside the image, used only when the record's
+  `GUIDEKEY` names their content (`dguide::Images::key`, made by `seal` over the floats the
+  denoiser is handed, which the PFMs hold exactly) and the film's mode takes guides (not A or C);
+  ones that cannot be read are a warning, `-oidn-guides`' an error. A checkpoint from before 0.475.2
+  develops at the defaults, one from 0.475.2-3 with its tone alone. `-ev`, the render's and
+  `-topng`'s, is read by one parser (`parseCompArg` over `parseFiniteNumber`, which
+  `ExposureAnchorFile::asNumber` and `parseShoulderArg` use too) with one meaning: 0 or below is
+  the camera's own compensation, the authored one in a render, the recorded one in `-topng`. A `-hdr` PFM has nowhere to
   say, so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: `key value` lines,
   `exposure`, `shoulder`, `absolute` always and `aperture`, `anchor`, `gain` where not the
   default, so an older build can still read a common note) when the tone is not
