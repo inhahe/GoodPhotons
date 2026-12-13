@@ -373,7 +373,7 @@ struct State {
     // context's local memory at the limit's size.
     std::vector<size_t> launchedReserves;
     size_t launchedReserve = 0, limitAtLaunch = 0;
-    // The acceleration structures, and the scene they were built for (address, generation, build).
+    // The acceleration structures, and the scene they were built for (address, load generation, build).
     optixtrace::Accel accel;
     const Scene* scene = nullptr;
     uint64_t sceneGen = 0, sceneBuild = 0;
@@ -851,7 +851,10 @@ bool supports(const Scene& scene, std::string& why) {
 unsigned long long traversable(const Scene& scene, bool forMotion, std::string& err, unsigned long long* serial) {
     if (!context(err)) return 0;
     State& s = *g_state;
-    if (!(s.accel.handle() && s.scene == &scene && s.sceneGen == scene.generation &&
+    // Keyed on the scene's load and build, not its generation, which a scene reading `t` renews at every
+    // frame (Scene::setTime): the structures hold the primitives' boxes -- an isosurface's its
+    // `contained_by` -- which no `t` moves.
+    if (!(s.accel.handle() && s.scene == &scene && s.sceneGen == scene.loadGeneration &&
           s.sceneBuild == scene.buildCount)) {
         s.scene = nullptr;
         ++s.accelSerial;   // the old build is gone, whatever comes of this one
@@ -861,7 +864,7 @@ unsigned long long traversable(const Scene& scene, bool forMotion, std::string& 
             std::printf("[rtcores] acceleration structures built in %.0f ms\n",
                         1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         s.scene = &scene;
-        s.sceneGen = scene.generation;
+        s.sceneGen = scene.loadGeneration;
         s.sceneBuild = scene.buildCount;
     }
     // What a query with a time meets, built on the first asking for it (the same build: the serial stands, and so

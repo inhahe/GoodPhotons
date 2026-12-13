@@ -21930,11 +21930,13 @@ static void prepareSunAim(const Scene& scene) {
     static_assert(bdpt::SunAim::kMaxTargets == kSunAimMaxTargets,
                   "host and device must agree on the aimed sun's target capacity");
 #endif
-    // Keyed on the scene's generation, not its address: -serve builds each frame's scene anew,
-    // often at the same address.
-    static uint64_t builtFor = 0;
-    if (builtFor == scene.generation) return;
-    builtFor = scene.generation;
+    // Keyed on the scene's load and build, not its address: -serve builds each frame's scene anew,
+    // often at the same address. Not on its generation, which a scene reading `t` renews at every
+    // frame (Scene::setTime): the targets are the focusing primitives' boxes, which no `t` moves.
+    static uint64_t builtFor = 0, builtBuild = 0;
+    if (builtFor == scene.loadGeneration && builtBuild == scene.buildCount) return;
+    builtFor = scene.loadGeneration;
+    builtBuild = scene.buildCount;
     bdpt::g_sunAim = bdpt::SunAim{};
     const Emitter* sun = nullptr;
     for (const Emitter& em : scene.emitters)
@@ -28441,6 +28443,15 @@ static int run(int argc, char** argv) {
     }
     if (g_whitted && !wPreview) { warnWhittedDeHeroSpp(scene, spp); noteWhittedMediaSpp(scene, spp); }
 
+    // The one-camera reports below (-rtbench, -roiboxes, -roi-audit, -gafootprint, -gafparea,
+    // -roi-mask) read the scene at their camera's time (FTSL-TIME 36a), as its render would: a path
+    // frame at i / fps, not at the load's -at.
+    if (scene.readsTime() && !toRender.empty() &&
+        (rtBenchOnly || roiBoxesOnly || roiAuditFile || gaFootprintR > 0.0 || gaFpAreaR > 0.0 || roiMaskFile)) {
+        scene.setTime(toRender.front().time);
+        std::printf("[time] the report reads the scene at t = %.6g s (camera '%s')\n", toRender.front().time,
+                    toRender.front().name.c_str());
+    }
     // -rtbench: time OptiX's traversal against the CUDA walk on the first camera's rays (optix_bench.h).
     if (rtBenchOnly) {
 #ifdef HAVE_OPTIX
@@ -28941,6 +28952,13 @@ static int run(int argc, char** argv) {
         warnHazeOnlyNearScene(scene, modes, inFile);
     }
     if (doRaster) {
+        // The scene at the first frame's time before anything is tessellated (FTSL-TIME 36a); each
+        // later frame moves it (rasterAt, below).
+        if (scene.readsTime() && !toRender.empty()) scene.setTime(toRender.front().time);
+        if (scene.readsTime() && exploreMode)
+            std::printf("[time] -explore shows the scene at its first frame's time, t = %.6g s: its timeline "
+                        "moves the camera along the path, not `t` (known-issues TIME-PREVIEW)\n",
+                        toRender.empty() ? scene.time : toRender.front().time);
         // -raster-gpu (G2): render implicit isosurfaces by casting a deterministic primary
         // ray per pixel on the GPU (renderIsoPreviewCuda) instead of marching-cubes
         // tessellation. Requires CUDA + a POD-bakeable scene; see-through mode and a
@@ -29004,13 +29022,18 @@ static int run(int argc, char** argv) {
         // it no geometry, since its only geometry is the model being viewed.
         Vec3 previewProbePos = scene.sceneCenter;
         Vec3 previewReflectPos = scene.sceneCenter;   // the REFLECTION probe: the camera's eye
-        if (!toRender.empty()) {
+        // Placed in the scene as it is -- and placed again, with the lights derived again, where a
+        // scene that reads `t` moves (rasterAt): a frame's preview then depends on the first
+        // camera and its own time, not on the time the run started at.
+        auto placePreviewProbe = [&]() {
+            if (toRender.empty()) return;
             const Camera& pc = toRender.front().cam;
             const Hit ph = scene.closestHit(Ray{pc.eye, pc.w}, 1e-6);
             const double pt = ph.valid ? ph.t : length(scene.sceneCenter - pc.eye);
             previewProbePos = pc.eye + pc.w * (0.7 * pt);
             previewReflectPos = pc.eye;
-        }
+        };
+        placePreviewProbe();
         const bool previewProbeGeo = !positionalMesh;
         auto derivePreviewLight = [&]() {
             return raster::deriveLight(scene, previewProbePos, previewProbeGeo, true, &previewReflectPos);
@@ -29090,6 +29113,31 @@ static int run(int argc, char** argv) {
             std::fflush(stdout);
         }
 #endif
+        // A frame of a scene that reads `t` previews the scene at its own time (FTSL-TIME 36a), as
+        // its render would: where the time moves the scene (Scene::setTime), what the preview made
+        // of it -- the light probe and the lights derived from it, the tessellation and the GPU
+        // rasterizer's upload, its time-program values among them -- is made again. The GPU iso
+        // preview uploads the scene per frame already.
+        auto rasterAt = [&](double t) {
+            if (!scene.readsTime() || !scene.setTime(t)) return;
+            placePreviewProbe();
+            plight = derivePreviewLight();
+            if (tessellated) {
+                tessellated = false;
+                prims = raster::PreviewGeom{};
+                if (!useGpuIso) ensurePrims();
+            }
+#ifdef HAVE_CUDA
+            if (gpuRaster) {
+                raster_cuda::destroy(gpuRaster);
+                gpuRaster = raster_cuda::upload(prims, plight, &scene);
+                if (!gpuRaster) std::fprintf(stderr, "[raster] GPU upload failed at t = %.6g s; using CPU\n", t);
+            }
+#endif
+        };
+        if (scene.readsTime())
+            std::printf("[time] the scene reads `t`: each preview frame is drawn at its own time (a path's "
+                        "frame i at i / fps), its isosurfaces tessellated again where `t` moves them\n");
         // Render one preview frame: GPU when it's baked (any projection / skins / see-through),
         // else the CPU rasterizer. A GPU device failure returns empty -> CPU fallback too.
         // The CPU path reuses one RasterScratch across every frame of the session (meter
@@ -29153,6 +29201,7 @@ static int run(int argc, char** argv) {
             MeterConverge conv(kmn, kmx, kMeterTolStops);
             for (const auto& mc : cams) {
                 if (g_liveWin && g_liveWin->closed()) { raiseStop(); break; }
+                rasterAt(mc.time);   // the metered frame at its own time
                 double a = 0.0;
                 std::vector<uint8_t> mimg =
                     rasterOne(mc.cam, mc.res, mc.resY, /*exposure*/1.0, /*autoExpose*/true, &a,
@@ -29201,6 +29250,7 @@ static int run(int argc, char** argv) {
         // backends/builds can be byte-compared.
         if (rasterBench > 0 && !toRender.empty()) {
             const RenderCam& rc = toRender.front();
+            rasterAt(rc.time);
             const int W = rc.res, H = rc.resY;
             double ev = toneOf(rc).compensation();   // iso*shutter*exposure, the aperture factor
             if (scene.absolute && (rc.mode == 'A' || rc.mode == 'C')) {
@@ -29332,6 +29382,7 @@ static int run(int argc, char** argv) {
         auto ft0 = std::chrono::steady_clock::now();
         for (const auto& rc : toRender) {
             if (g_stopRequested) break;
+            rasterAt(rc.time);   // the frame at its own time
             int W = rc.res, H = rc.resY;
             // Effective preview brightness = photographic exposure comp * aperture term.
             double ev = toneOf(rc).compensation();   // iso*shutter*exposure (<=0 = neutral), the aperture factor
