@@ -14380,7 +14380,8 @@ static bool writeFilm(const char* path, const Film& f, double N, double expComp 
 // frame compute its anchor normally and save it there for the following frames to reuse.
 struct ExposureAnchorFile {
     double      value = 0.0;   // >0 = anchor to pre-populate (skip the per-frame p99)
-    std::string writePath;     // non-empty = save the resolved anchor here when we exit
+    std::string writePath;     // non-empty = save the resolved anchor here (once the meter has it, and at exit)
+    double      saved = 0.0;   // the anchor save() last wrote: saving it again writes nothing
 
     // Parse a WHOLE string as a finite positive double. The trailing-junk check is what
     // keeps a filename like "12frames.txt" from being mistaken for the number 12.
@@ -14408,8 +14409,8 @@ struct ExposureAnchorFile {
         value = 0.0;
         writePath = arg;                                           // first frame: compute + save
     }
-    void save(double resolved) const {
-        if (writePath.empty() || !(resolved > 0.0)) return;
+    void save(double resolved) {
+        if (writePath.empty() || !(resolved > 0.0) || resolved == saved) return;
         char buf[64];
         std::snprintf(buf, sizeof buf, "%.17g\n", resolved);
         // Through the same replace-beside write as the images: a sequence's later frames all
@@ -14420,6 +14421,7 @@ struct ExposureAnchorFile {
                          writePath.c_str());
             return;
         }
+        saved = resolved;
         std::printf("[exposure] anchor %.6g saved to %s (later frames will reuse it)\n",
                     resolved, writePath.c_str());
     }
@@ -24134,6 +24136,7 @@ static void printHelp(const char* prog) {
 "  -view EX,EY,EZ/LX,LY,LZ[/FOV]   ad-hoc eye/look-at[/fovY] camera; renders just it\n"
 "  -exposure|-ev <c>     override every camera's exposure compensation\n"
 "  -exposure-lock        one shared auto-exposure anchor across all rendered cameras\n"
+"                        (frames of one path with exposure_lock: metered by its selector)\n"
 "  -exposure-anchor <v|file>  share ONE auto-exposure anchor across separate ftrace\n"
 "                        runs (a frame-per-invocation sequence): a number uses that\n"
 "                        anchor, a path is read if it holds one and written if not.\n"
@@ -26356,9 +26359,17 @@ static int run(int argc, char** argv) {
     // Once resolved it rides the existing per-group anchor machinery (expAnchors[0]) — a
     // pre-populated group anchor is exactly what the camera_path exposure-lock already
     // means, so nothing in the render dispatch needs to know this came from a file.
+    // A raster run (-raster, -explore) still locks, but neither reads nor writes the anchor: raster shading's
+    // brightness is not the film's radiance, so a film anchor would mis-expose its preview, and its own anchor
+    // saved to the file would mis-expose every real render that loads it.
     ExposureAnchorFile expAnchorFile;
     if (!expAnchorArg.empty()) {
-        expAnchorFile.resolve(expAnchorArg);
+        if (doRaster)
+            std::printf("[exposure] -exposure-anchor %s: a raster preview neither reads nor writes it (its "
+                        "shading is not the film's radiance scale); the preview locks to its own meter\n",
+                        expAnchorArg.c_str());
+        else
+            expAnchorFile.resolve(expAnchorArg);
         forceExposureLock = true;
     }
 
@@ -27584,13 +27595,15 @@ static int run(int argc, char** argv) {
 
     // -exposure-anchor: seed group 0 (which -exposure-lock forced every camera into) with
     // the shared anchor, and arrange to save it back when this invocation is the one that
-    // measured it. The writeback is a destructor rather than a line at the end of the
-    // function because the render dispatch below has a dozen early `return`s; RAII catches
-    // all of them without auditing each one, and it still runs on the Ctrl-C/-stop path
-    // (which unwinds through cudaGracefulShutdown rather than calling _exit).
+    // measured it. A completed meter saves it at once (after the meter pre-pass, below); this
+    // destructor saves an anchor the first rendered frame set instead. It is a destructor
+    // rather than a line at the end of the function because the render dispatch below has a
+    // dozen early `return`s; RAII catches all of them without auditing each one, and it still
+    // runs on the Ctrl-C/-stop path (which unwinds through cudaGracefulShutdown rather than
+    // calling _exit). A value already saved is not written again.
     if (expAnchorFile.value > 0.0) expAnchors[0] = expAnchorFile.value;
     struct AnchorWriteback {
-        const ExposureAnchorFile& f;
+        ExposureAnchorFile& f;
         const std::map<int, double>& anchors;
         ~AnchorWriteback() {
             auto it = anchors.find(0);
@@ -27604,8 +27617,8 @@ static int run(int argc, char** argv) {
     // concrete metering camera(s) for every locked group actually being rendered, so the
     // meter pre-pass (preview: raster; real: a reduced-sample render) can compute each
     // group's shared anchor up front. Skipped for absolute-EV scenes (fixed sensor gain,
-    // no auto-exposure to lock) and when a global -exposure-lock is forcing one anchor -- unless an
-    // -exposure-anchor file is to be measured over frames of one locked path (anchorPathGroup, below).
+    // no auto-exposure to lock) and when a global -exposure-lock is forcing one anchor -- unless that
+    // anchor is to be measured over frames of one locked path (lockPathGroup, below).
     struct MeterCam { Camera cam; char mode; int res; int resY; std::string name; };
     std::map<int, std::vector<MeterCam>> meterPlan;   // group -> metering camera(s) (>1 = average)
     std::set<int> meterAdaptive;                      // groups whose plan is metered ADAPTIVELY
@@ -27677,28 +27690,38 @@ static int run(int argc, char** argv) {
                         "instead of metering the exposure-lock group.\n",
                         exploreMode ? " via -explore" : "");
     }
-    // -exposure-anchor <file> whose file holds no anchor yet, over frames of ONE locked path: this invocation
-    // measures the anchor every later one loads, and it must be the anchor the path's own lock would give an
-    // in-process render of the whole path (its selector: the average over its frames, a frame, a camera). So
-    // group 0, into which the anchor forced every camera, is metered by that path's selector, whether or not
-    // -exposure-lock is also given (the anchor implies it). A flyby rendered a frame an invocation (a script
-    // running `-camera fly0042` once a frame) then locks to the path's authored exposure rather than to
-    // whichever frame happened to render first. An anchor over cameras of no single locked path keeps the
-    // first rendered frame's, as -exposure-lock alone does.
-    int anchorPathGroup = -1;
-    if (!expAnchorArg.empty() && !(expAnchorFile.value > 0.0) && fromFtsl) {
+    // A forced lock (-exposure-lock, or -exposure-anchor implying it) over frames of ONE locked path, with no
+    // anchor loaded for it: its one shared anchor must be the anchor the path's own lock would give an
+    // in-process render of the whole path (its selector: the average over its frames, a frame, a camera), so
+    // `-exposure-lock` over a path with `exposure_lock index 40` meters frame 40, and an -exposure-anchor file
+    // measured by a flyby rendered a frame an invocation (a script running `-camera fly0042` once a frame)
+    // holds the path's authored exposure rather than whichever frame happened to render first. So group 0,
+    // into which the lock forced every camera, is metered by that path's selector. A forced lock over cameras
+    // of no single locked path keeps the first rendered frame's anchor.
+    int lockPathGroup = -1;
+    if (forceExposureLock && !(expAnchorFile.value > 0.0) && fromFtsl) {
         bool onePath = true;
         for (size_t i = 0; i < ftslScene.cameras.size() && i < renderedOf.size() && onePath; ++i) {
             if (!renderedOf[i]) continue;
             const ftsl::CamSpec& cs = ftslScene.cameras[i];
             if (!cs.exposureLock || cs.pathGroup < 0) onePath = false;
-            else if (anchorPathGroup < 0) anchorPathGroup = cs.pathGroup;
-            else if (cs.pathGroup != anchorPathGroup) onePath = false;
+            else if (lockPathGroup < 0) lockPathGroup = cs.pathGroup;
+            else if (cs.pathGroup != lockPathGroup) onePath = false;
         }
-        if (!onePath) anchorPathGroup = -1;
+        if (!onePath) lockPathGroup = -1;
     }
+    // The meter plan below meters every active group by lockPathGroup's selector when it is set, which is
+    // right only because a forced lock leaves group 0 the one group (the camera list and the stereo split
+    // both give it to every camera).
+    if (forceExposureLock)
+        for (const RenderCam& rc : toRender)
+            if (rc.expGroup != 0) {
+                std::fprintf(stderr, "internal error: -exposure-lock forces every camera into exposure group 0, "
+                                     "but '%s' is in group %d\n", rc.name.c_str(), rc.expGroup);
+                return 2;
+            }
     if (!noMeter && fromFtsl && !ftslScene.cameras.empty() && !scene.absolute &&
-        (!forceExposureLock || anchorPathGroup >= 0)) {
+        (!forceExposureLock || lockPathGroup >= 0)) {
         // Build a camera the same way the render loop does, minus the verbose lens logging.
         auto buildMeterCam = [&](const ftsl::CamSpec& cs) -> MeterCam {
             MeterCam m;
@@ -27729,9 +27752,9 @@ static int run(int argc, char** argv) {
         for (const auto& rc : toRender) if (rc.expGroup >= 0) ++activeGroups[rc.expGroup];
         for (const auto& [g, cnt] : activeGroups) {
             (void)cnt;
-            // Gather this path's frames (pathGroup == g, or the anchor's path for its group 0) in file order, and
-            // its selector.
-            const int pathGroup = anchorPathGroup >= 0 ? anchorPathGroup : g;
+            // Gather this path's frames (pathGroup == g, or the forced lock's path for its group 0) in file order,
+            // and its selector.
+            const int pathGroup = lockPathGroup >= 0 ? lockPathGroup : g;
             std::vector<const ftsl::CamSpec*> members;
             for (const auto& cs : ftslScene.cameras)
                 if (cs.exposureLock && cs.pathGroup == pathGroup) members.push_back(&cs);
@@ -30459,8 +30482,8 @@ static int run(int argc, char** argv) {
     // Once expAnchors[g] > 0, every render path reuses it untouched (no per-frame
     // recompute, no dolly flicker), so the whole group locks to the chosen viewpoint's
     // exposure — the selector is ALWAYS honoured (there is no silent frame-0 fallback).
-    // Skipped for absolute-EV scenes and forced global locks (meterPlan is empty then), but for the
-    // -exposure-anchor run that measures a locked path's anchor (group 0, anchorPathGroup).
+    // Skipped for absolute-EV scenes and forced global locks (meterPlan is empty then), but for a
+    // forced lock over frames of one locked path, metered by its selector (group 0, lockPathGroup).
     //
     // The anchor is a measure of scene brightness AT the viewpoint — a property of the
     // radiance, not of the integrator — so every render mode yields the same value in
@@ -30841,6 +30864,11 @@ static int run(int argc, char** argv) {
         }
         std::fflush(stdout);
     }
+    // An -exposure-anchor file this run measures: save group 0's anchor as soon as the meter has it, before any
+    // frame renders, so a run that dies mid-render (a crash, a kill) still leaves it for the next invocation.
+    // A meter that was stopped stored none. save() writes nothing unless the file held no anchor, and
+    // AnchorWriteback's later save of the same value writes nothing either.
+    if (auto it = expAnchors.find(0); it != expAnchors.end()) expAnchorFile.save(it->second);
 
     // Shared multi-camera forward pass. When several plain-`-n` forward cameras of the
     // same camera model render at once, trace ONE photon set and splat every vertex to

@@ -1,17 +1,22 @@
-"""Regression check: `-exposure-anchor <file>` over frames of an `exposure_lock` path saves the path's own anchor.
+"""Regression check: a forced exposure lock over frames of an `exposure_lock` path meters by the path's selector.
 
     D:/python314/python.exe -u tools/check_exposure_anchor.py [--out <dir>] [--exe ftrace.exe]
 
-A flyby rendered a frame an invocation (loom.shot over a camera path, `-camera fly0004`) shares one exposure
+A flyby rendered a frame an invocation (loom.shot over a camera path, `-camera fly4`) shares one exposure
 through `-exposure-anchor <file>`: the first invocation meters and saves the anchor, every later one loads it.
 The anchor it saves must be the one the path's `exposure_lock` gives the whole path rendered in one process
 (its selector, here the default: the average over its frames), not the first rendered frame's own. The scene
 is a dim floor flown past a bright lamp, so a frame's own anchor and the path's average differ widely.
 
   - the whole path in one process meters the average of its frames;
-  - one frame with a fresh anchor file meters the same average, and saves it;
+  - one frame with a fresh anchor file meters the same average, and saves it -- before the frame renders,
+    and once;
   - a later frame with the same file loads it, meters nothing, and leaves the file as it was;
   - with `-exposure-lock` given too, which the anchor implies, the same;
+  - plain `-exposure-lock` (no anchor file) over frames of a second path, `exposure_lock index 6`, meters
+    frame 6, as the whole path in one process does;
+  - a `-raster` run neither writes a fresh anchor file nor reads a saved one: raster shading's anchor is not
+    on the film's scale (0.79 against 4e-13 here);
   - with `-no-meter`, the frame anchors itself, to an anchor that differs from the average -- which is
     what makes the checks above able to fail.
 
@@ -43,6 +48,14 @@ SCENE = NL.join([
     '    exposure_lock',
     '    film { res 40 40 }',
     '}',
+    # The same flight, locked to one frame of it.
+    'camera_curve "idx" {',
+    '    point -3 1 3   point 0 1 3   point 2.5 1 1.5   point 3.5 1 0.5',
+    '    up 0 1 0   fov_y 50   mode R   frames 9',
+    '    look_at 1.5 0.6 0',
+    '    exposure_lock index 6',
+    '    film { res 40 40 }',
+    '}',
 ]) + NL
 
 METER = re.compile(r"\[meter\] exposure lock: group (-?\d+) meters the average of (\d+)/(\d+) frame\(s\) "
@@ -59,7 +72,7 @@ def main():
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "fly.ftsl"), "w", encoding="utf-8", newline="") as f:
         f.write(SCENE)
-    for name in ("anchor.txt", "anchor_both.txt", "anchor_own.txt"):
+    for name in ("anchor.txt", "anchor_both.txt", "anchor_own.txt", "anchor_raster.txt"):
         if os.path.exists(os.path.join(d, name)):
             os.remove(os.path.join(d, name))
 
@@ -103,6 +116,12 @@ def main():
           m1.group(0) if m1 else "no average metered: " + (SELF.search(one).group(0) if SELF.search(one) else ""))
     check("  ... and saves the anchor the whole path locks to", saved is not None and
           abs(saved - avg) <= 5e-4 * avg, "saved %s, the path's %g" % (saved, avg))
+    lines = one.splitlines()
+    at_save = [i for i, l in enumerate(lines) if "saved to anchor.txt" in l]
+    at_wrote = [i for i, l in enumerate(lines) if l.startswith("wrote one.png")]
+    check("  ... as soon as the meter has it, before the frame renders, and once",
+          len(at_save) == 1 and at_wrote and at_save[0] < at_wrote[0],
+          "saved at line(s) %s, the frame written at %s" % (at_save, at_wrote))
 
     later = run("-camera", late, "-exposure-anchor", "anchor.txt", "-o", "later.png")
     check("a later frame with the same file meters nothing", "[meter] exposure lock" not in later,
@@ -116,6 +135,28 @@ def main():
     check("with -exposure-lock given too (which the anchor implies), the same", mb is not None and
           both_anchor is not None and abs(both_anchor - avg) <= 5e-4 * avg,
           "saved %s, the path's %g" % (both_anchor, avg))
+
+    idx_whole = SELF.search(run("-camera", "idx", "-o", "idx_whole.png"))
+    idx_one = run("-camera", mid.replace("fly", "idx"), "-exposure-lock", "-o", "idx_one.png")
+    mi = SELF.search(idx_one)
+    want = "idx%0*d" % (digits, 6)
+    check("plain -exposure-lock over frames of an `exposure_lock index 6` path meters frame 6",
+          mi is not None and mi.group(1) == "0" and mi.group(2) == want,
+          mi.group(0) if mi else "no single frame metered")
+    check("  ... to the anchor the whole path in one process locks to",
+          mi is not None and idx_whole is not None and idx_whole.group(2) == want and
+          abs(float(mi.group(3)) - float(idx_whole.group(3))) <= 5e-4 * float(idx_whole.group(3)),
+          "%s; the whole path: %s" % (mi.group(0) if mi else None, idx_whole.group(0) if idx_whole else None))
+
+    raster_fresh = run("-camera", mid, "-exposure-anchor", "anchor_raster.txt", "-raster", "-o", "raster.png")
+    check("a -raster run does not write a fresh anchor file", anchor_file("anchor_raster.txt") is None,
+          "it wrote %s" % anchor_file("anchor_raster.txt"))
+    raster_saved = run("-camera", mid, "-exposure-anchor", "anchor.txt", "-raster", "-o", "raster2.png")
+    check("  ... nor reads a saved one: it meters its own",
+          "loaded from anchor.txt" not in raster_saved and
+          re.search(r"\[raster\] exposure lock: group 0 meters", raster_saved) is not None and
+          anchor_file("anchor.txt") == saved,
+          ([l for l in raster_saved.splitlines() if "anchor" in l] or [""])[0])
 
     own = run("-camera", mid, "-exposure-anchor", "anchor_own.txt", "-no-meter", "-o", "own.png")
     own_anchor = anchor_file("anchor_own.txt")

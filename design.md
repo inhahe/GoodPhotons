@@ -8241,17 +8241,23 @@ as the one at fault.
   recording it as a `writePath`. So the *same* command line means "meter and save" on the
   first frame and "load and reuse" on every later one, which is what lets a caller loop
   without special-casing frame 0. The flag implies `-exposure-lock`, and must be resolved
-  **before** the camera list is built (the lock changes how cameras are grouped). The run that
-  saves meters by a path's selector when every camera it renders is a frame of one path with
-  an `exposure_lock` (`anchorPathGroup`): the `meterPlan` meters group 0, which the anchor forced
-  every camera into, from that path's frames, so a flyby rendered a frame an invocation (a
-  script running `-camera fly0042` once a frame) locks to the anchor the path would give in one
-  process, whether or not `-exposure-lock` is also given. A run over cameras of no single locked
-  path meters its first frame. A stop during that meter keeps no anchor, so the file is never
-  written from an average of the few frames metered before it.
-  Write-back is RAII (`AnchorWriteback`, destructor reads `expAnchors[0]`) because the
-  render dispatch has a dozen early `return`s and a save at any one of them would have
-  been missed at the others. `-topng` accepts the same flag — it runs before the main
+  **before** the camera list is built (the lock changes how cameras are grouped). Any forced
+  lock (`-exposure-lock`, or the anchor implying it) whose group 0 has no anchor from the file
+  meters by a path's selector when every camera it renders is a frame of one path with an
+  `exposure_lock` (`lockPathGroup`): the `meterPlan` meters group 0, into which the lock forced
+  every camera (checked: a forced lock with a camera outside group 0 is an internal error), from
+  that path's frames. So a flyby rendered a frame an invocation (a script running
+  `-camera fly0042` once a frame) locks to the anchor the path would give in one process, and
+  plain `-exposure-lock` over a locked path's frames honours `exposure_lock index 40`. A forced
+  lock over cameras of no single locked path takes its first frame's anchor. A stop during that
+  meter keeps no anchor, so the file is never written from an average of the few frames metered
+  before it; a meter that completes saves the file at once, before any frame renders, so a run
+  stopped mid-render still leaves the anchor for the next. Write-back is also RAII
+  (`AnchorWriteback`, destructor reads `expAnchors[0]`, for an anchor that the first rendered
+  frame sets) because the render dispatch has a dozen early `return`s and a save at any one of
+  them would have been missed at the others; `save()` skips a value it has already written. A
+  raster run (`doRaster`: `-raster`, `-explore`) neither resolves nor saves the file, since
+  raster shading's anchor is not on the film's radiance scale. `-topng` accepts the same flag — it runs before the main
   argument loop, so it parses it itself and passes a `double*` down through
   `convertToPng` → `writeFilm`'s `lockAnchor`. Its loop takes `-ev`, `-exposure-anchor` and
   the denoiser's flags (through `parseDenoiseFlag`, shared with the main loop) and refuses
