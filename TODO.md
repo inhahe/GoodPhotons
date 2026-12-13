@@ -229,7 +229,9 @@ Each names the section its line is in.
        since the last -- the scene, its acceleration structures and the GPU context within the process always
        (refit or rebuilt where the scene moved), the light side where nothing moves -- the still flyby the
        special case of it, not a mode of its own.
-    3. FTSL keys the scene over a whole shot (frames as times), so a moving scene's animation renders in one
+    3. (Its scope, how far FTSL takes over from loom, is the user's call: QUESTIONS.md 12, LOOM-FTSL-UNIFY,
+       recommending time as an FTSL value and loom a generator writing one file a shot.)
+       FTSL keys the scene over a whole shot (frames as times), so a moving scene's animation renders in one
        process too, rather than loom's scene a frame.
     Camera paths' authoring (the curve editor, the timeline, `exposure_lock`, `-review`) stays: it animates the
     camera in either design.
@@ -337,9 +339,39 @@ Each names the section its line is in.
     through w), one whole turn of each plane every 6 s (150 frames at 25 fps there). Also its lattice's
     phase drift, one 2*pi a period, and its threshold breathing, a sine of amplitude 0.30 a period, with
     its hidden-axis offset w = 1.15 and `nd_grad_bound` for `max_gradient`. The camera keeps flying §2's
-    `fly` curve, so the scene's time for its frame i is i over the flyby's playback rate. The photon map
-    is then rebuilt in every one of the 1147 frames, beyond §2's two-day estimate, unless stage d can key
-    it by what moved.
+    `fly` curve (now 1208 frames at its `fps 30`, 40.3 s), so the scene's time for its frame i is i / 30 s.
+    The photon map is then rebuilt in every one of the 1208 frames, beyond §2's two-day estimate, unless
+    stage d can key it by what moved.
+    **How, refined (2026-12-13).** A shot frame k renders the flyby's frame k alone: `-camera fly<NNNN>`
+    selects one frame of a path, which writes to `-o` itself rather than into the path's subdirectory, and
+    keeps the path's shutter blur. loom.shot passes the same ftrace flags to every frame, so it needs a
+    hook for a frame's own (a module-level function of the frame). The flyby has `exposure_lock`, whose
+    anchor lives only within one process. So every frame gets `-exposure-anchor <file>`, which from
+    0.474.16 meters by the path's selector (the average over its frames) when its frames render one an
+    invocation; before, it locked to whichever frame rendered first.
+35. **LOOM-GRID-STRING** (4.6) — loom takes FTSL's array spelling as a string, its entries live expressions
+    (2026-12-13, at the user's word; QUESTIONS.md 11, answered (a)). `Grid("[[a  b*2  3] [4  sin(t)  6]]",
+    a=amp, b=speed)`, and so too loom's other value inputs that take a number or a table.
+    - **The parse** is `loom.grammar.values`, the reference implementation of FTSL's array syntax that loom
+      already uses to read `.ftsl` back. Its rules hold: the nesting is the shape (rectangular, C order),
+      and a space separates entries except inside parentheses, so `b*2` or `(b * 2)`.
+    - **An entry** is an expression: numbers, names, `+ - * / ^`, parentheses, and the functions loom's
+      signals have (`sin`, `cos`, `clamp`, `mix`, ...). It is built into the Signal DAG nodes that writing
+      it in Python would build (`Add`, `Mul`, `Sin`, ...), so a grid of them animates like one written
+      with Signals.
+    - **A name** is a keyword argument first, then the calling code's variable of that name, as an
+      f-string sees them. An unknown name is an error naming the entry and the name.
+    - **Never `eval()`.** Inside a loom file it would add no risk (the file is Python, and can already do
+      anything). But loom also reads `.ftsl` files, which people treat as data: a string read from one
+      must never run code. The expression is parsed by Python's `ast` and walked by a short evaluator that
+      accepts only numbers, known names, arithmetic and calls to the listed functions. It refuses
+      attribute access, subscripts, imports and lambdas, which also shuts out the `__class__` route
+      around a "safe" eval.
+    - **Tests:** the string and the Python-list spellings build equal grids; names come from keyword
+      arguments and from the caller's scope; an expression entry follows its Signals over the clock; and
+      `x.__class__`, `__import__('os')`, a lambda and an unknown name are each refused with an error
+      naming the entry.
+    - `Grid`'s docstring, which shows the string spelling, is then true.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 

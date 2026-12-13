@@ -165,3 +165,56 @@ My recommendation: **(b)**: a record track's `smooth` and loom cover it, and a s
 would be one more thing to keep in step with loom's.
 
 Your answer:
+
+---
+
+## 11. LOOM-GRID-STRING: let loom take FTSL's array spelling as a string?
+
+FTSL writes an N-D table as nested brackets, `[[1 2 3][4 5 6]](u,v)` (the nesting is the shape). Python cannot
+parse `[1 2 3]` (it needs commas), so loom writes the same table as `Grid([[1, 2, 3], [4, 5, 6]])`. loom
+already holds FTSL's parser for these values (`loom.grammar.values.parse_value`, which reads `.ftsl` files
+back), but `Grid` does not use it: its docstring shows `[[0 1 2][3 4 5]]`, and passing that string raises
+`could not convert string to float: '['`.
+
+- **(a)** `Grid`, and loom's other value inputs, accept the FTSL spelling as a string through that parser:
+  `Grid("[[1 2 3][4 5 6]]")`.
+- **(b)** Keep loom to Python lists, and correct the docstring.
+
+My recommendation: **(a)**: the parser exists, it is one spelling across the two, and a table copied out of a
+`.ftsl` file then works in loom as it stands.
+
+Your answer: **(a)** (2026-12-13), and its entries should be able to be variables, DAG nodes and
+expressions: planned as TODO.md 35, parsed without eval().
+
+---
+
+## 12. LOOM-FTSL-UNIFY: one language for a scene and its motion?
+
+Today a moving scene is written in Python (loom), which writes one `.ftsl` file a frame. ftrace reads each
+frame as a fresh scene, and must find what is unchanged by hashing what it builds (the frame cache), where a
+scene that said how it moves would tell it outright. You asked whether loom and FTSL should become one.
+
+- **(a)** FTSL absorbs loom: functions, loops, modules and numerics in ftrace. That means rebuilding
+  Python and its libraries (numpy, PIL, pybullet for `settle`, the audio analysis) inside the renderer.
+- **(b)** FTSL as a template with Python inside (Jinja-like tags, or escapes to Python code). ftrace
+  would have to run Python: embedding it was rejected on 2026-11-03 (it ties ftrace.exe to one Python
+  and NumPy build, and a Python crash takes the render down). Expanding a template a frame still makes
+  a text a frame, and adds a third syntax.
+- **(c)** Time in FTSL; Python for generation. A number anywhere in FTSL may be an expression in the
+  shot's time `t`: transforms, material values, light power, a field's `expr`. loom's signal
+  vocabulary (ramps, sines, noise, eased curves; record tracks already exist) becomes FTSL functions.
+  - One file describes the whole shot, and ftrace evaluates it a frame at a time. It knows from the
+    file which blocks depend on `t`, so it builds the rest once (ANIM-UNIFY stage c, exactly rather than
+    by hashing). It keeps the light side when nothing the light depends on moves (stage d).
+  - loom stays the Python library for what a scene language should not do (procedural meshes,
+    simulations, audio and data analysis, generative layouts, the live viewer). It writes one `.ftsl`
+    a shot, its Signals emitted as expressions in `t` rather than baked a frame, plus assets.
+  - What cannot be an expression (a simulation stepped in Python) becomes a per-frame cache the one
+    file reads, as `-bake-elastic` already does.
+
+My recommendation: **(c)**. It removes the awkward part, the text a frame, without rebuilding Python in
+ftrace or running Python inside it. Its first step is small and is what RAIN-GYROID-4D needs anyway: `t`
+in field and pattern expressions, with each frame's `t` taken from the camera path (frame i / fps). The
+gyroid then turns inside gallery_rain.ftsl itself, rendered by `-camera fly` in one process.
+
+Your answer:
