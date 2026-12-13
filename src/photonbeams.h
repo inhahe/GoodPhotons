@@ -730,6 +730,38 @@ struct BeamHit {
 // uses traverseAny() with a leaf callback that always returns false, which turns the
 // occlusion traversal into "visit every intersected leaf primitive" — exactly the all-hits
 // traversal a density estimate needs, with no new traversal code to keep in sync.
+// Put whole crossings (as a deposit stores them, before any split) into an order that is a function
+// of their contents alone: lexicographic on the bits of every field a deposit sets. The device's
+// deposit appends beams through an atomic cursor, so the order it leaves them in changes from run to
+// run, and everything that walks the list by index -- BeamMap::decimateTo's thinning above all, which
+// keeps a beam by its place in an RNG stream -- would make a different map of the same photons.
+// Bits, not values: a total order whatever a float holds.
+inline void canonicalOrder(std::vector<PhotonBeam>& v) {
+    const auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    const auto bitsD = [](double f) { uint64_t u; std::memcpy(&u, &f, 8); return u; };
+    std::sort(v.begin(), v.end(), [&](const PhotonBeam& a, const PhotonBeam& b) {
+        const uint64_t ka[6] = {bitsD(a.o.x), bitsD(a.o.y), bitsD(a.o.z), bitsD(a.d.x), bitsD(a.d.y), bitsD(a.d.z)};
+        const uint64_t kb[6] = {bitsD(b.o.x), bitsD(b.o.y), bitsD(b.o.z), bitsD(b.d.x), bitsD(b.d.y), bitsD(b.d.z)};
+        for (int i = 0; i < 6; ++i) if (ka[i] != kb[i]) return ka[i] < kb[i];
+        const uint32_t fa[5] = {bits(a.len), bits(a.power), bits(a.lambda), bits(a.absorb), bits(a.s0)};
+        const uint32_t fb[5] = {bits(b.len), bits(b.power), bits(b.lambda), bits(b.absorb), bits(b.s0)};
+        for (int i = 0; i < 5; ++i) if (fa[i] != fb[i]) return fa[i] < fb[i];
+        if (a.med != b.med) return a.med < b.med;
+        if (a.nSec != b.nSec) return a.nSec < b.nSec;
+        for (int k = 0; k < kBeamSecMax; ++k) {
+            if (bits(a.lamS[k]) != bits(b.lamS[k])) return bits(a.lamS[k]) < bits(b.lamS[k]);
+            if (bits(a.wS[k]) != bits(b.wS[k])) return bits(a.wS[k]) < bits(b.wS[k]);
+        }
+        for (int k = 0; k < 3; ++k)
+            if (bits(a.cieA[k]) != bits(b.cieA[k])) return bits(a.cieA[k]) < bits(b.cieA[k]);
+        if (a.achro != b.achro) return a.achro < b.achro;
+        if (a.order != b.order) return a.order < b.order;
+        if (a.emIdx != b.emIdx) return a.emIdx < b.emIdx;
+        if (a.srcEm != b.srcEm) return a.srcEm < b.srcEm;
+        return a.surf < b.surf;
+    });
+}
+
 struct BeamMap {
     // Lower bound on the sin(theta) of a beam x ray merge -- see hitBeam. 0 = unbounded (the
     // literal estimator, and the default); a positive value trades a bias at grazing angles for a
@@ -861,6 +893,12 @@ struct BeamMap {
     //
     // Verified unbiased in practice as well as on paper: on _fog_cornell, thinning 2.25 M
     // deposits to 1 M changed the frame's auto-exposure from 7.43e-13 to 7.42e-13.
+    //
+    // Which beams survive is decided by their INDEX, so the map is the photons' only where the order
+    // they were stored in is: the host's banks concatenate in a fixed order, but the device appends
+    // through an atomic cursor, whose order changes from run to run -- its download sorts the beams
+    // first (canonicalOrder), or every GPU mode-M beam render would keep a different map
+    // (GPU-M-BEAMS-NONDET).
     void decimateTo(size_t target, uint64_t seed = 0x243F6A8885A308D3ULL) {
         if (target == 0 || beams.size() <= target) return;
         const double q = (double)target / (double)beams.size();

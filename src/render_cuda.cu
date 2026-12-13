@@ -7830,6 +7830,9 @@ std::vector<Film> renderPhotonMapSharedCuda(const Scene& scene, const std::vecto
                 b.pad2  = 0;
             }
         }
+        // Into an order of the beams' own (canonicalOrder): the atomic cursor stored them in whatever
+        // order the threads reached it, and the trim below keeps a beam by its index.
+        canonicalOrder(bmap->beams);
         bmap->nEmitted   = pm.nEmitted;      // same pass, same normalisation
         bmap->nDeposited = bmap->beams.size();
         // The one exact, unbiased trim that makes -beamcount mean what it says (host twin:
