@@ -2709,17 +2709,23 @@ Full reasoning in `TODO.md` at each item. Don't pick these up without asking.
     - `Grid`'s docstring, which shows the string spelling, is then true.
 
 **As built (2026-12-13, loom only; ftrace unchanged).** `loom/textvalue.py`: `expr(text)`, `arr(text)` and
-`TextValueError`; `Grid(text, names=...)`. Two things differ from the plan above. Names given explicitly
-come as `names={...}`, not as keyword arguments, which would collide with Grid's own `shape`, `lo`, `hi` and
-`channels`. The caller's variables, as an f-string sees them, are still the usual route. And the array is
-not parsed by `loom.grammar.values`, whose entries are numbers only (`b*2` is a parse error there); a small
-tokenizer follows FTSL's rules instead: nesting is the shape, a space or comma separates entries outside
-parentheses, and groups side by side are one more axis. A whole power of a Signal (`a^2`) is built by
-repeated multiplication, exact for either sign, which loom's sign-keeping `Power` is not for an even
-exponent. `tests/test_textvalue.py` (28 tests): the text and list spellings agree; names resolve from
-`names=` and then the caller; expression entries follow their Signals over the clock; ten refusals,
-among them `().__class__.__bases__`, `__import__("os")`, a lambda and `__builtins__`; the structural
-errors name the entry.
+`TextValueError`; `Grid(text, names=...)`. Three things differ from the plan above.
+- Names given explicitly come as `names={...}`, not as keyword arguments, which would collide with Grid's own
+  `shape`, `lo`, `hi` and `channels`. Otherwise a name is the caller's local, then its module's global (an
+  enclosing function's variables are not visible from its frame). `t` and `pi` are reserved, so a caller's
+  own `t = k / frames` cannot freeze the animation.
+- The array is not parsed by `loom.grammar.values`, whose entries are numbers only (`b*2` is a parse error
+  there); a small tokenizer follows FTSL's rules instead: nesting is the shape, a space or comma separates
+  entries outside parentheses, and groups side by side are one more axis.
+- An entry is read by FTSL's own expression grammar (pattern.h: unary minus binds tightest, `^` right to
+  left, then `* / %`, then `+ -`) and FTSL's functions with their definitions, not by Python's `ast` as
+  first built. The Opus review of 8d5e402 found that `-2^2` was -4 there but 4 in ftrace. FTSL's functions
+  without a loom Signal node of their own are `FtslFn` nodes. A whole power of a Signal is repeated
+  multiplication, exact for either sign at any size.
+`tests/test_textvalue.py` (52 tests): the text and list spellings agree; names resolve from `names=`, then
+the caller's locals, then globals, with `t` and `pi` unshadowed; expression entries follow their Signals;
+FTSL's precedence and definitions on numbers and Signals; numpy scalars and axis nodes as values; seventeen
+refusals and a nesting limit, every one a `TextValueError`; the structural errors name the entry.
 
 ---
 

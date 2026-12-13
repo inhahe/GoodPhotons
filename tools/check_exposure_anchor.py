@@ -11,8 +11,9 @@ is a dim floor flown past a bright lamp, so a frame's own anchor and the path's 
   - the whole path in one process meters the average of its frames;
   - one frame with a fresh anchor file meters the same average, and saves it;
   - a later frame with the same file loads it, meters nothing, and leaves the file as it was;
-  - with `-exposure-lock` given too, the frame meters itself (that flag's first-frame rule), to an anchor
-    that differs from the average -- which is what makes the checks above able to fail.
+  - with `-exposure-lock` given too, which the anchor implies, the same;
+  - with `-no-meter`, the frame anchors itself, to an anchor that differs from the average -- which is
+    what makes the checks above able to fail.
 
 Exits 1 on any failure.
 """
@@ -58,7 +59,7 @@ def main():
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "fly.ftsl"), "w", encoding="utf-8", newline="") as f:
         f.write(SCENE)
-    for name in ("anchor.txt", "anchor_lock.txt"):
+    for name in ("anchor.txt", "anchor_both.txt", "anchor_own.txt"):
         if os.path.exists(os.path.join(d, name)):
             os.remove(os.path.join(d, name))
 
@@ -109,9 +110,16 @@ def main():
     check("  ... and leaves the file as it was", anchor_file("anchor.txt") == saved,
           "%s, was %s" % (anchor_file("anchor.txt"), saved))
 
-    own = run("-camera", mid, "-exposure-anchor", "anchor_lock.txt", "-exposure-lock", "-o", "own.png")
-    own_anchor = anchor_file("anchor_lock.txt")
-    check("with -exposure-lock the frame meters itself, off the path's average",
+    both = run("-camera", mid, "-exposure-anchor", "anchor_both.txt", "-exposure-lock", "-o", "both.png")
+    mb = METER.search(both)
+    both_anchor = anchor_file("anchor_both.txt")
+    check("with -exposure-lock given too (which the anchor implies), the same", mb is not None and
+          both_anchor is not None and abs(both_anchor - avg) <= 5e-4 * avg,
+          "saved %s, the path's %g" % (both_anchor, avg))
+
+    own = run("-camera", mid, "-exposure-anchor", "anchor_own.txt", "-no-meter", "-o", "own.png")
+    own_anchor = anchor_file("anchor_own.txt")
+    check("with -no-meter the frame anchors itself, off the path's average",
           own_anchor is not None and abs(own_anchor - avg) > 0.05 * avg and METER.search(own) is None,
           "its own %s, the path's %g" % (own_anchor, avg))
 

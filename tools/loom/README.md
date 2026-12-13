@@ -261,12 +261,16 @@ rows = arr("[1 2 3][4 5 6]")                            # nested lists, for any 
 ```
 
 As in FTSL, the nesting is the shape (rectangular), entries are separated by spaces or commas outside
-parentheses (`b*2` or `(b * 2)`), and two groups side by side are one more axis. An entry has numbers,
-names, `+ - * /`, `^`, parentheses and `sin`, `cos`, `clamp(x, lo, hi)`, `mix(a, b, k)`, and builds the
-Signal nodes the same Python would. A name is a key of `names=` (`Grid(text, names={"a": amp})`), else the
-caller's variable of that name, as an f-string sees it, else `t` (the loop's phase) or `pi`. The text is
-parsed, never `eval()`ed: attribute access, subscripts, imports and any other call are refused, so text
-read from a file cannot run code (`loom.textvalue`).
+parentheses (`b*2` or `(b * 2)`), and two groups side by side are one more axis. An entry is an FTSL
+expression, read by FTSL's own grammar, so a table copied to or from a `.ftsl` file means the same: numbers,
+names, `+ - * / %`, `^`, parentheses, and FTSL's functions of numbers (`abs sqrt sin cos tan exp log floor
+fract sign saturate`, `min max pow atan2 step`, `clamp mix smoothstep`), with FTSL's precedence (unary minus
+binds tightest, so `-2^2` is 4) and FTSL's definitions. It builds the Signal nodes the same Python would. A
+name is a key of `names=` (`Grid(text, names={"a": amp})`), else the caller's local variable, else its
+module's global; an enclosing function's variables are not visible, so pass those in `names=`. `t` (the
+loop's phase) and `pi` are reserved: a caller's own `t = k / frames` does not replace them. The text is
+parsed by that grammar alone, never handed to Python: nothing in it can run code, so text read from a file
+is safe (`loom.textvalue`).
 
 ---
 

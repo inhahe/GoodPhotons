@@ -24838,7 +24838,6 @@ static int run(int argc, char** argv) {
     Vec3   viewEye{0,0,0}, viewLook{0,0,0}, viewUp{0,1,0};
     double viewFov = 40.0;
     bool forceExposureLock = false;  // -exposure-lock: one shared auto-exposure anchor across all rendered cameras
-    bool exposureLockCli = false;    // ...given as -exposure-lock itself, not implied by -exposure-anchor
     std::string expAnchorArg;        // -exposure-anchor <val|file>: share that anchor across separate invocations too
     double timeBudgetSec = 0.0;   // -time <sec>: wall-clock render budget (modes A/B/C forward, R/D spp)
     double noiseTarget = 0.0;     // -noise <pct>: stop when estimated graininess falls to this % (A/B/C, R/D)
@@ -25889,7 +25888,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-flat") || !std::strcmp(argv[i], "-no-color")) rasterColor = false;
         else if (!std::strcmp(argv[i], "-glass-clarity") && i + 1 < argc) { rasterClarity = std::clamp(std::atof(argv[++i]), 0.0, 1.0); rasterSeeThrough = true; }
         else if (!std::strcmp(argv[i], "-glass-haze") && i + 1 < argc) { rasterHaze = std::clamp(std::atof(argv[++i]), 0.0, 1.0); rasterSeeThrough = true; }
-        else if (!std::strcmp(argv[i], "-exposure-lock")) forceExposureLock = exposureLockCli = true;
+        else if (!std::strcmp(argv[i], "-exposure-lock")) forceExposureLock = true;
         else if (!std::strcmp(argv[i], "-exposure-anchor") && i + 1 < argc) expAnchorArg = argv[++i];
         else if (!std::strcmp(argv[i], "-stereo") && i + 1 < argc) {
             std::string m = argv[++i];
@@ -27605,7 +27604,8 @@ static int run(int argc, char** argv) {
     // concrete metering camera(s) for every locked group actually being rendered, so the
     // meter pre-pass (preview: raster; real: a reduced-sample render) can compute each
     // group's shared anchor up front. Skipped for absolute-EV scenes (fixed sensor gain,
-    // no auto-exposure to lock) and when a global -exposure-lock is forcing one anchor.
+    // no auto-exposure to lock) and when a global -exposure-lock is forcing one anchor -- unless an
+    // -exposure-anchor file is to be measured over frames of one locked path (anchorPathGroup, below).
     struct MeterCam { Camera cam; char mode; int res; int resY; std::string name; };
     std::map<int, std::vector<MeterCam>> meterPlan;   // group -> metering camera(s) (>1 = average)
     std::set<int> meterAdaptive;                      // groups whose plan is metered ADAPTIVELY
@@ -27680,12 +27680,13 @@ static int run(int argc, char** argv) {
     // -exposure-anchor <file> whose file holds no anchor yet, over frames of ONE locked path: this invocation
     // measures the anchor every later one loads, and it must be the anchor the path's own lock would give an
     // in-process render of the whole path (its selector: the average over its frames, a frame, a camera). So
-    // group 0, into which the anchor forced every camera, is metered by that path's selector. A shot rendered a
-    // frame an invocation (loom.shot over a flyby, `-camera fly0042`) then locks to the flyby's authored
-    // exposure rather than to whichever frame happened to render first. -exposure-lock itself keeps its
-    // first-frame meter; so does an anchor over cameras of no single locked path.
+    // group 0, into which the anchor forced every camera, is metered by that path's selector, whether or not
+    // -exposure-lock is also given (the anchor implies it). A flyby rendered a frame an invocation (a script
+    // running `-camera fly0042` once a frame) then locks to the path's authored exposure rather than to
+    // whichever frame happened to render first. An anchor over cameras of no single locked path keeps the
+    // first rendered frame's, as -exposure-lock alone does.
     int anchorPathGroup = -1;
-    if (!exposureLockCli && !expAnchorArg.empty() && !(expAnchorFile.value > 0.0) && fromFtsl) {
+    if (!expAnchorArg.empty() && !(expAnchorFile.value > 0.0) && fromFtsl) {
         bool onePath = true;
         for (size_t i = 0; i < ftslScene.cameras.size() && i < renderedOf.size() && onePath; ++i) {
             if (!renderedOf[i]) continue;
@@ -30458,7 +30459,8 @@ static int run(int argc, char** argv) {
     // Once expAnchors[g] > 0, every render path reuses it untouched (no per-frame
     // recompute, no dolly flicker), so the whole group locks to the chosen viewpoint's
     // exposure — the selector is ALWAYS honoured (there is no silent frame-0 fallback).
-    // Skipped for absolute-EV scenes and forced global locks (meterPlan is empty then).
+    // Skipped for absolute-EV scenes and forced global locks (meterPlan is empty then), but for the
+    // -exposure-anchor run that measures a locked path's anchor (group 0, anchorPathGroup).
     //
     // The anchor is a measure of scene brightness AT the viewpoint — a property of the
     // radiance, not of the integrator — so every render mode yields the same value in
@@ -30817,6 +30819,14 @@ static int run(int argc, char** argv) {
                                       std::to_string(cams.size()) + "\xE2\x80\xA6");
                 if (conv.add(meterAnchor(cams[mi]))) break;   // adaptive early-stop once converged
             }
+        // A stop cuts the meter short: an average of its first few frames is not the group's anchor, and an
+        // -exposure-anchor file would keep it for every later invocation. Nothing is stored; the run is
+        // ending, and the next one meters afresh.
+        if (g_stopRequested) {
+            std::printf("[meter] exposure lock: group %d's meter was stopped; no anchor kept\n", g);
+            std::fflush(stdout);
+            break;
+        }
         if (conv.used() > 0) {
             expAnchors[g] = conv.anchor();
             if (adaptive)

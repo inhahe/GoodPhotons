@@ -176,7 +176,11 @@ value that loops back is caught:
    the fast **separable N-linear interpolation** — so animating node positions is
    explicitly *not* a Grid feature. If you want moving sample *positions*, that is
    exactly what **Scatter** is for. Constructor is `Grid(values, *, shape=None,
-   lo=None, hi=None, channels=None)` (values first; everything else keyword-only).
+   lo=None, hi=None, channels=None, names=None)` (values first; everything else
+   keyword-only). `values` may also be **text** in FTSL's array spelling,
+   `Grid("[[a  b*2  3] [4  sin(t)  6]]")`: `loom.textvalue` reads it with FTSL's own
+   expression grammar (never Python's), each entry built into Signal nodes, its names
+   from `names=`, then the caller's locals and globals, with `t` and `pi` reserved.
    **`shape` is optional** — the *nesting of `values` carries it*: `[[0 1 2][3 4 5]]`
    is a `(2, 3)` grid, no `shape=` needed. Bare `list`/`tuple`s always mean *axes*;
    a stored **vector** value is a `vec(...)` (never a bare list), so a nested grid of
@@ -823,6 +827,7 @@ tools/loom/
       periodic.py           Sine, LoopCurve leaves, seeded Rand/Noise (new)
     mathnd.py               Vec/Mat, Givens rotation, slice3 (new)
     data.py                 PointPath / Grid / Scatter datasets (new)
+    textvalue.py            tables and expressions as text: FTSL's array spelling and grammar
     interp.py               LoopCurve(N-D) / GridField / ScatterField (new)
     sweep.py                sweep engine + frame field + 4 presets (new)
     iso.py                  isosurface + N-D slicer emit (new)

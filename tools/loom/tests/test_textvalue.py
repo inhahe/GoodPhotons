@@ -1,17 +1,18 @@
-"""loom.textvalue: FTSL's array spelling as text for Grid and any table input, its entries expressions over
-names built into Signals -- and never run as Python (TODO 35, LOOM-GRID-STRING)."""
+"""loom.textvalue: FTSL's array spelling as text for Grid and any table input, its entries FTSL expressions
+over names built into Signals -- read by FTSL's grammar, never run as Python (TODO 35, LOOM-GRID-STRING)."""
 import math
 
+import numpy as np
 import pytest
 
-from loom import Clock, Const, Grid, Signal, Sine, TextValueError, arr, expr, vec
+from loom import Clock, Const, GAIN, Grid, Signal, Sine, Target, TextValueError, arr, expr, mod, vec
+
+CLOCKS = [Clock.at_frame(f, 24) for f in (0, 5, 11, 17)]
+amp_global = Const(7.0)
 
 
 def at(v, clock):
     return v if isinstance(v, float) else v.at(clock)
-
-
-CLOCKS = [Clock.at_frame(f, 24) for f in (0, 5, 11, 17)]
 
 
 def test_text_and_lists_build_the_same_grid():
@@ -28,12 +29,25 @@ def test_groups_side_by_side_are_one_more_axis():
     assert arr("[1, 2, 3]") == [1.0, 2.0, 3.0]          # commas separate too
 
 
-def test_names_come_from_names_then_the_callers_variables():
+def test_names_come_from_names_then_the_callers_locals_then_globals():
     a = Const(2.0)
     g = Grid("[[a  a*2] [3  4]]")
     assert [v.at(CLOCKS[0]) for v in g.values] == [2.0, 4.0, 3.0, 4.0]
     g = Grid("[[a  a*2] [3  4]]", names={"a": 10.0})    # names= wins over the variable
     assert [v.at(CLOCKS[0]) for v in g.values] == [10.0, 20.0, 3.0, 4.0]
+    assert expr("amp_global + 1").at(CLOCKS[0]) == 8.0   # the module's global
+    amp_global = Const(1.0)  # noqa: F841 -- a local of the same name wins over the global
+    assert expr("amp_global + 1").at(CLOCKS[0]) == 2.0
+
+
+def test_t_and_pi_are_not_shadowed_by_the_callers_variables():
+    t = 0.5  # noqa: F841 -- an ordinary loop variable must not freeze the animation
+    pi = 3  # noqa: F841
+    e = expr("sin(t*2*pi)")
+    assert isinstance(e, Signal)
+    for c in CLOCKS:
+        assert e.at(c) == pytest.approx(math.sin(c.t * 2 * math.pi), abs=1e-12)
+    assert expr("t + 1", names={"t": 2.0}) == 3.0         # names= can rebind it, deliberately
 
 
 def test_expression_entries_follow_their_signals():
@@ -47,9 +61,31 @@ def test_expression_entries_follow_their_signals():
     assert all(isinstance(v, Signal) for v in g.values)
 
 
-def test_numbers_alone_fold_at_once():
-    assert expr("2*pi + 3^2") == pytest.approx(2 * math.pi + 9)
-    assert isinstance(expr("2*pi"), float)
+@pytest.mark.parametrize("text, want", [
+    ("-2^2", 4.0),            # FTSL: unary minus binds tighter than ^
+    ("2^-1", 0.5),
+    ("2^3^2", 512.0),         # ^ groups right to left
+    ("1 + 2*3", 7.0),
+    ("7 % 3", 1.0),
+    ("-7 % 3", 2.0),          # floor modulo
+    ("5 % 0", 0.0),           # FTSL's x % 0
+    ("sqrt(-4)", 0.0),        # FTSL clamps sqrt's argument at 0
+    ("step(0.5, 0.7)", 1.0),  # step(edge, x)
+    ("smoothstep(0, 1, 0.5)", 0.5),
+    ("saturate(1.5) + sign(-3) + fract(2.25)", 0.25),
+    ("min(2, 3) + max(2, 3) + abs(-1)", 6.0),
+    ("2*pi + 3^2", 2 * math.pi + 9),
+])
+def test_numbers_follow_ftsl_and_fold_at_once(text, want):
+    v = expr(text)
+    assert isinstance(v, float) and v == pytest.approx(want)
+
+
+def test_ftsl_operators_on_signals():
+    a = Const(-7.0)
+    assert expr("a % 3").at(CLOCKS[0]) == 2.0
+    assert expr("-a^2").at(CLOCKS[0]) == 49.0            # (-a)^2
+    assert expr("smoothstep(-8, -6, a)").at(CLOCKS[0]) == 0.5
 
 
 def test_spaces_inside_parentheses_stay_in_one_entry():
@@ -59,10 +95,11 @@ def test_spaces_inside_parentheses_stay_in_one_entry():
 
 def test_a_whole_power_of_a_signal_is_exact_for_either_sign():
     a = Const(-2.0)
-    assert expr("a^2").at(CLOCKS[0]) == 4.0           # loom's sign-keeping Power would give -4
+    assert expr("a^2").at(CLOCKS[0]) == 4.0               # loom's sign-keeping Power would give -4
     assert expr("a^3").at(CLOCKS[0]) == -8.0
     assert expr("a^-1").at(CLOCKS[0]) == -0.5
-    assert expr("a**2").at(CLOCKS[0]) == 4.0
+    b = Const(-1.0)
+    assert expr("b^66").at(CLOCKS[0]) == 1.0              # no cap at which the sign goes wrong
 
 
 def test_a_vector_signal_stands_alone_as_an_entry():
@@ -73,22 +110,50 @@ def test_a_vector_signal_stands_alone_as_an_entry():
         expr("v*2")
 
 
+def test_numpy_scalars_and_axis_nodes_are_values():
+    k = np.float32(0.5)  # noqa: F841
+    n = np.int64(3)  # noqa: F841
+    assert expr("k + n") == 3.5
+    g = Target(GAIN, [mod(0.6 + 0.4 * Sine())], base=0.3)  # noqa: F841 -- a pin/mod node, as any value site takes
+    v = expr("g * 2")
+    assert isinstance(v, Signal)
+
+
 @pytest.mark.parametrize("text, says", [
-    ("x.__class__", "attribute access"),
-    ("().__class__.__bases__", "attribute access"),
-    ('__import__("os")', "calling '__import__'"),
-    ('open("x")', "calling 'open'"),
-    ("(lambda: 1)()", "calling a computed function"),
-    ("[1, 2][0]", "subscript"),
-    ("1 < 2", "comparison"),
-    ("sin(x=1)", "by position"),
-    ('"a"', "not a number"),
+    ("x.__class__", "is not part of an expression"),
+    ("().__class__.__bases__", "is not part of an expression"),
+    ('__import__("os")', "is not part of an expression"),   # the quote never lexes
+    ("__import__(1)", "calling '__import__'"),
+    ("open(1)", "calling 'open'"),
+    ("(lambda: 1)()", "is not part of an expression"),
+    ("[1, 2][0]", "is not part of an expression"),
+    ("1 < 2", "is not part of an expression"),
+    ("sin(x=1)", "is not part of an expression"),
+    ('"a"', "is not part of an expression"),
+    ("a**2", "write '\\^'"),
     ("nope + 1", "unknown name 'nope'"),
+    ("sin(1, 2)", "sin takes 1 argument, not 2"),
+    ("2 3", "where the expression should have ended"),
+    ("1 +", "ends too soon"),
+    ("(1 + 2", "never closed"),
+    ("1e400", "not a finite number"),
+    ("2^1e400", "not a finite number"),
 ])
-def test_only_arithmetic_is_accepted(text, says):
+def test_only_ftsl_expressions_are_accepted(text, says):
     x = Const(1.0)  # noqa: F841 -- a name the refused expressions may reach for
+    a = Const(1.0)  # noqa: F841
     with pytest.raises(TextValueError, match=says.replace("(", r"\(")):
         expr(text)
+
+
+def test_long_and_deep_texts_end_in_a_text_value_error():
+    assert expr("+".join(["1"] * 5000)) == 5000.0          # a long chain is a loop, not a recursion
+    with pytest.raises(TextValueError, match="nested more than"):
+        expr("(" * 500 + "1" + ")" * 500)
+    with pytest.raises(TextValueError, match="nested more than"):
+        expr("-" * 1000 + "1")
+    with pytest.raises(TextValueError, match="nested more than"):
+        arr("[" * 500 + "1" + "]" * 500)
 
 
 def test_a_name_must_be_a_number_or_a_signal():
@@ -97,6 +162,9 @@ def test_a_name_must_be_a_number_or_a_signal():
         expr("table + 1")
     with pytest.raises(TextValueError, match="'__builtins__' is a"):
         expr("__builtins__")
+    inf = math.inf  # noqa: F841
+    with pytest.raises(TextValueError, match="not a finite number"):
+        expr("inf")
 
 
 @pytest.mark.parametrize("text, says", [
@@ -106,7 +174,7 @@ def test_a_name_must_be_a_number_or_a_signal():
     ("1 2]", "no '\\[' before it"),
     ("[(1 2]", "never closed"),
     ("[]", "no entries|empty"),
-    ("[1 b*] ", "not an expression"),
+    ("[1 2*] ", "ends too soon"),
 ])
 def test_array_text_errors_name_what_is_wrong(text, says):
     with pytest.raises(TextValueError, match=says):

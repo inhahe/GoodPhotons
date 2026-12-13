@@ -8244,9 +8244,11 @@ as the one at fault.
   **before** the camera list is built (the lock changes how cameras are grouped). The run that
   saves meters by a path's selector when every camera it renders is a frame of one path with
   an `exposure_lock` (`anchorPathGroup`): the `meterPlan` meters group 0, which the anchor forced
-  every camera into, from that path's frames, so a flyby rendered a frame an invocation
-  (loom.shot, `-camera fly0042`) locks to the anchor the path would give in one process. Any
-  other run (`-exposure-lock` given, cameras of no single locked path) meters its first frame.
+  every camera into, from that path's frames, so a flyby rendered a frame an invocation (a
+  script running `-camera fly0042` once a frame) locks to the anchor the path would give in one
+  process, whether or not `-exposure-lock` is also given. A run over cameras of no single locked
+  path meters its first frame. A stop during that meter keeps no anchor, so the file is never
+  written from an average of the few frames metered before it.
   Write-back is RAII (`AnchorWriteback`, destructor reads `expAnchors[0]`) because the
   render dispatch has a dozen early `return`s and a save at any one of them would have
   been missed at the others. `-topng` accepts the same flag — it runs before the main

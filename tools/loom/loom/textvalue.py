@@ -1,23 +1,30 @@
-"""Text for loom values: FTSL's array spelling, its entries expressions over names.
+"""Text for loom values: FTSL's array spelling, its entries FTSL expressions over names.
 
     expr("b*2 + sin(t)")                   -> a Signal (or a float, where no Signal takes part)
     arr("[[a  b*2  3] [4  sin(t)  6]]")    -> nested lists of those: a table for Grid or any input taking one
     Grid("[[a  b*2  3] [4  sin(t)  6]]")   -> Grid takes the text itself
 
-An entry is an expression: numbers, names, ``+ - * /``, ``^`` (or ``**``), unary minus, parentheses, and the
-functions ``sin``, ``cos`` (radians), ``clamp(x, lo, hi)`` and ``mix(a, b, k)`` (``a*(1-k) + b*k``). It builds the
-Signal DAG nodes that writing it in Python would build (``Add``, ``Mul``, ``Sin``, ...), so a table of them
-animates like one written with Signals, and arithmetic on numbers alone is done at once.
+**An entry is an FTSL expression**, read by FTSL's own grammar (pattern.h's compiler), so a table copied
+between a ``.ftsl`` file and loom means the same in both: numbers, names, ``+ - * / %`` and ``^``, parentheses,
+and FTSL's functions of numbers -- ``abs sqrt sin cos tan exp log floor fract sign saturate`` (one argument),
+``min max pow atan2 step`` (two), ``clamp mix smoothstep`` (three), each with FTSL's definition (``sqrt`` of a
+negative is 0, ``step(edge, x)``, ``x % 0`` is 0, ``mix(a, b, k)`` is ``a + (b - a)*k``). The precedence is
+FTSL's: unary minus binds tightest (``-2^2`` is 4), then ``^`` (right to left), then ``* / %``, then ``+ -``.
 
-A name is, in order: a key of ``names=``; the calling code's variable of that name, as an f-string sees it (its
-locals, then its module's globals); ``t``, the loop's phase in [0, 1) that every Signal reads; ``pi``. Its value
-must be a number or a Signal; a vector Signal may stand alone as an entry, but takes no arithmetic.
+An entry builds the Signal DAG nodes that writing it in Python would build (``Add``, ``Mul``, ``Sin``, ``Cos``,
+and a small node for FTSL's other functions), so a table of them animates like one written with Signals;
+arithmetic on numbers alone is done at once. A whole power of a Signal is repeated multiplication, exact for
+either sign.
 
-**No ``eval()``.** In a loom file it would add no risk, since the file is Python and can do anything already;
-but loom also reads ``.ftsl`` files, which people treat as data, and a string read from one must never run
-code. So the text is parsed by Python's ``ast`` and walked by an evaluator that knows only the nodes above:
-attribute access, subscripts, imports, lambdas, comprehensions and keyword arguments are refused, which also
-shuts out the ``().__class__`` routes around a "safe" eval.
+**A name** is a key of ``names=``, else the caller's local variable, else its module's global (an enclosing
+function's variables are not visible from the caller's frame: pass those in ``names=``). ``t`` (the loop's
+phase in [0, 1) that every Signal reads, :class:`~loom.signals.core.Phase`) and ``pi`` are reserved: only
+``names=`` can rebind them, so a caller's own ``t = k / frames`` does not freeze the animation. A name's value
+is a number, a Signal, or an axis node a value site lowers (``pin``, ``mod``); a vector Signal may stand alone
+as an entry, and takes no arithmetic.
+
+**Parsed, never run.** Nothing here hands text to Python's ``eval``, ``exec`` or parser: the grammar above is
+the whole language, so text read from a ``.ftsl`` file -- which people treat as data -- cannot run code.
 
 The array follows FTSL's rules for an inline array literal: brackets nest and each level is an axis (the
 nesting IS the shape, rectangular, C order); entries are separated by whitespace or commas outside
@@ -27,55 +34,254 @@ axis, so ``[1 2 3][4 5 6]`` is 2 x 3, as FTSL's value grammar reads it.
 
 from __future__ import annotations
 
-import ast
 import math
+import numbers
+import re
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .signals.core import Clamp, Cos, Mix, Power, Signal, Sin, TimeFn, as_signal
+from .signals.core import Cache, Clock, Cos, Phase, Signal, Sin, as_signal, lower_axsignal
 from .signals.vector import VecSignal
 
 Value = Union[float, Signal]
-
-FUNCTIONS = ("sin", "cos", "clamp", "mix")
 
 
 class TextValueError(ValueError):
     """Text that is not a value loom can build: the message names the entry and what is wrong with it."""
 
 
-def _phase() -> Signal:
-    return TimeFn(lambda t: t)
+# ---- FTSL's functions of numbers, with FTSL's definitions (pattern.h evalPattern) ----------------------------
 
+def _pow(a: float, b: float) -> float:
+    try:
+        return math.pow(a, b)
+    except ValueError:          # a negative base to a fractional power: std::pow's NaN
+        return math.nan
+    except OverflowError:
+        return math.inf
+
+
+def _smoothstep(e0: float, e1: float, x: float) -> float:
+    tt = (x - e0) / (e1 - e0) if e1 != e0 else 0.0
+    tt = min(1.0, max(0.0, tt))
+    return tt * tt * (3.0 - 2.0 * tt)
+
+
+FUNCTIONS: dict = {
+    "abs": (1, abs),
+    "sqrt": (1, lambda x: math.sqrt(max(0.0, x))),
+    "sin": (1, math.sin),
+    "cos": (1, math.cos),
+    "tan": (1, math.tan),
+    "exp": (1, lambda x: math.exp(x) if x < 709.0 else math.inf),
+    "log": (1, lambda x: math.log(max(1e-300, x))),
+    "floor": (1, math.floor),
+    "fract": (1, lambda x: x - math.floor(x)),
+    "sign": (1, lambda x: float((x > 0.0) - (x < 0.0))),
+    "saturate": (1, lambda x: min(1.0, max(0.0, x))),
+    "min": (2, min),
+    "max": (2, max),
+    "pow": (2, _pow),
+    "atan2": (2, math.atan2),
+    "step": (2, lambda edge, x: 1.0 if x >= edge else 0.0),
+    "clamp": (3, lambda x, lo, hi: min(hi, max(lo, x))),
+    "mix": (3, lambda a, b, k: a + (b - a) * k),
+    "smoothstep": (3, _smoothstep),
+}
+
+
+def _mod(a: float, b: float) -> float:
+    return a - b * math.floor(a / b) if b != 0.0 else 0.0
+
+
+class FtslFn(Signal):
+    """FTSL's function ``name`` of Signals (or ``%``, ``^``): a DAG node whose value is the function of its
+    arguments' values, by FTSL's definition."""
+
+    def __init__(self, name: str, fn: Callable[..., float], args: Sequence[Value]) -> None:
+        super().__init__()
+        self.name = name
+        self.fn = fn
+        self.args = tuple(as_signal(a) for a in args)
+
+    def children(self) -> Tuple[Signal, ...]:
+        return self.args
+
+    def _eval(self, clock: Clock, cache: Optional[Cache]) -> float:
+        return float(self.fn(*[a.at(clock, cache) for a in self.args]))
+
+
+# ---- names ------------------------------------------------------------------------------------------------------
 
 class _Names:
-    """Where an entry's names resolve: ``names=``, then the caller's locals and globals, then ``t`` and ``pi``."""
+    """Where an entry's names resolve: ``names=``; then, for any name but ``t`` and ``pi``, the caller's
+    locals and its module's globals, looked up only when a name is met; then ``t`` and ``pi``."""
+
+    RESERVED = ("t", "pi")
 
     def __init__(self, names: Optional[Mapping[str, Any]], frame) -> None:
-        self.given = dict(names or {})
-        self.locals = dict(frame.f_locals) if frame is not None else {}
-        self.globals = frame.f_globals if frame is not None else {}
+        self.given = names or {}
+        self.frame = frame
         self._t: Optional[Signal] = None
 
     def lookup(self, name: str, what: str) -> Any:
-        for scope in (self.given, self.locals, self.globals):
-            if name in scope:
-                return _check_value(scope[name], name, what)
+        if name in self.given:
+            return _check_value(self.given[name], name, what)
+        if name not in self.RESERVED and self.frame is not None:
+            for scope in (self.frame.f_locals, self.frame.f_globals):
+                if name in scope:
+                    return _check_value(scope[name], name, what)
         if name == "t":
             if self._t is None:
-                self._t = _phase()
+                self._t = Phase()
             return self._t
         if name == "pi":
             return math.pi
-        raise TextValueError(f"{what}: unknown name {name!r} (give it in names=, or as a variable of the caller)")
+        raise TextValueError(f"{what}: unknown name {name!r} (give it in names=, or as a local or global "
+                             f"variable of the caller)")
 
 
 def _check_value(v: Any, name: str, what: str) -> Any:
-    if isinstance(v, bool) or not isinstance(v, (int, float, Signal)):
-        if isinstance(v, VecSignal):
+    if isinstance(v, (Signal, VecSignal)):
+        return v
+    if isinstance(v, numbers.Real) and not isinstance(v, bool):
+        f = float(v)
+        if not math.isfinite(f):
+            raise TextValueError(f"{what}: {name!r} is {f}, not a finite number")
+        return f
+    try:
+        lowered = lower_axsignal(v)   # pin/mod and the other axis nodes a value site lowers
+    except (TypeError, ValueError) as err:
+        raise TextValueError(f"{what}: {name!r}: {err}") from None
+    if lowered is not None:
+        return lowered
+    raise TextValueError(f"{what}: {name!r} is a {type(v).__name__}, not a number or a Signal")
+
+
+# ---- the expression grammar (FTSL's) ---------------------------------------------------------------------------
+
+_TOKEN = re.compile(r"\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_]\w*)|(\*\*|[-+*/%^(),]))")
+_PREC = {"+": 2, "-": 2, "*": 3, "/": 3, "%": 3, "^": 4}
+_MAX_DEPTH = 200
+
+
+def _lex(text: str, what: str) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    pos = 0
+    text = text.rstrip()
+    while pos < len(text):
+        m = _TOKEN.match(text, pos)
+        if not m:
+            raise TextValueError(f"{what}: {text[pos:].strip()[:20]!r} is not part of an expression")
+        num, name, op = m.groups()
+        if op == "**":
+            raise TextValueError(f"{what}: '**' is not FTSL's power: write '^'")
+        out.append(("num", num) if num else ("name", name) if name else ("op", op))
+        pos = m.end()
+    return out
+
+
+class _Parser:
+    """Precedence climbing over FTSL's operators, building values as it goes."""
+
+    def __init__(self, toks, env: _Names, what: str) -> None:
+        self.toks, self.env, self.what, self.i, self.depth = toks, env, what, 0, 0
+
+    def peek(self):
+        return self.toks[self.i] if self.i < len(self.toks) else ("end", "")
+
+    def take(self):
+        tok = self.peek()
+        self.i += 1
+        return tok
+
+    def fail(self, msg: str):
+        raise TextValueError(f"{self.what}: {msg}")
+
+    def parse(self) -> Any:
+        if not self.toks:
+            self.fail("empty")
+        v = self.binary(0)
+        if self.peek()[0] != "end":
+            self.fail(f"{self.peek()[1]!r} where the expression should have ended")
+        return v
+
+    def binary(self, min_prec: int) -> Any:
+        self.depth += 1
+        if self.depth > _MAX_DEPTH:
+            self.fail(f"nested more than {_MAX_DEPTH} deep")
+        lhs = self.unary()
+        while True:
+            kind, op = self.peek()
+            if kind != "op" or op not in _PREC or _PREC[op] < min_prec:
+                break
+            self.take()
+            prec = _PREC[op]
+            rhs = self.binary(prec if op == "^" else prec + 1)   # ^ groups right to left
+            lhs = _apply(op, lhs, rhs, self.what)
+        self.depth -= 1
+        return lhs
+
+    def unary(self) -> Any:
+        kind, op = self.peek()
+        if kind == "op" and op in "+-":
+            self.take()
+            self.depth += 1
+            if self.depth > _MAX_DEPTH:
+                self.fail(f"nested more than {_MAX_DEPTH} deep")
+            v = _scalar(self.unary(), self.what)      # binds tighter than ^: -2^2 is (-2)^2
+            self.depth -= 1
+            return -v if op == "-" else v
+        return self.primary()
+
+    def primary(self) -> Any:
+        kind, val = self.take()
+        if kind == "num":
+            f = float(val)
+            if not math.isfinite(f):
+                self.fail(f"{val} is not a finite number")
+            return f
+        if kind == "name":
+            if self.peek() == ("op", "("):
+                return self.call(val)
+            return self.env.lookup(val, self.what)
+        if (kind, val) == ("op", "("):
+            v = self.binary(0)
+            if self.take() != ("op", ")"):
+                self.fail("a '(' that is never closed")
             return v
-        raise TextValueError(f"{what}: {name!r} is a {type(v).__name__}, not a number or a Signal")
-    return float(v) if isinstance(v, (int, float)) else v
+        self.fail("an expression ends too soon" if kind == "end" else f"{val!r} where a value should be")
+
+    def call(self, name: str) -> Any:
+        if name not in FUNCTIONS:
+            self.fail(f"calling {name!r} is not allowed (FTSL's functions: {', '.join(FUNCTIONS)})")
+        self.take()                                     # (
+        args: List[Any] = []
+        if self.peek() != ("op", ")"):
+            while True:
+                args.append(_scalar(self.binary(0), self.what))
+                if self.peek() == ("op", ","):
+                    self.take()
+                    continue
+                break
+        if self.take() != ("op", ")"):
+            self.fail(f"{name}( is never closed")
+        arity, fn = FUNCTIONS[name]
+        if len(args) != arity:
+            self.fail(f"{name} takes {arity} argument{'s' if arity > 1 else ''}, not {len(args)}")
+        if all(isinstance(a, float) for a in args):
+            return _finite(float(fn(*args)), self.what, name)
+        if name == "sin":
+            return Sin(as_signal(args[0]))
+        if name == "cos":
+            return Cos(as_signal(args[0]))
+        return FtslFn(name, fn, args)
+
+
+def _finite(v: float, what: str, how: str) -> float:
+    if not math.isfinite(v):
+        raise TextValueError(f"{what}: {how} gives {v}, not a finite number")
+    return v
 
 
 def _scalar(v: Any, what: str) -> Value:
@@ -84,115 +290,60 @@ def _scalar(v: Any, what: str) -> Value:
     raise TextValueError(f"{what}: a vector Signal takes no arithmetic here (use it as an entry by itself)")
 
 
-def _number(v: Any, what: str, role: str) -> float:
-    if isinstance(v, float):
-        return v
-    raise TextValueError(f"{what}: {role} must be a number, not a Signal")
+def _whole_power(base: Signal, n: int) -> Signal:
+    """``base ^ n`` for a whole ``n >= 1`` by repeated squaring: exact for either sign of ``base``."""
+    acc: Optional[Signal] = None
+    sq = base
+    while n:
+        if n & 1:
+            acc = sq if acc is None else acc * sq
+        n >>= 1
+        if n:
+            sq = sq * sq
+    return acc
 
 
-def _power(base: Value, exp: Value, what: str) -> Value:
-    e = _number(exp, what, "an exponent")
-    if isinstance(base, float):
-        try:
-            r = math.pow(base, e)
-        except (ValueError, OverflowError) as err:
-            raise TextValueError(f"{what}: {base!r} ^ {e!r}: {err}") from None
-        return r
-    if e == 0.0:
-        return 1.0
-    whole = float(e).is_integer() and abs(e) <= 64
-    if whole:
-        # Repeated multiplication (by squaring): exact x^n for every sign of x, which loom's sign-keeping
-        # Power is not for an even n.
-        n, acc, sq = int(abs(e)), None, base
-        while n:
-            if n & 1:
-                acc = sq if acc is None else acc * sq
-            n >>= 1
-            if n:
-                sq = sq * sq
-        return acc if e > 0 else 1.0 / acc
-    p = Power(as_signal(base), abs(e), unipolar=False)   # a Signal to a non-whole power keeps its sign
-    return p if e > 0 else 1.0 / p
-
-
-def _call(name: str, args: List[Value], what: str) -> Value:
-    if name in ("sin", "cos"):
-        if len(args) != 1:
-            raise TextValueError(f"{what}: {name} takes one argument, not {len(args)}")
-        x = args[0]
-        if isinstance(x, float):
-            return math.sin(x) if name == "sin" else math.cos(x)
-        return Sin(x) if name == "sin" else Cos(x)
-    if name == "clamp":
-        if len(args) != 3:
-            raise TextValueError(f"{what}: clamp takes (x, lo, hi), not {len(args)} arguments")
-        x, lo, hi = args[0], _number(args[1], what, "clamp's lo"), _number(args[2], what, "clamp's hi")
-        if lo > hi:
-            raise TextValueError(f"{what}: clamp's lo {lo:g} is above its hi {hi:g}")
-        return min(max(x, lo), hi) if isinstance(x, float) else Clamp(x, lo, hi)
-    if name == "mix":
-        if len(args) != 3:
-            raise TextValueError(f"{what}: mix takes (a, b, k), not {len(args)} arguments")
-        a, b, k = args
-        if isinstance(a, float) and isinstance(b, float) and isinstance(k, float):
-            return a * (1.0 - k) + b * k
-        return Mix(as_signal(a), as_signal(b), k)
-    raise TextValueError(f"{what}: unknown function {name!r} (have {', '.join(FUNCTIONS)})")
-
-
-_KIND = {
-    ast.Attribute: "attribute access", ast.Subscript: "a subscript", ast.Lambda: "a lambda",
-    ast.ListComp: "a comprehension", ast.GeneratorExp: "a comprehension", ast.Compare: "a comparison",
-    ast.BoolOp: "and/or", ast.IfExp: "an if-expression", ast.Starred: "unpacking",
-}
-
-
-def _walk(node: ast.AST, env: _Names, what: str) -> Any:
-    if isinstance(node, ast.Expression):
-        return _walk(node.body, env, what)
-    if isinstance(node, ast.Constant):
-        if type(node.value) in (int, float):
-            return float(node.value)
-        raise TextValueError(f"{what}: {node.value!r} is not a number")
-    if isinstance(node, ast.Name):
-        return env.lookup(node.id, what)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        v = _scalar(_walk(node.operand, env, what), what)
-        return -v if isinstance(node.op, ast.USub) else v
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
-        a = _scalar(_walk(node.left, env, what), what)
-        b = _scalar(_walk(node.right, env, what), what)
-        if isinstance(node.op, ast.Add):
-            return a + b
-        if isinstance(node.op, ast.Sub):
-            return a - b
-        if isinstance(node.op, ast.Mult):
-            return a * b
-        if isinstance(node.op, ast.Div):
-            if isinstance(b, float) and b == 0.0:
+def _apply(op: str, a: Any, b: Any, what: str) -> Value:
+    a, b = _scalar(a, what), _scalar(b, what)
+    if isinstance(a, float) and isinstance(b, float):
+        if op == "+":
+            return _finite(a + b, what, "+")
+        if op == "-":
+            return _finite(a - b, what, "-")
+        if op == "*":
+            return _finite(a * b, what, "*")
+        if op == "/":
+            if b == 0.0:
                 raise TextValueError(f"{what}: division by zero")
-            return a / b
-        return _power(a, b, what)
-    if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name) or node.func.id not in FUNCTIONS:
-            callee = repr(node.func.id) if isinstance(node.func, ast.Name) else "a computed function"
-            raise TextValueError(f"{what}: calling {callee} is not allowed (only {', '.join(FUNCTIONS)})")
-        if node.keywords:
-            raise TextValueError(f"{what}: {node.func.id} takes its arguments by position")
-        return _call(node.func.id, [_scalar(_walk(a, env, what), what) for a in node.args], what)
-    kind = _KIND.get(type(node), type(node).__name__)
-    raise TextValueError(f"{what}: {kind} is not allowed (only numbers, names, + - * / ^, parentheses and "
-                         f"{', '.join(FUNCTIONS)})")
+            return _finite(a / b, what, "/")
+        if op == "%":
+            return _mod(a, b)
+        return _finite(_pow(a, b), what, f"{a:g} ^ {b:g}")
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if op == "/":
+        if isinstance(b, float) and b == 0.0:
+            raise TextValueError(f"{what}: division by zero")
+        return a / b
+    if op == "%":
+        return FtslFn("%", _mod, (a, b))
+    if isinstance(b, float) and b.is_integer() and isinstance(a, Signal):
+        n = int(b)
+        if n == 0:
+            return 1.0
+        if abs(n) > 2 ** 31:
+            raise TextValueError(f"{what}: the exponent {n} is too large")
+        p = _whole_power(a, abs(n))
+        return p if n > 0 else 1.0 / p
+    return FtslFn("^", _pow, (a, b))
 
 
 def _entry(text: str, env: _Names, what: str) -> Any:
-    src = text.replace("^", "**")
-    try:
-        tree = ast.parse(src, mode="eval")
-    except SyntaxError as err:
-        raise TextValueError(f"{what}: {text!r} is not an expression ({err.msg})") from None
-    return _walk(tree, env, what)
+    return _Parser(_lex(text, what), env, what).parse()
 
 
 def _caller(depth: int):
@@ -203,13 +354,13 @@ def _caller(depth: int):
 
 
 def expr(text: str, names: Optional[Mapping[str, Any]] = None, *, _depth: int = 1) -> Any:
-    """``text`` as one expression: a float where it is numbers alone, else a Signal (a vector Signal where it
-    is that name alone). ``names`` first, then the caller's variables, then ``t`` and ``pi``."""
+    """``text`` as one FTSL expression: a float where it is numbers alone, else a Signal (a vector Signal where
+    it is that name alone). Names resolve from ``names``, then the caller's variables, then ``t`` and ``pi``."""
     env = _Names(names, _caller(_depth))
     return _entry(text.strip(), env, f"expression {text.strip()!r}")
 
 
-# ---- arrays -------------------------------------------------------------------
+# ---- arrays -------------------------------------------------------------------------------------------------------
 
 def _tokens(text: str) -> List[str]:
     """``[``, ``]`` and entries: an entry runs to whitespace, a comma or a bracket, outside parentheses."""
@@ -260,9 +411,11 @@ def arr(text: str, names: Optional[Mapping[str, Any]] = None, *, _depth: int = 1
                 break
     pos = 0
 
-    def level(path: str) -> List[Any]:
+    def level(path: str, nest: int) -> List[Any]:
         """Items up to the matching ']' (or the end, at the top): all arrays or all entries."""
         nonlocal pos
+        if nest > _MAX_DEPTH:
+            raise TextValueError(f"{where}: nested more than {_MAX_DEPTH} deep")
         items: List[Any] = []
         kinds = set()
         while pos < len(toks):
@@ -271,7 +424,7 @@ def arr(text: str, names: Optional[Mapping[str, Any]] = None, *, _depth: int = 1
                 return items
             pos += 1
             if tok == "[":
-                sub = level(f"{path}[{len(items)}]")
+                sub = level(f"{path}[{len(items)}]", nest + 1)
                 if pos >= len(toks) or toks[pos] != "]":
                     raise TextValueError(f"{where}: a '[' that is never closed")
                 pos += 1
@@ -284,7 +437,7 @@ def arr(text: str, names: Optional[Mapping[str, Any]] = None, *, _depth: int = 1
                 raise TextValueError(f"{where}: {path or 'the top'} mixes entries and arrays")
         return items
 
-    value = level("")
+    value = level("", 0)
     if pos < len(toks):
         raise TextValueError(f"{where}: a ']' with no '[' before it")
     if not value:
@@ -309,4 +462,4 @@ def _rectangular(value: Any, where: str) -> None:
     shape(value, "")
 
 
-__all__ = ["expr", "arr", "TextValueError", "FUNCTIONS"]
+__all__ = ["expr", "arr", "TextValueError", "FUNCTIONS", "FtslFn"]
