@@ -85,14 +85,16 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-12, needs a decision): HASH-UNIFY — three content hashes for one job
+## DECLINED (2026-12-12): HASH-UNIFY — three content hashes for one job
 
-`contentkey.h`'s 128-bit XXH3 `ContentHasher` (the frame cache, 0.474.0), `elastic_cache.h`'s 64-bit FNV-1a
-`Hasher` (byte at a time: slow over a large mesh, and 64-bit) and `radcache.h`'s inline FNV-1a identity hash
-each key a product by its content (Opus review of 5d3078e). **The fix:** build the other two on
-`ContentHasher`. The elastic cache writes its keys into its record files, so that one changes the record
-format and invalidates every elastic bake on disk (each re-simulated once) -- QUESTIONS.md 10 asks whether
-that is wanted; `radcache.h`'s keeps nothing on disk and can move either way.
+`contentkey.h`'s 128-bit XXH3 `ContentHasher` (the frame cache, 0.474.0) sits beside `elastic_cache.h`'s 64-bit
+FNV-1a `Hasher` and `radcache.h`'s FNV-1a `keyGuard`/`configGuard` (Opus review of 5d3078e: build the others on
+it). Declined: both older hashes are WRITTEN to disk -- the elastic cache's keys into its record files, the
+radiance cache's guards beside a saved table -- so re-keying them invalidates every elastic bake and saved
+radiance cache, which are re-made at a cost, for nothing measurable. They fingerprint a handful of settings, or
+a rest mesh FNV reads in milliseconds, and 64 bits is ample for a fingerprint compared against one stored
+value; the frame cache's 128 bits and its threaded runs are for keys over hundreds of megabytes looked up among
+many. The three serve different jobs after all: a store's key over bulk data, and two on-disk guards.
 
 ## OPEN (2026-12-12): BVH-BUILD-SAH — gallery_rain's world BVH builds in 3.5-3.9 s since SAH works, against 2.6-2.8 s
 

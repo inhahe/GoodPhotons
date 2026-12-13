@@ -145,21 +145,3 @@ returns. CLAUDE.md forbids `taskkill /F` on any ftrace, so I have left it runnin
 kernels in flight (it is in the host-side compile), which is the case CLAUDE.md's rule guards against.
 
 Your answer (yes, kill it / no, wait): **yes** (2026-12-10). By then it had exited on its own; nothing was killed.
-
----
-
-## 10. HASH-UNIFY: re-key the elastic bake cache with the frame cache's hash, at the cost of one re-bake?
-
-The frame cache (0.474.0) brought a 128-bit XXH3 content hash (`src/contentkey.h`). Two older content hashes
-do the same job by hand: `elastic_cache.h`'s 64-bit FNV-1a (byte at a time, so slow on a large mesh, and
-64-bit) and `radcache.h`'s inline FNV-1a identity hash. The elastic cache WRITES its keys into its record
-files, so moving it to the new hash changes the record format and invalidates every elastic bake on disk:
-the next render of a scene with a dynamic `deform elastic` re-simulates its shot once.
-
-- **(a)** Move both to `ContentHasher` (one hash in the project, 128-bit keys; existing elastic bakes are
-  re-made once, automatically, since their keys no longer match).
-- **(b)** Move `radcache.h` alone (nothing on disk), and leave the elastic cache's format as it is.
-
-My recommendation: **(a)** unless you have elastic bakes you would rather not re-simulate.
-
-Your answer:
