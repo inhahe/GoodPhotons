@@ -19,11 +19,13 @@ Alice2 carries her v3 hair in `gallery_rain`, and her hair renders on the GPU in
 
 - **The look is the user's call**: lock size, fringe/part, colour, `beta_m`/`beta_n`. A close-up in
   gallery_rain's own light was rendered for it on 2026-12-13 (`scraps/_alice_closeup.ftsl`, mode R on the
-  GPU, `png/alice_closeup/`). Pending the user's feedback on it.
+  GPU, at the flyby's `exposure 0.25`, `png/alice_closeup/`). The user found the hair too shiny, "make it
+  more like a real doll's hair": `beta_m 0.11 -> 0.30`, `beta_n 0.28 -> 0.40` (`alice_closeup_matte.png`;
+  the glitter of narrow glints gone, a broad soft sheen). Pending the user's word on that look.
 - **HAIR-SHELL-MATCH, then the LOD** (decided 2026-12-13, QUESTIONS 5). Not fewer segments or strands:
   the user wants every one, and accepts the ~44 h. Instead the molded hair shell under the strands is
   recoloured to match them at flyby scale (GPU strands luminance 81 / hue 71 deg against the shell's 86 /
-  54), and then the strands fade with distance by a CAMERA-SIDE stochastic LOD, never a per-frame
+  54, measured with the old `beta_m 0.11`: re-measure with the strands as they now are), and then the strands fade with distance by a CAMERA-SIDE stochastic LOD, never a per-frame
   `count` ramp, which rebuilds the map per frame. Judge it by a with/without pair at flyby scale: the
   aggregate must match the shell within the frame noise (mean |diff| ~11/255 is the floor) and to the eye.
 - **A quiet re-measure of the per-lobe fold's cost** (0.336.0's +20-50 % was taken on a busy machine).
