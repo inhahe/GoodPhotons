@@ -229,8 +229,8 @@ Each names the section its line is in.
        since the last -- the scene, its acceleration structures and the GPU context within the process always
        (refit or rebuilt where the scene moved), the light side where nothing moves -- the still flyby the
        special case of it, not a mode of its own.
-    3. (Its scope, how far FTSL takes over from loom, is the user's call: QUESTIONS.md 12, LOOM-FTSL-UNIFY,
-       recommending time as an FTSL value and loom a generator writing one file a shot.)
+    3. (Decided 2026-12-13, QUESTIONS.md 12: time becomes an FTSL value, and loom a generator writing one
+       file a shot. The plan is item 36, FTSL-TIME.)
        FTSL keys the scene over a whole shot (frames as times), so a moving scene's animation renders in one
        process too, rather than loom's scene a frame.
     Camera paths' authoring (the curve editor, the timeline, `exposure_lock`, `-review`) stays: it animates the
@@ -321,19 +321,19 @@ Each names the section its line is in.
     reads an N-D field through an N-D rotation and slices it back to 3-D, baking the rotation into an
     ordinary `expr` each frame. A rotation plane must touch a hidden axis, or the slice is only a 3-D turn of
     the same lattice. A whole number of turns per plane over the shot closes the loop.
-    **How.** An FTSL field expression reads no time (`x y z r pi` only), so a frame's gem must come from
-    loom. A loom shot parses `scenes/gallery_rain.ftsl` (`parse_document`), replaces `gyroid_gem`'s
-    `function { expr }` with a `SliceField` gyroid at the frame's clock, and renders through `ftrace -shot`
-    (one `-serve` process, the frame cache). Keep the box clip and `contained_by`: the plate's flat
-    underside is that face, so the pins meet it whatever the lattice does. Keep the k=10 scale and the
-    solid, not a `|G| < T` shell: the shell measured as a diffuser rather than a caustic thrower (the scene's
-    CRYSTAL GYROID note). Give a `max_gradient` that bounds the rotated N-D field.
+    **How (decided 2026-12-13: through FTSL-TIME, item 36, not a loom shot).** `gyroid_gem`'s
+    `function { expr }` is written once, in gallery_rain.ftsl itself: the 4-D slice `SliceField` would bake
+    a frame at a time, with its rotation angle, drift and breathing left as expressions in the frame's
+    time `t` (36a). `-camera fly` then renders the animated flyby in one process. Keep the box clip and
+    `contained_by`: the plate's flat underside is that face, so the pins meet it whatever the lattice
+    does. Keep the k=10 scale and the solid, not a `|G| < T` shell: the shell measured as a diffuser
+    rather than a caustic thrower (the scene's CRYSTAL GYROID note). Give a `max_gradient` that bounds the
+    rotated field at every `t` (`nd_grad_bound`: a rotation keeps the slice's singular values).
     **Why it serves ANIM-UNIFY (33).** Everything in the scene holds still but one small piece, and that
-    piece's box is constant. So the frame cache's world BVH and near data, keyed by the primitives' boxes
-    and sizes, should hit every frame. Whether they do, and what a frame then costs, is the measurement
-    for stages c and d. The gem's caustic moves, so mode M's photon map cannot be kept as it is for a
-    still flyby; that is stage d's "keyed by what moved". It is also the case for FTSL fields keyed by
-    time (step 3): a `t` in field expressions would let the scene animate the gem without loom.
+    piece's box is constant. With `t` in the file, ftrace knows that the gem alone moves: the world BVH
+    and every other product stay, and a frame changes only the gem's field and what is made from it. The
+    gem's caustic moves, so mode M's one photon map for the whole flyby cannot be kept; that is stage d's
+    "keyed by what moved".
     **Decided (2026-12-13):** the motion is the one done before, `gold_gyroids.py`'s cuboid gyroid A: 4-D,
     the isoclinic double rotation in the (x,z) and (y,w) planes (a visible turn about y while y sweeps
     through w), one whole turn of each plane every 6 s (150 frames at 25 fps there). Also its lattice's
@@ -342,13 +342,9 @@ Each names the section its line is in.
     `fly` curve (now 1208 frames at its `fps 30`, 40.3 s), so the scene's time for its frame i is i / 30 s.
     The photon map is then rebuilt in every one of the 1208 frames, beyond §2's two-day estimate, unless
     stage d can key it by what moved.
-    **How, refined (2026-12-13).** A shot frame k renders the flyby's frame k alone: `-camera fly<NNNN>`
-    selects one frame of a path, which writes to `-o` itself rather than into the path's subdirectory, and
-    keeps the path's shutter blur. loom.shot passes the same ftrace flags to every frame, so it needs a
-    hook for a frame's own (a module-level function of the frame). The flyby has `exposure_lock`, whose
-    anchor lives only within one process. So every frame gets `-exposure-anchor <file>`, which from
-    0.474.16 meters by the path's selector (the average over its frames) when its frames render one an
-    invocation; before, it locked to whichever frame rendered first.
+    (The loom-shot route was worked out first and set aside. It found that `-exposure-anchor <file>`, which a
+    flyby rendered one frame an invocation needs, locked to whichever frame rendered first rather than to
+    the path's own `exposure_lock` selector; 0.474.16 fixes that for any such shot.)
 35. **LOOM-GRID-STRING** (4.6) — loom takes FTSL's array spelling as a string, its entries live expressions
     (2026-12-13, at the user's word; QUESTIONS.md 11, answered (a)). `Grid("[[a  b*2  3] [4  sin(t)  6]]",
     a=amp, b=speed)`, and so too loom's other value inputs that take a number or a table.
@@ -372,6 +368,32 @@ Each names the section its line is in.
       `x.__class__`, `__import__('os')`, a lambda and an unknown name are each refused with an error
       naming the entry.
     - `Grid`'s docstring, which shows the string spelling, is then true.
+36. **FTSL-TIME** (4.6; ANIM-UNIFY step 3) — time as an FTSL value (decided 2026-12-13, QUESTIONS.md 12).
+    A scene file describes its whole shot. ftrace evaluates it a frame at a time, and knows from the file
+    what depends on time, where today a moving scene reaches it as one file a frame, whose unchanged
+    parts it must find by hashing. loom stays the Python library for what a scene language should not do,
+    and writes one file a shot. In order:
+    a. **`t` in field and pattern expressions** (RAIN-GYROID-4D's need):
+       - A variable `t`, the frame's time in seconds: a camera path's frame i at i over the path's `fps`
+         (else the scene's), a still camera's at 0 or at a CLI time. That flag cannot be `-time`, which is
+         the render's wall-clock budget.
+       - A sub-expression of `t` alone is folded to a constant once a frame, so a march step pays nothing
+         for it. On the GPU `t` is a per-launch constant.
+       - What is made from a field (its isosurface's near data, any lattice or majorant baked from it) is
+         remade in a frame when its expression reads `t`, and kept otherwise.
+       - A flyby's shared light side (mode M's one map, the A/B flight, mode J's realizations) is not
+         shared across frames when anything it reaches reads `t`, until stage d keys it by what moved.
+    b. **`t` in every number**: transforms, material values, light power, the camera's values. A block is
+       rebuilt in a frame only if it reads `t`: stage c by dependency, not by hashing.
+    c. **loom's signal vocabulary as FTSL functions of `t`**: ramp, sine, noise, eased curves, with loom's
+       names and meanings. Record tracks (`_from`) exist already.
+    d. **loom writes one file a shot.** A Signal emits itself as an FTSL expression in `t` rather than its
+       value at the frame (`SliceField`'s rotation, `phase_drift`, `Sine`). What FTSL cannot express (a
+       simulation stepped in Python) becomes a per-frame cache the one file reads, as `-bake-elastic`'s
+       already does.
+    e. **Under a shutter** a sample's time is its `t`, so an expression of `t` blurs exactly, as motion
+       keys approximate today.
+    The frame cache stays for loom's file-a-frame shots until (d) retires them.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
@@ -1291,7 +1313,11 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   sharing pays 2-8x over a process a frame, so it stays (4.0 has the agenda and the numbers).
 - [ ] **RAIN-GYROID-4D** (order 34) — `gallery_rain`'s glass gyroid plate (`gyroid_gem`) turning in 4-D or 5-D
   through loom's `SliceField`, a loom shot over the scene, so the scene animates; ANIM-UNIFY's proving shot
-  (everything still but one piece of constant bounds). 4.0 has the plan and the user's open calls.
+  (everything still but one piece of constant bounds). 4.0 has the plan; its motion and camera are decided.
+- [ ] **LOOM-GRID-STRING** (order 35) — `Grid("[[a  b*2  3] [4  sin(t)  6]]", a=amp)`: FTSL's array spelling in
+  loom, its entries expressions building Signal DAG nodes, parsed by an `ast` walker, never `eval()`.
+- [ ] **FTSL-TIME** (order 36) — time as an FTSL value: `t` in field and pattern expressions first, then in
+  every number, loom's signals as FTSL functions, and loom writing one file a shot (QUESTIONS.md 12, (c)).
 - [ ] **CURVE-CAUSTIC** — modes M and S miss a point or spot light's caustic on a `type diffuse`
   strand (0.433.3 stopped depositing there); the fix is a strand-shaped estimate on the caustic map.
 - [x] **DEFORM-LIMITS** (0.440.0) — a dynamic elastic had to be first in its mesh's stack.

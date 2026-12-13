@@ -217,4 +217,4 @@ ftrace or running Python inside it. Its first step is small and is what RAIN-GYR
 in field and pattern expressions, with each frame's `t` taken from the camera path (frame i / fps). The
 gyroid then turns inside gallery_rain.ftsl itself, rendered by `-camera fly` in one process.
 
-Your answer:
+Your answer: **(c)** (2026-12-13). Planned as TODO.md 36, FTSL-TIME; RAIN-GYROID-4D (34) is its first use.
