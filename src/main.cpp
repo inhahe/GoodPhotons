@@ -14101,6 +14101,39 @@ static void setGuideFiles(const GuideFiles& f) {
     g_guideFiles = f;
 }
 
+// The guide and AOV images a render writes beside an image, `<stem>.<name>.pfm` (GuideScope::writeGuideFiles),
+// in the order it writes them.
+static constexpr const char* kAovNames[] = {"albedo", "normal", "depth", "position", "prevposition", "motion",
+                                            "motionfwd"};
+// Which of them beside an image are its render's, each by its content (pfmContentKey): what the tone note beside
+// the image's -hdr PFM records (0.476.1: an `aovs <n>` line, then an `aov.<name> <key>` line for each of the n;
+// writeToneNote) and -denoise-shot checks every one it reads against, so the files an earlier render left
+// beside a frame are never taken for its own.
+struct AovRecord {
+    bool                              known = false;   // there is a record: false for a note from before
+                                                       //   0.476.1, or none, where nothing says
+    std::map<std::string, ContentKey> files;           // by name (kAovNames): the ones that are its own
+};
+// An image as its PFM holds it -- its size and the floats writePfm writes -- by content: the same key whether
+// made from the doubles a render writes or from the floats readPfm reads back.
+static ContentKey pfmContentKey(const std::vector<Vec3>& img, int W, int H) {
+    std::vector<float> f(img.size() * 3);
+    for (size_t i = 0; i < img.size(); ++i) {
+        f[3 * i] = (float)img[i].x; f[3 * i + 1] = (float)img[i].y; f[3 * i + 2] = (float)img[i].z;
+    }
+    return ContentHasher("aov-pfm/1").pod((int32_t)W).pod((int32_t)H).span(f).key();
+}
+// The record of the guide and AOV files written beside the image being written, and that image's sidecar stem
+// (sidecarStemFor): published by GuideScope as it writes them (and by -topng over a checkpoint's own image, the
+// record its note already holds), read by writeFilm for the note beside its PFM (aovRecordFor).
+static std::string g_aovStem;
+static AovRecord   g_aovRecord;
+static void setAovRecord(const std::string& stem, const AovRecord& r) {
+    std::lock_guard<std::mutex> lk(g_guideMu);
+    g_aovStem = stem;
+    g_aovRecord = r;
+}
+
 // The denoisers a film went through on its way to its image, as filmToLinear reports them and a checkpoint
 // records them for -topng (DENOISER): what ran, not what was asked for -- an OIDN call that failed did not.
 struct DenoiseRecord {
@@ -14524,19 +14557,29 @@ static bool writePfm(const std::string& path, int W, int H, const std::vector<Ve
 static std::string sidecarStemFor(const std::string& imagePath);   // below, with pfmPathFor
 
 // The note beside a -hdr PFM, `<stem>.tone.txt`, of how the image beside it was developed from it
-// (FilmTone): a PFM has nowhere to say, and -denoise-shot, which develops PFMs, reads it
-// (readToneNote). Written only for a tone other than the default and removed otherwise, so a
-// default render writes what it always did and no note outlives the tone it describes -- the rule
-// GuideScope's `.guides-noisy.txt` marker keeps.
+// (FilmTone), and which guide and AOV images beside it are its render's (AovRecord): a PFM has nowhere
+// to say, and -denoise-shot, which develops PFMs, reads it (readToneNote). Written only for a tone other
+// than the default or a render that wrote guides or AOVs, and removed otherwise, so a default render
+// writes what it always did and no note outlives what it describes -- the rule GuideScope's
+// `.guides-noisy.txt` marker keeps.
 static std::string toneNotePath(const std::string& pfmPath) {
     return sidecarStemFor(pfmPath) + ".tone.txt";
 }
+// A content key as a note writes it: 32 hex digits, the high half first.
+static std::string contentKeyHex(const ContentKey& k) {
+    char b[40];
+    std::snprintf(b, sizeof b, "%016llx%016llx", (unsigned long long)k.hi, (unsigned long long)k.lo);
+    return b;
+}
 // The note's lines are `key value`: exposure, shoulder and absolute always, and aperture, anchor and
-// gain (0.475.4) only where they are not the default, so a note an older build can read stays one.
-// A key this build does not know (a newer build's) is passed over with a warning, its known keys read.
-static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone) {
+// gain (0.475.4) only where they are not the default, so a note an older build can read stays one;
+// then (0.476.1), where `aovs` knows, `aovs <n>` and an `aov.<name> <32 hex digits>` line for each of the
+// n guide and AOV images beside the image that are its render's (pfmContentKey) -- `aovs 0` saying none
+// are. A key this build does not know (a newer build's; to 0.475.4-0.476.0, the aov ones) is passed over
+// with a warning, its known keys read.
+static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone, const AovRecord& aovs) {
     const std::string p = toneNotePath(pfmPath);
-    if (tone.plain()) {
+    if (tone.plain() && aovs.files.empty()) {
         std::error_code ec;
         std::filesystem::remove(assetbytes::toPath(p), ec);
         return true;
@@ -14558,24 +14601,47 @@ static bool writeToneNote(const std::string& pfmPath, const FilmTone& tone) {
         if (tone.gain > 0.0)
             o << "gain " << fmtNum(tone.gain)
               << "    # a fixed multiplier used in place of all of the above's exposure\n";
+        if (aovs.known) {
+            o << "aovs " << aovs.files.size()
+              << "    # the guide and AOV PFMs beside this one that are its render's, by content:\n";
+            for (const char* name : kAovNames)
+                if (const auto it = aovs.files.find(name); it != aovs.files.end())
+                    o << "aov." << name << ' ' << contentKeyHex(it->second) << '\n';
+        }
         return (bool)o;
     });
 }
-// The tone the note beside `pfmPath` records, into `tone`: false, `tone` untouched, when there is
-// none (the default tone, or a render before 0.475.2) or it cannot be read, which `err` then says.
-static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string& err) {
+// The tone the note beside `pfmPath` records, into `tone`, and, if `aovs` is given, which guides and
+// AOVs beside it are its render's: false, both untouched, when there is none (the default tone with no
+// guides, or a render before 0.475.2) or it cannot be read, which `err` then says. A note from before
+// 0.476.1 records no guides: `aovs` then says it does not know (AovRecord::known).
+static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string& err,
+                         AovRecord* aovs = nullptr) {
     const std::string p = toneNotePath(pfmPath);
     std::ifstream in(assetbytes::toPath(p));
     if (!in) return false;
     FilmTone t;
+    AovRecord a;
     int seen = 0;
     std::string line;
     while (std::getline(in, line)) {
         std::istringstream ls(line.substr(0, line.find('#')));
         std::string key, num, extra;
         if (!(ls >> key)) continue;
+        const bool aovKey = key.rfind("aov.", 0) == 0 &&
+                            std::find_if(std::begin(kAovNames), std::end(kAovNames), [&](const char* n) {
+                                return key.compare(4, std::string::npos, n) == 0; }) != std::end(kAovNames);
+        if (aovKey) {
+            // 32 hex digits, the high half first (contentKeyHex).
+            const bool hex = (ls >> num) && num.size() == 32 && !(ls >> extra) &&
+                             std::all_of(num.begin(), num.end(), [](char c) { return std::isxdigit((unsigned char)c); });
+            if (!hex) { err = p + ": '" + line + "' is not a guide's name and its content key"; return false; }
+            a.files[key.substr(4)] = ContentKey{std::strtoull(num.substr(16).c_str(), nullptr, 16),
+                                                std::strtoull(num.substr(0, 16).c_str(), nullptr, 16)};
+            continue;
+        }
         if (key != "exposure" && key != "shoulder" && key != "absolute" && key != "aperture" &&
-            key != "anchor" && key != "gain") {
+            key != "anchor" && key != "gain" && key != "aovs") {
             static std::mutex mu;                   // once a key a process: a shot reads hundreds
             static std::set<std::string> said;
             std::lock_guard<std::mutex> lk(mu);
@@ -14598,6 +14664,9 @@ static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string
             t.knee = v; seen |= 2;
         } else if (key == "absolute") {
             t.absolute = v != 0.0; seen |= 4;
+        } else if (key == "aovs") {
+            if (!(v >= 0.0) || v != std::floor(v)) { err = p + ": aovs must be a count"; return false; }
+            a.known = true;   // the count is the aov lines', which a newer build's names may outnumber
         } else if (!(v > 0.0) && (key == "aperture" || v != 0.0)) {
             err = p + ": " + key + " must be " + (key == "aperture" ? "above 0" : "0 or above");
             return false;
@@ -14606,7 +14675,9 @@ static bool readToneNote(const std::string& pfmPath, FilmTone& tone, std::string
         }
     }
     if (seen != 7) { err = p + " lacks one of exposure, shoulder, absolute"; return false; }
+    if (!a.known) a.files.clear();   // aov lines with no `aovs` line: no record
     tone = t;
+    if (aovs) *aovs = a;
     return true;
 }
 
@@ -14655,6 +14726,17 @@ static bool samePath(const std::string& a, const std::string& b) {
 #endif
     return x == y;
 }
+// Which guide and AOV files beside the image `imagePath` are its render's, for the note beside its PFM: the
+// record published for that image (setAovRecord), else that this process wrote none beside it.
+static AovRecord aovRecordFor(const std::string& imagePath) {
+    {
+        std::lock_guard<std::mutex> lk(g_guideMu);
+        if (!g_aovStem.empty() && samePath(g_aovStem, sidecarStemFor(imagePath))) return g_aovRecord;
+    }
+    AovRecord none;
+    none.known = true;
+    return none;
+}
 
 // The guides a render saved beside an image, read back from `<stem>.albedo.pfm` and `.normal.pfm` and
 // sealed for the denoiser (their key, dguide::Images::key, made so), or null with `err` saying why. Their
@@ -14694,7 +14776,7 @@ struct GuideScope {
         if (!denoise || lens) {
             if (g_writeAovs) {
                 auto g = dguide::render(scene, cam, W, H, g_oidnGuideSide, /*aovs*/true);
-                if (g.W > 0 && writeGuideFiles(g, W, H, outPath) && !lens) publishFiles(g);
+                if (g.W > 0) publishFiles(g, outPath, writeGuideFiles(g, W, H, outPath), !lens);
             }
             if (!denoise) return;
         }
@@ -14716,7 +14798,7 @@ struct GuideScope {
                     g_oidnGuideSide * g_oidnGuideSide,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                     g->clean ? "" : " -- the lens pupil is sampled, so they are not marked clean");
-        if ((g_oidnWriteGuides || g_writeAovs) && writeGuideFiles(*g, W, H, outPath)) publishFiles(*g);
+        if (g_oidnWriteGuides || g_writeAovs) publishFiles(*g, outPath, writeGuideFiles(*g, W, H, outPath), true);
         for (auto* v : {&g->position, &g->prevPosition, &g->motionBack, &g->motionFwd})
             std::vector<Vec3>().swap(*v);           // written: not held for the render's length
         std::vector<float>().swap(g->depth);
@@ -14724,26 +14806,24 @@ struct GuideScope {
         active = true;
     }
     // The guides as PFMs beside `outPath` (sidecarStemFor): <stem>.albedo/.normal/.depth/.position/
-    // .prevposition/.motion/.motionfwd.pfm (depth in all three channels; a motion vector's x, y and 0).
-    // True when the albedo and the normal, the two the denoiser reads, were both written.
-    static bool writeGuideFiles(const dguide::Images& g, int W, int H, const std::string& outPath) {
+    // .prevposition/.motion/.motionfwd.pfm (kAovNames; depth in all three channels; a motion vector's x, y
+    // and 0). Returns the record of the ones written, each by its content (pfmContentKey).
+    static AovRecord writeGuideFiles(const dguide::Images& g, int W, int H, const std::string& outPath) {
         const std::string stem = sidecarStemFor(outPath);
         std::vector<Vec3> depth3(g.depth.size());
         for (size_t i = 0; i < g.depth.size(); ++i) depth3[i] = Vec3{g.depth[i], g.depth[i], g.depth[i]};
-        int denoiserReads = 0;
-        for (const auto& [suffix, img] : {std::pair<const char*, const std::vector<Vec3>*>
-                                              {".albedo.pfm", &g.albedo},
-                                          {".normal.pfm", &g.normal},
-                                          {".depth.pfm", &depth3},
-                                          {".position.pfm", &g.position},
-                                          {".prevposition.pfm", &g.prevPosition},
-                                          {".motion.pfm", &g.motionBack},
-                                          {".motionfwd.pfm", &g.motionFwd}}) {
-            if (img->size() != (size_t)W * (size_t)H) continue;
-            const std::string p = stem + suffix;
-            if (writePfm(p, W, H, *img)) {
+        AovRecord written;
+        written.known = true;
+        const std::vector<Vec3>* images[] = {&g.albedo, &g.normal, &depth3, &g.position, &g.prevPosition,
+                                             &g.motionBack, &g.motionFwd};
+        static_assert(std::size(images) == std::size(kAovNames), "an image a name");
+        for (size_t k = 0; k < std::size(images); ++k) {
+            const std::vector<Vec3>& img = *images[k];
+            if (img.size() != (size_t)W * (size_t)H) continue;
+            const std::string p = stem + "." + kAovNames[k] + ".pfm";
+            if (writePfm(p, W, H, img)) {
                 std::printf("wrote %s\n", p.c_str());
-                if (img == &g.albedo || img == &g.normal) ++denoiserReads;
+                written.files[kAovNames[k]] = pfmContentKey(img, W, H);
             } else {
                 std::fprintf(stderr, "warning: could not write %s\n", p.c_str());
             }
@@ -14760,21 +14840,30 @@ struct GuideScope {
             std::error_code ec;
             std::filesystem::remove(noisy, ec);   // a stale one from an earlier lens render
         }
-        return denoiserReads == 2;
+        return written;
     }
     ~GuideScope() {
         if (active) setGuide(nullptr);
         if (filesActive) setGuideFiles(GuideFiles{});
+        if (aovsActive) setAovRecord("", AovRecord{});
     }
     GuideScope(const GuideScope&) = delete;
     GuideScope& operator=(const GuideScope&) = delete;
 private:
-    void publishFiles(const dguide::Images& g) {
-        setGuideFiles(GuideFiles{g.W, g.H, g.clean, g.key});
-        filesActive = true;
+    // `written` (writeGuideFiles') to the note beside `outPath`'s PFM, whatever the mode; and, where they fit
+    // the film (`fits`: not mode A or C) and the denoiser's two are among them, the guides to its checkpoint.
+    void publishFiles(const dguide::Images& g, const std::string& outPath, const AovRecord& written, bool fits) {
+        if (written.files.empty()) return;
+        setAovRecord(sidecarStemFor(outPath), written);
+        aovsActive = true;
+        if (fits && written.files.count("albedo") && written.files.count("normal")) {
+            setGuideFiles(GuideFiles{g.W, g.H, g.clean, g.key});
+            filesActive = true;
+        }
     }
     bool active = false;
     bool filesActive = false;
+    bool aovsActive = false;
 };
 
 // Returns true on success, false if the image encoder failed. Callers that own the
@@ -14840,7 +14929,7 @@ static bool writeFilm(const char* path, const Film& f, double N, const FilmTone&
         } else {
             if (!quiet)
                 std::printf("wrote %s (%dx%d, 32-bit float, scene-linear)\n", hp.c_str(), W, H);
-            if (!writeToneNote(hp, rec))
+            if (!writeToneNote(hp, rec, aovRecordFor(path)))
                 std::fprintf(stderr, "warning: could not write %s\n", toneNotePath(hp).c_str());
         }
     }
@@ -20921,10 +21010,19 @@ static int convertToPng(const std::string& inPath, const std::string& outPath, c
             if (gd) setGuide(std::move(gd));
         }
         // Over the checkpoint's own image: the PFM the render left beside it, and its note, are rewritten too.
+        // Its note goes on saying which guides and AOVs beside the image are the render's: this process wrote
+        // none, so the record the note holds is carried over (none, from before 0.476.1, stays none).
         const bool own = samePath(checkpointPath(outPath), inPath);
         if (own) {
             std::error_code ec;
             if (std::filesystem::exists(assetbytes::toPath(pfmPathFor(outPath)), ec)) g_writeHdr = true;
+            if (g_writeHdr) {
+                FilmTone was;
+                AovRecord aovs;
+                std::string noteErr;
+                readToneNote(pfmPathFor(outPath), was, noteErr, &aovs);
+                setAovRecord(sidecarStemFor(outPath), aovs);
+            }
         }
         // writeFilm prints the "wrote <out> ..." line, including the comp when != 1.
         Developed dev;
@@ -33990,6 +34088,11 @@ static int runBakeElastic(int argc, char** argv, int at) {
 // exposure compensation on that level or its absolute exposure (or the fixed gain an earlier
 // -denoise-shot developed it at). Its output's PFM gets a note of how its PNG was developed: the
 // input's, with -exposure's fixed gain, or the shot's level where it was not the frame's own.
+// A guide or AOV beside a frame is used only when the frame's note records it as its render's
+// (AovRecord, 0.476.1): one the note does not name, or whose content is not the one named -- an
+// earlier render's, left beside a later render's frame -- is said and taken as missing, and so is
+// every one beside a frame whose note records none (a render before 0.476.1, or no note at all),
+// said once a shot, unless `-unrecorded-aovs` asks to use those as before.
 // `-passes`, `-alpha` and `-clamp` override svgf's tuned SvgfOptions; -oidn-quality and
 // -oidn-device set oidn's; any other option is refused.
 
@@ -34016,7 +34119,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
     if (at + 5 >= argc) {
         std::fprintf(stderr, "error: -denoise-shot <svgf|optix|oidn|none> <in%%04d.pfm> <out%%04d.png> "
                              "<first> <last> [-exposure <e>] [-shoulder <k|off>] [-passes <n>] [-alpha <a>] "
-                             "[-clamp <g>]\n");
+                             "[-clamp <g>] [-unrecorded-aovs]\n");
         return 2;
     }
     if (at != 1) {
@@ -34035,6 +34138,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
     }
     double exposure = 0.0;
     std::optional<double> kneeCli;   // -shoulder: replaces each frame's recorded knee
+    bool unrecorded = false;         // -unrecorded-aovs: a frame whose note records no guides uses those beside it
     temporal::SvgfOptions so;
     for (int i = at + 6; i < argc; ++i) {
         const auto num = [&](double lo, double hi, double& v) {
@@ -34070,6 +34174,8 @@ static int runDenoiseShot(int argc, char** argv, int at) {
             if (v == 0.0) so.clampRadius = 0;
         } else if (!std::strcmp(argv[i], "-oidn-quality") || !std::strcmp(argv[i], "-oidn-device")) {
             if (parseOidnFlag(argc, argv, i) != 1) return 2;   // oidn's settings
+        } else if (!std::strcmp(argv[i], "-unrecorded-aovs")) {
+            unrecorded = true;
         } else {
             std::fprintf(stderr, "error: -denoise-shot: unknown option '%s'\n", argv[i]);
             return 2;
@@ -34094,6 +34200,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
     if (method == "oidn" && !oidnStartup()) return 2;
     temporal::Svgf svgf(so);
     double anchor = exposure;   // the PNGs' one exposure, once known
+    bool saidUnrecorded = false;
     for (long long k = first; k <= last && !g_stopRequested; ++k) {
         std::string in, out, err;
         if (!shotFramePath(inPat, k, in, err) || !shotFramePath(outPat, k, out, err)) {
@@ -34126,12 +34233,45 @@ static int runDenoiseShot(int argc, char** argv, int at) {
             std::fprintf(stderr, "error: -denoise-shot: %s\n", err.c_str());
             return 2;
         }
+        // The frame's note: its recorded tone (none: the defaults), and which guides and AOVs beside it
+        // are its render's.
+        FilmTone tone;
+        AovRecord aovs;
+        if (!readToneNote(pfmPathFor(in), tone, err, &aovs) && !err.empty()) {
+            std::fprintf(stderr, "error: -denoise-shot: %s\n", err.c_str());
+            return 2;
+        }
+        // A guide or AOV the method reads, checked against the note's record: one it does not vouch for is
+        // said and taken as missing, which stops the shot as a missing one does.
+        const auto needAov = [&](const char* name, std::vector<Vec3>& img) {
+            const std::string path = stem + "." + name + ".pfm";
+            if (!need(path, img)) return false;
+            if (!aovs.known) {
+                if (unrecorded) return true;
+                if (!saidUnrecorded) {
+                    saidUnrecorded = true;
+                    std::fprintf(stderr, "warning: -denoise-shot: %s records no guides or AOVs (a render before "
+                                         "0.476.1, or none wrote them), so nothing says the ones beside the frames "
+                                         "are their renders': they are not used (-unrecorded-aovs uses them)\n",
+                                 toneNotePath(pfmPathFor(in)).c_str());
+                }
+                err = path + " is not recorded as the frame's own";
+                return false;
+            }
+            const auto it = aovs.files.find(name);
+            if (it == aovs.files.end() || !(pfmContentKey(img, w, h) == it->second)) {
+                std::fprintf(stderr, "warning: -denoise-shot: %s is not the %s its render wrote beside %s (an earlier "
+                                     "render's?): not used\n", path.c_str(), name, pfmPathFor(in).c_str());
+                err = path + " is not the frame's own";
+                return false;
+            }
+            return true;
+        };
         const bool guides = method != "none";
-        if (guides && (!need(stem + ".albedo.pfm", f.albedo) || !need(stem + ".normal.pfm", f.normal) ||
+        if (guides && (!needAov("albedo", f.albedo) || !needAov("normal", f.normal) ||
                        (method != "oidn" &&
-                        (!need(stem + ".depth.pfm", depth3) || !need(stem + ".position.pfm", f.position) ||
-                         !need(stem + ".prevposition.pfm", f.prevPosition) ||
-                         !need(stem + ".motion.pfm", f.motionBack))))) {
+                        (!needAov("depth", depth3) || !needAov("position", f.position) ||
+                         !needAov("prevposition", f.prevPosition) || !needAov("motion", f.motionBack))))) {
             std::fprintf(stderr, "error: -denoise-shot: %s (render the frames with -hdr -write-aovs)\n",
                          err.c_str());
             return 2;
@@ -34177,15 +34317,8 @@ static int runDenoiseShot(int argc, char** argv, int at) {
             lin.resize(N);
             for (size_t i = 0; i < N; ++i) lin[i] = Vec3{col[3 * i], col[3 * i + 1], col[3 * i + 2]};
         }
-        // The frame's recorded tone (none: the defaults). -exposure fixes the multiplier itself, a
-        // gain in place of the compensation and the absolute gain, which the record keeps beside it;
-        // -shoulder replaces the knee.
-        FilmTone tone;
-        err.clear();
-        if (!readToneNote(pfmPathFor(in), tone, err) && !err.empty()) {
-            std::fprintf(stderr, "error: -denoise-shot: %s\n", err.c_str());
-            return 2;
-        }
+        // -exposure fixes the multiplier itself, a gain in place of the recorded compensation and the
+        // absolute gain, which the record keeps beside it; -shoulder replaces the knee.
         if (exposure > 0.0) { tone.gain = exposure; tone.anchor = 0.0; }
         if (kneeCli) tone.knee = *kneeCli;
         Film shape;
@@ -34196,8 +34329,10 @@ static int runDenoiseShot(int argc, char** argv, int at) {
         const FilmTone developed = recordedTone(tone, anchor);
         const std::vector<uint8_t> img = filmToRgb8(shape, 1.0, tone, &anchor, &eAuto,
                                                     &used, nullptr, nullptr, &lin);
+        AovRecord noneOwn;   // no guide or AOV beside the output is its own
+        noneOwn.known = true;
         if (!writeImage(out, w, h, img) || !writePfm(pfmPathFor(out), w, h, lin) ||
-            !writeToneNote(pfmPathFor(out), developed)) {
+            !writeToneNote(pfmPathFor(out), developed, noneOwn)) {
             std::fprintf(stderr, "error: -denoise-shot: could not write %s\n", out.c_str());
             return 2;
         }

@@ -8420,11 +8420,25 @@ as the one at fault.
   say, so `writeFilm` writes `<stem>.tone.txt` beside it (`writeToneNote`: `key value` lines,
   `exposure`, `shoulder`, `absolute` always and `aperture`, `anchor`, `gain` where not the
   default, so an older build can still read a common note) when the tone is not
-  `FilmTone::plain()` and removes a stale one otherwise -- the rule GuideScope's
-  `.guides-noisy.txt` keeps -- and only once the PFM itself is written, so a failed write leaves
-  the old PFM and its note together. `-denoise-shot` reads it per frame (`readToneNote`), as it
+  `FilmTone::plain()` or guides or AOVs were written beside the image, and removes a stale one
+  otherwise -- the rule GuideScope's `.guides-noisy.txt` keeps -- and only once the PFM itself is
+  written, so a failed write leaves the old PFM and its note together. **Which guides and AOVs are
+  the frame's** (0.476.1, DSHOT-STALE-AOVS): `AovRecord`, an `aovs <n>` line and an `aov.<name> <32
+  hex digits>` line for each guide or AOV PFM the render wrote beside the image, by content
+  (`pfmContentKey`: its size and the floats the PFM holds, so the key is the same from the doubles
+  written and the floats read back). GuideScope publishes what `writeGuideFiles` wrote, with the
+  image's stem, for every mode (the checkpoint's `GUIDEKEY`, for `-topng`'s denoiser, keeps only
+  the modes whose film they fit); `writeFilm` takes it for an image of that stem (`aovRecordFor`),
+  else records that it wrote none (`aovs 0`); `-topng` over a checkpoint's own image carries the
+  note's record over, a missing one staying missing. `-denoise-shot` reads the note before the
+  guides and uses a guide or AOV only when the note names it with its content: one it does not
+  name or whose content differs is warned of and taken as missing; beside a frame with no record
+  (`aovs` absent: a note before 0.476.1, or no note) the files are unknown, warned of once a shot
+  and taken as missing unless `-unrecorded-aovs`, which never overrides a record. Missing guides
+  stop the shot, as they always did. `-denoise-shot` reads it per frame (`readToneNote`), as it
   writes one beside its own output (the input's, with `-exposure` as a `gain`, or the shot's
-  level), and so does `tools/grade_hdr.py`, whose flags replace its parts. Mode P's dual-film
+  level, and `aovs 0`), and so does `tools/grade_hdr.py`, whose flags replace its parts and which
+  passes over the AOV keys. Mode P's dual-film
   sidecar records none: nothing but its own resume develops it. **Forward compatibility** (both
   records): a reader passes over a note key, a `FTDEVEL1` entry or a `FTTONE01` flag bit it does
   not know (warning of the key and the flags) and develops with the part it knows; an entry's

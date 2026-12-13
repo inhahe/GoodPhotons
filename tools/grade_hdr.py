@@ -171,6 +171,8 @@ def read_tone_note(pfm_path):
         if not words:
             continue
         key = words[0]
+        if key == "aovs" or key.startswith("aov."):
+            continue                            # which guide/AOV PFMs are the frame's (0.476.1): not ours to read
         if key not in NOTE_DEFAULTS:
             if key not in _said_unknown:
                 _said_unknown.add(key)

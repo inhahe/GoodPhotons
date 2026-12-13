@@ -85,7 +85,7 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## OPEN (2026-12-13): DSHOT-STALE-AOVS — `-denoise-shot` denoises against guide/AOV PFMs nothing ties to the frame
+## DONE (2026-12-13, 0.476.1): DSHOT-STALE-AOVS — `-denoise-shot` denoised against guide/AOV PFMs nothing tied to the frame
 
 **What.** `-denoise-shot` reads `<stem>.albedo.pfm`, `.normal.pfm` (and for svgf/optix `.depth`, `.position`,
 `.prevposition`, `.motion`) beside each frame's `-hdr` PFM (main.cpp `runDenoiseShot`) without checking they
@@ -100,6 +100,21 @@ beside its `-o`, as a render with the default tone removes a stale tone note -- 
 may have wanted kept; or (b) the tone note gains a `guides <key>` line (written whenever guide files are, so a
 note is then written for a default tone too) that `-denoise-shot` checks the AOVs against, refusing or warning
 on a mismatch -- which cannot catch the stale case for a render before 0.476.0 or one with no note.
+
+**Fixed (b), the user's choice.** The note records, by content, each guide and AOV PFM the render wrote beside
+the image (`AovRecord`: `aovs <n>` and an `aov.<name> <32 hex digits>` line each, `pfmContentKey` over the
+size and the floats the PFM holds), and is written for them even at the default tone; a render that wrote none
+records `aovs 0` wherever it writes a note. `-denoise-shot` reads the note first and uses a guide or AOV only
+when it names that file with that content; any other is warned of and taken as missing (which stops the shot, as
+a missing one always did). A frame with no record -- a note before 0.476.1, or none -- is unknown: warned of
+once a shot and not used, unless `-unrecorded-aovs`, which never overrides a record. `-topng` over a
+checkpoint's own image carries the record over. Older builds (0.475.4 on) read the new note, passing over the
+AOV keys; `tools/grade_hdr.py` passes over them silently. `tools/check_shoulder.py` section 5 (0.476.1): a
+default-tone frame's note names its 7 AOVs and svgf uses them; an earlier render's AOVs beside a later frame
+with no note are refused (said once) and used with `-unrecorded-aovs`; with `aovs 0`, or one AOV swapped for
+another view's, refused even with it; `-topng` keeps the record; a 0.476.0 frame is unknown (refused, used with
+the flag; `-topng` does not make it known), and 0.476.0 reads the new note. Against the 0.476.0 binary every
+one of these but the last (which runs the old build on purpose) fails.
 
 ## DONE (2026-12-13, 0.476.0): REVIEW-B16 — what the Opus and Fable (xhigh) reviews of 737fd3a..21ee8be found
 

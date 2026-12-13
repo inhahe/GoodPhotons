@@ -67,7 +67,13 @@ all three channels alike, so m lands on k + (1-k)(m-k)/((m-k)+(1-k))), k = 0.9 b
      pinhole's sky sidecar is written once over many checkpoint writes; -topng over a checkpoint's
      own image rewrites its record and note, so a flagless -topng, grade_hdr.py and -denoise-shot
      develop the new image; grade_hdr.py with no flags reproduces a directory of self-metered and
-     locked frames; loom's stabilize_exposure leaves every frame's record describing its PNG.
+     locked frames; loom's stabilize_exposure leaves every frame's record describing its PNG. Since
+     0.476.1 (DSHOT-STALE-AOVS): a default-tone render with -write-aovs writes a note naming its AOVs by
+     content, which -denoise-shot uses; an earlier render's AOVs left beside a frame whose note records
+     none are refused (said once) unless -unrecorded-aovs, and beside one whose note records `aovs 0`, or
+     replaced by another view's, refused even with it; -topng over the image keeps the record; a frame
+     rendered by a `--before` older than 0.476.1 is "unknown" (refused; -unrecorded-aovs uses it), and
+     that build reads the new note; grade_hdr.py reads it without a word about the AOV keys.
 
 Renders are run with the live window minimized (the repo's rule); a raster preview of one camera
 stays in its viewer once written, so it is stopped with `ftrace -stop <pid>`, never killed.
@@ -576,6 +582,106 @@ def section5_0476(a, d, ck, four, sky, ldir, frames, modeR, modeB):
            "no flags develops it again (%s), grade_hdr.py too (worst %s levels off)" % (agree, gerr))
 
 
+def section5_0476_1(a, d, ck, four, modeR, before_version):
+    """DSHOT-STALE-AOVS (0.476.1): the tone note records which guide and AOV PFMs beside a frame are its
+    render's, and -denoise-shot uses no other."""
+    print("-- 0.476.1: the guides and AOVs a frame's note vouches for --")
+    moved = d + "/moved.ftsl"
+    write(moved, BOX + NL + 'camera "moved" { eye 0.2 0.6 2.0   look_at 0.5 0.4 0.5   up 0 1 0   fov_y 45  '
+                            'film { res 128 96 } }')
+    aovs = ("albedo", "normal", "depth", "position", "prevposition", "motion", "motionfwd")
+
+    def frame(dirname, scene, cam, extra, exe=None):
+        """Render frame 0 of a shot into `d/dirname` (its PNG, PFM, note; its guides with -write-aovs)."""
+        sd = "%s/%s" % (d, dirname)
+        os.makedirs(sd, exist_ok=True)
+        render(exe or a.exe, scene, sd + "/f0000.png", ["-camera", cam, "-hdr"] + extra + modeR)
+        return sd
+
+    def shot(sd, *flags):
+        """-denoise-shot svgf over frame 0 of `sd`: (exit code, log)."""
+        od = sd + "_svgf"
+        os.makedirs(od, exist_ok=True)
+        fresh(od + "/f0000.png")
+        return run(a.exe, ["-denoise-shot", "svgf", sd + "/f%04d.pfm", od + "/f%04d.png", "0", "0"] + list(flags),
+                   out=od + "/f0000")
+
+    def wipe(sd):
+        if os.path.isdir(sd):
+            shutil.rmtree(sd)
+
+    # A frame rendered with its AOVs, at the default tone: its note is written for them, naming each.
+    wipe(d + "/aov_own")
+    own = frame("aov_own", four, "plain", ["-write-aovs"])
+    keys = note_keys(own + "/f0000.png")
+    ck.say(keys.get("aovs") == "7" and all("aov." + n in keys for n in aovs),
+           "a default-tone render with -write-aovs writes a note naming its 7 guides and AOVs (%s)" % (
+               ", ".join(sorted(k for k in keys if k.startswith("aov"))) or "no note"))
+    rc, log = shot(own)
+    ck.say(rc == 0 and "not used" not in log, "-denoise-shot svgf uses a frame's own AOVs (exit %d)" % rc)
+    # The same -o rendered again from another view without -write-aovs, at the default tone: no note, so
+    # nothing vouches for the AOVs left beside it. Not used unless -unrecorded-aovs asks.
+    wipe(d + "/aov_stale")
+    stale = frame("aov_stale", four, "plain", ["-write-aovs"])
+    frame("aov_stale", moved, "moved", [])
+    rc, log = shot(stale)
+    ck.say(rc == 2 and "records no guides or AOVs" in log and log.count("records no guides") == 1,
+           "an earlier render's AOVs beside a frame whose note records none: said once, not used (exit %d)" % rc)
+    rc, log = shot(stale, "-unrecorded-aovs")
+    ck.say(rc == 0, "... and -unrecorded-aovs uses them, as before 0.476.1 (exit %d)" % rc)
+    # Again, at another tone: the note now says none of those beside it are the frame's (`aovs 0`), and
+    # -unrecorded-aovs does not override a record.
+    frame("aov_stale", moved, "moved", ["-shoulder", "off"])
+    keys = note_keys(stale + "/f0000.png")
+    rc, log = shot(stale, "-unrecorded-aovs")
+    ck.say(keys.get("aovs") == "0" and rc == 2 and "is not the albedo its render wrote" in log,
+           "a note recording no AOVs (aovs 0): those beside it are not used, -unrecorded-aovs or not (exit %d)" % rc)
+    # A frame with its own AOVs, one of which another view's has replaced: its content is not the one named.
+    wipe(d + "/aov_swap")
+    sw = frame("aov_swap", moved, "moved", ["-write-aovs"])
+    shutil.copyfile(own + "/f0000.normal.pfm", sw + "/f0000.normal.pfm")
+    rc, log = shot(sw, "-unrecorded-aovs")
+    ck.say(rc == 2 and "is not the normal its render wrote" in log,
+           "an AOV replaced by another render's: its content is not the one recorded, so it is not used (exit %d)" % rc)
+    # -topng written over a checkpoint's own image keeps the note's record of the AOVs beside it.
+    wipe(d + "/aov_topng")
+    tp = frame("aov_topng", four, "plain", ["-write-aovs", "-checkpoint"])
+    run(a.exe, ["-topng", tp + "/f0000.png.ftbuf", tp + "/f0000.png", "-ev", "2"], out=tp + "/topng")
+    keys = note_keys(tp + "/f0000.png")
+    rc, log = shot(tp)
+    ck.say(keys.get("exposure") == "2" and keys.get("aovs") == "7" and rc == 0,
+           "-topng -ev 2 over a frame's own image keeps its note's record of its AOVs (exit %d)" % rc)
+    # A note from before 0.476.1 records none: its frame's AOVs are not used, nor after -topng over it.
+    if before_version and before_version < (0, 476, 1):
+        wipe(d + "/aov_old")
+        old = frame("aov_old", four, "plain", ["-write-aovs", "-checkpoint", "-shoulder", "off"],
+                    exe=os.path.abspath(a.before))
+        rc, log = shot(old)
+        rc2, _ = shot(old, "-unrecorded-aovs")
+        ck.say(rc == 2 and "records no guides or AOVs" in log and rc2 == 0,
+               "a frame %s rendered (its note names no AOVs): its AOVs are not used, and are with "
+               "-unrecorded-aovs (exit %d, %d)" % (".".join(map(str, before_version)), rc, rc2))
+        run(a.exe, ["-topng", old + "/f0000.png.ftbuf", old + "/f0000.png", "-ev", "2"], out=old + "/topng")
+        rc, _ = shot(old)
+        ck.say(rc == 2 and "aovs" not in note_keys(old + "/f0000.png"),
+               "... and -topng over its image does not make them its own (exit %d)" % rc)
+        # The other way: that build reads a 0.476.1 note, passing over the keys it does not know.
+        od = own + "_old"
+        os.makedirs(od, exist_ok=True)
+        fresh(od + "/f0000.png")
+        rc, log = run(os.path.abspath(a.before), ["-denoise-shot", "none", own + "/f%04d.pfm", od + "/f%04d.png",
+                                                  "0", "0"], out=od + "/f0000")
+        ck.say(rc == 0 and "unknown key 'aovs'" in log,
+               "%s develops a frame whose note names its AOVs, passing over the keys it does not know (exit %d)" % (
+                   ".".join(map(str, before_version)), rc))
+    else:
+        print("(no --before older than 0.476.1: a note without the record is not checked)")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "grade_hdr.py"), own + "/f0000.pfm", "--out",
+                        own + "_graded"], capture_output=True, text=True)
+    ck.say(r.returncode == 0 and "unknown key" not in r.stderr,
+           "grade_hdr.py reads a note naming AOVs without a word about them (exit %d)" % r.returncode)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split(NL)[0])
     ap.add_argument("--out", default=os.path.join(ROOT, "png", "check_shoulder"))
@@ -1065,6 +1171,7 @@ def main():
         os.rmdir(blocker)
 
         section5_0476(a, d, ck, four, sky, ldir, frames, modeR, modeB)
+        section5_0476_1(a, d, ck, four, modeR, before_version)
 
 
     print("PASS" if ck.ok else "FAILED")
