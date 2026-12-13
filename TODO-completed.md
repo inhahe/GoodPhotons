@@ -2737,8 +2737,38 @@ tests, nineteen of them refusals.
 
 ---
 
+## 12. DONE (2026-12-13): three entries of TODO.md's lists, moved verbatim
+
+From 4.5 (the tone shoulder) and 4.4 (loom's function table, ftrace's array commas).
+
+- [x] **"the tone map hard-clips with no shoulder"** — done in 0.475.0 (`-shoulder`, `film { shoulder }`,
+  tools/check_shoulder.py, -checkrastertone). Decided 2026-12-13 (QUESTIONS 2 (a)): the k = 0.90
+  shoulder (the identity below k, a smooth rolloff above) becomes the default at all four tone sites (the PNG
+  writer, the ANSI preview, both rasterizers), and both a scene and the command line can set another k or
+  none: FTSL `film { shoulder <k|off> }` per camera, beside its `exposure`, and `-shoulder <k|off>`, which
+  wins over every camera's (the user's addition, 2026-12-13).
+  Measured before: 99.4 % of pixels of 167 renders bit-identical, blown-white pixels 10x fewer.
+- [x] **FTSL-ARRAY-COMMA** (0.475.1, `tools/check_array_commas.py`; the one corner where FTSL's two comma
+  rules still differ is known-issues COMMA-RULES) — ftrace read an inline array literal (`roughness [0 0.5 1](u)`) and a grid's
+  bracketed `data [ … ]` splitting only at spaces and brackets, so a comma sticks to its number and is
+  refused (`[0, 0.5, 1](u)`: "non-numeric entry '0,'"). The locked value syntax (2026-07-19,
+  `loom/grammar/values.py`) gives the comma a role there too, as FTSL's record stops and loom's `Grid` text
+  already have it: between lone entries only a separator (`[0, 0.5, 1]` is `[0 0.5 1]`), between runs of
+  space-joined entries a row break (`[0 0.5, 1 0.2]` is 2 x 2). Make ftsl.h's array reader (the grammar's
+  bracket groups and `parseArrayText`) follow it, so a table pasted between loom and a `.ftsl` means the
+  same. Found 2026-12-13 answering the user.
+- [x] **LOOM-FN-TABLES** (de3b917) — loom's two tables of FTSL's functions (textvalue's scalar one, spatial's
+  numpy twins) disagreed at the edges (`sqrt(-4)`, `log(0)`, `smoothstep(e, e, x)`); one table now,
+  `loom/ftslmath.py`, both forms tested against each other edge by edge; known-issues.
+
 ## Recently finished (one line each; measurements in `known-issues.md`, architecture in `design.md`)
 
+- **The tone shoulder (0.475.0).** A k = 0.9 highlight roll-off at all four tone sites, hue kept;
+  `film { shoulder <k|off> }` per camera, `-shoulder` over all. `tools/check_shoulder.py`.
+- **FTSL-ARRAY-COMMA (0.475.1).** Commas in an inline array literal and a bracketed `data` take the
+  value syntax's rule, as loom's `Grid` text does. `tools/check_array_commas.py`.
+- **LOOM-FN-TABLES (loom, de3b917).** One table of FTSL's functions for loom's text values and its
+  numpy fields, `loom/ftslmath.py`, each form held to the other edge by edge.
 - **LOOM-GRID-STRING (loom, 2026-12-13).** `Grid("[[a  b*2  3] [4  sin(t)  6]]")`, `expr`, `arr`: FTSL's array
   spelling in loom, its entries expressions building Signal nodes, parsed by FTSL's own grammar, never `eval()`.
 - **A1 — the coat's exit interface (v0.323.0).** A coated body's albedo becomes

@@ -947,13 +947,6 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **"GRIN tech debt (Phase-1 semantics carried forward)"** — only primary rays bend, and the
   rest of that entry's list.
 - [ ] **"mode `W` picks a dielectric's dominant branch, it does not fork"**.
-- [x] **"the tone map hard-clips with no shoulder"** — done in 0.475.0 (`-shoulder`, `film { shoulder }`,
-  tools/check_shoulder.py, -checkrastertone). Decided 2026-12-13 (QUESTIONS 2 (a)): the k = 0.90
-  shoulder (the identity below k, a smooth rolloff above) becomes the default at all four tone sites (the PNG
-  writer, the ANSI preview, both rasterizers), and both a scene and the command line can set another k or
-  none: FTSL `film { shoulder <k|off> }` per camera, beside its `exposure`, and `-shoulder <k|off>`, which
-  wins over every camera's (the user's addition, 2026-12-13).
-  Measured before: 99.4 % of pixels of 167 renders bit-identical, blown-white pixels 10x fewer.
 - [ ] **EXR-OUTPUT** (asked 2026-12-13) — OpenEXR beside or instead of `-hdr`'s PFM: the HDR format other
   tools read (compositors, viewers, Blender), half or float, compressed, with the AOVs as layers.
 - [ ] **HDR-DISPLAY** (asked 2026-12-13) — output an HDR monitor shows without clipping: HDR10 (PQ, Rec.2020)
@@ -1032,17 +1025,6 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [x] **RASTER-GPU-ISO-FLAT** (0.449.9) — `-raster-gpu` resolves pattern-driven mixes and reflect patterns.
 - [ ] **"loom preview server (`-serve`) is resident-process only"**.
 - [ ] **"HIP alias block deliberately omits `__shfl_sync`"** (HIP is untested anyway).
-- [ ] **FTSL-ARRAY-COMMA** — ftrace reads an inline array literal (`roughness [0 0.5 1](u)`) and a grid's
-  bracketed `data [ … ]` splitting only at spaces and brackets, so a comma sticks to its number and is
-  refused (`[0, 0.5, 1](u)`: "non-numeric entry '0,'"). The locked value syntax (2026-07-19,
-  `loom/grammar/values.py`) gives the comma a role there too, as FTSL's record stops and loom's `Grid` text
-  already have it: between lone entries only a separator (`[0, 0.5, 1]` is `[0 0.5 1]`), between runs of
-  space-joined entries a row break (`[0 0.5, 1 0.2]` is 2 x 2). Make ftsl.h's array reader (the grammar's
-  bracket groups and `parseArrayText`) follow it, so a table pasted between loom and a `.ftsl` means the
-  same. Found 2026-12-13 answering the user.
-- [x] **LOOM-FN-TABLES** (de3b917) — loom's two tables of FTSL's functions (textvalue's scalar one, spatial's
-  numpy twins) disagreed at the edges (`sqrt(-4)`, `log(0)`, `smoothstep(e, e, x)`); one table now,
-  `loom/ftslmath.py`, both forms tested against each other edge by edge; known-issues.
 - [x] ~~**BUILD-GRAPH-PTX**~~ (known-issues, declined) — the OptiX call graphs compile each family's programs for
   motion a second time, to PTX. Modules built from PTX would make one compile of the two, but OptiX renders them
   wrong (the single-wavelength photon walk 40 % dark); the call graph from the OptiX-IR needs an undocumented

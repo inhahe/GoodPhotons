@@ -25,7 +25,10 @@ from __future__ import annotations
 import math
 from typing import Callable, Dict, NamedTuple
 
-import numpy as _np
+try:  # numpy is needed only by the array forms (a field's numeric evaluation), as in loom.spatial
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
 
 
 class FtslFunction(NamedTuple):
@@ -114,6 +117,8 @@ def _mod(a: float, b: float) -> float:
 def _quiet(fn: Callable[..., "_np.ndarray"]) -> Callable[..., "_np.ndarray"]:
     """``fn`` with numpy's floating-point warnings off: an inf or NaN here is C's result, as in ftrace."""
     def f(*args):
+        if _np is None:  # pragma: no cover
+            raise ImportError("evaluating an FTSL function over arrays needs numpy")
         with _np.errstate(all="ignore"):
             return fn(*[_np.asarray(a, dtype=float) for a in args])
     f.__name__ = getattr(fn, "__name__", "f")
@@ -131,15 +136,31 @@ def _np_smoothstep(e0, e1, x):
     return tt * tt * (3.0 - 2.0 * tt)
 
 
+# ``/`` and ``%`` write into one output array, 0 where the divisor is, so a large field's bake holds one array a
+# node beside its operands. ``out[()]`` is a numpy scalar for 0-d operands, as a ufunc gives, else the array.
+
 def _np_div(a, b):
-    zero = b == 0.0
-    return _np.where(zero, 0.0, a / _np.where(zero, 1.0, b))
+    out = _np.zeros(_np.broadcast(a, b).shape)
+    _np.divide(a, b, out=out, where=b != 0.0)
+    return out[()]
 
 
 def _np_mod(a, b):
-    zero = b == 0.0
-    bb = _np.where(zero, 1.0, b)
-    return _np.where(zero, 0.0, a - bb * _np.floor(a / bb))
+    nonzero = b != 0.0
+    out = _np.zeros(_np.broadcast(a, b).shape)
+    _np.divide(a, b, out=out, where=nonzero)
+    _np.floor(out, out=out)
+    _np.multiply(out, b, out=out)                 # b * floor(a / b); 0 where b is 0
+    _np.subtract(a, out, out=out, where=nonzero)
+    return out[()]
+
+
+def _np_fn(name: str) -> Callable[..., "_np.ndarray"]:
+    """numpy's function ``name``, looked up when it is called, so that importing this table needs no numpy."""
+    def f(*args):
+        return getattr(_np, name)(*args)
+    f.__name__ = name
+    return f
 
 
 def _fn(arity: int, scalar: Callable[..., float], array: Callable[..., "_np.ndarray"]) -> FtslFunction:
@@ -147,21 +168,21 @@ def _fn(arity: int, scalar: Callable[..., float], array: Callable[..., "_np.ndar
 
 
 FUNCTIONS: Dict[str, FtslFunction] = {
-    "abs": _fn(1, abs, _np.abs),
+    "abs": _fn(1, abs, _np_fn("abs")),
     "sqrt": _fn(1, lambda x: math.sqrt(_fmax(0.0, x)), lambda x: _np.sqrt(_np.fmax(0.0, x))),
-    "sin": _fn(1, _trig(math.sin), _np.sin),
-    "cos": _fn(1, _trig(math.cos), _np.cos),
-    "tan": _fn(1, _trig(math.tan), _np.tan),
-    "exp": _fn(1, _exp, _np.exp),
+    "sin": _fn(1, _trig(math.sin), _np_fn("sin")),
+    "cos": _fn(1, _trig(math.cos), _np_fn("cos")),
+    "tan": _fn(1, _trig(math.tan), _np_fn("tan")),
+    "exp": _fn(1, _exp, _np_fn("exp")),
     "log": _fn(1, lambda x: math.log(_fmax(1e-300, x)), lambda x: _np.log(_np.fmax(1e-300, x))),
-    "floor": _fn(1, _floor, _np.floor),
+    "floor": _fn(1, _floor, _np_fn("floor")),
     "fract": _fn(1, lambda x: x - _floor(x), lambda x: x - _np.floor(x)),
     "sign": _fn(1, lambda x: float((x > 0.0) - (x < 0.0)), _np_sign),
     "saturate": _fn(1, lambda x: _fmin(1.0, _fmax(0.0, x)), lambda x: _np.fmin(1.0, _np.fmax(0.0, x))),
-    "min": _fn(2, _fmin, _np.fmin),
-    "max": _fn(2, _fmax, _np.fmax),
-    "pow": _fn(2, _pow, _np.power),
-    "atan2": _fn(2, math.atan2, _np.arctan2),
+    "min": _fn(2, _fmin, _np_fn("fmin")),
+    "max": _fn(2, _fmax, _np_fn("fmax")),
+    "pow": _fn(2, _pow, _np_fn("power")),
+    "atan2": _fn(2, math.atan2, _np_fn("arctan2")),
     "step": _fn(2, lambda edge, x: 1.0 if x >= edge else 0.0,
                 lambda edge, x: _np.where(x >= edge, 1.0, 0.0)),
     "clamp": _fn(3, lambda x, lo, hi: _fmin(hi, _fmax(lo, x)),

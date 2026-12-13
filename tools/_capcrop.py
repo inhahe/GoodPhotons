@@ -36,9 +36,15 @@ def srgb(v):
 
 def shoulder(p, k=0.9):
     """color.h toneShoulder: above the knee k the pixel is scaled so its brightest channel m
-    lands on k + (1-k)(m-k)/((m-k)+(1-k)); at or below it, left alone."""
-    m = max(p)
-    if not m > k:
+    lands on k + (1-k)(m-k)/((m-k)+(1-k)); at or below it, left alone. k >= 1 is no shoulder
+    (the plain clip `srgb` then applies), and an infinite or NaN m is left to the clip too."""
+    if k >= 1.0:
+        return p
+    m = p[0]
+    for c in p[1:]:
+        if c > m:
+            m = c
+    if not m > k or m == float("inf"):
         return p
     d, w = m - k, 1.0 - k
     s = (k + w * d / (d + w)) / m

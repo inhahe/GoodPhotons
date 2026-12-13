@@ -5,6 +5,9 @@ every combination of edge values, and both must keep ftrace's guards (src/patter
 """
 import itertools
 import math
+import os
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -104,3 +107,12 @@ def test_textvalue_reads_the_shared_table():
     for name, (arity, fn) in textvalue.FUNCTIONS.items():
         assert (arity, fn) == (FUNCTIONS[name].arity, FUNCTIONS[name].scalar)
     assert ftslmath.OPERATORS["^"] is FUNCTIONS["pow"]
+
+
+def test_text_values_need_no_numpy():
+    """Reading text (loom.textvalue) and importing loom need no numpy: only a field's numeric evaluation does."""
+    code = ("import sys; sys.modules['numpy'] = None; import loom, loom.textvalue as tv; "
+            "print(tv.expr('sqrt(-4) + 7 % 0 + 3 / 0', names={}))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert r.returncode == 0 and r.stdout.strip() == "0.0", r.stderr[-800:]
