@@ -130,7 +130,7 @@ a sky. Or refuse (or warn) in `-topng` for a checkpoint marked as missing its sk
 skip such frames. Measured: `scenes/envlight.ftsl` in mode B at 96x96, `-checkpoint`, then `-topng`
 of the checkpoint: 3578 of 9216 pixels differ from the render's PNG, by up to 146 levels.
 
-## OPEN (2026-12-13): STABILIZE-DIGITS — loom's shared exposure anchor is read to three digits
+## DONE (2026-12-13, loom): STABILIZE-DIGITS — loom's shared exposure anchor was read to three digits
 
 **What.** `stabilize_exposure` (tools/loom/loom/drive.py) meters each frame by running `-topng` and
 reading the gain from the line writeFilm prints, `auto-exposure=%.3g` (main.cpp): three significant
@@ -144,6 +144,12 @@ very flicker the function exists to remove. Found reading `_ANCHOR_RE` (REVIEW-0
 writeToneNote does), which changes a line users read; or re-develop every frame at the shared anchor,
 dropping the skip, which costs one `-topng` a frame more. Left for the user: the review's brief kept
 loom's changes to what the record made false.
+
+**Fixed (the second).** `stabilize_exposure` re-develops every frame at the shared anchor, the median's own
+included (one `-topng` more), so a sequence sits on one gain whatever precision the line prints, and the
+line users read is unchanged. `tests/test_drive.py`'s
+`test_stabilize_exposure_develops_every_frame_at_the_shared_gain` fakes three frames' meter lines; with the
+skip put back it fails (the median frame is not re-developed).
 
 ## OPEN (2026-12-13): COMMA-RULES — FTSL's two comma rules disagree where a comma meets juxtaposed bracket groups
 

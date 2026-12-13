@@ -705,10 +705,12 @@ def stabilize_exposure(pngs: Sequence[os.PathLike], *,
     if anchor_file is not None:
         Path(anchor_file).write_text(f"{shared!r}\n", encoding="utf-8")
 
+    # Every frame, the median's own included: the gain a meter pass developed at is
+    # its full-precision own, while `shared` is that gain as the write's line printed it
+    # (three digits), so a frame skipped for `own == shared` would sit up to 0.5 % off
+    # the rest. One more -topng for the median frame buys a sequence on one gain.
     n_re = 0
     for png, ftbuf, own in anchors:
-        if own == shared:
-            continue          # the meter pass already developed it at exactly this gain
         r = subprocess.run([str(ftrace), "-topng", str(ftbuf), str(png),
                             "-exposure-anchor", repr(shared), *develop_args],
                            capture_output=True, text=True, cwd=str(repo_root()))

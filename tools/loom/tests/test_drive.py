@@ -217,3 +217,30 @@ def test_a_shot_servers_own_status_file_wins_over_the_shots_flags(monkeypatch):
         assert args[last + 1] == str(server.status)
     finally:
         server.status.unlink()
+
+
+def test_stabilize_exposure_develops_every_frame_at_the_shared_gain(tmp_path, monkeypatch):
+    """The median frame too: its meter pass developed it at its own full-precision gain, which the
+    three-digit `auto-exposure=` line only rounds to the shared anchor (STABILIZE-DIGITS)."""
+    from loom import drive
+    gains = [0.0123457, 0.0101, 0.0150]          # the line prints each to three digits
+    pngs = []
+    for i in range(3):
+        p = tmp_path / f"f{i}.png"
+        p.write_bytes(b"")
+        Path(str(p) + ".ftbuf").write_bytes(b"")
+        pngs.append(p)
+    developed = []
+
+    def fake_run(cmd, **kw):
+        png = Path(cmd[3])
+        if "-exposure-anchor" in cmd:
+            developed.append((png.name, cmd[cmd.index("-exposure-anchor") + 1]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        own = gains[pngs.index(png)]
+        return subprocess.CompletedProcess(cmd, 0, f"wrote {png.name}, auto-exposure={own:.3g}\n", "")
+
+    monkeypatch.setattr(drive.subprocess, "run", fake_run)
+    shared = drive.stabilize_exposure(pngs, quiet=True, ftrace=tmp_path / "ftrace.exe")
+    assert shared == 0.0123
+    assert sorted(developed) == [(f"f{i}.png", repr(shared)) for i in range(3)]
