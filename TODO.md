@@ -1032,6 +1032,14 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [x] **RASTER-GPU-ISO-FLAT** (0.449.9) — `-raster-gpu` resolves pattern-driven mixes and reflect patterns.
 - [ ] **"loom preview server (`-serve`) is resident-process only"**.
 - [ ] **"HIP alias block deliberately omits `__shfl_sync`"** (HIP is untested anyway).
+- [ ] **FTSL-ARRAY-COMMA** — ftrace reads an inline array literal (`roughness [0 0.5 1](u)`) and a grid's
+  bracketed `data [ … ]` splitting only at spaces and brackets, so a comma sticks to its number and is
+  refused (`[0, 0.5, 1](u)`: "non-numeric entry '0,'"). The locked value syntax (2026-07-19,
+  `loom/grammar/values.py`) gives the comma a role there too, as FTSL's record stops and loom's `Grid` text
+  already have it: between lone entries only a separator (`[0, 0.5, 1]` is `[0 0.5 1]`), between runs of
+  space-joined entries a row break (`[0 0.5, 1 0.2]` is 2 x 2). Make ftsl.h's array reader (the grammar's
+  bracket groups and `parseArrayText`) follow it, so a table pasted between loom and a `.ftsl` means the
+  same. Found 2026-12-13 answering the user.
 - [x] **LOOM-FN-TABLES** (de3b917) — loom's two tables of FTSL's functions (textvalue's scalar one, spatial's
   numpy twins) disagreed at the edges (`sqrt(-4)`, `log(0)`, `smoothstep(e, e, x)`); one table now,
   `loom/ftslmath.py`, both forms tested against each other edge by edge; known-issues.
