@@ -251,10 +251,6 @@ def test_a_call_is_the_wrong_shape_for_a_plain_color():
     assert "sample call" in str(ei.value)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
-
-
 def test_groups_side_by_side_bind_tighter_than_a_comma():
     """COMMA-RULES (the user's call, 2026-12-13): `[a][b], [c][d]` is `[[a][b]] [[c][d]]`, as a record's stop
     ladder reads it; a comma between lone groups only separates; a tag is a boundary, so the items it parts
@@ -265,3 +261,7 @@ def test_groups_side_by_side_bind_tighter_than_a_comma():
     assert parse_value("[[0 1], [2 3]]") == Arr([Vec([0.0, 1.0]), Vec([2.0, 3.0])])
     assert parse_value("rgb 1 0 0, 0 1 0 hsv 0.5 1 1") == Arr(
         [Vec([1.0, 0.0, 0.0], "rgb"), Vec([0.0, 1.0, 0.0], "rgb"), Vec([0.5, 1.0, 1.0], "hsv")])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
