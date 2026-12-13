@@ -85,7 +85,28 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
-## DONE (2026-12-12, 0.474.12): GLTF-TEX-DUP — a glTF image named by several texture objects was bound once an object
+## OPEN (2026-12-12): LOAD-OUTLIER — now and then a gallery_rain load spends 8-15 s more in its geometry pass
+
+**What.** gallery_rain's load is 19.8-21.5 s warm, with "other" 5.6-6.2 s (`FTRACE_LOADSTATS=1`). Three
+loads so far took 8-15 s longer, all of it in "other: the rest", which holds the geometry pass, media and
+the shape-only strip:
+- a cold load just after a build: other 21.3 s;
+- a load just after another build: other 13.2 s, the rest 11.2 s;
+- a `-serve` server's second frame: 22.2 s against the third's 8.8 s, other 19.1 s, the rest 17.5 s.
+Its assets, BVH, near data, fur and texture blocks took their usual times.
+
+**Not reproduced.** Ten loads in a row (five single, two `-serve` runs of three frames) at
+`FTRACE_LOADSTATS=2` showed none. The geometry pass is 2.8 s in each, the passes summing to the build.
+
+**Guess, unconfirmed.** The geometry pass allocates several GB. Every outlier followed something that
+churned the machine's memory: a build (cl and nvcc runs of several GB), or the frame before freeing a whole
+scene. Then the pass's fresh pages may have to be zeroed on demand, rather than drawn from the zeroed list.
+
+**Next.** Measure gallery_rain loads at `FTRACE_LOADSTATS=2` right after a build. If one balloons, add
+per-block-type timers to the geometry loop (ftsl.h, the pass before `laps.mark("geometry")`) and read the
+process's page-fault count (GetProcessMemoryInfo's PageFaultCount) before and after the pass.
+
+## DONE (2026-12-12, 0.474.12-0.474.13): GLTF-TEX-DUP — a glTF image named by several texture objects was bound once an object
 
 **What.** gltf.h's `bindTex` memoised a bound texture by (glTF texture index, role, factors). Exporters give
 each material texture objects of its own over shared images: the Meshy doll (`meshes/alice2_doll.glb`) has 24
