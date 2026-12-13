@@ -242,7 +242,7 @@ dismissed by the user):
 - **`Builder::applyArrayCommas` deep-copied every level**: a level without a comma is walked as it is,
   and one with a comma copies only the words it splits.
 
-## DONE (2026-12-13, 0.475.4): TOPNG-SKY — `-topng` of a mode A, B or C checkpoint left out the sky the camera sees
+## DONE (2026-12-13, 0.477.0, as the user decided): TOPNG-SKY — `-topng` of a mode A, B or C checkpoint left out the sky the camera sees
 
 **What.** Modes A, B and C checkpoint the pure photon film; the directly seen sky (an environment, a
 sun, a glow: `addEnvBackground`) is drawn on a copy at every write and never accumulated, so a resume
@@ -268,6 +268,18 @@ shared model-B/A flight's checkpoints record each camera's. About 13 bytes a pix
 32, only for a sky scene. `tools/check_shoulder.py` section 5: `-topng` of the checkpoint reproduces the
 render's PNG byte for byte in mode B, mode A and both cameras of a shared model-B flight; 0.475.3 failed
 all four (2518 to 6150 of 6912 pixels off, by up to 245 levels). On the measurement above: 0 of 9216.
+
+**Closed the other way (0.477.0, the user's decision of 2026-12-13 to simplify the develop record).** Keeping the
+sky's sums beside every checkpoint (0.476.0 moved them into a `<checkpoint>.sky` sidecar) and keeping them in
+step with it was where the reviews of 21ee8be..2b02c41 found most of their bugs, and what it bought -- `-topng`
+reproducing a render's PNG -- the render's own `-hdr` PFM already holds: its final linear image, the seen sky
+included. So a checkpoint records only *that* its camera saw a sky (`SKY_SEEN` in `FTDEVEL1`; a 0.475.4-0.476.1
+`SKY_VIEW` or `SKY_FILE` reads as it), and `-topng` develops the film without it and says so: "the sky the camera
+saw is not in a checkpoint ...; the render's own PNG and -hdr PFM have it". loom re-tones a sequence from its
+PFMs. `-resume` is not affected: a resumed render draws the sky from its scene at each write. The `.ftbuf.sky`
+sidecars 0.476.x wrote are a dead format, which `tools/clean_outputs.py` deletes. `tools/check_shoulder.py`
+section 5 checks the warning in modes B and A and in the shared model-B flight, and its absence for a camera
+that saw no sky.
 
 ## DONE (2026-12-13, loom): STABILIZE-DIGITS — loom's shared exposure anchor was read to three digits
 

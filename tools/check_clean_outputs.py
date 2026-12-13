@@ -112,12 +112,14 @@ def build(t, procs):
     put("png/c/ref.tone.txt", age_days=10); kept.add("png/c/ref.tone.txt")
     put("png/a/old.png", age_days=10); kept.add("png/a/old.png")            # a still: no rule
     put("png/a/studio_env.pfm", age_days=10); kept.add("png/a/studio_env.pfm")   # an input
-    # a checkpoint's sky sidecar goes with it, whatever its own age (written once, at a render's start), and
-    # one whose checkpoint is gone by its age
+    # a sky sidecar (0.476.0-0.476.1) is a dead format: it goes at any age, beside a checkpoint that stays or
+    # none, a sequence's frame's too -- unless something cites it
     put("png/a/old.png.ftbuf.sky", age_days=30); gone.add("png/a/old.png.ftbuf.sky")
-    put("png/a/new.png.ftbuf.sky", age_days=30); kept.add("png/a/new.png.ftbuf.sky")
-    put("png/a/orphan.png.ftbuf.sky", age_days=10); gone.add("png/a/orphan.png.ftbuf.sky")
-    put("png/a/orphan2.png.ftbuf.sky", age_days=1); kept.add("png/a/orphan2.png.ftbuf.sky")
+    put("png/a/new.png.ftbuf.sky", age_days=0.1); gone.add("png/a/new.png.ftbuf.sky")
+    put("png/a/orphan.png.ftbuf.sky", age_days=1); gone.add("png/a/orphan.png.ftbuf.sky")
+    put("gallery/a/shot.jpg.ftbuf.sky", age_days=1); gone.add("gallery/a/shot.jpg.ftbuf.sky")
+    put("png/seq/seq004.png.ftbuf.sky", age_days=0.5); gone.add("png/seq/seq004.png.ftbuf.sky")
+    put("png/c/cited.png.ftbuf.sky", age_days=30); kept.add("png/c/cited.png.ftbuf.sky")
     # the guides and AOVs beside an image go, when old, once neither its checkpoint nor its PFM is kept
     for stem, ck_age, pfm_age, aov_age, go in (("x", 1, None, 10, False),    # its checkpoint stays
                                                ("y", 10, None, 10, True),    # its checkpoint goes
@@ -218,7 +220,7 @@ def build(t, procs):
     put("png/tracked.png", age_days=10); kept.add("png/tracked.png")       # this image
     put("png/tracked.tone.txt", age_days=10); kept.add("png/tracked.tone.txt")   # its note, untracked
     put("notes.md", b"Repro: scraps/repro.py, data scraps/cited.npy, and `png/cited_frames/c000.pfm`."
-                    b" References: png/c/ref.pfm and png/fly/fly003.pfm."
+                    b" References: png/c/ref.pfm and png/fly/fly003.pfm. An old sky: png/c/cited.png.ftbuf.sky."
                     b" Rig: `scraps/rig/`. Greys: scraps/g/grey_*.ftsl. Grooms: png/b/groom{1,2}_*.pfm."
                     b" Model: scraps/model.obj. Rig 2: scraps/rig2/* -- and scraps/CaseCited.npy."
                     b" A repr: scraps\\\\esc2\\\\x.npy is the input.")

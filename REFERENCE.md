@@ -6864,7 +6864,7 @@ survive exactly.
 | `-n <photons>` | Trace exactly this many photons/samples. In mode `J`, the light subpaths of a light-side realization: it selects the `-jbeams auto` rule and turns its budget off, unless an explicit `-jbeams <N>` is given, whose pass it then only caps (0.435.0) |
 | `-r <res>` / `-r <W> <H>` | Output resolution (overrides scene default); one value = square, two = non-square film |
 | `-o <path>` | Output image (`.png` / `.jpg` / `.ppm` by extension). Missing parent directories are created before the render starts (reported as `[out] created output directory …`), so a render aimed at a fresh `png/<series>/` subdir can't be traced to completion and then lost at write time. Mode `V` produces a *pair* of images (the two independent estimates it cross-checks) and writes them as `<out>_forward` / `<out>_backward` beside the given path |
-| `-topng <in> <out.png> [-ev <c>] [-shoulder <k\|off>] [-exposure-anchor <v\|file>] [-remeter] [-hdr] [-no-denoise] [-denoise …] [-oidn … [-oidn-guides <stem>]]` | Convert an existing `.ppm` or `.ftbuf` to a 24-bit PNG (no rendering); a `.ftbuf` is developed as its render developed it (the exposure compensation, highlight knee and absolute exposure it records, since 0.475.2; the aperture factor, a lock's auto-exposure level, the denoisers and the directly seen sky, since 0.475.4), `-ev` replaces that compensation to re-develop it brighter/darker (`0` or below keeps it) and `-shoulder` its knee, `-exposure-anchor` develops it at a **shared** gain so a whole sequence of checkpoints can be re-developed flicker-free, `-remeter` at the frame's own auto-exposure instead of a recorded lock's, `-hdr` writes the developed linear image as a PFM too, each `-denoise` / `-oidn` flag replaces the part of the recorded denoisers it names (OIDN guided by the guides the render saved, when the checkpoint names them, or `-oidn-guides`'; see **Learned denoising**), `-no-denoise` drops them. Written over the checkpoint's own image, the checkpoint's record (and a `-hdr` PFM's note) is rewritten to describe it (0.476.0). Any other flag is an error. See **Output** |
+| `-topng <in> <out.png> [-ev <c>] [-shoulder <k\|off>] [-exposure-anchor <v\|file>] [-remeter] [-hdr] [-denoise …] [-oidn … [-oidn-guides <stem>]]` | Convert an existing `.ppm` or `.ftbuf` to a 24-bit PNG (no rendering); a `.ftbuf`'s raw film is developed with the tone it records (the exposure compensation, highlight knee and absolute exposure, since 0.475.2; the aperture factor and a lock's auto-exposure level, since 0.475.4), `-ev` replaces that compensation to re-develop it brighter/darker (`0` or below keeps it) and `-shoulder` its knee, `-exposure-anchor` develops it at a **shared** gain, `-remeter` at the frame's own auto-exposure instead of a recorded lock's. A denoiser runs only when asked (`-denoise` / `-oidn`, OIDN guided only by `-oidn-guides`' guides; see **Learned denoising**), and the sky a mode A/B/C camera saw is not in a checkpoint, which `-topng` says. `-hdr` writes the developed linear image as a PFM, with its tone note; without it no PFM or note is written. Any other flag is an error. See **Output** |
 | `-bake-elastic <scene%04d.ftsl> <first> <last>` | Simulate a shot's dynamic elastics (`deform elastic { dynamic { … } }`) in frame order, writing each frame's cache record; no rendering. See **Deforming a mesh** under **Geometry** |
 | `-export-tris <file.obj>` (and `-export-tris-at <frames>`) | Write the scene's triangles as loaded — every transform and deformer applied — as an OBJ, at the frame's instant or at a time in frames from it, then exit (no render). Instanced assets' triangles are not included |
 | `-denoise-shot <svgf\|optix\|oidn\|none> <in%04d.pfm> <out%04d.png> <first> <last> [-exposure <e>] [-shoulder <k\|off>] [-passes <n>] [-alpha <a>] [-clamp <g>] [-unrecorded-aovs]` | Denoise a shot's frames in order, each against the history of those before it (no rendering): frames rendered with `-hdr -write-aovs`, whose notes name the guides and AOVs that are theirs (`-unrecorded-aovs` uses the ones beside a frame whose note names none, as before 0.476.1). See **Temporal denoising of a shot** under **Output** |
@@ -7243,7 +7243,7 @@ alone can't restore, so they are not disk-resumable.
 | `-play` | With `-viewer`: open with the clock **already playing**, so a loop can be watched — or its per-frame cost read off the `[play]` breakdown printed to stdout — without clicking into the window. Ignored (with a printed reason) when there is no live loom channel or the sidecar advertises `frames = 1`. |
 | `-prebake` | With `-viewer`: walk the clock **once** on open and keep every frame's adopted state in memory, then play out of that cache on a wall clock at the panel's `fps` rather than at loom's bake rate. Costs ~0.01 ms a frame to show, so the requested rate is actually delivered, and it makes scrubbing the frame slider instant too. The cache is dropped whenever a build parameter or `frames` changes — a cache built at other values is not a cache of what you are looking at. Same thing as the panel's **prebake** button; the flag exists so a played frame rate can be measured from a script. |
 | `-prebake-cap <MB>` | Memory budget for `-prebake` (default `1024`, also settable live as the panel's **cap MB**). A walk that reaches the cap stops there and says where: the **prefix** it did fill still plays from memory and the remaining frames fall back to bake-paced play, so a long clock degrades instead of failing. Because that degradation is otherwise invisible until you hit it — a loop that runs at the target rate for its first half and stutters through the rest — the walk projects the whole clock's cost after 4 frames and prints it **before** committing: either `~19.4 MB/frame x 96 frames = ~1863 MB, fits the 1024 MB cap` or the shortfall together with the exact `-prebake-cap` value that would cache everything. The same suggestion is repeated on the cap-reached line. |
-| `-resume` / `-checkpoint` | Resume from / always write a `<out>.ftbuf` checkpoint (modes `A`/`B`/`C`, `R`/`D`/`J`, `P`, and `M` when a single camera renders on the CPU; on the GPU, and for several cameras, mode `M` takes its shared photon-map path, which needs no sidecar, ignores both flags and says so). Under `-resume`, `-n` and `-spp` **add** that many to what the checkpoint holds, in every one of these modes (since 0.389.2 also mode `P`'s fixed budget and a fixed `-n` with a live window, which used to treat them as totals and so added nothing). **Modes `R`, `W` and `D` resumed to a total are byte-identical to one render of that total**, on the CPU and (since 0.473.2) the GPU: every sample's random stream is keyed by its pixel and its absolute index, however the render was split (`tools/check_resume.py`). Not under `-radcache`, whose schedule a resume draws anew, nor in the other modes (mode `J`'s light side, for one, is salted by where each call starts). A checkpoint that fails to load (wrong scene, mode or resolution, or truncated) is reported and the render starts from nothing. Under `-radcache` the sidecar also carries the radiance-cache table (sparse — occupied cells only), so a resumed render continues warm; see **The radiance cache**. The sidecar records the ftrace version that wrote it, and resuming one written by another version prints a warning: the two builds' samples are averaged, so if a fix between them changed how the render is estimated, delete the `.ftbuf` and start again. A camera of mode `A`, `B` or `C` that sees a sky also gets `<out>.ftbuf.sky`, the sky its writes draw over the film, which the checkpoint names and `-topng` draws back; it is rewritten only when the sky's sums change (since 0.476.0) |
+| `-resume` / `-checkpoint` | Resume from / always write a `<out>.ftbuf` checkpoint (modes `A`/`B`/`C`, `R`/`D`/`J`, `P`, and `M` when a single camera renders on the CPU; on the GPU, and for several cameras, mode `M` takes its shared photon-map path, which needs no sidecar, ignores both flags and says so). Under `-resume`, `-n` and `-spp` **add** that many to what the checkpoint holds, in every one of these modes (since 0.389.2 also mode `P`'s fixed budget and a fixed `-n` with a live window, which used to treat them as totals and so added nothing). **Modes `R`, `W` and `D` resumed to a total are byte-identical to one render of that total**, on the CPU and (since 0.473.2) the GPU: every sample's random stream is keyed by its pixel and its absolute index, however the render was split (`tools/check_resume.py`). Not under `-radcache`, whose schedule a resume draws anew, nor in the other modes (mode `J`'s light side, for one, is salted by where each call starts). A checkpoint that fails to load (wrong scene, mode or resolution, or truncated) is reported and the render starts from nothing. Under `-radcache` the sidecar also carries the radiance-cache table (sparse — occupied cells only), so a resumed render continues warm; see **The radiance cache**. The sidecar records the ftrace version that wrote it, and resuming one written by another version prints a warning: the two builds' samples are averaged, so if a fix between them changed how the render is estimated, delete the `.ftbuf` and start again. The checkpoint holds the film alone: a camera of mode `A`, `B` or `C` that sees a sky draws it over a copy at each write, so a resumed render has it as the first did, while `-topng` of the checkpoint does not (it says so; see **Converting existing artifacts to PNG**) |
 | `-stop [<pid>\|all]` | **Stop a running render cleanly, from another shell.** `ftrace -stop <pid>` asks that render to do exactly what Ctrl-C does — end the current chunk (cut short and dropped where the mode can: modes D, J and M on the GPU and the CPU's sample-per-pixel modes, so the image holds only whole samples), write the final image **and** `.ftbuf` checkpoint, release the CUDA context through the graceful-shutdown path — then waits for it to actually exit, so it's safe to script a rebuild right after. `-stop all` targets every running render; a bare `-stop` just **lists** them (pid + scene → output). This exists because a render launched detached has no console to Ctrl-C into, and **force-killing ftrace mid-CUDA is a known way to wedge the NVIDIA driver into a TDR/bugcheck** — so never `taskkill /F` a render, use this. It also releases a window being held open by `-keepwindow`. Implemented as a sentinel file under `<temp>/ftrace/` (a `<pid>.run` entry per live render, a `<pid>.stop` to signal it, and a `<pid>.ack` the target writes back), which — unlike a named kernel event — crosses the session / window-station boundary between a detached render and the shell signalling it. Stale channel files are reaped by the next `-stop`: a `<pid>.run` left by a hard kill, a `<pid>.stop` nobody was left to consume, and an orphaned `<pid>.ack`, in each case only once the owning pid is gone.<br><br>**The wait is two-phase (since 0.205.1), because "nothing is listening" and "listening but busy" need different budgets.** The target writes `<pid>.ack` the moment its watcher consumes the sentinel — before it reaches a seam — so `-stop` allows **120 s to be acknowledged**, then **900 s** once it has been, printing `[stop] pid N acknowledged — finishing its current chunk…` and a 30 s heartbeat listing who it is still waiting on (unacknowledged pids are marked `?`). Before this, a mode-`M` GPU render was routinely reported as a *failed* stop while stopping perfectly correctly: its shortest seam was a whole frame's gather, which at delivery resolution with `-beams` runs for minutes. That is fixed at the root as well — the gather is now cut into ~0.25 s sub-launches that poll the stop flag between them (the sampling is unchanged; seeds depend only on the global sample index), and a chunk abandoned part-way is discarded whole rather than committed half-done, so a mid-gather stop writes exactly the image a stop at the previous chunk boundary would have. **The bidirectional camera pass (modes `D` and `J`) got the same treatment in 0.241.0**, and for the same reason: it polled the stop flag nowhere at all, so a stop could only land *between* spp chunks — fine while chunks are short, but mode `J`'s first 1-spp chunk on a scene whose beam map is large runs for tens of minutes, and such a render ignored three separate `-stop` invocations across half an hour and could not be ended without the force-kill this whole mechanism exists to avoid. It now polls per pixel, and (as with the mode-`M` gather) a chunk cut short is discarded rather than merged half-done — merging it while crediting a full spp would have baked a permanent dark band into the image. If the stop lands before the very first sample completes there is no image at all, and ftrace now says so (`[stop] interrupted before the first sample completed — nothing was written.`) instead of claiming one was saved. A stop that arrives while the process is still **loading the scene** aborts the load rather than being waited out: it prints `[stop] scene load stopped before rendering — nothing was rendered or written.` and exits **1** (no scene was built, so nothing could be rendered — the non-zero exit is the correct outcome, not an error in your `.ftsl`). Since **0.182.0** it covers every long-lived ftrace process, not just renders: a `-viewer` (loom native viewer) or `-explore` GUI is listed by a bare `-stop` and shuts down cleanly when targeted, its event loop polling the same flag a render polls and then leaving through its normal teardown (D3D11, the loom python child, the window). Also since 0.182.0 the **exit code is honest**: `0` only when every target is genuinely gone (a pid that was already dead counts, and reports `nothing to stop`), and `2` with `[stop] FAILED — still running after <n>s: <pids>` when one outlives the wait — previously it printed `stopped cleanly` and exited 0 regardless, so a stop that did nothing looked like a success. The failure text now distinguishes the two cases it used to conflate: an *acknowledged* pid is reported as having heard the request and still winding down (re-run `-stop` to keep waiting), while an unacknowledged one gets the old list of explanations. Nothing is ever force-killed either way. |
 | `-stop-exit <code>` | Exit with `<code>` instead of 0 when `-stop` or Ctrl-C ends this render before its budget, so a driver can tell a part-rendered image from a finished one. loom's `render_range` passes `-stop-exit 75` to every frame and treats a frame that exits so as stopped (it leaves `<png>.stopped`, and a rerun resumes the frame). Separately, a mode J or M render whose light-side refresh traced nothing (something broke: an empty map from a pass that traced subpaths is an ordinary realization) stops there, writes the samples it has, says `stopped short: a light-side refresh traced nothing`, and exits **1** (since 0.434.31), so a batch does not take its frame for a finished one. |
 | `-exposure-lock` | Share one auto-exposure anchor across all rendered cameras (no `camera_path` flicker); a per-path `exposure_lock [selector]` keyword instead locks just that path, metered from a chosen viewpoint (default the path `average`; also `first`/`index i`/`near x y z`/`camera "name"`). When every rendered camera is a frame of one path with an `exposure_lock`, the shared anchor is metered by that path's selector (since 0.474.18); otherwise it comes from the first frame rendered. **Process-local** — it can only share an anchor between frames rendered by *this* invocation; for a frame-per-invocation sequence use `-exposure-anchor` |
@@ -7529,31 +7529,33 @@ in place after 2.5 s. A read-only target fails at once.
 an artifact to a 24-bit PNG *without re-rendering*:
 
 - a **`.ppm`** (binary P6, 8-bit) is copied to PNG losslessly;
-- a **`.ftbuf`** resume-checkpoint has its raw linear film developed the way its render
-  developed it. The checkpoint records the camera's exposure compensation (its film's
+- a **`.ftbuf`** resume-checkpoint has its **raw film developed with the tone its render
+  recorded**. The checkpoint records the camera's exposure compensation (its film's
   `exposure`/`iso`/`shutter`, or `-ev`) and, apart from it, the camera equation's aperture factor
   an absolute-exposure mode-B camera with an `fstop` takes; its highlight knee; whether the scene's
-  exposure is absolute (`power`/`lumens`); the auto-exposure level the image was developed at when
-  a lock set it rather than the frame's own meter (`exposure_lock`, `-exposure-lock`,
-  `-exposure-anchor`, a stereo pair); the denoisers it ran (`-denoise` and its settings, `-oidn`
-  with its quality and device and whether guides steered it -- what ran: a write whose OIDN call
-  failed records no OIDN); the guides it saved beside its image (since 0.476.0); and, for modes A,
-  B and C, the sky the camera sees directly, which each write draws over the photon film and the
-  checkpoint keeps apart from it -- since 0.476.0 in a sidecar beside it, `<out>.png.ftbuf.sky`,
-  written only when the sky's sums change (a pinhole's once), where 0.475.4 rewrote them into every
-  checkpoint, some 37 % more bytes at each `-interval` (measured at 3840x2160). So with no flags the PNG is the render's
-  own, byte for byte (since 0.475.2 for the tone, 0.475.4 for the rest; an older checkpoint develops
-  what it records at the defaults: p99 auto-exposure, knee 0.9, no denoiser, no sky), with one
-  exception, OIDN, below. A record that cannot be read -- damaged, or a sky sidecar that is missing
-  or not the one the checkpoint was written with -- is said and passed over, and the film developed
-  without that part. A mode-P checkpoint (`FTPCM0x`) cannot be developed this way at all: composing
-  its two films needs the scene.
-- **written over the checkpoint's own image** (`-topng x.png.ftbuf x.png ...`, as loom's
-  `stabilize_exposure` does), the checkpoint's record is rewritten to say how the new image was
-  developed -- its level, compensation, knee and denoisers, the film, the sky and the build that
-  rendered it kept as they were -- and a `-hdr` PFM the render left beside the image is written
-  again with its tone note (since 0.476.0). The record goes on describing the image on disk, so a
-  later `-topng`, `-denoise-shot` or `tools/grade_hdr.py` with no flags develops that image again.
+  exposure is absolute (`power`/`lumens`); and the auto-exposure level the image was developed at
+  when a lock set it rather than the frame's own meter (`exposure_lock`, `-exposure-lock`,
+  `-exposure-anchor`, a stereo pair). A checkpoint written before 0.475.2 records none and develops
+  at the defaults (p99 auto-exposure, knee 0.9); a record that cannot be read is said and passed
+  over. It is the raw film and only that: **no denoiser runs unless this command line asks for
+  one** (`-denoise`, `-oidn`, below), and for modes A, B and C **the sky the camera sees directly
+  is not in it** -- each write of the render draws it over a copy of the photon film, from the
+  scene, which `-topng` does not have. The checkpoint records that the camera saw a sky (since
+  0.477.0; one from 0.475.4 to 0.476.1 says so too), and `-topng` warns that the image is without
+  it: the render's own PNG and `-hdr` PFM have it. So with no flags the PNG is the render's own,
+  byte for byte, for a render that ran no denoiser and saw no sky; the render's `-hdr` PFM is
+  always its final image, which **`tools/grade_hdr.py`**, **`-denoise-shot none`** and loom's
+  `stabilize_exposure` develop (see **`exposure_lock`** under **Cameras**). A `-resume` is not
+  affected: a resumed render draws the sky from its scene at each write, as the first run did. A
+  mode-P checkpoint (`FTPCM0x`) cannot be developed this way at all: composing its two films needs
+  the scene. *(0.475.4 to 0.476.1 recorded the denoisers, the guides and the sky's own sums too,
+  and repeated them unasked, rewriting the record when `-topng` wrote over the render's image; this
+  build passes over those entries, and a `<out>.png.ftbuf.sky` sidecar 0.476.x wrote is dead,
+  removed by `tools/clean_outputs.py`.)*
+- **`-hdr`** writes the developed linear image as a PFM beside the PNG, with its tone note
+  (below); without it `-topng` writes no PFM and no note. Written over the render's own image
+  (`-topng x.png.ftbuf x.png ...`), the PNG changes and the render's PFM and note stay as they were,
+  describing the render's image.
 
 A trailing **`-ev <c>`** replaces the recorded compensation — the aperture factor stays, so
 `-topng -ev 2` writes what a render with `-ev 2` writes; `0` or below keeps the recorded one, as a
@@ -7588,11 +7590,12 @@ Like the render-side flag, a bare number is used as-is and a path is
 load-if-present / meter-and-save otherwise; it replaces a level the checkpoint records.
 `-exposure-anchor` also applies only to a `.ftbuf`. See **`exposure_lock`** under
 **Cameras** for why per-frame metering jumps and for loom's `stabilize_exposure()`, which
-drives this automatically over a whole directory of checkpoints.
+repairs a whole sequence this way from its frames' `-hdr` PFMs.
 
 A trailing **`-remeter`** develops a checkpoint at the frame's *own* auto-exposure instead
 of the level a lock exposed it at (a locked frame's checkpoint records that level, and with
-no flags `-topng` develops at it): what loom's `stabilize_exposure()` meters each frame with.
+no flags `-topng` develops at it). Under absolute exposure, which reads no level, it and
+`-exposure-anchor` are said to be unused.
 
 The **denoiser's flags** (`-denoise [amount]` and its knobs, `-oidn` and its, see
 **Denoising** below) work on this path too, so a finished render can be developed through a
@@ -7602,31 +7605,18 @@ denoiser without rendering it again:
 ftrace -topng out.png.ftbuf out_denoised.png -denoise
 ```
 
-A checkpoint records the denoisers its render ran, and `-topng` runs them unasked. Each
-denoise flag on the command line replaces only the part of them it names (since 0.476.0):
-`-oidn-device cpu` the device, keeping the recorded quality; `-fireflies 3` the clamp, keeping a
-recorded `-denoise-chroma 5`; `-denoise` and `-oidn` turn on a filter or an OIDN the render did not
-run, at the defaults; `-denoise <amount>` scales the recorded chroma, as it scales the default in a
-render. **`-no-denoise`** drops all of the recorded ones, the flags then applying to the defaults.
-OIDN guided by the camera's albedo and normal needs those guides, which `-topng` has no camera to
-trace: it uses the ones the render saved beside its image (`-oidn-write-guides` or `-write-aovs`)
-only when the checkpoint names them and they are still those -- the checkpoint records their
-content key, so the guides an earlier render to the same `-o` left behind, or a damaged file, are
-not used -- and never for a mode A or C checkpoint, whose film images through the finite lens (a
-render there denoises unguided too). `-oidn-guides <stem>` names others, which are used as given.
-Without guides it denoises the colour alone, and warns when the render's OIDN was guided that the
-image will not be the render's. (A checkpoint written before 0.476.0 names no guides: pass
-`-oidn-guides <stem>` for the ones you know are its.)
-
-**What reproduces byte for byte.** The tone, the level, the sky and the `-denoise` filter
-always. OIDN reproduces when it runs on the same kind of device as the render's: OIDN 2.5.1
-here gave the same bytes on every repeat on the CPU and on the GPU (CUDA), at 96x96, 640x640
-and 1600x1600, but the CPU and the GPU disagree with each other (83600 of 409600 pixels by
-one level at 640x640). The checkpoint records the device the render *asked* for: `cpu` or
-`cuda` (`-oidn-device`, or `cpu` under `-device cpu`) reproduce on any machine that has it,
-while `auto` is whatever OIDN picks where `-topng` runs, the GPU when it has one. OIDN's own
-documentation promises no determinism, so a different OIDN build or GPU model may move a
-level here and there.
+They run what they say on the raw film, at their defaults where they say nothing, as in a render:
+a checkpoint does not record a render's denoisers, and `-topng` runs none unasked. OIDN guided by
+the camera's albedo and normal needs those guides, which `-topng` has no camera to trace:
+**`-oidn-guides <stem>`** names the ones a render saved (`-oidn-write-guides` or `-write-aovs`:
+`<stem>.albedo.pfm`, `<stem>.normal.pfm`), used as given, and implies `-oidn`; a
+`<stem>.guides-noisy.txt` beside them marks them as traced through a lens. Without it `-oidn`
+denoises the colour alone, and says so. A mode A or C render images through the finite lens and its
+own `-oidn` ran without guides; guides given for one are a pinhole's, used as given with a warning.
+OIDN reproduces a render's denoise when it runs on the same kind of device with the same guides:
+OIDN 2.5.1 here gave the same bytes on every repeat on the CPU and on the GPU (CUDA), at 96x96,
+640x640 and 1600x1600, but the CPU and the GPU disagree with each other (83600 of 409600 pixels by
+one level at 640x640), and OIDN's own documentation promises no determinism.
 
 Like `-ev`, they apply only to a `.ftbuf`. Any other flag is refused with an error.
 *(Before 0.374.4 `-topng` ignored every flag but `-ev` and `-exposure-anchor` without a
@@ -7646,11 +7636,11 @@ own hash, so a run reads only the sources that changed.
 
 | Goes | When |
 |---|---|
-| a `.ftbuf` checkpoint under `png/` or `gallery/` — not a numbered sequence's — with the sky sidecar it names (`.png.ftbuf.sky`, whatever that one's age) | a week after it was written (`--days`) |
-| a sky sidecar whose checkpoint is gone | a week after it was written |
+| a `.ftbuf` checkpoint under `png/` or `gallery/` — not a numbered sequence's | a week after it was written (`--days`) |
+| a sky sidecar (`.ftbuf.sky`, which 0.476.0 and 0.476.1 wrote beside a checkpoint and no build reads now) | at any age |
 | a `-hdr` `.pfm` sidecar under `png/` or `gallery/` (one beside an image of the same name), with its `.tone.txt` note — not a numbered sequence's | a week after it was written |
 | the guides and AOVs beside an image (`.albedo.pfm`, `.normal.pfm`, `.depth.pfm`, …, `.guides-noisy.txt`) — not a numbered sequence's | a week after they were written, once neither the image's checkpoint nor its `.pfm` is kept |
-| the numbered frames of a sequence (`name000.png` …), with their `.ftbuf` (and sky sidecar), `.pfm`, `.tone.txt`, guides and AOVs, `.ppm` and `.jpg` | once a `.gif` or `.mp4` beside them was modified after every frame and either is named for them (`name.mp4`) and holds at least as many frames, or is beside no other sequence and holds exactly as many |
+| the numbered frames of a sequence (`name000.png` …), with their `.ftbuf`, `.pfm`, `.tone.txt`, guides and AOVs, `.ppm` and `.jpg` | once a `.gif` or `.mp4` beside them was modified after every frame and either is named for them (`name.mp4`) and holds at least as many frames, or is beside no other sequence and holds exactly as many |
 | a `-savemap` photon map | once its format is older than any the loader still reads |
 | anything in `scraps/` but scripts, scenes and notes (a `.txt`, `.csv`, `.json` or `.html` over 1 MB is a dump, and goes) | a week after it was written |
 
@@ -7764,14 +7754,13 @@ denoised without guides, **2.81 with them**.
 ```
 ftrace -in scene.ftsl -camera fly -spp 64 -oidn -oidn-write-guides -checkpoint -o png/s/s.png
     # frames land in png/s/s_fly/: s_fly0100.png, .png.ftbuf, .albedo.pfm, .normal.pfm, ...
-ftrace -topng png/s/s_fly/s_fly0100.png.ftbuf again.png
+ftrace -topng png/s/s_fly/s_fly0100.png.ftbuf again.png -oidn -oidn-guides png/s/s_fly/s_fly0100
 ```
 
-The checkpoint records that the render ran `-oidn` (since 0.475.4), so `-topng` runs it unasked.
-It has no camera to trace guides from, so it uses the ones `-oidn-write-guides` saved beside the
-image, which the checkpoint names by their content (since 0.476.0: guides another render left
-there are not used), or `-oidn-guides <stem>`'s, or denoises the colour alone and says so. Which
-runs of OIDN reproduce the render's bytes is under **Converting existing artifacts to PNG**.
+`-topng` denoises only when asked, and has no camera to trace guides from: `-oidn-guides <stem>`
+names the ones `-oidn-write-guides` saved, else it denoises the colour alone and says so. Which runs
+of OIDN reproduce the render's bytes is under **Converting existing artifacts to PNG**. The render's
+`-hdr` PFM holds its denoised image already, and needs no second denoise to be developed again.
 
 **Installing it.** OIDN is not built into `ftrace.exe` (it is ~70 MB of DLLs, one device module
 per GPU vendor); the first denoise loads `OpenImageDenoise.dll` from, in order: `FTRACE_OIDN` (the
@@ -7790,7 +7779,7 @@ OIDN supports it (about 10 ms a 960×540 frame on an RTX 4090), else on the CPU.
 | `-oidn-guide-spp <n>` | guide rays per pixel, rounded to a square (default 16) |
 | `-oidn-write-guides` | also write each camera's guides beside `-o`: `<out>.albedo.pfm`, `<out>.normal.pfm` (normals in −1…1); with `-write-aovs`, the AOVs below too. Implies `-oidn`. Guides traced through a physical lens are not noise-free, and get a `<out>.guides-noisy.txt` beside them so `-topng` does not treat them as clean |
 | `-write-aovs` | write the guide pass's images beside `-o` whether or not anything is denoised (since 0.411.0), for a temporal denoiser or a compositor: `.albedo.pfm`, `.normal.pfm`, and from one ray through each pixel's centre at the frame's instant `.depth.pfm` (distance along the camera's axis, in all three channels; 0 where nothing is met), `.position.pfm` (world position), `.prevposition.pfm` (where that point sat a frame earlier, carried by its motion keys), `.motion.pfm` and `.motionfwd.pfm` (in pixels, where the point sits a frame earlier / later in this image minus where it sits: x right, y up, z 0). With `-hdr` the note beside the PFM names each of them by content (since 0.476.1), and `-denoise-shot` uses only those. A point moves by its keys, carried a frame out from the motion interval's end on that side -- its motion there repeated (or undone) as many times as a frame holds of it, exact for a steady motion, a turn included, and linear past it otherwise; the camera a frame away is a camera path's neighbouring frame, or a keyed camera's keys carried a frame out; a pixel that meets nothing moves with the sky as the camera turns. Through a physical lens these come from a pinhole at the same pose |
-| `-oidn-guides <stem>` | `-topng` only: develop with the guides in `<stem>.albedo.pfm` / `<stem>.normal.pfm` (without it, the ones saved beside the checkpoint's image, when the checkpoint names them and they are still those). Ones that cannot be read are an error; the ones found beside the image unasked, a warning |
+| `-oidn-guides <stem>` | `-topng` only: denoise with OIDN guided by the guides in `<stem>.albedo.pfm` / `<stem>.normal.pfm` (implies `-oidn`); ones that cannot be read are an error. Without it `-topng`'s OIDN denoises the colour alone |
 | `-oidn-quality high\|balanced\|fast` | OIDN's quality mode (default `high`) |
 | `-oidn-device auto\|cpu\|cuda` | which OIDN device (default `auto`: the GPU if OIDN supports it — but the CPU under `-device cpu`, which is often chosen to keep off a busy GPU) |
 

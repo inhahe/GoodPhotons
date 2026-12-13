@@ -16,11 +16,10 @@ modification time says):
   ftbuf   A `-checkpoint` sidecar under png/ or gallery/ older than --days. It resumes an
           interrupted render, extends a finished one, or re-develops it (`-topng`) -- all within
           hours of the render, not weeks. A numbered sequence's checkpoints are the exception:
-          loom resumes a sequence by them (`render_range(skip_existing=True)`) and re-develops
-          its exposure from them, so they stay until the frames rule takes the sequence. The sky
-          sidecar a checkpoint names (`.png.ftbuf.sky`) goes only with it, whatever its own age
-          (it is written when the sky changes, often once, at a render's start); one whose
-          checkpoint is gone goes by its age.
+          loom resumes a sequence by them (`render_range(skip_existing=True)`), so they stay
+          until the frames rule takes the sequence. And a sky sidecar (`.ftbuf.sky`), at any age:
+          0.476.0 and 0.476.1 kept the sky a checkpoint's writes drew in one, and no build reads
+          them now.
   pfm     A `-hdr` sidecar under png/ or gallery/ older than --days: a .pfm beside the image (or
           checkpoint) of the same stem, written for a comparison that has since been made, with
           the `.tone.txt` note beside it (how the image was developed from it). A .pfm alone is
@@ -30,8 +29,8 @@ modification time says):
           ..., `.guides-noisy.txt`), older than --days themselves, go once neither the image's
           checkpoint (`-topng` denoises with them) nor its PFM (`-denoise-shot` does) is kept.
   frames  The numbered frames under png/ (`<name>000.png` ..., at least 8 of them) of a set
-          already assembled into a video beside them, with each frame's .ftbuf (and its sky
-          sidecar), .pfm (and its .tone.txt note), guides and AOVs, .ppm and .jpg -- at any age.
+          already assembled into a video beside them, with each frame's .ftbuf, .pfm (and its
+          .tone.txt note), guides and AOVs, .ppm and .jpg -- at any age.
           The video must have been modified after every frame was written
           (its modification time: a copy of an old video is as old as its content) and either be named for
           the set (`<name>.mp4` for `<name>000.png`) and hold at least as many frames, or be
@@ -114,8 +113,8 @@ VIDEO_EXT = {".gif", ".mp4", ".webm", ".mov", ".avi", ".mkv"}
 # GuideScope::writeGuideFiles), and the marker that says its guides are noisy.
 AOV_SIBLINGS = (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".position.pfm", ".prevposition.pfm",
                 ".motion.pfm", ".motionfwd.pfm", ".guides-noisy.txt")
-SKY_SIDECAR = ".png.ftbuf.sky"   # the sky a checkpoint's write drew (main.cpp saveSkySidecar)
-FRAME_SIBLINGS = (".png.ftbuf", SKY_SIDECAR, ".pfm", ".tone.txt", ".ppm", ".jpg") + AOV_SIBLINGS
+SKY_SIDECAR = ".ftbuf.sky"   # the sky a checkpoint's writes drew (0.476.0-0.476.1): a dead format
+FRAME_SIBLINGS = (".png.ftbuf", ".pfm", ".tone.txt", ".ppm", ".jpg") + AOV_SIBLINGS
 MIN_FRAMES = 8
 FRAME_RE = re.compile(r"^(?P<stem>.*?)(?P<num>\d{2,})\.png$", re.IGNORECASE)
 # Directories whose files cite nothing of ours: environments, caches, CMake output, vendored code.
@@ -664,14 +663,9 @@ def find(rules, days):
             full = os.path.join(d, f)
             if "ftbuf" in rules and low.endswith(".ftbuf") and old(full) \
                     and os.path.normcase(full[:-len(".ftbuf")]) not in sequence_frames:
-                # The sky its writes drew, which it names: only with it. Written when the sky changed,
-                # so it is often far older than the checkpoint, which still reads it.
-                if take("ftbuf", full):
-                    take("ftbuf", full + ".sky")
-            elif "ftbuf" in rules and low.endswith(".ftbuf.sky") and old(full) \
-                    and low[:-len(".sky")] not in names \
-                    and os.path.normcase(full[:-len(".ftbuf.sky")]) not in sequence_frames:
-                take("ftbuf", full)                         # its checkpoint is gone: nothing reads it
+                take("ftbuf", full)
+            elif "ftbuf" in rules and low.endswith(SKY_SIDECAR):
+                take("ftbuf", full)                         # a dead format: nothing reads it
             # A `-hdr` sidecar: a .pfm beside the image (or checkpoint) of the same stem. A .pfm
             # alone is an input (an environment map, a reference), and a sequence's frames go
             # with the sequence, for grading (tools/grade_hdr.py) until its video is made.

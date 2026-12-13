@@ -6423,38 +6423,31 @@ as the one at fault.
   exposure), always written -- and just before it, 0.475.4, `FTDEVEL1`, a container written
   only when it holds an entry: `<tag 8><u64 n><n bytes>` entries, then the entries' byte count
   and the tag. Its entries are `EXPOSURE` (the compensation and the aperture factor apart, and
-  the auto-exposure level a lock exposed the image at), `DENOISER` (the denoisers filmToLinear
-  ran -- what ran, which it reports, not what was asked: `DenoiseRecord`), `GUIDEKEY` (0.476.0:
-  the guide files GuideScope wrote beside the image, their size, cleanliness and content key,
-  `GuideFiles`) and `SKY_FILE` (0.476.0: the sky a mode A/B/C write drew over the photon film,
-  by the content key of its sums and the photons they were scaled to). The sums themselves --
-  `SkyView`'s floats, K, K0 and grow mask -- are a sidecar of their own, `<checkpoint>.sky`
-  (`FTSKY01\n`, `saveSkySidecar`), written only when they differ from what the process last
-  wrote there: a pinhole's sky is summed once (64 points a pixel), so its sidecar is written once
-  however often the checkpoint is, where 0.475.4's inline `SKY_VIEW` entry (still read) made
-  every `-interval` write about 37 % bigger (measured at 3840x2160: 265 MB of film and 100 MB of sky
-  each write, against 265 MB and the sidecar once); a lens's grows with the photons
-  up to 4096 a pixel and is rewritten while it does. A checkpoint that names no sky removes a
-  stale sidecar once it is written. `-topng` finds both sections from the end (`readDevelopRecord`), so it develops the film as the render did;
-  `sectionsTail` steps back over them and then the epoch section. They come after the epoch
-  section so the builds before them, which read in order and stop, still find theirs, and
-  `FTTONE01` stays last and whole so 0.475.2-3 still develop a 0.475.4 checkpoint's tone.
+  the auto-exposure level a lock exposed the image at) and `SKY_SEEN` (0.477.0, no body: the
+  camera saw a sky, which a mode A/B/C write draws over a copy of the photon film from the scene,
+  so the film the checkpoint holds lacks it). That is all a checkpoint records of how its image
+  was developed: `-topng` develops the raw film with that tone (`readDevelopRecord` finds both
+  sections from the end), runs a denoiser only when its command line asks, and warns that a
+  camera's sky is not in the film. The render's `-hdr` PFM is its final linear image -- post-denoise,
+  the seen sky in it, pre-exposure -- so re-toning a finished image goes through the PFM and its
+  note (loom's `stabilize_exposure`), not the checkpoint. *(0.475.4 to 0.476.1 recorded the whole
+  development so `-topng` could repeat it: `DENOISER`, `GUIDEKEY`, the sky's sums in `SKY_VIEW` or a
+  `<checkpoint>.sky` sidecar named by `SKY_FILE`, and rewrote the record when `-topng` wrote over
+  the render's image. The reviews of that machinery found some thirty bugs, most in keeping it whole;
+  the user's 2026-12-13 decision removed it. Those entries are passed over now, a `SKY_FILE` or
+  `SKY_VIEW` read as `SKY_SEEN`, and `tools/clean_outputs.py` deletes the dead `.ftbuf.sky` files.)*
+  `sectionsTail` steps back over the two sections and then the epoch section. They come after the
+  epoch section so the builds before them, which read in order and stop, still find theirs, and
+  `FTTONE01` stays last and whole so 0.475.2-3 still develop a later checkpoint's tone.
   **Forward compatibility** is a rule every reader of these keeps: an unknown `FTDEVEL1`
   entry is stepped over by its length, an entry longer than the reader expects gives up the
   fields it knows (fields only ever grow at an entry's end), and an unknown `FTTONE01` flag bit
   is ignored with a warning -- so a later build can add to the record without an earlier one
   misreading it. The `.tone.txt` note beside a `-hdr` PFM keeps the same rule for its keys.
-  **Safety** (0.476.0) is the other: every count the record gives -- an entry's length, the
-  container's, a guide set's or a sky's size, the film header's own -- is held to the bytes left
-  and to the film's size before anything is sized from it, so a damaged or crafted record is said
-  and passed over, never a crash (`tools/check_shoulder.py` section 5 feeds it crafted ones).
-  **The record follows a re-develop** (0.476.0): `-topng` written over the checkpoint's own
-  image rewrites the record with how that image was developed (`rewriteDevelopRecord`: the bytes
-  before the record and the version trailer copied as they are, the guides and the sky kept) and,
-  where a `-hdr` PFM sits beside the image, that PFM and its note, so the record always describes
-  the image on disk -- which is what lets loom's `stabilize_exposure` re-develop a sequence at a
-  shared level and leave every later flagless `-topng`, `-denoise-shot` and `grade_hdr.py`
-  developing it at that level.)
+  **Safety** (0.476.0) is the other: an entry's length, the container's and the film header's
+  own are held to the bytes left before anything is read or sized by them, so a damaged or
+  crafted record is said and passed over, never a crash (`tools/check_shoulder.py` section 5
+  feeds it crafted ones).)
   Three details carry the design. **Sparse**, because
   the default table is 262 144 cells (~82 MB) and would otherwise be rewritten every
   `-interval`; occupancy is a tiny fraction of that (36 cells on a Cornell box, 8.7 k on
@@ -8400,19 +8393,13 @@ as the one at fault.
   recorded one; a recorded one seeds a lock). `writeFilm` hands back the tone as a record holds it
   (`recordedTone`: the lock's level as the write found it), which its PFM's note and the checkpoint
   written beside the image take. **What records it.** A `.ftbuf` (`FTTONE01` and `FTDEVEL1`, see
-  the checkpoint format above), so `-topng` with no flags writes the render's own PNG byte for
-  byte -- with the denoisers that ran on it (`DenoiseRecord`: `filmToLinear` reports them, and
-  `oidnApply` whether OIDN ran, guided or not, so a write whose OIDN call failed records none;
-  `writeFilm` hands them on in its `Developed` beside the tone) and the sky its write drew (modes
-  A, B, C; `addSkyView` draws it back) -- and loom's `stabilize_exposure` re-develops a sequence
-  with each camera's film; `-remeter` meters the frame instead of a recorded level, `-no-denoise`
-  drops the recorded denoisers, and each `-denoise` / `-oidn` flag on the command line replaces
-  the part of them it names (`convertToPng` seeds `g_denoise*` / `g_oidn*` from the record, then
-  runs the flags, which `main` checked, through `parseDenoiseFlag` / `parseOidnFlag` again). Guides
-  for a guided OIDN: the ones GuideScope wrote beside the image, used only when the record's
-  `GUIDEKEY` names their content (`dguide::Images::key`, made by `seal` over the floats the
-  denoiser is handed, which the PFMs hold exactly) and the film's mode takes guides (not A or C);
-  ones that cannot be read are a warning, `-oidn-guides`' an error. A checkpoint from before 0.475.2
+  the checkpoint format above), so `-topng` with no flags develops the raw film at the render's
+  tone -- byte for byte the render's PNG where no denoiser ran and the camera saw no sky -- and
+  `-remeter` meters the frame instead of a recorded level. It denoises only as its command line
+  says (`main` sets `g_denoise*` / `g_oidn*` from the flags, as a render's parse does), with guides
+  only from `-oidn-guides`, which a mode A or C film takes as given, said; and it warns when the
+  checkpoint's camera saw a sky (`SKY_SEEN`, which `addEnvBackground`'s draw decides). It writes
+  a PFM and note only under `-hdr`, as a render does. A checkpoint from before 0.475.2
   develops at the defaults, one from 0.475.2-3 with its tone alone. `-ev`, the render's and
   `-topng`'s, is read by one parser (`parseCompArg` over `parseFiniteNumber`, which
   `ExposureAnchorFile::asNumber` and `parseShoulderArg` use too) with one meaning: 0 or below is
@@ -8427,10 +8414,8 @@ as the one at fault.
   hex digits>` line for each guide or AOV PFM the render wrote beside the image, by content
   (`pfmContentKey`: its size and the floats the PFM holds, so the key is the same from the doubles
   written and the floats read back). GuideScope publishes what `writeGuideFiles` wrote, with the
-  image's stem, for every mode (the checkpoint's `GUIDEKEY`, for `-topng`'s denoiser, keeps only
-  the modes whose film they fit); `writeFilm` takes it for an image of that stem (`aovRecordFor`),
-  else records that it wrote none (`aovs 0`); `-topng` over a checkpoint's own image carries the
-  note's record over, a missing one staying missing. `-denoise-shot` reads the note before the
+  image's stem, for every mode; `writeFilm` takes it for an image of that stem (`aovRecordFor`),
+  else records that it wrote none (`aovs 0`). `-denoise-shot` reads the note before the
   guides and uses a guide or AOV only when the note names it with its content: one it does not
   name or whose content differs is warned of and taken as missing; beside a frame with no record
   (`aovs` absent: a note before 0.476.1, or no note) the files are unknown, warned of once a shot
@@ -8442,11 +8427,7 @@ as the one at fault.
   sidecar records none: nothing but its own resume develops it. **Forward compatibility** (both
   records): a reader passes over a note key, a `FTDEVEL1` entry or a `FTTONE01` flag bit it does
   not know (warning of the key and the flags) and develops with the part it knows; an entry's
-  fields only ever grow at its end. **What reproduces.** The tone, the level, the sky and the
-  `-denoise` filter byte for byte; OIDN only on the same kind of device as the render's -- OIDN
-  2.5.1 repeated byte for byte on the CPU and on CUDA here, the two disagreeing with each other
-  by a level in a fifth of the pixels -- and only guided by guides the render saved
-  (`-oidn-write-guides`), which `-topng` finds beside the image. **Invariants.** The auto-exposure
+  fields only ever grow at its end. **Invariants.** The auto-exposure
   anchor, the meter and `AbsDark` read the linear buffer or the bottom of the byte range, so none
   of them moves; the `-hdr` PFM and the `.ftbuf`'s film are scene-linear and unchanged;
   `-shoulder off` reproduces the binary before byte for byte (`tools/check_shoulder.py`, which also
