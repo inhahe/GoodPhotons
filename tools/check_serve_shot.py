@@ -564,7 +564,8 @@ def check_cache(exe, out):
     with open(reqs, "rb") as fin:
         code, text = bounded([exe, "-serve", "-serve-status", status] + common, fin)
     answers = status_lines(status, 1, 1.0)
-    good = code == 0 and [a[0] for a in answers] == ["2"] and "-frame-cache is the server's" in text
+    # The server's exit code is its last frame's: the refused frame's 2.
+    good = code == 2 and [a[0] for a in answers] == ["2"] and "-frame-cache is the server's" in text
     ok &= good
     print("  cache  a frame's own -frame-cache: answered %s, exit %s   %s"
           % ([a[0] for a in answers], code, "ok" if good else "FAIL"))

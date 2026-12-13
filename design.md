@@ -12716,11 +12716,11 @@ what they hold. For the blocks that is a deep copy (`deepCopy`): a `Value`'s nes
 `shared_ptr`s, and the loader marks every statement it reads (`Stmt::used`), so a shared nested block
 would carry one frame's reads into the next and hide its unknown-key warnings; static_asserts on the
 structs' field counts and sizes tie their fields to the functions that name them all. As a frame that
-asked the cache for anything ends, one that rendered drops every entry it did not use, so the cache holds
-at most one frame's products; one that failed or was stopped drops only what it made itself, so a typo
-fixed or a load stopped and restarted finds the last good frame's, and a run of such frames adds nothing;
-one that asked for nothing (a request that loads no scene, or one that failed before its load) keeps it
-all. A stopped build offers nothing (a BVH whose
+asked the cache for anything ends, one that rendered drops every entry it did not use, and what is left is
+the last good frame's; one that failed or was stopped keeps those and its own (each complete, and the same
+whatever became of the frame) and drops what an earlier failed frame left, so a typo fixed, or the frame
+retried in another mode, finds them, and the cache holds at most two frames' products; one that asked for
+nothing (a request that loads no scene, or one that failed before its load) keeps it all. A stopped build offers nothing (a BVH whose
 build a stop cut short is coarse, `Bvh::stopped`; a stopped near-data pass returns before offering). A
 frame that runs out of host memory empties the cache: a `std::bad_alloc`, or what `ftalloc::reportOom`
 throws, `ftalloc::OutOfMemory`. `-frame-cache off` turns it off; the flag is the server's, refused in a

@@ -184,3 +184,22 @@ def test_a_frames_own_process_is_not_given_a_servers_flags():
     assert without_server_flags(common) == ["-spp", "16", "-mode", "R", "-window-min"]
     runner = _FrameProcesses(Path("ftrace.exe"), common)
     assert "-frame-cache" not in runner.describe(["-in", "f.ftsl"])
+
+
+def test_a_shot_servers_own_status_file_wins_over_the_shots_flags(monkeypatch):
+    import loom.drive as drive
+    seen = {}
+
+    class FakePopen:
+        def __init__(self, args, **kw):
+            seen["args"] = list(args)
+
+    monkeypatch.setattr(drive.subprocess, "Popen", FakePopen)
+    server = drive._ShotServer(Path("ftrace.exe"), ["-spp", "4", "-serve-status", "theirs.txt"])
+    try:
+        server._start()
+        args = seen["args"]
+        last = len(args) - 1 - args[::-1].index("-serve-status")
+        assert args[last + 1] == str(server.status)
+    finally:
+        server.status.unlink()

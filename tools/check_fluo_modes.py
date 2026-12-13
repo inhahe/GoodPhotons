@@ -63,10 +63,25 @@ mesh_instance { of "octa"  translate 0.5 0.2 0.5  scale 0.12  material dye }""")
 ]
 
 
+LIMIT = 120.0   # seconds a 32x24, 1-spp render may take before it is stopped
+
+
 def render(exe, scene, out):
-    r = subprocess.run([exe, "-in", scene, "-o", out, "-mode", "D", "-device", "cpu", "-spp", "1"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
-    return r.returncode, r.stdout + r.stderr
+    """The render's (exit code, output); a render past LIMIT is stopped (`ftrace -stop`, never killed) and its exit
+    code is None."""
+    p = subprocess.Popen([exe, "-in", scene, "-o", out, "-mode", "D", "-device", "cpu", "-spp", "1"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace", cwd=ROOT)
+    try:
+        text, _ = p.communicate(timeout=LIMIT)
+        return p.returncode, text
+    except subprocess.TimeoutExpired:
+        subprocess.run([exe, "-stop", str(p.pid)], capture_output=True, cwd=ROOT)
+        try:
+            text, _ = p.communicate(timeout=LIMIT)
+        except subprocess.TimeoutExpired:   # it ignores the stop too: left running, named, never killed
+            return None, "ftrace pid %d did not end after `ftrace -stop`; left running" % p.pid
+        return None, text + "\n(stopped after %.0f s)" % LIMIT
 
 
 def main():
@@ -91,7 +106,7 @@ def main():
         want = k < len(SURFACES)
         good = refused == want and (want or rc == 0)
         ok &= good
-        print("  dye on %-38s mode D %s (exit %d)   %s"
+        print("  dye on %-38s mode D %s (exit %s)   %s"
               % (what + ":", "refused" if refused else "rendered", rc, "ok" if good else "FAIL"))
         if not good:
             print("    " + text[-600:].replace(NL, NL + "    "))

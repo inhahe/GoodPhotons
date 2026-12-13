@@ -458,11 +458,12 @@ class _ShotServer:
         return "frame " + " ".join(str(a) for a in args)
 
     def _start(self) -> None:
-        """A new server. Its own -stop-exit last, so that a stop ends it with _STOPPED whatever the common flags
-        say -- the code :meth:`frame` tells a stop from a death by."""
+        """A new server. Its own -serve-status and -stop-exit last, so that they win whatever the common flags say
+        (the server takes the last of each): the status file is the one :meth:`frame` reads, and a stop ends it
+        with _STOPPED, the code :meth:`frame` tells a stop from a death by."""
         self.status.write_text("", encoding="utf-8")
         self.read_to = 0
-        self.p = subprocess.Popen([str(self.ftrace), "-serve", "-serve-status", str(self.status), *self.common,
+        self.p = subprocess.Popen([str(self.ftrace), "-serve", *self.common, "-serve-status", str(self.status),
                                    "-stop-exit", str(_STOPPED)],
                                   cwd=str(repo_root()), stdin=subprocess.PIPE, text=True, encoding="utf-8")
 

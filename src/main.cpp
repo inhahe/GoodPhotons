@@ -203,6 +203,11 @@
 // `HAVE_CUDA`, and only the calls into them need the device.
 #include "render_cuda.h"
 #include "raster_cuda.h"   // GPU preview rasterizer (device twin of raster::renderFrame)
+// A render's start line ("mode X: ..."), which a driver reading stdout through a pipe waits for: printed and
+// flushed at once, as stdout is buffered when it is not a console. A macro, so that the format is checked as
+// printf's is.
+#define FT_START_LINE(...) (std::printf(__VA_ARGS__), std::fflush(stdout))
+
 #ifdef HAVE_CUDA
 // A device copy of a scene kept across calls (cudaHoldScene), released with its owner.
 using SceneHoldPtr = std::unique_ptr<CudaSceneHold, void (*)(CudaSceneHold*)>;
@@ -20561,13 +20566,12 @@ static int runCompositeProgressive(
         std::printf("[resume] loaded %s: %lld photons + %lld spp accumulated so far\n",
                     checkpointPath(outPath).c_str(), acc.N, acc.spp);
 
-    std::printf("mode P: forward+camera-side composite, target %lld photons / %lld spp "
+    FT_START_LINE("mode P: forward+camera-side composite, target %lld photons / %lld spp "
                 "at %dx%d on %s (light=%s)%s ...\n",
                 acc.N + Nreq, acc.spp + sppReq, res, resY,   // -resume adds to what it loaded
                 useGpu ? "GPU" : (std::to_string(nThreads) + " CPU threads").c_str(),
                 scene.envIndex >= 0 ? "env" : "lit",
                 (resume && (acc.N > 0 || acc.spp > 0)) ? " [resuming]" : "");
-    std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
 
     if (preview) { enableAnsiTerminal(); g_previewRows = 0; }
     StopSignalGuard sigGuard;   // Ctrl-C / Ctrl-Break: a clean stop
@@ -21617,12 +21621,11 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         if (rgbBackward)
             std::fprintf(stderr, "[render] -rgb ignored: built without CUDA (RGB fast path is GPU-only)\n");
 #endif
-        std::printf("mode R: backward %s at %dx%d on %s (light=%s) ...\n",
+        FT_START_LINE("mode R: backward %s at %dx%d on %s (light=%s) ...\n",
                     rgbFast ? "RGB fast preview" : "reference",
                     res, resY,
                     gpuBackward ? "GPU" : (std::to_string(nThreads) + " CPU threads").c_str(),
                     lightLabel);
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         auto renderChunked = [&](long long sppTarget, const SppProgress* p) -> Film {
 #ifdef HAVE_CUDA
             if (rgbFast)      return renderBackwardRGBCuda(scene, cam, res, resY, sppTarget, diffraction, p,
@@ -21657,14 +21660,12 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     // truth, then cross-checks it against a forward light-trace pass. No progressive
     // budgeting here (it renders a fixed spp / photon count to compare).
     if (mode == 'V') {
-        std::printf("mode V: backward reference %lld spp at %dx%d on %d CPU threads (light=%s) ...\n",
+        FT_START_LINE("mode V: backward reference %lld spp at %dx%d on %d CPU threads (light=%s) ...\n",
                     spp, res, resY, nThreads, lightLabel);
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         Film ref = renderBackward(scene, cam, res, resY, spp, nThreads, diffraction);
 
-        std::printf("mode V: forward light tracer %lld photons for cross-check on %s ...\n", N,
+        FT_START_LINE("mode V: forward light tracer %lld photons for cross-check on %s ...\n", N,
                     useGpu ? "GPU" : (std::to_string(nThreads) + " CPU threads").c_str());
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         EnergyReport e;
         Film fwd = renderForward(scene, &cam, res, resY, N, nThreads,
                                  /*forwardCatch*/false, /*lensMode*/false, /*useCamera*/true, e,
@@ -21702,10 +21703,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         // recursive images stop truncating to black, and specular vertices are cheap
         // because a delta BSDF has no connection to make.
         int maxDepth = (g_maxBounceOverride >= 1) ? g_maxBounceOverride : 8;
-        std::printf("mode D: bidirectional path tracing at %dx%d on %s (maxDepth=%d, light=%s) ...\n",
+        FT_START_LINE("mode D: bidirectional path tracing at %dx%d on %s (maxDepth=%d, light=%s) ...\n",
                     res, resY, useGpu ? "GPU" : (std::to_string(nThreads) + " CPU threads").c_str(),
                     maxDepth, lightLabel);
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         // BDPT accumulates a SUM over spp (cam image + light-splat image), so it chunks
         // through the same unified progress driver as the forward and mode-R renders.
         auto renderChunked = [&](long long sppTarget, const SppProgress* p) -> Film {
@@ -22142,7 +22142,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             // `-beamcount` as the thing sizing the pass, when on a scene with no media the beam
             // budget measures nothing and `-jsurf`'s per-pixel target is what actually decided.
             else if (jreq.surfPaths > 0 && !wantBeams)
-                std::printf("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
+                FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
                             "threads (maxDepth=%d, light=%s) — %s, so the light pass is "
                             "sized for the SURFACE map: %lld subpaths (one per pixel, mode U's "
                             "convention), capped at %lld stored photons (-jsurf-count) ...\n",
@@ -22150,7 +22150,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                             scene.media.empty() ? "no media" : "the beams are off",
                             jreq.surfPaths, g_jSurfCount);
             else if (!wantBeams)
-                std::printf("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
+                FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
                             "threads (maxDepth=%d, light=%s) — %s, so the light pass is the "
                             "SURFACE map's: %lld subpaths (-n)%s ...\n",
                             res, resY, camWhere.c_str(), nThreads, maxDepth, lightLabel,
@@ -22158,7 +22158,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                             devSurfJ ? (long long)N : Nepoch,
                             devSurfJ ? ", drawn on the device" : "");
             else if (jreq.maxBeams > 0 && fixedMap)
-                std::printf("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
+                FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
                             "threads (maxDepth=%d, light=%s) — a beam map of %lld beams at the "
                             "-beamblur radii (-jbeams; `-jbeams auto` sizes it by the -beamk "
                             "knee, `-jbeams off` drops it)%s ...\n",
@@ -22169,18 +22169,17 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                             : jreq.surfPaths > 0 ? ", from the first of a pass sized for the "
                                                  "SURFACE map (one subpath per pixel)" : "");
             else if (jreq.maxBeams > 0)
-                std::printf("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
+                FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
                             "threads (maxDepth=%d, light=%s) — sizing the light pass to a beam "
                             "map of at most %lld beams (-beamcount)%s ...\n",
                             res, resY, camWhere.c_str(), nThreads, maxDepth, lightLabel,
                             jreq.maxBeams,
                             g_beamTargetSet ? "" : ", or this scene's -beamk knee if that is lower");
             else
-                std::printf("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
+                FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s, light pass on %d CPU "
                             "threads (maxDepth=%d, light=%s) — tracing %lld light subpaths for "
                             "the beam map (-n given: no beam budget) ...\n",
                             res, resY, camWhere.c_str(), nThreads, maxDepth, lightLabel, Nepoch);
-            std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
             // Only epoch 0 blanks the window to a caption. A refresh happens with a partly
             // converged image already on screen, and replacing it with "tracing light subpaths…"
             // every epoch would make the live preview flash between the render and a placeholder
@@ -22381,7 +22380,7 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                                            diffraction, wantBeams, wantSurf, surfRadius0,
                                            useGpu);
             if (shareFrozen && keyOk) {
-                std::printf("mode J: UPBP at %dx%d — camera pass on %s (maxDepth=%d, "
+                FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s (maxDepth=%d, "
                             "light=%s) — reusing this batch's frozen light side: %zu beams"
                             " / %zu surface photons from %lld subpaths. Retracing it for this"
                             " camera would reproduce it bit-for-bit (-beamfreeze), so only the"
@@ -22389,7 +22388,6 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                             res, resY, camWhere.c_str(), maxDepth, lightLabel,
                             bmap.beams.size(), smap.size(),
                             std::max({bmap.nEmitted, smap.nEmitted, smap.devPaths}));
-                std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
             } else {
                 // Stamped first: a camera with other settings drops the batch's realizations
                 // rather than render against them, and the stamp's reset of epoch 0's counts
@@ -22399,13 +22397,12 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                               wantBeams, wantSurf, surfRadius0, useGpu);
                 if (shareEpochs && jlc.epochAt(0)) {
                     realize(0, 0);
-                    std::printf("mode J: UPBP at %dx%d — camera pass on %s (maxDepth=%d, "
+                    FT_START_LINE("mode J: UPBP at %dx%d — camera pass on %s (maxDepth=%d, "
                                 "light=%s) — rendering against this batch's kept light side "
                                 "(%zu realization(s), %.0f MB): retracing them for this camera "
                                 "would reproduce them bit-for-bit ...\n",
                                 res, resY, camWhere.c_str(), maxDepth, lightLabel,
                                 jlc.keptCount(), (double)jlc.epochBytes / (1024.0 * 1024.0));
-                    std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
                 } else {
                     const long long w0 = bdpt::jWork().light.load(std::memory_order_relaxed);
                     build0Sec = realize(0, lsSalt0);
@@ -22414,9 +22411,8 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 }
             }
         } else {
-            std::printf("mode J: UPBP at %dx%d on %s (maxDepth=%d, light=%s) ...\n",
+            FT_START_LINE("mode J: UPBP at %dx%d on %s (maxDepth=%d, light=%s) ...\n",
                         res, resY, camWhere.c_str(), maxDepth, lightLabel);
-            std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         }
         // An empty map is passed as null, so the renderer's merge path is not merely skipped
         // per-ray but never entered — which is what makes gate (1)'s "bit-identical to mode D"
@@ -22995,10 +22991,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         double radius = (g_pmRadiusAbs > 0.0) ? g_pmRadiusAbs
                                               : scene.sceneRadius * g_pmRadiusFactor;
         reportSpecCells(scene);
-        std::printf("mode M: photon map — tracing %lld photons on %d CPU threads "
+        FT_START_LINE("mode M: photon map — tracing %lld photons on %d CPU threads "
                     "(light=%s), gather radius %.4g ...\n",
                     N, nThreads, lightLabel, radius);
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         if (g_pmFinalGather > 0)
             std::printf("mode M: final gather ON — %d hemisphere sub-rays/sample "
                         "(density query one bounce away)\n", g_pmFinalGather);
@@ -23368,10 +23363,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 if (sess) {
                     // The device line every other mode prints (runRender leaves S's to it).
                     printDeviceGpu(wantAuto);
-                    std::printf("mode S: SPPM on %s — %lld photons/pass, R0=%.4g, alpha=%.2f "
+                    FT_START_LINE("mode S: SPPM on %s — %lld photons/pass, R0=%.4g, alpha=%.2f "
                                 "at %dx%d (light=%s) ...\n",
                                 cudaDeviceName(), N, R0, g_sppmAlpha, res, resY, lightLabel);
-                    std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
                     auto renderChunked = [&](long long passTarget, const SppProgress* p) -> Film {
                         Film disp; disp.resX = res; disp.resY = resY; disp.alloc();
                         for (long long pass = 0; pass < passTarget; ++pass) {
@@ -23400,10 +23394,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             }
         }
 #endif
-        std::printf("mode S: SPPM — %lld photons/pass, R0=%.4g, alpha=%.2f at %dx%d on "
+        FT_START_LINE("mode S: SPPM — %lld photons/pass, R0=%.4g, alpha=%.2f at %dx%d on "
                     "%d CPU threads (light=%s) ...\n",
                     N, R0, g_sppmAlpha, res, resY, nThreads, lightLabel);
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         SPPMState st; st.init(res, resY, R0, scene.specCells.n);
         // renderChunked runs the pass loop, reporting L*passes so the progress driver's
         // divide-by-sppDone recovers the resolved radiance L. Persistent state means we
@@ -23469,13 +23462,12 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
                 if (sess) {
                     // The device line every other mode prints (runRender leaves U's to it).
                     printDeviceGpu(wantAuto);
-                    std::printf("mode U: VCM/UPS on %s — connections + merging, R0=%.4g, "
+                    FT_START_LINE("mode U: VCM/UPS on %s — connections + merging, R0=%.4g, "
                                 "alpha=%.2f at %dx%d (max-bounce %d, light=%s, %s) ...\n",
                                 cudaDeviceName(), R0, g_vcmAlpha, res, resY, maxBounce, lightLabel,
                                 vcmHeroC > 1
                                     ? (std::string("hero C=") + std::to_string(vcmHeroC)).c_str()
                                     : "single-lambda");
-                    std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
                     auto renderChunked = [&](long long passTarget, const SppProgress* p) -> Film {
                         Film disp; disp.resX = res; disp.resY = resY; disp.alloc();
                         for (long long pass = 0; pass < passTarget; ++pass) {
@@ -23507,12 +23499,11 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
             }
         }
 #endif
-        std::printf("mode U: VCM/UPS — connections + merging, R0=%.4g, alpha=%.2f at %dx%d on "
+        FT_START_LINE("mode U: VCM/UPS — connections + merging, R0=%.4g, alpha=%.2f at %dx%d on "
                     "%d CPU threads (max-bounce %d, light=%s, %s) ...\n",
                     R0, g_vcmAlpha, res, resY, nThreads, maxBounce, lightLabel,
                     vcmHeroC > 1 ? (std::string("hero C=") + std::to_string(vcmHeroC)).c_str()
                                  : "single-lambda");
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         vcm::VcmState st; st.init(res, resY);
         auto renderChunked = [&](long long passTarget, const SppProgress* p) -> Film {
             Film disp; disp.resX = res; disp.resY = resY; disp.alloc();
@@ -23624,23 +23615,22 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
         if (noiseTarget > 0.0)
             std::snprintf(noiseSuffix, sizeof noiseSuffix, " or until ~%.2g%% noise", noiseTarget);
         if (chunkFixed)
-            std::printf("mode %c: tracing %lld photons in %lld-photon batches at %dx%d on %s "
+            FT_START_LINE("mode %c: tracing %lld photons in %lld-photon batches at %dx%d on %s "
                         "(light=%s)%s — live window; Ctrl-C to stop early ...\n",
                         mode, N, batchN, res, resY, backend.c_str(), lightLabel, resumeTag);
         else if (runForever)
-            std::printf("mode %c: tracing indefinitely in %lld-photon batches at %dx%d on %s "
+            FT_START_LINE("mode %c: tracing indefinitely in %lld-photon batches at %dx%d on %s "
                         "(light=%s)%s%s — press Ctrl-C to stop ...\n",
                         mode, batchN, res, resY, backend.c_str(), lightLabel, resumeTag, noiseSuffix);
         else if (timeBudgetSec > 0.0)
-            std::printf("mode %c: tracing for %.3gs%s in %lld-photon batches at %dx%d on %s "
+            FT_START_LINE("mode %c: tracing for %.3gs%s in %lld-photon batches at %dx%d on %s "
                         "(light=%s)%s (Ctrl-C to stop early) ...\n",
                         mode, timeBudgetSec, noiseSuffix, batchN, res, resY, backend.c_str(),
                         lightLabel, resumeTag);
         else   // -noise only: trace until the graininess estimate reaches the target
-            std::printf("mode %c: tracing until ~%.2g%% noise in %lld-photon batches at %dx%d on %s "
+            FT_START_LINE("mode %c: tracing until ~%.2g%% noise in %lld-photon batches at %dx%d on %s "
                         "(light=%s)%s (Ctrl-C to stop early) ...\n",
                         mode, noiseTarget, batchN, res, resY, backend.c_str(), lightLabel, resumeTag);
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         if (preview) { enableAnsiTerminal(); g_previewRows = 0; }  // fresh preview per render
         // Trap Ctrl-C (and Ctrl-Break) so a long/indefinite render stops cleanly (final image +
         // checkpoint) instead of losing the batch since the last periodic save.
@@ -23756,10 +23746,9 @@ static int runRender(const Scene& scene, const Camera& cam, char mode,
     } else {
         // Fixed photon count: one batch of N. A fresh (non-resumed) render uses
         // seedBase 0, so it is bit-identical to the historical single-shot path.
-        std::printf("mode %c: tracing %lld photons at %dx%d on %s (light=%s)%s ...\n",
+        FT_START_LINE("mode %c: tracing %lld photons at %dx%d on %s (light=%s)%s ...\n",
                     mode, N, res, resY, backend.c_str(), lightLabel,
                     (resume && acc.N > 0) ? " [resuming]" : "");
-        std::fflush(stdout);   // the render's start line: a reader on a pipe waits for it (stdout is buffered)
         runBatch(N);
         writeOut(/*announceCheckpoint*/true);
         noteFinishReason(g_stopRequested ? "stopped early" : "photon target reached");
@@ -24563,6 +24552,16 @@ static void printHelp(const char* prog) {
 "\n"
 "See README.md for the complete flag list (fog, thin-film, meshes, diagnostics, …).\n",
         prog, prog, prog, prog, prog, prog);
+}
+
+// The flags of a -serve server's whole life, given on its command line and nowhere else: run() passes over them,
+// a frame request's own are refused, and so is a run that is no -serve with any. loom's drive.SERVER_FLAGS
+// mirrors this.
+static const char* const kServeOnlyFlags[] = {"-frame-cache", "-serve-status"};
+static const char* serveOnlyFlag(const char* a) {
+    for (const char* f : kServeOnlyFlags)
+        if (!std::strcmp(a, f)) return f;
+    return nullptr;
 }
 
 static int run(int argc, char** argv) {
@@ -25926,8 +25925,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-resume")) resume = true;
         else if (!std::strcmp(argv[i], "-checkpoint")) wantCheckpointFlag = true;
         else if (!std::strcmp(argv[i], "-in") && i + 1 < argc) ++i; // handled in pre-scan
-        else if (!std::strcmp(argv[i], "-serve") || !std::strcmp(argv[i], "-serve-status") ||
-                 !std::strcmp(argv[i], "-frame-cache")) {
+        else if (!std::strcmp(argv[i], "-serve") || serveOnlyFlag(argv[i])) {
             // The resident loop, its status file and its frame cache: driven by main() and runServe, ignored here.
             // (One branch, and no statement nested in it: this chain is at MSVC's nesting limit, C1061.) Each
             // but -serve takes a value.
@@ -32557,11 +32555,11 @@ static int runServe(int argc, char** argv, int inValPos) {
             }
             const char* serverOnly = nullptr;   // a flag of the server's whole life, which a frame's would not change
             for (const std::string& a : own)
-                for (const char* f : {"-frame-cache", "-serve-status"})
-                    if (a == f) serverOnly = f;
+                if (const char* f = serveOnlyFlag(a.c_str())) serverOnly = f;
             if (serverOnly) {
                 std::fprintf(stderr, "[serve] error: %s is the server's, given on its command line, not a frame's\n",
                              serverOnly);
+                rc = 2;   // the frame's exit code, as a frame that failed in run() leaves its own
                 status(2, false, in);
                 std::printf("[serve] done %s\n", in.c_str());
                 std::fflush(stdout);
@@ -33261,7 +33259,7 @@ int main(int argc, char** argv) {
         }
         if (!serve)   // -serve's flags, which run() passes over: alone they would do nothing
             for (int i = 1; i < argc; ++i)
-                if (!std::strcmp(argv[i], "-frame-cache") || !std::strcmp(argv[i], "-serve-status")) {
+                if (serveOnlyFlag(argv[i])) {
                     std::fprintf(stderr, "error: %s is -serve's, and this run is not a -serve\n", argv[i]);
                     return 2;
                 }

@@ -18,10 +18,11 @@
 // re-makes. So the cache costs one more copy of each product it holds, which FTRACE_LOADSTATS reports.
 //
 // Eviction, as a frame that asked the cache for anything ends: one that rendered drops every entry it did not
-// use, so the cache holds at most one frame's products; one that failed or was stopped drops only what it made
-// itself, keeping the last good frame's for the next (a typo fixed, a load stopped and restarted), and a run of
-// such frames adds nothing. One that asked for nothing (a request that loads no scene) keeps everything. A
-// stopped producer offers nothing; a frame that runs out of host memory empties the cache.
+// use, and what is left is the last good frame's; one that failed or was stopped keeps those and its own (each
+// complete: a stopped producer offers nothing, and a product is the same whatever became of the frame), and drops
+// what an earlier failed frame left -- so a typo fixed, or the same frame retried in another mode, finds them,
+// and the cache holds at most two frames' products. One that asked for nothing (a request that loads no scene)
+// keeps everything. A frame that runs out of host memory empties the cache.
 //
 // FTRACE_CACHE_VERIFY=1 makes every product afresh even where the cache holds one, and compares the two: a
 // difference is a key that misses something its product reads, reported as `[framecache] VERIFY FAILED` and
@@ -153,7 +154,7 @@ private:
     struct Entry {
         T value;
         unsigned frame = 0;   // the last frame that made or took it
-        unsigned made = 0;    // the frame that made it
+        bool good = false;    // used by the last frame that rendered
     };
     template <class T>
     using Store = std::map<ContentKey, Entry<T>>;
@@ -198,18 +199,20 @@ private:
                              "its key -- the key misses one of its inputs\n", what);
             }
         }
-        const bool fresh = it == s.end();
         Entry<T>& e = s[k];
         e.value = std::move(v);
         e.frame = frame_;
-        if (fresh) e.made = frame_;
     }
-    // The end of a frame's eviction: one that rendered keeps what it used; one that did not drops what it made.
+    // A frame's eviction (above): one that rendered keeps what it used, now the last good frame's; one that did not
+    // keeps those and its own.
     template <class T>
     void drop(Store<T>& s, bool rendered) {
         for (auto it = s.begin(); it != s.end();) {
-            const bool keep = rendered ? it->second.frame == frame_ : it->second.made != frame_;
-            it = keep ? std::next(it) : s.erase(it);
+            Entry<T>& e = it->second;
+            const bool keep = e.frame == frame_ || (!rendered && e.good);
+            if (!keep) { it = s.erase(it); continue; }
+            if (rendered) e.good = true;
+            ++it;
         }
     }
 
@@ -446,20 +449,27 @@ inline bool FrameCache::selfTest() {
     expect(!fc.takeImage(fc.imageKey(imgBytes.data(), imgBytes.size() - 1), imW, imH, imPx),
            "an image's decode is taken for other bytes");
 
-    // Eviction. A rendered frame keeps what it used; a failed one drops only what it made; one that asked
-    // nothing keeps everything.
+    // Eviction. A rendered frame keeps what it used; a failed one keeps that and its own, and drops what an earlier
+    // failed frame left; one that asked nothing keeps everything.
     fc.endFrame(true);   // frame 1 made and used all three
     fc.beginFrame();
     expect(fc.takeInclude(inc, other), "a rendered frame dropped a parse it used");
     expect(fc.takeBvh(bk, bvhTook), "a rendered frame dropped a BVH it used");
-    const ContentKey inc2 = includeKey("c.ftsl", text);
+    const ContentKey inc2 = includeKey("c.ftsl", text), inc3 = includeKey("d.ftsl", text);
     fc.keepInclude(inc2, parsed);   // frame 2 makes a parse of its own, then fails
     fc.endFrame(false);
     fc.beginFrame();
-    expect(!fc.takeInclude(inc2, other), "a failed frame kept a parse it made");
+    expect(fc.takeInclude(inc2, other), "a failed frame dropped a parse it made");
+    fc.endFrame(false);   // frame 3 used frame 2's parse, and fails too
+    fc.beginFrame();
+    expect(!fc.takeInclude(inc3, other), "a parse never kept is taken");
+    fc.keepInclude(inc3, parsed);   // frame 4 misses, makes another, fails, and uses nothing else
+    fc.endFrame(false);
+    fc.beginFrame();
+    expect(!fc.takeInclude(inc2, other), "a failed frame kept what an earlier failed frame left");
     expect(fc.takeInclude(inc, other) && fc.takePrimNear(nearK, nearTook),
-           "a failed frame dropped what an earlier frame made");
-    fc.endFrame(true);   // frame 3 rendered, using the parse and the near data, not the BVH
+           "a failed frame dropped the last good frame's");
+    fc.endFrame(true);   // frame 5 rendered, using the parse and the near data, not the BVH
     fc.beginFrame();
     expect(!fc.takeBvh(bk, bvhTook), "a rendered frame kept a BVH it did not use");
     fc.endFrame(true);   // asked for the BVH alone, and missed
