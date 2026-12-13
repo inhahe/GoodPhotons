@@ -5241,7 +5241,7 @@ __device__ static bool blasClosest(const DScene& sc, const DInstance& inst,
     // 6-plane retest is the exactly-equivalent scalar prune tEnter > tMax (boxHit
     // seeds te with tmin only — see Bvh::traverseClosest for the derivation). A
     // pruned pop also skips loading the node entirely.
-    int stack[48]; Real tStack[48]; int sp = 0;
+    int stack[Bvh::BLAS_WALK_STACK]; Real tStack[Bvh::BLAS_WALK_STACK]; int sp = 0;
     Real tRoot;
     if (!boxHit(N[0], lro, invD, tmin, tMax, tRoot)) return false;
     stack[0] = 0; tStack[0] = tRoot; sp = 1;
@@ -5292,7 +5292,7 @@ __device__ static bool blasOccluded(const DScene& sc, const DInstance& inst,
     // root once and drop the per-pop retest entirely.
     Real tRoot;
     if (!boxHit(N[0], lro, invD, tmin, maxDist, tRoot)) return false;
-    int stack[48]; int sp = 0; stack[sp++] = 0;
+    int stack[Bvh::BLAS_WALK_STACK]; int sp = 0; stack[sp++] = 0;
     while (sp) {
         const DNode& n = N[stack[--sp]];
         if (n.count > 0) {
@@ -5887,7 +5887,7 @@ __device__ __noinline__ static bool dTimedClosest(const DScene& sc, const DVec3&
     const DNode* N = sc.mo.segNodes;
     DMotionNow mc((double)dMotionU());
     bool found = false;
-    int stack[64]; Real tStack[64]; int sp = 0;
+    int stack[Bvh::WALK_STACK]; Real tStack[Bvh::WALK_STACK]; int sp = 0;
     Real tRoot;
     if (!boxHit(N[root], ro, invD, tmin, tMax, tRoot)) return false;
     stack[0] = root; tStack[0] = tRoot; sp = 1;
@@ -5939,7 +5939,7 @@ __device__ __noinline__ static bool dTimedAny(const DScene& sc, const DVec3& o, 
     DMotionNow mc((double)dMotionU());
     Real tRoot;
     if (!boxHit(N[root], o, invD, tmin, tMax, tRoot)) return false;
-    int stack[64]; int sp = 0; stack[sp++] = root;
+    int stack[Bvh::WALK_STACK]; int sp = 0; stack[sp++] = root;
     while (sp) {
         const DNode& n = N[stack[--sp]];
         if (n.count > 0) {
@@ -6325,7 +6325,7 @@ __device__ static DHit closestHitWalk(const DScene& sc, const DVec3& ro, const D
     const bool timed = dTimed(sc);
     const unsigned char* skip = timed ? sc.mo.primMoves : nullptr;
     // Push-time slab tests + pop-time scalar prune (see blasClosest).
-    int stack[64]; Real tStack[64]; int sp = 0;
+    int stack[Bvh::WALK_STACK]; Real tStack[Bvh::WALK_STACK]; int sp = 0;
     Real tRoot;
     if (boxHit(sc.nodes[0], ro, invD, tmin, tMax, tRoot)) { stack[0] = 0; tStack[0] = tRoot; sp = 1; }
     else if (!timed) return h;
@@ -6729,7 +6729,7 @@ __device__ static bool occludedGeometry(const DScene& sc, const DVec3& o, const 
     const unsigned char* skip = timed ? sc.mo.primMoves : nullptr;
     // tMax is fixed for the whole walk: push-time tests suffice (see blasOccluded).
     Real tRoot;
-    int stack[64]; int sp = 0;
+    int stack[Bvh::WALK_STACK]; int sp = 0;
     if (boxHit(sc.nodes[0], o, invD, tmin, tMax, tRoot)) stack[sp++] = 0;
     else if (!timed) return false;
     while (sp) {
@@ -6848,7 +6848,7 @@ __device__ static Real shadowTransmittance(const DScene& sc, const DVec3& o, con
     const unsigned char* skip = timed ? sc.mo.primMoves : nullptr;
     Real tRoot;
     double T = 1.0;
-    int stack[64]; int sp = 0;
+    int stack[Bvh::WALK_STACK]; int sp = 0;
     if (boxHit(sc.nodes[0], o, invD, tmin, tMax, tRoot)) stack[sp++] = 0;
     else if (!timed) return dCrossesGrin(sc, o, dir, maxDist) ? (Real)0 : (Real)1;
     while (sp) {
@@ -9427,7 +9427,7 @@ __device__ static inline bool dOnGatherSurfaceSided(const DVec3& x, const DVec3&
 template <class Leaf>
 __device__ static void dTraverseNear(const DNode* N, int root, const DVec3& ro, const DVec3& invD, Real tmin,
                                      Real& tMax, Leaf&& leaf) {
-    int stack[64]; Real tStack[64]; int sp = 0;
+    int stack[Bvh::WALK_STACK]; Real tStack[Bvh::WALK_STACK]; int sp = 0;
     Real tRoot;
     if (!boxHit(N[root], ro, invD, tmin, tMax, tRoot)) return;
     stack[0] = root; tStack[0] = tRoot; sp = 1;
@@ -11319,7 +11319,7 @@ __device__ static void dGatherPhotonBeams(const DScene& sc, const DBeamMap& bm,
     if (!boxHit(bm.nodes[0], oc, invD, (Real)0, tMax, tRoot)) return;
     const DPatEnv& env = dPatEnvOf(sc);
     DFoldCache fc{-2, false, 0.0, 0.0, 0.0};   // JSPEC's fold colour, per segment
-    int stack[64]; int sp = 0; stack[sp++] = 0;
+    int stack[Bvh::WALK_STACK]; int sp = 0; stack[sp++] = 0;
     // THIS is where a gather actually spends its time, so this is where cancellation has to
     // live. A probe ray visits thousands of nodes here (G = 8534 gathered beams on
     // gallery_rain's default), while kGather's own grid-stride loop runs ONE iteration per
@@ -11541,7 +11541,7 @@ __global__ void kWfBeamHits(const __grid_constant__ DScene sc, DBeamMap bm, DWfQ
         const DVec3 invD{(Real)1 / dc.x, (Real)1 / dc.y, (Real)1 / dc.z};
         Real tRoot;
         if (!boxHit(bm.nodes[0], oc, invD, (Real)0, tMax, tRoot)) continue;
-        int stack[64]; int sp = 0; stack[sp++] = 0;
+        int stack[Bvh::WALK_STACK]; int sp = 0; stack[sp++] = 0;
         const int routeMedJ = sg.routeMedJ;   // once, not per candidate (q.hits aliases q.segs)
         int e = 0;           // candidates met so far, in walk order
         bool full = false;   // the hit queue turned this segment away: resume it next pass

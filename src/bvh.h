@@ -66,12 +66,13 @@ struct Aabb {
         lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
         hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
     }
-    // The union with `b`. An empty `b` (default-constructed: lo +DBL_MAX, hi -DBL_MAX) leaves this box as it is:
-    // its corners would stretch it to the whole of space, and the build's SAH sweep, which unions empty bins,
-    // would find every split's cost infinite.
+    // The union with `b`, axis by axis: lo with b.lo, hi with b.hi. An empty `b` (default-constructed: lo
+    // +DBL_MAX, hi -DBL_MAX) changes nothing -- taking its corners as points would stretch this box to the whole
+    // of space, and the build's SAH sweep, which unions empty bins, found every split's cost infinite -- and an
+    // axis on which `b` is NaN is ignored on that axis alone, as expanding by each of its points would.
     void expand(const Aabb& b) {
-        if (b.lo.x > b.hi.x || b.lo.y > b.hi.y || b.lo.z > b.hi.z) return;
-        expand(b.lo); expand(b.hi);
+        lo.x = std::min(lo.x, b.lo.x); lo.y = std::min(lo.y, b.lo.y); lo.z = std::min(lo.z, b.lo.z);
+        hi.x = std::max(hi.x, b.hi.x); hi.y = std::max(hi.y, b.hi.y); hi.z = std::max(hi.z, b.hi.z);
     }
     Vec3 center() const { return (lo + hi) * 0.5; }
     // Whether box `o` meets this one, faces touching included; an empty box meets nothing. The box query's
@@ -157,8 +158,12 @@ struct Bvh {
     // host's walks and the device's others keep 64. The build holds every tree to this, so none of
     // them can overrun or drop a subtree.
     static constexpr int MAX_DEPTH = 46;
-    static_assert(MAX_DEPTH + 1 <= 48, "a tree's walk must fit the smallest traversal stack");
-    static constexpr int WALK_STACK = 64;   // the host walks' stacks below: MAX_DEPTH + 1 entries and more
+    // The walks' stacks, which hold MAX_DEPTH + 1 entries: the device's BLAS walks' (render_cuda_dev.cuh), and the
+    // host's and the device's others'.
+    static constexpr int BLAS_WALK_STACK = 48;
+    static constexpr int WALK_STACK = 64;
+    static_assert(MAX_DEPTH + 1 <= BLAS_WALK_STACK && BLAS_WALK_STACK <= WALK_STACK,
+                  "a tree's walk must fit every traversal stack");
 
     // How many levels below a node holding `count` primitives a median-split subtree needs before
     // every leaf holds LEAF_SIZE or fewer: the least any split can do, as each level at most halves.
@@ -322,54 +327,95 @@ struct Bvh {
     static constexpr int PAR_SCAN_MIN = 100000;   // "large" for the measurement above
 
     // A node of PAR_BIN_MIN primitives or more reduces its bounds and its bins on several threads, a run of
-    // PAR_BIN_RUN primitives each (so a node takes as many threads as it has runs, up to the hardware's). Both are
-    // min/max and counts, merged in order and exact, so the tree is the one the serial loops would build. The
-    // reason: SAH's lopsided splits (a few far primitives peeled off the many) leave a chain of large nodes,
+    // PAR_BIN_RUN primitives each: the runs' min/max and counts, merged in order, are exactly the serial loop's.
+    // The reason: SAH's lopsided splits (a few far primitives peeled off the many) leave a chain of large nodes,
     // each scanned only once the one above it is split -- the build's critical path -- where the median's
-    // halving shrank the range at once. (The partition after them stays serial: done in parallel it would
-    // have to be made stable, and the trees with it.)
+    // halving shrank the range at once. The helper threads come out of the build's budget (BuildCtx::budget,
+    // given back when the pass ends), so the build keeps to its thread cap however deep the node; where the
+    // budget spares none -- a capped build, the serial shadow build -- the plain loop runs, which is what
+    // -checkbvhparallel and FTRACE_BVH_VERIFY compare the threaded build against. (The partition after them stays
+    // serial: done in parallel it would have to be made stable, and the trees with it.)
     static constexpr int PAR_BIN_MIN = 1 << 18;
     static constexpr int PAR_BIN_RUN = 1 << 16;
     struct Bin { Aabb box; int count = 0; };
 
+    // A primitive's bin: its centroid along `axis`, (c - cLo) * scale, clamped. The sweep and the partition both.
+    static int binOf(const Vec3& centroid, int axis, double cLo, double scale) {
+        const int b = (int)((vget(centroid, axis) - cLo) * scale);
+        return b < 0 ? 0 : (b >= NUM_BINS ? NUM_BINS - 1 : b);
+    }
+    // As many helper threads for `runs` runs as the budget spares (at most runs - 1), each a share of it, taken.
+    static int claimHelpers(size_t runs, BuildCtx& ctx) {
+        int helpers = 0;
+        while ((size_t)helpers + 1 < runs) {
+            if (ctx.budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                ++helpers;
+            } else {
+                ctx.budget.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+        return helpers;
+    }
+    // f(r) for every run r, on this thread and `helpers` more (their shares given back after).
+    template <class F>
+    static void forRuns(size_t runs, int helpers, BuildCtx& ctx, F&& f) {
+        std::atomic<size_t> next{0};
+        const auto work = [&] {
+            for (size_t r = next.fetch_add(1, std::memory_order_relaxed); r < runs;
+                 r = next.fetch_add(1, std::memory_order_relaxed))
+                f(r);
+        };
+        std::vector<std::thread> team;
+        team.reserve((size_t)helpers);
+        for (int i = 0; i < helpers; ++i) team.emplace_back(work);
+        work();
+        for (std::thread& th : team) th.join();
+        ctx.budget.fetch_add(helpers, std::memory_order_relaxed);
+    }
+
     // `bp[start, end)`'s primitive bounds and centroid bounds.
-    static void rangeBounds(const std::vector<BuildPrim>& bp, int start, int end, Aabb& bounds, Aabb& cbounds) {
+    static void rangeBounds(const std::vector<BuildPrim>& bp, int start, int end, Aabb& bounds, Aabb& cbounds,
+                            BuildCtx& ctx) {
         const int count = end - start;
-        if (count < PAR_BIN_MIN) {
+        const size_t runs = (size_t)(count + PAR_BIN_RUN - 1) / PAR_BIN_RUN;
+        const int helpers = count < PAR_BIN_MIN ? 0 : claimHelpers(runs, ctx);
+        if (helpers == 0) {
             for (int i = start; i < end; ++i) { bounds.expand(bp[i].box); cbounds.expand(bp[i].centroid); }
             return;
         }
-        const size_t runs = (size_t)(count + PAR_BIN_RUN - 1) / PAR_BIN_RUN;
         std::vector<Aabb> rb(runs), rc(runs);
-        ft::parallelForAll(runs, 1, [&](size_t r) {
+        forRuns(runs, helpers, ctx, [&](size_t r) {
             const int i0 = start + (int)r * PAR_BIN_RUN, i1 = std::min(end, i0 + PAR_BIN_RUN);
-            for (int i = i0; i < i1; ++i) { rb[r].expand(bp[i].box); rc[r].expand(bp[i].centroid); }
+            Aabb b, c;   // a run's own, stored once: neighbouring runs' results share cache lines
+            for (int i = i0; i < i1; ++i) { b.expand(bp[i].box); c.expand(bp[i].centroid); }
+            rb[r] = b;
+            rc[r] = c;
         });
         for (size_t r = 0; r < runs; ++r) { bounds.expand(rb[r]); cbounds.expand(rc[r]); }
     }
-    // `bp[start, end)` binned by centroid along `axis`: bin (c - cLo) * scale, clamped.
+    // `bp[start, end)` binned by centroid along `axis` (binOf).
     static void rangeBins(const std::vector<BuildPrim>& bp, int start, int end, int axis, double cLo, double scale,
-                          Bin (&bins)[NUM_BINS]) {
-        const auto binOf = [&](const BuildPrim& p) {
-            int b = (int)((vget(p.centroid, axis) - cLo) * scale);
-            return b < 0 ? 0 : (b >= NUM_BINS ? NUM_BINS - 1 : b);
-        };
+                          Bin (&bins)[NUM_BINS], BuildCtx& ctx) {
         const int count = end - start;
-        if (count < PAR_BIN_MIN) {
+        const size_t runs = (size_t)(count + PAR_BIN_RUN - 1) / PAR_BIN_RUN;
+        const int helpers = count < PAR_BIN_MIN ? 0 : claimHelpers(runs, ctx);
+        if (helpers == 0) {
             for (int i = start; i < end; ++i) {
-                Bin& bin = bins[binOf(bp[i])];
+                Bin& bin = bins[binOf(bp[i].centroid, axis, cLo, scale)];
                 bin.count++; bin.box.expand(bp[i].box);
             }
             return;
         }
-        const size_t runs = (size_t)(count + PAR_BIN_RUN - 1) / PAR_BIN_RUN;
         std::vector<std::array<Bin, NUM_BINS>> rbins(runs);
-        ft::parallelForAll(runs, 1, [&](size_t r) {
+        forRuns(runs, helpers, ctx, [&](size_t r) {
             const int i0 = start + (int)r * PAR_BIN_RUN, i1 = std::min(end, i0 + PAR_BIN_RUN);
+            std::array<Bin, NUM_BINS> local;   // a run's own, stored once (as rangeBounds')
             for (int i = i0; i < i1; ++i) {
-                Bin& bin = rbins[r][(size_t)binOf(bp[i])];
+                Bin& bin = local[(size_t)binOf(bp[i].centroid, axis, cLo, scale)];
                 bin.count++; bin.box.expand(bp[i].box);
             }
+            rbins[r] = local;
         });
         for (size_t r = 0; r < runs; ++r)
             for (int b = 0; b < NUM_BINS; ++b) {
@@ -390,16 +436,16 @@ struct Bvh {
     // `tick` is per-call rather than a shared member so the stop poll costs no atomic in the
     // hot path. Each parallel task therefore polls on its own schedule, which changes only how
     // fast a `-stop` lands, never the tree: when nothing stops, the flag is never read true.
-    // `nodeDepth`: the node's, the root's 0. Each node keeps nodeDepth + levelsNeeded(count) <= MAX_DEPTH, which the
-    // root does for any count an int holds: a SAH split whose larger side could not then finish within the
-    // budget gives way to the median split, whose sides can. A tree SAH keeps within the budget everywhere is
-    // built as it would be without one.
+    // `nodeDepth`: the node's, the root's 0. Each node keeps nodeDepth + levelsNeeded(count) <= MAX_DEPTH, which
+    // the root does for any count an int holds: the SAH sweep passes over a plane whose larger side could not then
+    // finish within the budget, and with none left the median split, whose sides can, stands in. A tree SAH keeps
+    // within the budget everywhere is built as it would be without one.
     int buildRange(std::vector<BuildPrim>& bp, int start, int end, int nodeDepth,
                    std::vector<BvhNode>& outNodes, unsigned& m_pollTick, BuildCtx& ctx) {
         int nodeIdx = (int)outNodes.size();
         outNodes.push_back(BvhNode{});
         Aabb bounds, cbounds;
-        rangeBounds(bp, start, end, bounds, cbounds);
+        rangeBounds(bp, start, end, bounds, cbounds, ctx);
         int count = end - start;
 
         auto makeLeaf = [&]() {
@@ -439,7 +485,7 @@ struct Bvh {
         // Bin primitives by centroid along the chosen axis.
         Bin bins[NUM_BINS];
         double scale = NUM_BINS / (cHi - cLo);
-        rangeBins(bp, start, end, axis, cLo, scale, bins);
+        rangeBins(bp, start, end, axis, cLo, scale, bins, ctx);
         // Suffix (right side) area/count for each split plane.
         double rightArea[NUM_BINS]; int rightCount[NUM_BINS];
         Aabb rAcc; int rC = 0;
@@ -452,6 +498,8 @@ struct Bvh {
         for (int b = 0; b < NUM_BINS - 1; ++b) {
             lAcc.expand(bins[b].box); lC += bins[b].count;
             if (lC == 0 || rightCount[b + 1] == 0) continue;
+            // A plane whose larger side could not finish within MAX_DEPTH even balanced is not one to take.
+            if (nodeDepth + 1 + levelsNeeded(std::max(lC, rightCount[b + 1])) > MAX_DEPTH) continue;
             double cost = lC * lAcc.area() + rightCount[b + 1] * rightArea[b + 1];
             if (cost < bestCost) { bestCost = cost; bestSplit = b; }
         }
@@ -466,16 +514,13 @@ struct Bvh {
         int midIdx = start;
         if (bestSplit >= 0) {
             auto mid = std::partition(bp.begin() + start, bp.begin() + end, [&](const BuildPrim& p) {
-                int b = (int)((vget(p.centroid, axis) - cLo) * scale);
-                if (b < 0) b = 0; if (b >= NUM_BINS) b = NUM_BINS - 1;
-                return b <= bestSplit;
+                return binOf(p.centroid, axis, cLo, scale) <= bestSplit;
             });
             midIdx = (int)(mid - bp.begin());
         }
-        const bool tooDeep = nodeDepth + 1 + levelsNeeded(std::max(midIdx - start, end - midIdx)) > MAX_DEPTH;
-        if (midIdx == start || midIdx == end || tooDeep) {
-            // No usable SAH split (or a degenerate partition), or one whose larger side would take
-            // the tree past MAX_DEPTH: median-split by centroid along the chosen axis.
+        if (midIdx == start || midIdx == end) {
+            // No usable SAH split (none, a degenerate partition, or none whose larger side fits MAX_DEPTH):
+            // median-split by centroid along the chosen axis, whose halves always fit.
             midIdx = (start + end) / 2;
             std::nth_element(bp.begin() + start, bp.begin() + midIdx, bp.begin() + end,
                              [&](const BuildPrim& a, const BuildPrim& b) {

@@ -4195,17 +4195,23 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   `-checkcellwalk` holds all of that.
 - **`geometry.h` / `bvh.h`** — primitives + SAH BVH (split plane by binned SAH, always
   recurse to LEAF_SIZE, median fallback; front-to-back traversal, ray-slab test
-  unrolled; `tEnter` pruning). The SAH sweep unions its bins' boxes, and a union with an
-  empty box leaves a box as it is (`Aabb::expand`; through 0.474.0 it made the union
-  infinite, so any node with an empty bin, most nodes of clustered geometry, fell to the
-  median split). The depth is bounded: `Bvh::MAX_DEPTH` 46, as every walk keeps a fixed
-  stack (the device's BLAS walks 48, the rest 64) and needs depth + 1 entries; a SAH split
-  whose larger side could not finish within the budget even balanced gives way to the median
-  split (`levelsNeeded`), so a tree SAH keeps within it builds as it would without one, and
-  `-bvhstats` reports the depth. The build forks a thread for a subtree while a budget allows (a
-  thread gives its share back when its half is built), and a node of 2^18 primitives or more
-  reduces its bounds and bins on several threads (`rangeBounds`, `rangeBins`: exact, so the tree is
-  the serial build's), as SAH's lopsided splits put a chain of large nodes on the critical path. Triangles use the **Woop watertight** test (JCGT 2013):
+  unrolled; `tEnter` pruning). The SAH sweep unions its bins' boxes, and a union is taken
+  axis by axis (`Aabb::expand`: lo with lo, hi with hi), so an empty box changes nothing --
+  through 0.474.0 it took the other box's corners as points, a union with an empty box was
+  the whole of space, and any node with an empty bin, most nodes of clustered geometry, fell
+  to the median split. The depth is bounded: `Bvh::MAX_DEPTH` 46, as every walk keeps a fixed
+  stack (`Bvh::BLAS_WALK_STACK` 48 for the device's BLAS walks, `WALK_STACK` 64 for the rest,
+  the device's arrays sized by them) and needs depth + 1 entries; the SAH sweep passes over a
+  plane whose larger side could not finish within the budget even balanced (`levelsNeeded`),
+  and with none left the median split stands in, so a tree SAH keeps within the budget builds
+  as it would without one, and `-bvhstats` reports the depth. The build forks a thread for a
+  subtree while a budget allows (a thread gives its share back when its half is built), and a
+  node of 2^18 primitives or more reduces its bounds and bins (`rangeBounds`, `rangeBins`, one
+  `binOf` with the partition) on helper threads taken from that budget, as SAH's lopsided splits
+  put a chain of large nodes on the critical path; the runs' results merged in order are the
+  plain loop's, which a build with no budget to spare runs -- a capped one (`FTRACE_BVH_THREADS`,
+  `maxThreads`) or the serial shadow build `-checkbvhparallel` and `FTRACE_BVH_VERIFY` compare
+  against. Triangles use the **Woop watertight** test (JCGT 2013):
   per-ray axis permutation + shear, then three scaled barycentric edge functions
   `U`/`V`/`W`. The watertight guarantee is that two triangles sharing an edge evaluate it
   from *bitwise identical operands in opposite order*, so their edge functions are exact
