@@ -355,16 +355,16 @@ Each names the section its line is in.
     what depends on time, where today a moving scene reaches it as one file a frame, whose unchanged
     parts it must find by hashing. loom stays the Python library for what a scene language should not do,
     and writes one file a shot. In order:
-    a. **`t` in field and pattern expressions** (RAIN-GYROID-4D's need):
-       - A variable `t`, the frame's time in seconds: a camera path's frame i at i over the path's `fps`
-         (else the scene's), a still camera's at 0 or at a CLI time. That flag cannot be `-time`, which is
-         the render's wall-clock budget.
-       - A sub-expression of `t` alone is folded to a constant once a frame, so a march step pays nothing
-         for it. On the GPU `t` is a per-launch constant.
-       - What is made from a field (its isosurface's near data, any lattice or majorant baked from it) is
-         remade in a frame when its expression reads `t`, and kept otherwise.
-       - A flyby's shared light side (mode M's one map, the A/B flight, mode J's realizations) is not
-         shared across frames when anything it reaches reads `t`, until stage d keys it by what moved.
+    a. **DONE (0.479.0): `t` in field and pattern expressions** (RAIN-GYROID-4D's need). `t`, the frame's
+       time in seconds, in an isosurface's `function`, patterns and the slots that take them, record
+       expressions and a medium's density/ior; a path's frame i at i / its fps (else the scene's), a still
+       at `-at <s>` (0 without). Each sub-expression of `t` alone is a time program, folded once a frame
+       (on the device by each VM, `kTimeFold`), so a frame renders byte for byte its literal twin
+       (`tools/check_ftsl_time.py`). A frame remakes what was made from what reads `t` (a Lipschitz
+       estimate, a medium's majorant and grid, emitter weights, enclosures) and keeps the rest; the light
+       side is not shared across times. Record-track drivers read the path's position as `progress`
+       (`t` there is refused, naming it). design.md "The frame's time `t`". What remains of 36: b-e below,
+       and RAIN-GYROID-4D (34), which can now be written.
     b. **`t` in every number**: transforms, material values, light power, the camera's values. A block is
        rebuilt in a frame only if it reads `t`: stage c by dependency, not by hashing.
     c. **loom's signal vocabulary as FTSL functions of `t`**: ramp, sine, noise, eased curves, with loom's

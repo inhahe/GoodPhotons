@@ -7462,7 +7462,9 @@ as the one at fault.
   halves its own future `keepProb`, which the depositor re-reads per call. Every beam
   therefore carries the reciprocal of its own inclusion probability, so the estimator stays
   unbiased at any thinning depth; `decimateTo` applies the same trick once more at the end
-  for the exact trim to `n`. The 2× headroom is what makes the banks still sum to ≥ `n`
+  for the exact trim to `n` -- keeping a beam by its index, so the device's download first sorts
+  the chords its atomic cursor appended into an order of their own contents (`canonicalOrder`,
+  0.479.1; before, each GPU run kept a different subset, GPU-M-BEAMS-NONDET). The 2× headroom is what makes the banks still sum to ≥ `n`
   after one halving each. Measured effect on `gallery_rain`: **7 634 → 751 419** beams.
   What the knob buys **changed in 0.201.0** along with the radius rule. While the radius was
   sized to hold `K`, fewer beams meant a *bigger* kernel, so `-beamcount` traded **sharpness**
@@ -12959,6 +12961,68 @@ each frame's own process (with the cache, under verification, and off), verifica
 same, and the flag's refusals. On gallery_rain the second frame of a `-serve` loads in 9.1 s against
 22-25 s (the BVH 0.5 s against 3.0, the near data 0.4 s against 9.4, the guides' parse taken), and the
 cache holds 911 MB.
+
+## The frame's time `t` (FTSL-TIME 36a, 0.479.0)
+
+A field or pattern expression may read `t`, the frame's time in seconds (FTSL.md §6.2), so one file
+describes a moving shot and one process renders it. What is built:
+
+- **Time programs.** `compilePatternExpr` takes a `PatTimeScope` where `t` is in scope (the loader's
+  `timeScope_`, passed at every site the render evaluates: an isosurface's `function`, a `pattern`, a
+  table-call or array-literal pattern, a material application's argument, a record's scalar stops and
+  drivers and `slot = <expr>` overrides, a medium's density and ior). After the shunting-yard it hoists
+  each MAXIMAL sub-expression of `t` alone -- leaves `t` and literals, any ops -- into a time program
+  (`hoistTime`, from the arity the compiler recorded per node: a table's is its dimensionality), hands it
+  to `Scene::addTimeProgram` (deduplicated, its value taken at once at `Scene::time`), and emits
+  `PatOp::TimeVal k` in its place (one that samples an `sdf` is refused: it is valued as it is
+  registered, before the sdfs are baked). So `VarT` appears only inside a time program, no program a renderer runs
+  per hit or per step reads it, and CSE (which runs after) sees one leaf. A scene that never reads `t`
+  compiles to exactly the programs it did.
+- **Values a frame.** `Scene::timeVals[k]` is program k's value at `Scene::time`: the host VM run over it
+  (`evalTimeProgram`, the scene's tables bound, `PatCtx::t` the time). They reach every host evaluator
+  through the tables it already binds: `PatTables::timeVals` (`Scene::patTables`) -> `patBindTables` ->
+  `PatCtx::tv`. On the device, `DPatEnvT` carries `time`, `tv` and `tvF`, and `buildUploadScene` runs
+  `kTimeFold` over the uploaded time programs -- through the fp64 VM into `tv`, the fp32 VM into `tvF` --
+  so each VM reads what it would itself compute for the sub-expression with the time written in as a
+  literal: the same ops on the same operands, in its own precision. That is the invariant
+  `tools/check_ftsl_time.py` holds every frame to: frame i renders byte for byte what the scene with `t`
+  replaced by the literal i/fps renders, on either device. The preview rasterizer uploads the host's
+  values (its one fp64 VM previews one time). A `TimeVal` with no table bound reads 0 -- only a site that
+  never bound its scene's tables, where `grid:` would read 0 too.
+- **A camera's time.** main.cpp's `camTimeOf`: a path frame's index in its path over the path's `fps`,
+  else the scene's (an error where a scene reading `t` has a path with neither); a still camera's
+  `-at` (pre-scanned before the load, which values every time program at the scene's time). Each
+  `RenderCam` / `MeterCam` carries it.
+- **A frame's scene.** `Scene::setTime(t)` re-evaluates the time programs; if no value changed bit for
+  bit, nothing else does. Otherwise `refreshTimeProducts` remakes, from the programs reading a changed
+  value only, what the load made from them -- an isosurface's estimated Lipschitz bound
+  (`Implicit::lipEstimated` and its probe box), a medium's estimated majorant
+  (`densityMaxEstimated`), an implicit bound's inside sign (`boundSignFromField`) and its majorant grid,
+  `finalizeEmitters` where an emitter's `emitPat` or a Glow's implicit reads `t` (its selection weight and
+  everything after), and `buildEnclosures` where a field moved -- each through the same function the
+  load uses (`Implicit::estimateLipschitz`, `Medium::estimateDensityMax`, `fieldInsideNegAtCentre`,
+  `buildMajorant`), so a frame's products are a load's at that time. Then it gives the scene a new
+  `generation`: every cache keyed on it -- a held device copy (`cudaSceneHoldFits`), the OptiX
+  acceleration build, a SkyView, the radiance cache's cell stacks, the volume cache (`vcstate::Key::gen`),
+  BatchCache (`sceneGen`) -- makes its product again. Notes said "once per scene" key on
+  `loadGeneration`, which a time change keeps. Kept as they are: the BVH and the near data (an
+  isosurface's box is its container), meshes, textures, everything else the load made; and the frame
+  cache's products (an include's parse, the BVH, near data, a glTF image) read no field. A camera starts
+  its walks in the solids around its eye at its time (`toCamTime`, `eyeStack`).
+- **Sharing.** The camera loop puts the scene at each camera's time before it renders (`toCamTime`), and
+  what is rendered once for several cameras serves only cameras at one time: `joinFlight` splits A/B
+  flights by time, `groupsM` cuts mode M's shared map into one group a time (a group of one folded back
+  by the existing rule), BatchCache's mode-J realizations drop with the generation, and the exposure
+  meter meters each frame at its time (its batched GPU map only for frames at one time). A scene that
+  reads no `t` shares exactly what it did. The `[time]` log lines say what reads `t`
+  (`Scene::timeReport`), what is remade, and that the light side is not shared across times (or, for a
+  flight reading none, that nothing is remade). `-savemap` / `-loadmap` over several times are refused.
+- **Record tracks.** A camera_curve record-track driver reads the path's position as `progress`
+  (`PatOp::VarProgress`, `PatCtx::progress`; `allowProgress`), which was `t` before; `t` there is a
+  compile error naming `progress`, so an old scene fails to load rather than render differently.
+- **Not yet** (TODO.md 36b-e): `t` in a number (transforms, powers, camera values); a sample's own `t`
+  under a shutter (every sample of a frame is at the frame's instant); keying the light side by what moved.
+  `t` is a frame constant, and a scene's products are remade whole, by what reads `t`, not by what moved.
 
 ## A dispersive film index, and titania (0.402.0)
 

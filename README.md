@@ -307,6 +307,11 @@ argument for standing a groom in a hall of polished objects.*
   record / insert / delete / steer control points, paint per-point speed and look
   direction, round-trip and revise an existing curve, then save a ready-to-render
   `camera_curve { … }` block. See [Camera animation](REFERENCE.md#camera-animation-camera_path-camera_orbit).
+- **Scenes that animate themselves** (0.479.0) — an isosurface field, a pattern or a fog's
+  density may read `t`, the frame's time in seconds, so one `.ftsl` describes a moving shot
+  and `-camera fly` renders it in one process, each frame exactly as the scene with its time
+  written in would render (`scenes/turning_gem.ftsl`). See
+  [Time in expressions](REFERENCE.md#time-in-expressions-t--at).
 - **Long-running renders** — time / noise / forever budgets, live ANSI preview,
   and checkpoint/resume.
 - **Loom animation toolkit** — a bundled Python toolkit for building scenes and

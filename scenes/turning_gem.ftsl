@@ -1,0 +1,37 @@
+scene { units meters  fps 24 }
+
+# FTSL-TIME (0.479.0): a scene that animates itself. The glass gyroid's field reads `t`, the
+# frame's time in seconds -- its lattice drifts (a phase that turns once every 6 s), one axis
+# wobbles and its threshold breathes -- and the floor's bands flow. `-camera fly` renders the
+# animated flyby in one process, frame i at i/24 s; the still `cam` renders at `-at <s>` (0
+# without it). See FTSL.md section 6.2 and REFERENCE.md "Time in expressions".
+#   ftrace -in scenes/turning_gem.ftsl -camera fly -mode M -window-min -keepwindow
+
+material "white" { type diffuse reflect 0.7 }
+material "red"   { type diffuse reflect rgb 0.7 0.12 0.1 }
+material "green" { type diffuse reflect rgb 0.12 0.6 0.15 }
+material "glass" { type dielectric ior glass:BK7 }
+pattern "flow"   { expr "0.5 + 0.5*sin(12*x + 2*pi*t/1.5)" }
+material "bands" { type mix  layer "white" 0.5  layer "red" 0.5  weight_map pattern:flow }
+
+quad { origin -1 0 -1  u 0 0 2  v 2 0 0  material bands }
+quad { origin -1 0 -1  u 2 0 0  v 0 1.6 0  material white }
+quad { origin -1 0 -1  u 0 1.6 0  v 0 0 2  material red }
+quad { origin 1 0 -1  u 0 0 2  v 0 1.6 0  material green }
+light area { origin -0.25 1.59 -0.25  u 0.5 0 0  v 0 0 0.5  normal 0 -1 0  spd preset:bb6500  power 40 }
+
+isosurface "gem" {
+    function { expr "sin(9*x + 2*pi*t/6)*cos(9*y) + sin(9*y)*cos(9*z + 0.7*sin(t)) + sin(9*z)*cos(9*x) - 0.3*cos(1.3*t)" }
+    contained_by { min -0.3 0.05 -0.3  max 0.3 0.65 0.3 }
+    material glass
+}
+
+camera_curve "fly" {
+    point -0.5 0.7 2.4
+    point 0 0.6 2.2
+    point 0.5 0.7 2.4
+    up 0 1 0  frames 144
+    look_at 0 0.35 0
+    film { res 480 360 }
+}
+camera "cam" { eye 0.2 0.6 2.3  look_at 0 0.35 0  up 0 1 0  fov_y 40  film { res 480 360 } }

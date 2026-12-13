@@ -184,7 +184,7 @@ scene { units meters  spectral 360 830 1 }
 | `units` | `meters`/`m`, `centimeters`/`cm`, `millimeters`/`mm`, `inches`/`in`, `feet`/`ft` | `meters` | all authored **lengths/positions** are scaled to internal metres at load time |
 | `spectral` | `<lo> <hi> <binWidth>` | `360 830 1` | only the **bin width** is applied; the engine range is fixed at 360–830 nm (a warning prints if `lo/hi` differ) |
 | `default_mode` | a mode letter (`A`/`B`/`C`/`D`/`U`/`M`/`R`/`W`/`P`/…) | *(none)* | the render mode used when nothing else picks one. Resolution order: `-mode` (CLI) → a camera's own `mode` → `default_mode` → built-in `B`. `W` is not a transport mode of its own — the loader rewrites it to `R` and switches on the deterministic Whitted estimators for the whole run (a CLI `-mode` still overrides it) |
-| `fps` | `<n>` | *(none)* | default playback rate for flyby animations, read by assembly tooling (e.g. `showcase_flyby.py` when `--fps` is omitted). Overridable per-flyby with `fps <n>` on the `camera_curve`/`camera_path`/`camera_orbit` block. Playback hint only — does not affect rendering |
+| `fps` | `<n>` | *(none)* | default frame rate for flyby animations, read by assembly tooling (e.g. `showcase_flyby.py` when `--fps` is omitted). Overridable per-flyby with `fps <n>` on the `camera_curve`/`camera_path`/`camera_orbit` block. It also times the frames for a scene that reads `t` (frame *i* at *i*/fps seconds, §6.2); in a scene that does not, it does not affect rendering |
 | `motion_interval` | `<a> <b>` (frames) | *(none)* | the span, in frames relative to the frame's own instant (0), over which every group's `motion` keys are spread evenly (§13.1). Must contain 0, with `b > a`: `-0.5 0.5` centres the keys on the frame, `0 1` starts them there. Required by any `motion` block |
 | `cavity_radius` | `<len>` | 2% of the scene's AABB diagonal | reach of the `cavity` pattern probe (§6.1). Enclosure has no intrinsic scale, so this *is* the look; the derived default is a starting point and prints a line saying so. Ignored unless some material reads `cavity` |
 | `cavity_samples` | `<n>` | `16` | probe rays per shading point for `cavity`. The direction set is deterministic, so this also caps the number of distinct values the variable can take |
@@ -545,7 +545,7 @@ film thickness, mix weight). Patterns are evaluated per hit.
 `nx ny nz` (surface normal), `r` (`|p|`), `u v` (surface texture coordinates — on
 meshes and on native primitives that declare a `uv` wrap, see §9), `curv` (mean
 curvature — see below), `cavity` (enclosure — see below), `fw` (shading footprint —
-see `fnoise` below). Constant `pi`.
+see `fnoise` below), `t` (the frame's time in seconds — §6.2). Constant `pi`.
 
 **Which side a pattern sees.** `x y z` is a point just outside the surface, on the side its
 geometric normal faces, whichever side the ray came from (so a pattern stepping exactly at
@@ -1207,7 +1207,7 @@ both reach every scalar **field** formula —
   going through `vdb:`;
 * a medium's `ior` program — `ior "1 + grid:n(x, y, z)"` — a measured refractive-index
   profile driving GRIN bending (§ media);
-* a `camera_curve` driver, so an authored table can steer a flyby: `fov_from lens.fov(grid:zoom(t))`.
+* a `camera_curve` driver, so an authored table can steer a flyby: `fov_from lens.fov(grid:zoom(progress))`.
 
 Unlike `tex:`, which needs a *surface* (a hit's `u`,`v`) and so stays a compile error at
 those sites, a table sample needs nothing but coordinates. Everything that consumes such a
@@ -1237,6 +1237,72 @@ The ~5 noise-/pattern-based entries (`f_noise3d`, `f_ridged_mf`, `f_hetero_mf`, 
 
 > **There is no `mod()` function** — use the `%` operator: `(floor(u*8)+floor(v*4)) % 2`.
 > Unknown identifiers are a hard error ("unknown identifier '…'").
+
+### 6.2 `t` — the frame's time (0.479.0)
+
+A scene file can describe a whole shot: an expression the render evaluates may read **`t`, the
+frame's time in seconds**, and ftrace renders each frame at its own `t`. A glass gyroid that
+turns, a pattern that flows, a fog that drifts — written once, in the file:
+
+```
+isosurface "gem" {
+    function { expr "sin(9*x + 2*pi*t/6)*cos(9*y) + sin(9*y)*cos(9*z + 0.7*sin(t)) + sin(9*z)*cos(9*x)" }
+    contained_by { min -0.3 0.05 -0.3  max 0.3 0.65 0.3 }
+    material glass
+}
+pattern "flow" { expr "0.5 + 0.5*sin(12*x + 2*pi*t/1.5)" }
+medium { sigma_s 1.2  bounds { min -1 0.6 -1  max 1 1.4 1 }  density "0.2 + 0.8*saturate(0.5 + 0.5*sin(7*x + 3*t))" }
+```
+
+**A frame's time.** A camera path's (`camera_path`, `camera_orbit`, `camera_curve`) frame *i*
+is at **`t = i / fps`**, the path's own `fps`, else the scene's (`scene { fps 30 }`). That is
+the frame's place in its path, whichever frames a run renders: `-camera fly` renders `fly007`
+at the same `t` as `-camera fly007` alone, or `-camera fly -frames 7 7`. A scene that reads `t`
+and has a path with no fps anywhere is an error — nothing says when its frames are. A **still**
+camera is at `t = 0`, or at the command line's **`-at <seconds>`** (not `-time`, which is the
+render's wall-clock budget). `-at` times the stills only.
+
+**Where `t` is in scope** — every expression the render evaluates, at a hit, a march step or a
+point in a volume:
+
+| site | `t` |
+|---|---|
+| an isosurface's `function { expr }` (§10.1) | yes |
+| a `pattern` block's `expr`, and the material slots that take one (`roughness pattern:…`, `weight_map`, `emit_map`, an inline array literal's coordinate, …) | yes |
+| a record's scalar stops, a `from REC(driver)` driver, a `slot = <expr>` override (§7.5) | yes |
+| a material application's argument, `gold(u=0.2*t)` (§7.6) | yes |
+| a medium's `density` and `ior` (§12) | yes |
+| a number in a block — a transform, a light's power, a camera's values | not yet (FTSL-TIME 36b) |
+| a procedural `texture { rgb … }` (baked once, at load), an `upsample` body, a record ref at a constant value site (`palette.fov[2]`) | no: evaluated once, while the scene loads |
+| a `camera_curve` record-track driver | no: it reads the path's position `progress` (§15.3) |
+
+Out of scope, `t` is an error that says so. A record whose stops read `t` is not a constant, so a
+constant site that would sample it refuses it as it refuses one whose stops read `u`.
+
+**What it costs.** Each sub-expression of `t` alone — `2*pi*t/6`, `0.7*sin(t)`, `0.3*cos(1.3*t)`
+above — is evaluated **once a frame** and stands in the program as that frame's value (on the GPU,
+a launch constant), so a march step pays one load for it however long it is. A scene that reads
+no `t` compiles to exactly what it did before and renders bit for bit as before.
+
+**A frame renders exactly as its time written in.** Frame *i* of the gyroid above renders the same
+image, byte for byte in its HDR output, as the scene with `t` replaced by the literal *i/fps* — on
+the CPU and the GPU, in every mode (`tools/check_ftsl_time.py`; on the GPU, modes M and J only to
+their atomic sums' last bits, as any two renders there). Each sub-expression is evaluated by the
+same arithmetic, in the same precision, that would evaluate the literal.
+
+**What is remade a frame.** Whatever the load makes from a field or pattern that reads `t` is made
+again at each frame's time, and everything else is kept: an isosurface's Lipschitz bound where no
+`max_gradient` is given (give one that holds at every `t` and nothing is estimated), a medium's
+majorant (where no `density_max` is given), its majorant grid and an implicit bound's inside
+sign, and the selection weight of a light whose `emit_map` pattern, or whose glowing field,
+reads `t`. A sub-expression whose value has not changed since the last frame changes nothing.
+Anything rendered once for several cameras — mode M's photon map, a mode-A/B shared flight, mode
+J's light-side realizations — serves only cameras at one time: a flyby of a scene that reads `t`
+builds one per frame, and the log says so (`[time] …`).
+
+**loom's `t`.** loom's shots have a `t` of their own, a loop's phase in [0, 1), which loom bakes
+into the numbers of the file it writes a frame; it writes no `t` into FTSL, so nothing changes
+for it.
 
 ---
 
@@ -2723,8 +2789,10 @@ raw field (not necessarily a true distance), so a `function` leaf needs `contain
 and a Lipschitz bound (`max_gradient`, see §10.3).
 
 - **Variables (live in a field expression):** `x y z` (leaf-local position, after any
-  `translate`/`rotate`/`scale`), `r` = `sqrt(x²+y²+z²)`, and the constant `pi`. The
-  other pattern variables (`f`, the normal `nx ny nz`, and UV `u v`) are meaningless
+  `translate`/`rotate`/`scale`), `r` = `sqrt(x²+y²+z²)`, `t` (the frame's time in
+  seconds, §6.2 — a field that reads it moves; its Lipschitz bound is estimated again at
+  each frame's time unless `max_gradient` bounds it at every `t`), and the constant `pi`.
+  The other pattern variables (`f`, the normal `nx ny nz`, and UV `u v`) are meaningless
   when *defining* a surface and read `0`.
 - **Functions:** `abs sqrt sin cos tan exp log floor fract sign saturate` (1 arg);
   `min max pow atan2 step` (2 args); `clamp mix smoothstep noise` (3 args). `noise` is
@@ -3145,7 +3213,9 @@ medium {
   multiplies `sigma_t` (and hence both `sigma_a` and `sigma_s`) at each point. Uses
   the same infix expression language as isosurface `function` fields and `pattern`
   leaves (§6.1 / §10.1): variables `x y z` (world position, metres), `r` (distance
-  from the world origin), and the constant `pi` are live; `f`, the normals, and `u v`
+  from the world origin), `t` (the frame's time in seconds, §6.2: a fog that drifts or
+  breathes; its estimated majorant and majorant grid are made again at each frame's time),
+  and the constant `pi` are live; `f`, the normals, and `u v`
   read 0. A smooth radial falloff like the example above gives a blob whose edge fades
   gradually rather than a hard surface. Albedo stays spatially constant (density scales
   absorption and scattering together), so only the *amount* of fog varies in space,
@@ -3513,7 +3583,9 @@ The eye rides a **Catmull-Rom spline** that passes through every `point` control
   through that stretch; low density = fast. This is the camera's "speed" curve.
   (The `<name>_at` lens/orientation tracks further down run on a *different* clock — the
   frame timeline `i/N` — because by the time frames exist the density has already placed
-  them.)
+  them.) Every `_at <t>` key's `<t>` in this section is such a **position in [0,1] on the
+  path** — the value a record track's driver reads as `progress` — not the scene time `t` in
+  seconds that expressions read (§6.2).
 
 **Orientation** (`look …`):
 
@@ -3582,20 +3654,27 @@ to the moving path); under `world` it is a plain world-space direction. Omitting
 byte-for-byte.
 
 **Animated camera scalars.** `fov`, `roll`, `zoom`, `fstop` and `focus` may vary along
-the flyby as a function of the normalized timeline `t ∈ [0,1]` (`t=0` at the first
-frame, `t=1` at the last). Two mechanisms, both keyed on `t`:
+the flyby as a function of the path's position **`progress` ∈ [0,1]** (0 at the first
+frame, 1 at the last). Two mechanisms, both keyed on it:
 
-- **Keyframe track — `<scalar>_at <t> <value>`** (repeatable): piecewise-linear
-  interpolation between keyframes, e.g. `fov_at 0 60   fov_at 1 30` sweeps the field of
-  view 60°→30° across the flyby. Also `roll_at`, `zoom_at`, `fstop_at`, `focus_at`.
+- **Keyframe track — `<scalar>_at <p> <value>`** (repeatable): piecewise-linear
+  interpolation between keyframes at positions `p`, e.g. `fov_at 0 60   fov_at 1 30` sweeps
+  the field of view 60°→30° across the flyby. Also `roll_at`, `zoom_at`, `fstop_at`, `focus_at`.
 - **Record track — `<scalar>_from RECORD.channel[(driver)]`**: drive the scalar from a
   parametric [`record`](#75-record--parametric-slot-luts) channel (records-as-keyframe-
-  tracks). The channel is sampled at the driver, which defaults to the raw timeline `t`
-  and may be any expression **in `t`** — e.g. `fov_from zoom.fov` (linear over `t`) or
-  `fov_from zoom.fov(t*t)` (ease-in). The record's own `interp` (nearest/linear/smooth)
-  controls the curve shape, so `smooth` gives eased motion for free. The record's stops
-  must be constant (no per-hit surface variables), and the driver may reference **only**
-  `t` — surface variables like `u`/`x`/`noise` are out of scope here and error.
+  tracks). The channel is sampled at the driver, which defaults to the bare `progress`
+  and may be any expression **in `progress`** — e.g. `fov_from zoom.fov` (linear over the
+  path) or `fov_from zoom.fov(progress*progress)` (ease-in). The record's own `interp`
+  (nearest/linear/smooth) controls the curve shape, so `smooth` gives eased motion for free.
+  The record's stops must be constant (no per-hit surface variables, no `t`), and the driver
+  may reference **only** `progress` — surface variables like `u`/`x`/`noise` are out of
+  scope here and error.
+
+  **`t` is not the position (0.479.0).** Until 0.479.0 the driver spelled this position `t`.
+  `t` is now the frame's time in seconds everywhere (§6.2), which a camera scalar does not read
+  yet, so a driver that says `t` is refused with a message naming `progress` — an old
+  `zoom.fov(t*t)` is `zoom.fov(progress*progress)`, and renders exactly as it did. A driver left
+  at its default (`fov_from zoom.fov`) never said `t` and is unchanged.
 
 Precedence per scalar: a `_from` record track wins over an `_at` keyframe track, which
 wins over the authored base constant (`fov_y`, `roll`, etc.). A linear record track is

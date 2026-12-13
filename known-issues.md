@@ -85,6 +85,44 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-13, 0.479.0): TIME-GEN-COARSE — a frame of a scene reading `t` remakes products that read no `t`
+
+FTSL-TIME 36a remakes what a field or pattern reading `t` made (Scene::refreshTimeProducts) and keeps
+the rest of the Scene, but a frame whose time programs changed gives the scene a new `generation`
+(Scene::setTime), so every cache keyed on it is made again too, whether or not it reads `t`: the OptiX
+acceleration structures (`optixrender::traversable` -- AABBs only, an isosurface's is its container),
+the aimed sun's targets (`prepareSunAim`, bounds only), a held device copy (the whole upload, not just
+the time fold, the changed implicits' Lipschitz bounds and media), the radiance cache's cell stacks, a
+SkyView. Correct and conservative, so a cache added later is right for a moving scene without a thought,
+but a 1208-frame gallery_rain flyby rebuilds them 1208 times. The proper fix is ANIM-UNIFY stage c / FTSL-TIME
+36b's dependency tracking: a product keyed by the time programs (or blocks) it reads, the generation
+renewed only for what changed. Needs that stage (TODO.md 33c, 36b).
+
+## OPEN (2026-12-13, 0.479.0): TIME-PREVIEW — the raster preview shows a scene reading `t` at one time
+
+`-raster` / `-explore` (and the loom viewer's reloads) preview a scene at `-at`'s time (0 without it), even
+a camera path's frame, whose render is at i / fps; the preview polygonises its isosurfaces once
+(raster.h, `isomesh::marchImplicit`) and the GPU raster reads the host's time-program values (its one
+fp64 VM; render_cuda.cu folds on the device for the renders' exactness, the preview needs none). The fix:
+put the scene at each previewed camera's time (`Scene::setTime`, as main.cpp's `toCamTime` does for
+renders) and polygonise again where an implicit reads a changed value; `-explore`'s timeline scrubbing a
+path should set `t` with the frame. Deferred from 36a (whose scope is the renders); small, and wanted
+before RAIN-GYROID-4D is previewed in the fly viewer.
+
+## DONE (2026-12-13, 0.479.1; found by tools/check_ftsl_time.py): GPU-M-BEAMS-NONDET — GPU mode M with `-beams` was not deterministic
+
+Two renders of one scene with one seed, `-mode M -n 200000 -spp 2 -device gpu -beams` (check_ftsl_time's
+pattern-and-fog scene, 64x48), differed in some 1400 of 3072 pixels, by up to 0.2-1.1 of a pixel's value
+(the image's mean absolute difference about 0.3 % of its mean); 0.478.0 did the same, so it predated
+FTSL-TIME. CPU mode M with `-beams` was bit-identical run to run, and GPU mode M without beams differed
+only in its atomic deposits' last bits. Cause: the device deposit appends its chords through an atomic
+cursor, so their order changes from run to run, and `BeamMap::decimateTo` -- the trim to `-beamcount`
+-- keeps a beam by its index in an RNG stream, so each run kept a different subset of the same photons'
+chords. Fix: the download sorts the chords into an order of their own contents (`canonicalOrder`,
+photonbeams.h: lexicographic on the bits of every field a deposit sets) before the trim. Two runs now
+differ by 5e-6 of a pixel at most, the atomic sums' last bits, inside check_bitid's 1e-4 GPU mode-M floor
+(check_ftsl_time holds the case to it).
+
 ## DONE (2026-12-13, 0.478.0): REVIEW-B18 — what the Opus and Fable (xhigh) reviews of 2b02c41..0634a93 (the simplified develop record) found
 
 The reviews (`scraps/_review_batch18_opus.txt`, 14 findings, `_fable.txt`, 13; many the same) and the user's
