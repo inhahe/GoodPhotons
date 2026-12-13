@@ -38,21 +38,21 @@ using PN = gpda_tok::ParseNode;
 // ---- ParseNode navigation helpers ----------------------------------------
 
 inline const PN* child(const PN* n, const char* name) {
-    for (const auto& c : n->children)
+    for (const auto& c : n->kids())
         if (c->name == name) return c.get();
     return nullptr;
 }
 
 inline std::vector<const PN*> children(const PN* n, const char* name) {
     std::vector<const PN*> out;
-    for (const auto& c : n->children)
+    for (const auto& c : n->kids())
         if (c->name == name) out.push_back(c.get());
     return out;
 }
 
 // The single terminal leaf under a wrapper rule (val_head / cont / rhs / ...).
 inline const PN* leaf_of(const PN* wrapper) {
-    return wrapper->children.empty() ? wrapper : wrapper->children[0].get();
+    return wrapper->kids().empty() ? wrapper : wrapper->kids()[0].get();
 }
 
 // ftrace's tokenizer strips the quotes off strings; the grammar keeps them.
@@ -67,9 +67,9 @@ inline std::string unquote(const std::string& type, const std::string& value) {
 // that decision for both front ends. `node` is a `selector` or a `sub_array`.
 inline std::vector<ftsl::BrItem> bracket_items(const PN* node) {
     std::vector<ftsl::BrItem> out;
-    for (const auto& c : node->children) {
+    for (const auto& c : node->kids()) {
         if (c->name == "sel_item") {
-            for (const auto& g : c->children) {
+            for (const auto& g : c->kids()) {
                 if (g->name == "sub_array") {
                     ftsl::BrItem it; it.isGroup = true; it.items = bracket_items(g.get());
                     out.push_back(std::move(it));
@@ -95,11 +95,11 @@ inline std::vector<ftsl::BrItem> bracket_items(const PN* node) {
 // The markers can't be confused with content: `[` and `]` are excluded from the
 // character class of every terminal, so no real word is ever spelled either way.
 inline void flatten_stop_words(const PN* node, std::vector<std::string>& out) {
-    for (const auto& c : node->children) {
+    for (const auto& c : node->kids()) {
         if (c->name == "stop_item") {
             flatten_stop_words(c.get(), out);
         } else if (c->name == "stop_word") {
-            const PN* g = c->children.empty() ? nullptr : c->children[0].get();
+            const PN* g = c->kids().empty() ? nullptr : c->kids()[0].get();
             if (g && g->name == "stop_group") {
                 out.push_back("[");
                 flatten_stop_words(g, out);
@@ -133,8 +133,8 @@ ftsl::Block reduce_top_block(const PN* top_block);
 
 inline ftsl::Value reduce_value(const PN* value_node, const std::string& key) {
     ftsl::Value v;
-    if (value_node->children.empty()) return v;
-    const PN* c = value_node->children[0].get();   // override_val | normal_val
+    if (value_node->kids().empty()) return v;
+    const PN* c = value_node->kids()[0].get();   // override_val | normal_val
 
     if (c->name == "override_val") {                // '=' rhs? selector?
         v.words.push_back("=");
@@ -203,7 +203,7 @@ inline void reduce_brace_body(const PN* brace_body, ftsl::Block& b) {
 // ---- top-level block ------------------------------------------------------
 
 inline ftsl::Block reduce_top_block(const PN* top_block) {
-    const PN* alt = top_block->children[0].get();
+    const PN* alt = top_block->kids()[0].get();
     const std::string& k = alt->name;
     ftsl::Block b;
 

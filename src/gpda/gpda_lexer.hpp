@@ -104,6 +104,65 @@ inline bool escape_class(char c, ByteSet& out) {
     return true;
 }
 
+// An escape `\e`'s byte set: a shorthand class (\d \w \s, negated by capitals) or a character escape. False for
+// anything else (an anchor, a backreference, an escape not modelled).
+inline bool escape_set(char e, ByteSet& out) {
+    if (escape_class(e, out)) return true;
+    const int ch = escape_char(e);
+    if (ch < 0) return false;
+    out.reset();
+    out.set((unsigned char)ch);
+    return true;
+}
+
+// The bracket class at p[i] (i at its '['): its byte set into `out`, i past its ']'. Ranges, escapes, and `^`
+// negation. False -- the pattern then not modelled -- for what ECMAScript reads otherwise than this would: a ']'
+// first in the class (to ECMAScript an empty class, not a literal), a '[' inside one (POSIX `[:name:]`, `[.x.]`,
+// `[=x=]`), a range bounded by a class escape, a range backwards, an unterminated class. FirstSet and Program
+// read classes alike through this.
+inline bool parse_class(const std::string& p, std::size_t& i, ByteSet& out) {
+    ++i;                                       // '['
+    bool negate = false;
+    if (i < p.size() && p[i] == '^') { negate = true; ++i; }
+    if (i < p.size() && p[i] == ']') return false;
+    ByteSet s;
+    while (i < p.size() && p[i] != ']') {
+        if (p[i] == '[') return false;
+        int lo;
+        if (p[i] == '\\') {
+            if (++i >= p.size()) return false;
+            const char e = p[i++];
+            ByteSet cls;
+            if (escape_class(e, cls)) { s |= cls; continue; }
+            lo = escape_char(e);
+            if (lo < 0) return false;
+        } else {
+            lo = (unsigned char)p[i++];
+        }
+        if (i + 1 < p.size() && p[i] == '-' && p[i + 1] != ']') {   // a range
+            ++i;
+            int hi;
+            if (p[i] == '\\') {
+                if (++i >= p.size()) return false;
+                hi = escape_char(p[i++]);
+                if (hi < 0) return false;
+            } else {
+                if (p[i] == '[') return false;
+                hi = (unsigned char)p[i++];
+            }
+            if (hi < lo) return false;
+            set_range(s, (unsigned char)lo, (unsigned char)hi);
+        } else {
+            s.set((unsigned char)lo);
+        }
+    }
+    if (i >= p.size()) return false;           // unterminated
+    ++i;                                       // ']'
+    if (negate) s.flip();
+    out = s;
+    return true;
+}
+
 // Recursive-descent first-set analyser over the ECMAScript subset that .epeg
 // lex patterns use: alternation, concatenation, groups, char classes, `.`,
 // escapes, literals, and the ?/*/+ quantifiers.
@@ -210,7 +269,7 @@ private:
             out = s;
             return true;
         }
-        if (c == '[') return charclass(out);
+        if (c == '[') return parse_class(p_, i_, out);
         if (c == '.') {
             ++i_;
             out.set();
@@ -220,68 +279,15 @@ private:
         if (c == '\\') {
             ++i_;
             if (eof()) return false;
-            char e = p_[i_++];
-            ByteSet cls;
-            if (escape_class(e, cls)) { out = cls; return true; }
-            int ch = escape_char(e);
-            if (ch < 0) return false;    // anchor or unmodelled escape
-            out.reset();
-            out.set((unsigned char)ch);
-            return true;
+            return escape_set(p_[i_++], out);   // anchors and unmodelled escapes refused
         }
         // Anchors and quantifier-position metacharacters have no first-set
         // meaning here; refuse rather than mis-model them.
         if (c == '^' || c == '$' || c == '*' || c == '+' || c == '?' ||
-            c == '{' || c == '}' || c == ')') return false;
+            c == '{' || c == '}' || c == ')' || c == ']') return false;
         ++i_;
         out.reset();
         out.set((unsigned char)c);
-        return true;
-    }
-
-    // [...] / [^...], with ranges and escapes.
-    bool charclass(ByteSet& out) {
-        ++i_;                                  // '['
-        bool negate = false;
-        if (!eof() && peek() == '^') { negate = true; ++i_; }
-        ByteSet s;
-        bool first = true;
-        while (!eof() && (peek() != ']' || first)) {
-            first = false;
-            int lo;
-            if (peek() == '\\') {
-                ++i_;
-                if (eof()) return false;
-                char e = p_[i_++];
-                ByteSet cls;
-                if (escape_class(e, cls)) { s |= cls; continue; }
-                lo = escape_char(e);
-                if (lo < 0) return false;
-            } else {
-                lo = (unsigned char)p_[i_++];
-            }
-            // range?
-            if (i_ + 1 < p_.size() && p_[i_] == '-' && p_[i_ + 1] != ']') {
-                ++i_;
-                int hi;
-                if (peek() == '\\') {
-                    ++i_;
-                    if (eof()) return false;
-                    hi = escape_char(p_[i_++]);
-                    if (hi < 0) return false;
-                } else {
-                    hi = (unsigned char)p_[i_++];
-                }
-                if (hi < lo) return false;
-                set_range(s, (unsigned char)lo, (unsigned char)hi);
-            } else {
-                s.set((unsigned char)lo);
-            }
-        }
-        if (eof()) return false;               // unterminated class
-        ++i_;                                  // ']'
-        if (negate) s.flip();
-        out = s;
         return true;
     }
 };
@@ -312,27 +318,28 @@ inline bool literal_pattern(const std::string& p, std::string& out) {
 // alternation's left branch first, a greedy quantifier's next iteration before its exit, a lazy one's exit
 // first -- so the first match it reaches is the one std::regex_search(match_continuous) returns, at a few
 // nanoseconds a byte where std::regex costs a microsecond a call. It models the subset FirstSet does, less
-// `.` (which line terminators it excludes differs between engines) and less a loop whose body can match
-// nothing (ECMAScript ends such an iteration by a rule of its own): `compile` refuses anything else, and the
-// rule keeps std::regex. A match that takes more than kStepBudget steps (a pathological backtrack) is left to
-// std::regex too (`matchAt` returns Budget).
+// `.` (which line terminators it excludes differs between engines) and less a quantifier over a body that can
+// match nothing (ECMAScript fails such an iteration by a rule of its own, for `?` as for `*` and `+`): `compile`
+// refuses anything else, and the rule keeps std::regex. A match that takes more than kStepBudget steps (a
+// pathological backtrack) is left to std::regex too (`matchAt` returns Budget).
 class Program {
 public:
     enum class Result { NoMatch, Match, Budget };
+    struct Frame { std::uint32_t pc; const char* at; };   // a backtrack point: where to resume, and from where
 
     static bool compile(const std::string& p, Program& out) {
         Program prog;
         Compiler c{p, prog};
-        if (!c.alt() || c.i != p.size()) return false;
+        bool nullable = false;
+        if (!c.alt(nullable) || c.i != p.size()) return false;
         prog.code_.push_back({Op::Match, 0, 0});
         out = std::move(prog);
         return true;
     }
 
-    // The length of the match anchored at `s` (the text running to `end`), in `len`.
-    Result matchAt(const char* s, const char* end, std::size_t& len) const {
-        struct Frame { std::uint32_t pc; const char* at; };
-        thread_local std::vector<Frame> stack;   // the backtrack stack, kept from call to call on each thread
+    // The length of the match anchored at `s` (the text running to `end`), in `len`. `stack`: the caller's
+    // scratch for the backtrack points, kept from call to call (a lexer's, for the length of its text).
+    Result matchAt(const char* s, const char* end, std::size_t& len, std::vector<Frame>& stack) const {
         stack.clear();
         std::uint32_t pc = 0;
         const char* at = s;
@@ -386,14 +393,17 @@ private:
             return here() - 1;
         }
 
-        // alt := seq ('|' seq)*: Split(left, right); left; Jmp end; right ...
-        bool alt() {
+        // alt := seq ('|' seq)*: Split(left, right); left; Jmp end; right ... `nullable`: whether some branch can
+        // match nothing.
+        bool alt(bool& nullable) {
+            nullable = false;
             std::vector<std::uint32_t> jumps;
             for (;;) {
                 const std::uint32_t split = emit(Op::Split);
                 prog.code_[split].a = here();
-                bool nullable = false;
-                if (!seq(nullable)) return false;
+                bool n = false;
+                if (!seq(n)) return false;
+                nullable = nullable || n;
                 if (!eof() && p[i] == '|') {
                     ++i;
                     jumps.push_back(emit(Op::Jmp));
@@ -428,7 +438,7 @@ private:
             ++i;
             const bool lazy = !eof() && p[i] == '?';
             if (lazy) ++i;
-            if (q != '?' && elemNullable) return false;   // a loop whose body can match nothing
+            if (elemNullable) return false;   // a quantifier over a body that can match nothing
             // The element's code, lifted out, to be re-emitted inside the quantifier's frame.
             std::vector<Inst> body(prog.code_.begin() + start, prog.code_.end());
             prog.code_.resize(start);
@@ -482,85 +492,22 @@ private:
                     if (p[i + 1] != ':') return false;   // lookaround
                     i += 2;
                 }
-                // A group's own nullability, for the quantifier after it.
-                const std::size_t mark = i;
-                if (!alt()) return false;
+                if (!alt(nullable)) return false;        // the group's nullability, for a quantifier after it
                 if (eof() || p[i] != ')') return false;
                 ++i;
-                nullable = groupNullable(mark, i - 1);
                 return true;
             }
-            if (c == '[') {
-                ByteSet s;
-                if (!charclass(s)) return false;
-                return set(s);
-            }
+            ByteSet s;
+            if (c == '[') return parse_class(p, i, s) && set(s);
             if (c == '\\') {
                 ++i;
                 if (eof()) return false;
-                const char e = p[i++];
-                ByteSet cls;
-                if (escape_class(e, cls)) return set(cls);
-                const int ch = escape_char(e);
-                if (ch < 0) return false;
-                ByteSet s;
-                s.set((unsigned char)ch);
-                return set(s);
+                return escape_set(p[i++], s) && set(s);
             }
-            if (std::strchr("^$*+?{}).|", c) != nullptr) return false;   // `.` too: see the class comment
+            if (std::strchr("^$*+?{}).|]", c) != nullptr) return false;   // `.` too: see the class comment
             ++i;
-            ByteSet s;
             s.set((unsigned char)c);
             return set(s);
-        }
-        // Whether the group p[a, b) can match the empty string: FirstSet's analysis of it, which refuses a
-        // nullable pattern -- so a group it cannot analyse counts as nullable, and a loop over it is refused.
-        bool groupNullable(std::size_t a, std::size_t b) const {
-            ByteSet unused;
-            return !FirstSet::analyse(p.substr(a, b - a), unused);
-        }
-        bool charclass(ByteSet& out) {
-            ++i;
-            bool negate = false;
-            if (!eof() && p[i] == '^') { negate = true; ++i; }
-            ByteSet s;
-            bool first = true;
-            while (!eof() && (p[i] != ']' || first)) {
-                first = false;
-                int lo;
-                if (p[i] == '\\') {
-                    ++i;
-                    if (eof()) return false;
-                    const char e = p[i++];
-                    ByteSet cls;
-                    if (escape_class(e, cls)) { s |= cls; continue; }
-                    lo = escape_char(e);
-                    if (lo < 0) return false;
-                } else {
-                    lo = (unsigned char)p[i++];
-                }
-                if (i + 1 < p.size() && p[i] == '-' && p[i + 1] != ']') {
-                    ++i;
-                    int hi;
-                    if (p[i] == '\\') {
-                        ++i;
-                        if (eof()) return false;
-                        hi = escape_char(p[i++]);
-                        if (hi < 0) return false;
-                    } else {
-                        hi = (unsigned char)p[i++];
-                    }
-                    if (hi < lo) return false;
-                    set_range(s, (unsigned char)lo, (unsigned char)hi);
-                } else {
-                    s.set((unsigned char)lo);
-                }
-            }
-            if (eof()) return false;
-            ++i;
-            if (negate) s.flip();
-            out = s;
-            return true;
         }
     };
 };
@@ -599,6 +546,7 @@ public:
         const auto begin = text.cbegin();
         const auto end = text.cend();
         std::smatch m;
+        std::vector<detail::Program::Frame> stack;   // the machine's backtrack points, kept from token to token
         while (pos < text.size()) {
             const unsigned char cur = (unsigned char)text[pos];
             const std::string* best_name = nullptr;
@@ -615,7 +563,7 @@ public:
                     len = c.literal.size();
                 } else {
                     using R = detail::Program::Result;
-                    const R r = c.has_prog ? c.prog.matchAt(text.data() + pos, text.data() + text.size(), len)
+                    const R r = c.has_prog ? c.prog.matchAt(text.data() + pos, text.data() + text.size(), len, stack)
                                            : R::Budget;
                     if (r == R::NoMatch) continue;
                     if (r == R::Budget) {   // no program, or one past its step budget: std::regex
@@ -670,14 +618,34 @@ private:
 // of the bytes the patterns care about. Each must match where std::regex matches, as far, and fail where it
 // fails. Prints what it found; true when all agree.
 inline bool lexerSelfTest(const std::vector<LexRule>& rules) {
+    bool ok = true;
+    // Every rule the lexer would run on the machine must compile: one that did not would fall back to std::regex
+    // without a word.
     std::vector<std::string> pats;
-    for (const LexRule& r : rules) pats.push_back(r.pattern);
+    for (const LexRule& r : rules) {
+        std::string lit;
+        if (detail::literal_pattern(r.pattern, lit)) continue;   // a string compare, not the machine
+        detail::Program prog;
+        if (!detail::Program::compile(r.pattern, prog)) {
+            std::printf("[checklexer] FAIL -- rule %s does not compile, and would run on std::regex: /%s/\n",
+                        r.name.c_str(), r.pattern.c_str());
+            ok = false;
+        }
+        pats.push_back(r.pattern);
+    }
+    const std::size_t ruleCount = pats.size();
     for (const char* p : {"a|ab", "(?:a|ab)c", "a*?b", "a+?", "(?:ab|a)(?:bc|c)", "x(?:y|yz)?z", "(?:a|b)*?c",
                           "[0-9]+\\.?[0-9]*", "(?:aa|a)+b", "(?:a|aa)*a", "b(?:a+?)?", "[^a-c]+|a"})
         pats.push_back(p);
     const std::string alphabet = " \t\r\n#/\"(){}[]=+-.eE019abcxyz_\xC3";   // and a byte of UTF-8 past ASCII
+    // Fragments whose runs nest parentheses, as random bytes almost never do, for PARENWORD's and WORD's inner
+    // branches.
+    const char* const fragments[] = {"(", ")", "((", "))", "(a)", "(a b)", "((a) b)", "(((a)))", "x", "1.5e3", " ",
+                                     "=", "#", "\"", "[", "]", "{", "a(b(c d)e)f"};
+    const std::size_t nFrag = sizeof fragments / sizeof fragments[0];
     std::uint64_t st = 0x9E3779B97F4A7C15ull;
     const auto rnd = [&st]() { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
+    std::vector<detail::Program::Frame> stack;
     int compiled = 0, failures = 0;
     long long cases = 0, budget = 0;
     for (const std::string& p : pats) {
@@ -685,14 +653,19 @@ inline bool lexerSelfTest(const std::vector<LexRule>& rules) {
         if (!detail::Program::compile(p, prog)) continue;
         ++compiled;
         const std::regex re(p, std::regex::ECMAScript);
-        for (int k = 0; k < 20000; ++k) {
+        for (int k = 0; k < 40000; ++k) {
             std::string s;
-            const int n = (int)(rnd() % 25);
-            for (int j = 0; j < n; ++j) s.push_back(alphabet[rnd() % alphabet.size()]);
+            if (k % 2 == 0) {
+                const int n = (int)(rnd() % 25);
+                for (int j = 0; j < n; ++j) s.push_back(alphabet[rnd() % alphabet.size()]);
+            } else {
+                const int n = (int)(rnd() % 8);
+                for (int j = 0; j < n; ++j) s += fragments[rnd() % nFrag];
+            }
             std::smatch m;
             const bool want = std::regex_search(s.cbegin(), s.cend(), m, re, std::regex_constants::match_continuous);
             std::size_t len = 0;
-            const detail::Program::Result r = prog.matchAt(s.data(), s.data() + s.size(), len);
+            const detail::Program::Result r = prog.matchAt(s.data(), s.data() + s.size(), len, stack);
             ++cases;
             if (r == detail::Program::Result::Budget) { ++budget; continue; }
             const bool got = r == detail::Program::Result::Match;
@@ -704,12 +677,19 @@ inline bool lexerSelfTest(const std::vector<LexRule>& rules) {
             }
         }
     }
-    std::printf("[checklexer] %d pattern(s) compiled of %zu, %lld cases, %lld past the step budget, %d differing\n",
-                compiled, pats.size(), cases, budget, failures);
-    if (failures || budget || compiled < (int)rules.size() / 2) {
-        if (!failures) std::printf("[checklexer] FAIL -- too few patterns compiled, or a match ran past the budget\n");
-        return false;
+    // What the machine must leave to std::regex: classes ECMAScript reads otherwise than a POSIX reading would, a
+    // quantifier over a body that can match nothing, and what it does not model.
+    for (const char* p : {"[]a]", "[^]a]", "[[:alpha:]]+", "(?:|a)?", "(?:a*?)?", "(?:b?|a)+", "a{2}", ".", "^a"}) {
+        detail::Program prog;
+        if (detail::Program::compile(p, prog)) {
+            std::printf("[checklexer] FAIL -- /%s/ compiles, which the machine must leave to std::regex\n", p);
+            ok = false;
+        }
     }
+    std::printf("[checklexer] %zu non-literal rule(s), %d pattern(s) compiled of %zu, %lld cases, %lld past the step "
+                "budget, %d differing\n", ruleCount, compiled, pats.size(), cases, budget, failures);
+    if (failures || budget) ok = false;
+    if (!ok) return false;
     std::printf("[checklexer] PASS\n");
     return true;
 }

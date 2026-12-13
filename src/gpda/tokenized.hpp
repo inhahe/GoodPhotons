@@ -333,6 +333,13 @@ struct ParseNode : gpda_pool::Refcounted<ParseNode> {
     // tree parse() returns is materialized; nothing reads `children` before.
     gpda_pool::IntrusivePtr<PList<gpda_pool::IntrusivePtr<ParseNode>>> pending;
 
+    // `children`, for a reader: only a materialized node has them, and one still holding `pending` would read as
+    // a childless terminal -- a rule taken for a token -- so reading it is refused out loud.
+    const std::vector<gpda_pool::IntrusivePtr<ParseNode>>& kids() const {
+        if (pending) throw std::logic_error("gpda: a parse node read before materialize()");
+        return children;
+    }
+
     // Line/col of this subtree's first terminal ({0,0} if it has none).
     // Iterative for the same reason the destructor is: an LR-reconstructed
     // spine is O(N) deep, so recursion here could blow the stack on a long
@@ -342,12 +349,13 @@ struct ParseNode : gpda_pool::Refcounted<ParseNode> {
         while (!stack.empty()) {
             const ParseNode* n = stack.back();
             stack.pop_back();
-            if (n->children.empty()) {
+            const auto& kids = n->kids();
+            if (kids.empty()) {
                 if (n->line) return {n->line, n->col};
                 continue;
             }
-            for (std::size_t i = n->children.size(); i-- > 0; )
-                stack.push_back(n->children[i].get());
+            for (std::size_t i = kids.size(); i-- > 0; )
+                stack.push_back(kids[i].get());
         }
         return {0, 0};
     }

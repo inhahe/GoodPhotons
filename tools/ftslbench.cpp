@@ -47,7 +47,7 @@ static void dump_tree(const gpda_tok::ParseNode* n, int depth, std::string& out)
     out += ':';
     out += std::to_string(n->col);
     out += '\n';
-    for (const auto& c : n->children) dump_tree(c.get(), depth + 1, out);
+    for (const auto& c : n->kids()) dump_tree(c.get(), depth + 1, out);
 }
 
 int main(int argc, char** argv) {

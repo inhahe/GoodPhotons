@@ -224,8 +224,10 @@ int main(int argc, char** argv) {
 
         gpda_tok::Parser p; p.graph = ftsl_gen::build_ftsl_scene_graph();
         (void)p.parse(toks);
+        // parse() takes its tokens by value: each repetition's copy is made before the timing, and moved in.
+        std::vector<std::vector<gpda_tok::Token>> runs(20, toks);
         t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 20; ++i) (void)p.parse(toks);
+        for (auto& run : runs) (void)p.parse(std::move(run));
         t1 = std::chrono::steady_clock::now();
         double pms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 20;
         std::printf("  parse: %.3f ms   total: %.3f ms\n", pms, ms + pms);

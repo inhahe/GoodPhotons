@@ -13,12 +13,12 @@ namespace gpda_tok {
 std::string ParseNode::pretty(int indent) const {
     std::string prefix(indent * 2, ' ');
     std::ostringstream os;
-    if (children.empty()) {
+    if (kids().empty()) {
         // Terminal
         os << prefix << name << ": \"" << value << "\"";
     } else {
         os << prefix << name << ":";
-        for (const auto& c : children) {
+        for (const auto& c : kids()) {
             os << "\n" << c->pretty(indent + 1);
         }
     }
@@ -428,15 +428,15 @@ void Parser::dedup_into(const std::vector<Cursor>& cursors, std::vector<Cursor>&
 // ============================================================================
 
 ParseNodePtr Parser::reconstruct_lr(const ParseNodePtr& tree) {
-    if (!tree || tree->children.empty()) return tree;
+    if (!tree || tree->kids().empty()) return tree;
 
     // Recurse; return the input tree unchanged if no child was rebuilt
     // and this rule isn't itself LR.  Eliminates per-parse allocations
     // for non-LR subtrees (most of the tree for arith-style grammars).
     std::vector<ParseNodePtr> new_children;
-    new_children.reserve(tree->children.size());
+    new_children.reserve(tree->kids().size());
     bool any_changed = false;
-    for (const auto& c : tree->children) {
+    for (const auto& c : tree->kids()) {
         auto nc = reconstruct_lr(c);
         if (nc.get() != c.get()) any_changed = true;
         new_children.push_back(std::move(nc));
@@ -472,9 +472,9 @@ ParseNodePtr Parser::reconstruct_lr(const ParseNodePtr& tree) {
     for (const auto& t : tails) {
         auto nxt = make_parse_node();
         nxt->name = tree->name;
-        nxt->children.reserve(1 + t->children.size());
+        nxt->children.reserve(1 + t->kids().size());
         nxt->children.push_back(cur);
-        for (const auto& tc : t->children) nxt->children.push_back(tc);
+        for (const auto& tc : t->kids()) nxt->children.push_back(tc);
         cur = nxt;
     }
     return cur;
