@@ -334,6 +334,17 @@ Each names the section its line is in.
     does. Keep the k=10 scale and the solid, not a `|G| < T` shell: the shell measured as a diffuser
     rather than a caustic thrower (the scene's CRYSTAL GYROID note). Give a `max_gradient` that bounds the
     rotated field at every `t` (`nd_grad_bound`: a rotation keeps the slice's singular values).
+    **First, FTSL-ND-SLICE (2026-12-13).** FTSL fields already read `d4`..`d12`, and ftrace slices N-space
+    through a rotation on the CPU and the GPU (`PatSlice`, `patApplySlice`, ndwarp.h `sliceOf`), but that
+    rotation comes only from `-nd` / the viewer's sliders, one per scene, not from the file and not a function
+    of `t`; FTSL has no N-D values of its own (loom keeps them: `mathnd.py`, `iso.SliceField`). Give an
+    implicit (and any field site) its own slice block, written in the file, its angles and offsets
+    expressions that may read `t` (folded once a frame as 36a's time programs are):
+    `slice { dims 4  rotate xz 2*pi*t/6  rotate yw 2*pi*t/6  offset w 1.15 }` -- the Givens planes of
+    `mathnd.py`, composed in the order written, `-nd` still overriding for the viewer. Then the gem's field
+    is the 4-D gyroid in x, y, z, d4 under that slice, not a hand-expanded rotation, and loom's SliceField
+    can emit the block instead of baking numbers (36d). Check: a slice block at a fixed angle renders byte
+    for byte as the same rotation given by `-nd`, and as loom's baked expression.
     **Why it serves ANIM-UNIFY (33).** Everything in the scene holds still but one small piece, and that
     piece's box is constant. With `t` in the file, ftrace knows that the gem alone moves: the world BVH
     and every other product stay, and a frame changes only the gem's field and what is made from it. The
