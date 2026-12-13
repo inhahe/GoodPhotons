@@ -85,6 +85,25 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-13): LOOM-FN-TABLES — loom has two tables of FTSL's functions, and they disagree at the edges
+
+**What.** loom evaluates FTSL's functions of numbers in two places, written separately:
+- `tools/loom/loom/textvalue.py`, `FUNCTIONS` (and `_div`, `_mod`, `_pow`): scalar Python, each function by
+  FTSL's definition in `src/pattern.h` (`evalPattern`), for the text entries of `Grid("...")`, `expr`, `arr`;
+- `tools/loom/loom/spatial.py`, the `_mk(...)` numpy twins (about lines 1146-1188: `sqrt`, `log`, `smoothstep`,
+  ...), for `SpatialExpr` fields evaluated on numpy arrays.
+
+Where FTSL's definition guards an edge, the numpy twins do not: `sqrt(-4)` is 0 in FTSL and textvalue, NaN in
+spatial (`np.sqrt`); `log(0)` is `log(1e-300)` (about -690.8) in FTSL and textvalue, -inf in spatial
+(`np.log`); `smoothstep(e, e, x)` is 0 in FTSL and textvalue, while spatial's `_np_smoothstep` divides by
+zero (1 for `x > e`, NaN at `x == e`, with numpy's warning). So one formula gives a different value through `Grid("...")` than through a spatial field
+(and the field's value differs from what ftrace renders from the emitted FTSL).
+
+**Proper fix.** One table of FTSL's definitions: a scalar table (textvalue's) that spatial's numpy twins
+derive from, or at least are tested against, edge by edge (negative `sqrt`, zero `log`, equal `smoothstep`
+edges, `x / 0`, `x % 0`, `pow(0, -1)`). Found by the Fable (xhigh) review of a767690..17dfff5; logged, not
+fixed, at the instruction of the session that handled that review.
+
 ## OPEN (2026-12-12): LOAD-OUTLIER — now and then a gallery_rain load spends 8-15 s more in its geometry pass
 
 **What.** gallery_rain's load is 19.8-21.5 s warm, with "other" 5.6-6.2 s (`FTRACE_LOADSTATS=1`). Three

@@ -329,7 +329,8 @@ class Grid(_Transformable):
     data already makes the lattice obvious.  Or as **text** in FTSL's array spelling,
     ``Grid("[[0 1 2] [3 4 5]]")``, whose entries may be expressions over names --
     ``Grid("[[a  b*2  3] [4  sin(t)  6]]")`` -- built into Signals that animate
-    (:mod:`loom.textvalue`: a name is a key of ``names=``, else the caller's variable).  A flat list is read as 1-D unless you pass an
+    (:mod:`loom.textvalue`: a name is a key of ``names=`` alone when it is given -- pass it for text read
+    from a file -- else a variable of the frame that called ``Grid``).  A flat list is read as 1-D unless you pass an
     explicit ``shape=`` to fold it into N-D (``Grid([0,1,2,3,4,5], shape=(2, 3))``).
     Bare lists always mean *axes*; to store a vector value wrap it in ``vec(...)``.
 

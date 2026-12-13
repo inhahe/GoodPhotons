@@ -2724,15 +2724,23 @@ Full reasoning in `TODO.md` at each item. Don't pick these up without asking.
   multiplication, exact for either sign at any size.
 `tests/test_textvalue.py` (52 tests): the text and list spellings agree; names resolve from `names=`, then
 the caller's locals, then globals, with `t` and `pi` unshadowed; expression entries follow their Signals;
-FTSL's precedence and definitions on numbers and Signals; numpy scalars and axis nodes as values; seventeen
+FTSL's precedence and definitions on numbers and Signals; numpy scalars and axis nodes as values; eighteen
 refusals and a nesting limit, every one a `TextValueError`; the structural errors name the entry.
+
+**After the second review (Fable, xhigh, of a767690..17dfff5).** A comma between runs of space-separated
+entries separates rows, as FTSL's value grammar reads it (`[0 1 2, 3 4 5]` is 2 x 3); `/` is FTSL's (`x / 0`
+is 0, a Signal divisor an `FtslFn`); a given `names=`, even `{}`, is the only source of names; every malformed
+text ends in a `TextValueError` (an overflowing `%`, a huge int, nested calls, a stack exhausted before the
+depth guard); an entry's error label is built only when it is raised and quotes at most 60 characters of the
+array, so a 256 x 256 table of float reprs parses in 0.06 s rather than 12.8 s. The test file now has 64
+tests, nineteen of them refusals.
 
 ---
 
 ## Recently finished (one line each; measurements in `known-issues.md`, architecture in `design.md`)
 
 - **LOOM-GRID-STRING (loom, 2026-12-13).** `Grid("[[a  b*2  3] [4  sin(t)  6]]")`, `expr`, `arr`: FTSL's array
-  spelling in loom, its entries expressions building Signal nodes, parsed by an `ast` walker, never `eval()`.
+  spelling in loom, its entries expressions building Signal nodes, parsed by FTSL's own grammar, never `eval()`.
 - **A1 — the coat's exit interface (v0.323.0).** A coated body's albedo becomes
   `a(1-F_dr)/(1-a F_dr)`, so a coated colour deepens like varnish instead of being washed out.
   White body 0.9998 vs 1.0000 predicted; grey 0.5 -> 0.3159 vs 0.3159. `tools/furnace_rig.py`.

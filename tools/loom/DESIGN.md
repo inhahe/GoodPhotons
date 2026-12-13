@@ -180,7 +180,9 @@ value that loops back is caught:
    keyword-only). `values` may also be **text** in FTSL's array spelling,
    `Grid("[[a  b*2  3] [4  sin(t)  6]]")`: `loom.textvalue` reads it with FTSL's own
    expression grammar (never Python's), each entry built into Signal nodes, its names
-   from `names=`, then the caller's locals and globals, with `t` and `pi` reserved.
+   from `names=` alone when it is given (even `{}`), else from the calling frame's
+   locals and globals, with `t` and `pi` reserved; a comma between runs of entries
+   separates rows, as in FTSL's value grammar.
    **`shape` is optional** — the *nesting of `values` carries it*: `[[0 1 2][3 4 5]]`
    is a `(2, 3)` grid, no `shape=` needed. Bare `list`/`tuple`s always mean *axes*;
    a stored **vector** value is a `vec(...)` (never a bare list), so a nested grid of

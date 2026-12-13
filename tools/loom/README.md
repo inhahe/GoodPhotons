@@ -260,17 +260,28 @@ k = expr("clamp(amp*4, 0, 1)")                         # one value: a Signal (a 
 rows = arr("[1 2 3][4 5 6]")                            # nested lists, for any input that takes a table
 ```
 
-As in FTSL, the nesting is the shape (rectangular), entries are separated by spaces or commas outside
-parentheses (`b*2` or `(b * 2)`), and two groups side by side are one more axis. An entry is an FTSL
-expression, read by FTSL's own grammar, so a table copied to or from a `.ftsl` file means the same: numbers,
-names, `+ - * / %`, `^`, parentheses, and FTSL's functions of numbers (`abs sqrt sin cos tan exp log floor
-fract sign saturate`, `min max pow atan2 step`, `clamp mix smoothstep`), with FTSL's precedence (unary minus
-binds tightest, so `-2^2` is 4) and FTSL's definitions. It builds the Signal nodes the same Python would. A
-name is a key of `names=` (`Grid(text, names={"a": amp})`), else the caller's local variable, else its
-module's global; an enclosing function's variables are not visible, so pass those in `names=`. `t` (the
-loop's phase) and `pi` are reserved: a caller's own `t = k / frames` does not replace them. The text is
-parsed by that grammar alone, never handed to Python: nothing in it can run code, so text read from a file
-is safe (`loom.textvalue`).
+As in FTSL, the nesting is the shape (rectangular), entries are separated by spaces outside parentheses
+(`b*2` or `(b * 2)`), and two groups side by side are one more axis. A comma's role is decided by what it
+separates, as in FTSL's value grammar: between lone entries it is just a separator (`[1, 2, 3]` is one axis
+of 3), but between runs of space-separated entries it separates rows (`[0 1 2, 3 4 5]` is 2 x 3). An entry is
+an FTSL expression, read by FTSL's own grammar, so a table copied to or from a `.ftsl` file means the same:
+numbers, names, `+ - * / %`, `^`, parentheses, and FTSL's functions of numbers (`abs sqrt sin cos tan exp log
+floor fract sign saturate`, `min max pow atan2 step`, `clamp mix smoothstep`), with FTSL's precedence (unary
+minus binds tightest, so `-2^2` is 4) and FTSL's definitions (`x / 0` and `x % 0` are 0). It builds the
+Signal nodes the same Python would.
+
+**Names.** Given `names=` (`Grid(text, names={"a": amp})`), a name is a key of it and nothing else, even
+when it is `{}`: for text read from a file, pass `names=` so that only those names are known. Without it, a
+name is a local variable of the caller, else a global of the caller's module, where the caller is the frame
+that called `Grid`, `expr` or `arr` directly: a helper function in between should pass `names=`, and an
+enclosing function's variables are not visible either. `t` (the loop's phase) and `pi` are reserved: a
+caller's own `t = k / frames` does not replace them.
+
+**One difference from FTSL: `t`.** In loom it is the loop's phase, in [0, 1); FTSL-TIME (TODO.md item 36)
+will make FTSL's `t` a time in seconds, so an entry that reads `t` will not mean the same in a `.ftsl` file.
+
+The text is parsed by that grammar alone, never handed to Python: nothing in it can run code, and every
+malformed text ends in a `TextValueError` naming the entry (`loom.textvalue`).
 
 ---
 
