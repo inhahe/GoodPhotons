@@ -85,6 +85,32 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-12): OPTIX-LINEINFO — a comment added to a device header changes what the RT cores render
+
+**What.** The OptiX render modules (`optix_render_<family>[_motion].optixir`, CMakeLists.txt) are made by nvcc
+with `-lineinfo`, and `optix_render.cpp` hands them to OptiX at `OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL`. Three comment
+lines added at the top of `bvh.h`, and nothing else, changed all 16 modules. They also moved one pixel of
+check_bitid's shapes scene, (24,34), by 1-7 % in GPU modes D and J with the RT cores: the pixel's one or two
+samples there took another path. With `-rtcores off` the CUDA kernels, built with `-lineinfo` too, gave the same
+image both ways. Each binary renders the pixel the same every run, whatever its environment's size. The
+modules' PTX twins (optix_render_<family>.ptx, for the call graphs) came out byte-identical both ways, `.loc`
+lines included, and removing the comment lines gave back the first build's modules byte for byte. So the line
+metadata in the OptiX-IR alone reaches the JIT's code generation, and with it the last bits of some float
+result.
+
+**Why it matters.** `tools/check_bitid.py` proves a refactor changes nothing. Almost every header the host
+code edits (`bvh.h`, `scene.h`, `texture.h`, …) is also compiled into the OptiX modules. So any edit that
+moves a line fails a GPU case by a pixel or two, which is no `--tol` (a relative tolerance on every
+pixel). 0.474.10's batch, and earlier the J pixel between 0.474.1 and 0.474.7, looked like regressions
+until this was found.
+
+**Proper fix.** Compile the modules at `OPTIX_COMPILE_DEBUG_LEVEL_NONE` unless `FTRACE_RTCORES_DEBUG` asks for
+line info (`MINIMAL`, which compute-sanitizer needs to name a line). Then check the result: a build with the
+three comment lines and one without must render shapes_D_gpu and shapes_J_gpu identically. If OptiX's JIT
+still differs at `NONE`, drop `-lineinfo` from FTRACE_OPTIX_RENDER_FLAGS and keep it as a CMake option for a
+debugging build. Also check whether the CUDA kernels' SASS moves with line info (`cuobjdump -sass` of two such
+builds, with the line tables set aside).
+
 ## DECLINED (2026-12-12): HASH-UNIFY — three content hashes for one job
 
 `contentkey.h`'s 128-bit XXH3 `ContentHasher` (the frame cache, 0.474.0) sits beside `elastic_cache.h`'s 64-bit

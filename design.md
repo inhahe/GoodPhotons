@@ -4195,8 +4195,9 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   `-checkcellwalk` holds all of that.
 - **`geometry.h` / `bvh.h`** — primitives + SAH BVH (split plane by binned SAH, always
   recurse to LEAF_SIZE, median fallback; front-to-back traversal, ray-slab test
-  unrolled; `tEnter` pruning). The SAH sweep unions its bins' boxes, and a union is taken
-  axis by axis (`Aabb::expand`: lo with lo, hi with hi), so an empty box changes nothing --
+  unrolled; `tEnter` pruning). The SAH sweep unions its bins' boxes as the point sets they
+  hold (`Aabb::expand`): a box inverted on any axis, an empty bin's, holds none and changes
+  nothing, and any other is taken axis by axis (lo with lo, hi with hi) --
   through 0.474.0 it took the other box's corners as points, a union with an empty box was
   the whole of space, and any node with an empty bin, most nodes of clustered geometry, fell
   to the median split. The depth is bounded: `Bvh::MAX_DEPTH` 46, as every walk keeps a fixed
@@ -4208,10 +4209,12 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   subtree while a budget allows (a thread gives its share back when its half is built), and a
   node of 2^18 primitives or more reduces its bounds and bins (`rangeBounds`, `rangeBins`, one
   `binOf` with the partition) on helper threads taken from that budget, as SAH's lopsided splits
-  put a chain of large nodes on the critical path; the runs' results merged in order are the
-  plain loop's, which a build with no budget to spare runs -- a capped one (`FTRACE_BVH_THREADS`,
-  `maxThreads`) or the serial shadow build `-checkbvhparallel` and `FTRACE_BVH_VERIFY` compare
-  against. Triangles use the **Woop watertight** test (JCGT 2013):
+  put a chain of large nodes on the critical path; the runs' results, merged in order axis by
+  axis (`Aabb::mergeAxes`, as a run whose boxes are all NaN on one axis is inverted on that axis
+  alone), are the plain loop's, which a build with no budget to spare runs -- a capped one
+  (`FTRACE_BVH_THREADS`, `maxThreads`) or the serial shadow build `-checkbvhparallel` and
+  `FTRACE_BVH_VERIFY` compare against; a helper that will not start leaves the pass to those
+  that did. Triangles use the **Woop watertight** test (JCGT 2013):
   per-ray axis permutation + shear, then three scaled barycentric edge functions
   `U`/`V`/`W`. The watertight guarantee is that two triangles sharing an edge evaluate it
   from *bitwise identical operands in opposite order*, so their edge functions are exact

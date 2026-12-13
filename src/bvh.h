@@ -66,11 +66,17 @@ struct Aabb {
         lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
         hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
     }
-    // The union with `b`, axis by axis: lo with b.lo, hi with b.hi. An empty `b` (default-constructed: lo
-    // +DBL_MAX, hi -DBL_MAX) changes nothing -- taking its corners as points would stretch this box to the whole
-    // of space, and the build's SAH sweep, which unions empty bins, found every split's cost infinite -- and an
-    // axis on which `b` is NaN is ignored on that axis alone, as expanding by each of its points would.
+    // The union with the set of points `b` holds. A box inverted on any axis holds none, as area() and overlaps()
+    // take it, and leaves this one as it is: an empty bin in the build's SAH sweep, the intersection of disjoint
+    // boxes. Any other is taken axis by axis, so an axis on which `b` is NaN is ignored, that axis alone.
     void expand(const Aabb& b) {
+        if (b.lo.x > b.hi.x || b.lo.y > b.hi.y || b.lo.z > b.hi.z) return;
+        mergeAxes(b);
+    }
+    // lo with b.lo, hi with b.hi, whatever `b` is: the merge of partial unions over runs of boxes, which must be the
+    // union of all of them -- a run whose boxes were all NaN on one axis is inverted on that axis alone, and its
+    // other axes count.
+    void mergeAxes(const Aabb& b) {
         lo.x = std::min(lo.x, b.lo.x); lo.y = std::min(lo.y, b.lo.y); lo.z = std::min(lo.z, b.lo.z);
         hi.x = std::max(hi.x, b.hi.x); hi.y = std::max(hi.y, b.hi.y); hi.z = std::max(hi.z, b.hi.z);
     }
@@ -367,11 +373,15 @@ struct Bvh {
                 f(r);
         };
         std::vector<std::thread> team;
-        team.reserve((size_t)helpers);
-        for (int i = 0; i < helpers; ++i) team.emplace_back(work);
+        try {
+            team.reserve((size_t)helpers);
+            for (int i = 0; i < helpers; ++i) team.emplace_back(work);
+        } catch (...) {
+            // A thread that would not start: the pass goes on with those that did, this one among them.
+        }
         work();
         for (std::thread& th : team) th.join();
-        ctx.budget.fetch_add(helpers, std::memory_order_relaxed);
+        ctx.budget.fetch_add(helpers, std::memory_order_relaxed);   // every share claimed, started or not
     }
 
     // `bp[start, end)`'s primitive bounds and centroid bounds.
@@ -392,7 +402,7 @@ struct Bvh {
             rb[r] = b;
             rc[r] = c;
         });
-        for (size_t r = 0; r < runs; ++r) { bounds.expand(rb[r]); cbounds.expand(rc[r]); }
+        for (size_t r = 0; r < runs; ++r) { bounds.mergeAxes(rb[r]); cbounds.mergeAxes(rc[r]); }
     }
     // `bp[start, end)` binned by centroid along `axis` (binOf).
     static void rangeBins(const std::vector<BuildPrim>& bp, int start, int end, int axis, double cLo, double scale,
@@ -420,7 +430,7 @@ struct Bvh {
         for (size_t r = 0; r < runs; ++r)
             for (int b = 0; b < NUM_BINS; ++b) {
                 bins[b].count += rbins[r][(size_t)b].count;
-                bins[b].box.expand(rbins[r][(size_t)b].box);
+                bins[b].box.mergeAxes(rbins[r][(size_t)b].box);
             }
     }
 
