@@ -333,8 +333,6 @@ struct Implicit {
     }
     // The estimated Lipschitz bound (see lipEstimated). Defined after estimateFieldLipschitz.
     double estimateLipschitz(const PatTables* tabs) const;
-    // Whether its field reads the frame's time `t` (an expression leaf's TimeVal).
-    bool readsTime() const { return patternReadsTime(exprNodes); }
 };
 
 // Sphere-trace a ray against one Implicit. `r.d` need not be unit length: the SDF

@@ -565,10 +565,20 @@ struct Material {
     // Every pattern slot above (Scene::patterns indices, -1 unbound), one list for whatever walks a material's
     // inputs -- the variables it reads (ftsl.h materialFreeInputs: `cavity`, `curv`, an application's free inputs)
     // and an application's substitution into them -- so a slot added to the material is one added here.
+    // Each slot's name, in that list's order, for the log (Scene::timeReport). Both lists are counted
+    // against kPatSlots, so neither can fall short of the other.
     static constexpr size_t kPatSlots = 8;
+    static constexpr const char* kPatSlotNames[] = {"roughness", "film thickness", "mix weight", "reflect",
+                                                    "transmit",  "emission",       "hair opacity", "hair specular"};
+    static_assert(sizeof(kPatSlotNames) / sizeof(kPatSlotNames[0]) == kPatSlots,
+                  "a pattern slot without its name, or a name without its slot");
     std::array<int*, kPatSlots> patSlots() {
-        return {&roughnessPat, &filmThicknessPat, &mixWeightPat, &reflectPat,
-                &transmitPat,  &emitPat,          &hairOpacityPat, &hairSpecPat};
+        int* const s[] = {&roughnessPat, &filmThicknessPat, &mixWeightPat, &reflectPat,
+                          &transmitPat,  &emitPat,          &hairOpacityPat, &hairSpecPat};
+        static_assert(sizeof(s) / sizeof(s[0]) == kPatSlots, "patSlots() lists every slot, kPatSlots counts them");
+        std::array<int*, kPatSlots> a{};
+        for (size_t k = 0; k < kPatSlots; ++k) a[k] = s[k];
+        return a;
     }
     std::array<int, kPatSlots> patSlotValues() const {   // patSlots' values, from that one list
         std::array<int, kPatSlots> v{};
@@ -2563,11 +2573,28 @@ struct Scene {
     // decision about time asks (the frames' grouping, the guards, the log), never hasTimePrograms.
     bool readsTime() const { return timeLiveAny; }
     void markTimeLive();
-    // Every rendered expression that reads `t`, as (what, program): the visitor markTimeLive and
+    // Every rendered expression that may read `t`, as fn(name, program): the walk markTimeLive and
     // timeReport share, so what makes the scene time-dependent and what the log names are one list.
-    void forEachTimeReader(const std::function<void(const std::string&, const std::vector<PatNode>&)>& fn) const;
-    // What the last setTime that changed anything remade (refreshTimeProducts), for the log.
+    // `name` is a callable making the reader's description ("material 'gloss''s roughness pattern"),
+    // so a caller that needs none -- markTimeLive, at every build -- makes none.
+    template <class F> void forEachTimeReader(F&& fn) const;
+    // An isosurface's name for the log: "isosurface 'gem'", or "isosurface #2" where it has none.
+    std::string implicitLabel(size_t i) const {
+        return implicits[i].name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + implicits[i].name + "'";
+    }
+    // Whether emitter `e` draws from a program `reads` says yes to: its emission pattern, or the field a
+    // Glow glows on -- the programs its selection weight is measured from (finalizeEmitters).
+    template <class Pred> bool emitterReads(const Emitter& e, Pred&& reads) const {
+        if (e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && reads(patterns[(size_t)e.emitPat].nodes))
+            return true;
+        return e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
+               (size_t)e.glowPrim < implicits.size() && reads(implicits[(size_t)e.glowPrim].exprNodes);
+    }
+    // What the last setTime that changed anything remade (refreshTimeProducts), for the log, and
+    // whether it moved geometry -- an isosurface's field read a changed value -- which a preview made
+    // of polygons must make again (main.cpp rasterAt); what else reads `t` reads it as it shades.
     std::string lastTimeRemade;
+    bool lastTimeMovedGeometry = false;
     // Register a time program -- the same one twice is one -- and take its value at `time`; its
     // index, which the TimeVal nodes that stand for it name. Defined after bindPatScene.
     int addTimeProgram(const PatNode* p, int n);
@@ -7067,6 +7094,7 @@ inline double Scene::evalTimeProgram(size_t k) const {
 }
 
 inline bool Scene::setTime(double t) {
+    lastTimeMovedGeometry = false;
     if (!hasTimePrograms() || t == time) { time = t; return false; }
     time = t;
     // Every time program takes the new time's value. One whose value is the last frame's bit for bit
@@ -7107,9 +7135,9 @@ inline std::string Scene::refreshTimeProducts(const std::vector<char>& changed) 
         fieldChanged = true;
         if (!im.lipEstimated) continue;
         im.lipschitz = im.estimateLipschitz(&tabs);
-        say((im.name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + im.name + "'") +
-            "'s Lipschitz bound");
+        say(implicitLabel(i) + "'s Lipschitz bound");
     }
+    lastTimeMovedGeometry = fieldChanged;
     for (size_t i = 0; i < media.size(); ++i) {
         Medium& m = media[i];
         // The majorant and its grid are made from the carved density -- the density field and the
@@ -7138,11 +7166,7 @@ inline std::string Scene::refreshTimeProducts(const std::vector<char>& changed) 
     // a Glow glows on, reads `t`: finalizeEmitters measures them again, and remakes what follows
     // from their weights (the selection CDF, the wavelength samplers, the light tree).
     size_t lights = 0;
-    for (const Emitter& e : emitters)
-        if ((e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && readsChanged(patterns[(size_t)e.emitPat].nodes)) ||
-            (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
-             (size_t)e.glowPrim < implicits.size() && readsChanged(implicits[(size_t)e.glowPrim].exprNodes)))
-            ++lights;
+    for (const Emitter& e : emitters) lights += emitterReads(e, readsChanged) ? 1 : 0;
     if (lights) {
         finalizeEmitters();
         say(std::to_string(lights) + " light" + (lights == 1 ? "'s" : "s'") + " selection weight" +
@@ -7156,40 +7180,41 @@ inline std::string Scene::refreshTimeProducts(const std::vector<char>& changed) 
     return said;
 }
 
-inline void Scene::forEachTimeReader(
-    const std::function<void(const std::string&, const std::vector<PatNode>&)>& fn) const {
+template <class F> inline void Scene::forEachTimeReader(F&& fn) const {
     for (size_t i = 0; i < implicits.size(); ++i)
-        fn(implicits[i].name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + implicits[i].name + "'",
-           implicits[i].exprNodes);
+        fn([&] { return implicitLabel(i); }, implicits[i].exprNodes);
     for (size_t i = 0; i < media.size(); ++i) {
-        const std::string m = "medium #" + std::to_string(i);
-        fn(m + "'s density", media[i].density);
-        fn(m + "'s index", media[i].ior);
-        fn(m + "'s bound", media[i].boundFieldExpr);
+        fn([i] { return "medium #" + std::to_string(i) + "'s density"; }, media[i].density);
+        fn([i] { return "medium #" + std::to_string(i) + "'s index"; }, media[i].ior);
+        fn([i] { return "medium #" + std::to_string(i) + "'s bound"; }, media[i].boundFieldExpr);
     }
     // The materials a surface shows (build's record: a used mix's children and a layered stack's parts
     // too): their pattern slots, and their record bindings -- each driver or `slot =` expression, and
     // the stops of the channel it samples.
-    static const char* const kSlot[Material::kPatSlots] = {"roughness", "film thickness", "mix weight", "reflect",
-                                                           "transmit", "emission", "hair opacity", "hair specular"};
-    const std::vector<char> shown = materialsShown();
+    std::vector<char> computed;
+    const std::vector<char>& shown =
+        matOnSurface.size() == mats.size() ? matOnSurface : (computed = surfaceMaterials());
     for (size_t mi = 0; mi < mats.size() && mi < shown.size(); ++mi) {
         if (!shown[mi]) continue;
         const Material& mat = mats[mi];
-        const char* nm = matNameFor((int)mi);
-        const std::string who = nm ? "material '" + std::string(nm) + "'" : "material #" + std::to_string(mi);
+        const auto who = [&, mi] {
+            const char* nm = matNameFor((int)mi);
+            return nm ? "material '" + std::string(nm) + "'" : "material #" + std::to_string(mi);
+        };
         const auto slots = mat.patSlotValues();
         for (size_t k = 0; k < slots.size(); ++k)
             if (slots[k] >= 0 && (size_t)slots[k] < patterns.size())
-                fn(who + "'s " + kSlot[k] + " pattern", patterns[(size_t)slots[k]].nodes);
+                fn([&, k] { return who() + "'s " + Material::kPatSlotNames[k] + " pattern"; },
+                   patterns[(size_t)slots[k]].nodes);
         for (const RecBinding& rb : mat.recBindings) {
             const char* slot = rb.slot == REC_SLOT_REFLECT ? "reflect" : rb.slot == REC_SLOT_ROUGHNESS ? "roughness" : "slot";
-            fn(who + "'s " + slot + (rb.recordIndex >= 0 ? " record driver" : " expression"), rb.driver);
+            fn([&] { return who() + "'s " + slot + (rb.recordIndex >= 0 ? " record driver" : " expression"); },
+               rb.driver);
             if (rb.recordIndex < 0 || (size_t)rb.recordIndex >= records.size()) continue;
             const Record& rec = records[(size_t)rb.recordIndex];
             if (rb.channel < 0 || (size_t)rb.channel >= rec.channels.size()) continue;
             for (const RecStop& st : rec.channels[(size_t)rb.channel].stops)
-                fn(who + "'s " + slot + " record '" + rec.name + "' stops", st.expr);
+                fn([&] { return who() + "'s " + slot + " record '" + rec.name + "' stops"; }, st.expr);
         }
     }
     // A light's emission profile (finalizeEmitters adopts it from its material) is read where the light
@@ -7199,7 +7224,7 @@ inline void Scene::forEachTimeReader(
         const Emitter& e = emitters[i];
         if (e.emitPat < 0 || (size_t)e.emitPat >= patterns.size()) continue;
         if (e.matId >= 0 && (size_t)e.matId < shown.size() && shown[(size_t)e.matId]) continue;
-        fn("light #" + std::to_string(i) + "'s emission pattern", patterns[(size_t)e.emitPat].nodes);
+        fn([i] { return "light #" + std::to_string(i) + "'s emission pattern"; }, patterns[(size_t)e.emitPat].nodes);
     }
 }
 
@@ -7207,7 +7232,7 @@ inline void Scene::markTimeLive() {
     timeLive.assign(timeOff.size(), 0);
     timeLiveAny = false;
     if (timeOff.empty()) return;
-    forEachTimeReader([&](const std::string&, const std::vector<PatNode>& prog) {
+    forEachTimeReader([&](const auto&, const std::vector<PatNode>& prog) {
         for (const PatNode& nd : prog)
             if (nd.op == PatOp::TimeVal && (size_t)nd.a < timeLive.size()) {
                 timeLive[(size_t)nd.a] = 1;
@@ -7220,8 +7245,9 @@ inline std::string Scene::timeReport() const {
     if (!readsTime()) return "";
     std::string s;
     std::vector<std::string> seen;   // a record's stops, once however many bindings sample them
-    forEachTimeReader([&](const std::string& who, const std::vector<PatNode>& prog) {
+    forEachTimeReader([&](const auto& name, const std::vector<PatNode>& prog) {
         if (!patternReadsTime(prog)) return;
+        const std::string who = name();
         if (std::find(seen.begin(), seen.end(), who) != seen.end()) return;
         seen.push_back(who);
         std::string part = who;
@@ -7236,10 +7262,7 @@ inline std::string Scene::timeReport() const {
     });
     size_t lights = 0;
     for (const Emitter& e : emitters)
-        if ((e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && patternReadsTime(patterns[(size_t)e.emitPat].nodes)) ||
-            (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
-             (size_t)e.glowPrim < implicits.size() && implicits[(size_t)e.glowPrim].readsTime()))
-            ++lights;
+        lights += emitterReads(e, [](const std::vector<PatNode>& p) { return patternReadsTime(p); }) ? 1 : 0;
     if (lights) s += "; " + std::to_string(lights) + " light" + (lights == 1 ? "'s" : "s'") + " selection weight" +
                      (lights == 1 ? "" : "s");
     return s;
