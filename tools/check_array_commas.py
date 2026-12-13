@@ -9,8 +9,10 @@ so before 0.475.1 every comma there was refused ("non-numeric entry '0,'").
 
   same     each comma spelling renders bit for bit as its comma-free twin (CPU, mode R, the -hdr PFM): a 1-D
            literal (`[0.2, 0.8](u)`, `[0.2,0.8](u)`, a comma standing alone), a 2-D one whose commas end rows
-           (`[0.1 0.5, 0.9 0.3](u,v)`), one whose commas separate groups (`[[0.1 0.5], [0.9 0.3]](u,v)`), and a
-           literal composed into another's sample call (`[0.2 0.8]([0, 1](u))`).
+           (`[0.1 0.5, 0.9 0.3](u,v)`), one whose commas separate groups (`[[0.1 0.5], [0.9 0.3]](u,v)`), a 3-D
+           one whose comma parts runs of groups side by side (`[[a][b], [c][d]]` is `[[[a][b]][[c][d]]]`, as a
+           record's stop ladder reads it: COMMA-RULES, the user's call), and a literal composed into another's
+           sample call (`[0.2 0.8]([0, 1](u))`).
   shape    a grid's bracketed `data [0 1 2, 3 4 5]` is 2 x 3 (a `shape 3 2` beside it is refused, naming 2 3;
            `shape 2 3` loads), and a scatter's `data [0 0 1, 1 1 2]` is two samples of three (`dim 2` loads,
            `dim 1` is refused for its groups of 3).
@@ -44,6 +46,9 @@ SAME = [
     ("a 1-D literal, a comma standing alone", "[0.2 , 0.8](u)", "[0.2 0.8](u)"),
     ("a 2-D literal whose commas end rows", "[0.1 0.5, 0.9 0.3](u,v)", "[[0.1 0.5][0.9 0.3]](u,v)"),
     ("a 2-D literal whose commas separate groups", "[[0.1 0.5], [0.9 0.3]](u,v)", "[[0.1 0.5][0.9 0.3]](u,v)"),
+    ("a 3-D literal: groups side by side bind tighter than a comma",
+     "[[0.1 0.5][0.9 0.3], [0.2 0.8][0.6 0.4]](u,v,0.5+0.5*x)",
+     "[[[0.1 0.5][0.9 0.3]][[0.2 0.8][0.6 0.4]]](u,v,0.5+0.5*x)"),
     ("a literal composed into another's sample call", "[0.2 0.8]([0, 1](u))", "[0.2 0.8]([0 1](u))"),
 ]
 

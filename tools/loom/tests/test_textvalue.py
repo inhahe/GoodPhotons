@@ -39,6 +39,9 @@ def test_a_comma_between_runs_separates_rows_as_in_ftsl():
     assert arr("[[0 1, 2 3] [4 5, 6 7]]") == [[[0.0, 1.0], [2.0, 3.0]], [[4.0, 5.0], [6.0, 7.0]]]
     assert arr("[1, 2, 3]") == [1.0, 2.0, 3.0]                              # between lone entries, a separator
     assert arr("[1 2], [3 4]") == [[1.0, 2.0], [3.0, 4.0]]                  # between groups, a separator
+    # groups side by side bind tighter than a comma, as a record's stop ladder reads them (COMMA-RULES)
+    assert arr("[[1 2][3 4], [5 6][7 8]]") == [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+    assert arr("[1 2][3 4], [5 6][7 8]") == arr("[[[1 2][3 4]] [[5 6][7 8]]]")
     assert arr("[min(1, 2) 3, 4 5]") == [[1.0, 3.0], [4.0, 5.0]]            # a comma in parentheses is the entry's
 
 

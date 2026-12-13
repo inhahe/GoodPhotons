@@ -42,7 +42,9 @@ C order); entries are separated by whitespace outside parentheses, so write ``b*
 groups side by side at the top are one more axis, so ``[1 2 3][4 5 6]`` is 2 x 3. **A comma's role is decided
 by its operands**, at any level: between lone entries it only separates them (``[1, 2, 3]`` is one axis of 3),
 while between runs of space-separated entries it separates rows (``[0 1 2, 3 4 5]``, and ``0 1 2, 3 4 5`` at
-the top, are 2 x 3; runs of unequal length are ragged). Between bracket groups a comma is just a separator.
+the top, are 2 x 3; runs of unequal length are ragged). Bracket groups follow the same rule: `[[1 2], [3 4]]` is
+2 x 2, a comma only separating lone groups, while `[[1 2][3 4], [5 6][7 8]]` is 2 x 2 x 2, each comma-separated run
+of groups side by side one group, as a record's stop ladder reads it.
 """
 
 from __future__ import annotations
@@ -434,8 +436,8 @@ def _structure(toks: List[str], where: str) -> List[Any]:
     pos = 0
 
     def level(path: str, nest: int) -> List[Any]:
-        """Items up to the matching ']' (or the end, at the top): all arrays or all entries. Entries come
-        in comma-separated runs; a run of two or more entries beside another run makes each run a row."""
+        """Items up to the matching ']' (or the end, at the top): all arrays or all entries. Items come in
+        comma-separated runs; a run of two or more items beside another run makes each run a row."""
         nonlocal pos
         if nest > _MAX_DEPTH:
             raise TextValueError(f"{where}: nested more than {_MAX_DEPTH} deep")
@@ -467,9 +469,9 @@ def _structure(toks: List[str], where: str) -> List[Any]:
                 raise TextValueError(f"{where}: {path or 'the top'} mixes entries and arrays")
         if len(runs) > 1 and not runs[-1]:
             raise TextValueError(f"{where}: at {path or 'the top'}, a comma with no entry after it")
-        if arrays or len(runs) == 1 or all(len(r) == 1 for r in runs):
+        if len(runs) == 1 or all(len(r) == 1 for r in runs):
             return [item for run in runs for item in run]
-        return runs
+        return runs                     # side by side binds tighter than a comma: each run a row
 
     value = level("", 0)
     if pos < len(toks):

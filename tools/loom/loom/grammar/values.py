@@ -293,18 +293,36 @@ def _normalize(node, inherited_space: Optional[str] = None) -> Node:
         return Arr([Vec(s, inherited_space) for s in run_scalars])
 
     # Structure present (tags and/or brackets): walk pieces left-to-right,
-    # applying RLE colorspace tags and recursing into brackets.  A lone item
-    # (single bracket, or `tag vec`) collapses — that is the `[X] ≡ X` identity.
-    items: List[Node] = []
+    # applying RLE colorspace tags (they carry across commas) and recursing into
+    # brackets.  A lone item (single bracket, or `tag vec`) collapses — that is the
+    # `[X] ≡ X` identity.  The comma-role rule holds here too: whitespace binds
+    # tighter than a comma, so when a comma-separated run holds two items side by
+    # side each run is one group (`[a][b], [c][d]` is `[[a][b]] [[c][d]]`, as a
+    # record's stop ladder reads it); otherwise the commas only separate.  A tag is
+    # a boundary of its own, so items it parts are not side by side:
+    # `rgb 1 0 0, 0 1 0 hsv 0.5 1 1` stays a flat list of three colours.
+    run_items: List[List[Node]] = []
+    side_by_side = False
     cur_space = inherited_space
     for run in runs:
+        got: List[Node] = []
+        since_tag = 0
         for kind, payload in run:
             if kind == "tag":
                 cur_space = payload
-            elif kind == "nums":
-                items.append(Vec(payload, cur_space))
+                since_tag = 0
+                continue
+            if kind == "nums":
+                got.append(Vec(payload, cur_space))
             else:  # bracket, with or without a trailing sample call
-                items.append(_sampled(payload, cur_space))
+                got.append(_sampled(payload, cur_space))
+            since_tag += 1
+            side_by_side = side_by_side or since_tag > 1
+        if got:
+            run_items.append(got)
+    if len(run_items) > 1 and side_by_side:
+        return Arr([r[0] if len(r) == 1 else Arr(r) for r in run_items])
+    items = [it for r in run_items for it in r]
     return items[0] if len(items) == 1 else Arr(items)
 
 

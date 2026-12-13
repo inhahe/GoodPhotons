@@ -264,7 +264,9 @@ rows = arr("[1 2 3][4 5 6]")                            # nested lists, for any 
 As in FTSL, the nesting is the shape (rectangular), entries are separated by spaces outside parentheses
 (`b*2` or `(b * 2)`), and two groups side by side are one more axis. A comma's role is decided by what it
 separates, as in FTSL's value grammar: between lone entries it is just a separator (`[1, 2, 3]` is one axis
-of 3), but between runs of space-separated entries it separates rows (`[0 1 2, 3 4 5]` is 2 x 3). An entry is
+of 3), but between runs of space-separated entries it separates rows (`[0 1 2, 3 4 5]` is 2 x 3); groups take the
+same rule, items side by side binding tighter than a comma (`[[1 2], [3 4]]` is 2 x 2, `[[1 2][3 4], [5 6][7 8]]`
+2 x 2 x 2), as a record's stop ladder reads them. An entry is
 an FTSL expression, read by FTSL's own grammar, so a table copied to or from a `.ftsl` file means the same:
 numbers, names, `+ - * / %`, `^`, parentheses, and FTSL's functions of numbers (`abs sqrt sin cos tan exp log
 floor fract sign saturate`, `min max pow atan2 step`, `clamp mix smoothstep`), with FTSL's precedence (unary

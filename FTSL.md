@@ -1122,14 +1122,16 @@ makes `(u)` / `(u,v)` the natural things to write, and is deliberately *differen
 `grid` element's index-lattice default: an inline literal has no domain of its own, whereas
 a standalone grid is a data container whose sample spacing is the meaningful thing.
 
-**Commas** (since 0.475.1) follow the value syntax's rule, the one a record's stops and
-loom's `Grid` text use: at one bracket level, a comma between *lone* entries only separates
-them, a comma between *runs* of space-separated entries ends a row, and a comma beside
-nested groups only separates. So these are the same 1-D array, and these the same 2 x 2:
+**Commas** (since 0.475.1; groups since 0.475.3) follow the value syntax's rule, the one a
+record's stops and loom's `Grid` text use: items side by side bind tighter than a comma. At
+one bracket level, a comma between *lone* items (entries or groups) only separates them; a
+comma between *runs* of items side by side ends a row, each run becoming one group. So
+these are the same 1-D array, these the same 2 x 2, and these the same 2 x 2 x 2:
 
 ```
 roughness [0.05 0.4 0.05](u)      roughness [0.05, 0.4, 0.05](u)
 weight_map [[0 0.5][0.5 1]](u,v)   weight_map [0 0.5, 0.5 1](u,v)   weight_map [[0 0.5], [0.5 1]](u,v)
+[[[0 1][1 0]][[1 0][0 1]]](u,v,w)   [[0 1][1 0], [1 0][0 1]](u,v,w)
 ```
 
 Rows of unequal length are ragged, and a comma with no entry before or after it is an

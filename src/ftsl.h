@@ -3889,22 +3889,24 @@ private:
     // locked color-vector / array syntax; loom/grammar/values.py and loom.textvalue's
     // Grid text read it so). The lexer does not split at a comma, so one reaches here
     // glued to an entry (`0,`), joining two (`0,1`), or as a word of its own. At one
-    // bracket level, between lone entries a comma only separates them (`[0, 0.5, 1]` is
-    // `[0 0.5 1]`); between runs of space-joined entries it ends a row (`[0 0.5, 1 0.2]`
-    // is `[[0 0.5][1 0.2]]`); beside nested groups it only separates (`[[0 1], [2 3]]`).
+    // bracket level, between lone items a comma only separates them (`[0, 0.5, 1]` is
+    // `[0 0.5 1]`, `[[0 1], [2 3]]` is `[[0 1][2 3]]`); between runs of items side by
+    // side it ends a row, since side by side binds tighter (`[0 0.5, 1 0.2]` is
+    // `[[0 0.5][1 0.2]]`, `[[0 1][2 3], [4 5][6 7]]` is 2 x 2 x 2) -- the reading a
+    // record's stop ladder (record_ladder.h) gives the same text.
     // A comma inside parentheses belongs to its entry. `raw` is one level's items as the
     // front end collected them; `out` gets them with the commas spent. False, with `err`
     // saying why, for a comma with no entry before or after it.
     static bool applyArrayCommas(const std::vector<BrItem>& raw, std::vector<BrItem>& out,
                                  std::string& err) {
         std::vector<std::vector<BrItem>> runs(1);
-        bool comma = false, groups = false;
+        bool comma = false;
         auto entry = [&](std::string word) {
             BrItem w; w.word = std::move(word);
             runs.back().push_back(std::move(w));
         };
         for (const BrItem& it : raw) {
-            if (it.isGroup) { runs.back().push_back(it); groups = true; continue; }
+            if (it.isGroup) { runs.back().push_back(it); continue; }
             std::string buf;
             int paren = 0;
             for (const char c : it.word) {
@@ -3925,7 +3927,7 @@ private:
         bool lone = true;
         for (const auto& r : runs) lone = lone && r.size() == 1;
         out.clear();
-        if (groups || runs.size() == 1 || lone) {
+        if (runs.size() == 1 || lone) {
             for (auto& r : runs) for (auto& it : r) out.push_back(std::move(it));
         } else {
             for (auto& r : runs) {

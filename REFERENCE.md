@@ -5013,9 +5013,11 @@ or a native-primitive wrap — see below), the **mean curvature `curv`** (see
   name and no `pattern` wrapper: `roughness [0.05 0.4 0.05](u)`. The `[ … ]` is the data
   and **nesting is the shape** (axis 0 outermost, C order, as in a `grid`'s `data`), so a
   shape is never spelled and cannot disagree with the data; `[[0 0.5][0.5 1]](u,v)` is
-  2-D. Commas take the value syntax's rule (0.475.1): between lone entries they only
-  separate (`[0.05, 0.4, 0.05](u)`), between runs of space-separated entries they end a
-  row (`[0 0.5, 0.5 1](u,v)` is the 2-D one above). The trailing `(…)` is the **sample call** — one coordinate per nesting level, each
+  2-D. Commas take the value syntax's rule (0.475.1, groups 0.475.3): items side by side
+  bind tighter, so between lone items a comma only separates (`[0.05, 0.4, 0.05](u)`),
+  and between runs of items side by side it ends a row (`[0 0.5, 0.5 1](u,v)` is the 2-D
+  one above, `[[0 1][1 0], [1 0][0 1]]` is 2 x 2 x 2). The trailing `(…)` is the
+  **sample call** — one coordinate per nesting level, each
   a full pattern expression (`[0 1](0.5+0.5*sin(2*pi*3*u))` sweeps the ramp back and
   forth). A literal spans the **unit interval on every axis**, which is what makes `(u)` /
   `(u,v)` the natural coordinates. The call is required: an *unsaturated* array is a load

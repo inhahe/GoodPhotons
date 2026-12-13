@@ -151,7 +151,7 @@ line users read is unchanged. `tests/test_drive.py`'s
 `test_stabilize_exposure_develops_every_frame_at_the_shared_gain` fakes three frames' meter lines; with the
 skip put back it fails (the median frame is not re-developed).
 
-## OPEN (2026-12-13): COMMA-RULES — FTSL's two comma rules disagree where a comma meets juxtaposed bracket groups
+## DONE (2026-12-13, 0.475.3): COMMA-RULES — FTSL's two comma rules disagreed where a comma meets juxtaposed bracket groups
 
 **What.** FTSL gives a comma in `[ … ]` a role in two places, by two rules that agree everywhere but here:
 - **Values and arrays** (the locked value syntax: `loom/grammar/values.py`; loom's `Grid` text,
@@ -165,6 +165,14 @@ Every other spelling means the same under both (`1 2 3` = `1, 2, 3`; `1 1 1, 2 2
 
 **Proper fix.** A decision which reading FTSL means, then one rule in all four readers. No scene in `scenes/` uses
 the disputed spelling. Found 2026-12-13 while giving ftrace's arrays the value syntax's comma (FTSL-ARRAY-COMMA).
+
+**Decided and fixed (0.475.3).** The user's call (2026-12-13): `[a][b], [c][d]` is `[[[a],[b]],[[c],[d]]]`, the
+ladder's reading. Items side by side bind tighter than a comma everywhere now: `Builder::applyArrayCommas`
+(ftrace's arrays), `loom/grammar/values.py` and `loom/textvalue.py` make each comma-separated run a group when
+any run holds two items side by side, and only separate otherwise. In `values.py` a colour tag stays a boundary
+of its own, so `rgb 1 0 0, 0 1 0 hsv 0.5 1 1` is still a flat list of three colours. Every other spelling reads
+as before. Tests: `tools/check_array_commas.py` (a 3-D literal against its fully bracketed twin, bit for bit),
+`tests/test_grammar_values.py` and `tests/test_textvalue.py`, each failing on the old reading.
 
 ## OPEN (2026-12-12): LOAD-OUTLIER — now and then a gallery_rain load spends 8-15 s more in its geometry pass
 
