@@ -127,7 +127,23 @@ model-B/A flight's checkpoints are the same.
 write's sample count (`SkyView::sum` times `scaleAt`, three floats a pixel, about a third of the
 film's size again) as another tagged section, which `-topng` adds back; only for a camera that sees
 a sky. Or refuse (or warn) in `-topng` for a checkpoint marked as missing its sky, and leave loom to
-skip such frames.
+skip such frames. Measured: `scenes/envlight.ftsl` in mode B at 96x96, `-checkpoint`, then `-topng`
+of the checkpoint: 3578 of 9216 pixels differ from the render's PNG, by up to 146 levels.
+
+## OPEN (2026-12-13): STABILIZE-DIGITS — loom's shared exposure anchor is read to three digits
+
+**What.** `stabilize_exposure` (tools/loom/loom/drive.py) meters each frame by running `-topng` and
+reading the gain from the line writeFilm prints, `auto-exposure=%.3g` (main.cpp): three significant
+digits. The median of those rounded gains is the shared anchor; every frame whose own (rounded) gain
+differs is re-developed at it, and the frame(s) whose own equals it are skipped ("already developed
+at exactly this gain") and keep the full-precision gain their meter pass used. So the median frame
+can sit up to ~0.5 % off the rest (0.0123457 against 0.0123): at most a level in 8 bits, but the
+very flicker the function exists to remove. Found reading `_ANCHOR_RE` (REVIEW-0475).
+
+**Fix.** Either print the gain round-trip exactly (`%.17g`, or the shortest that reads back, as
+writeToneNote does), which changes a line users read; or re-develop every frame at the shared anchor,
+dropping the skip, which costs one `-topng` a frame more. Left for the user: the review's brief kept
+loom's changes to what the record made false.
 
 ## OPEN (2026-12-13): COMMA-RULES — FTSL's two comma rules disagree where a comma meets juxtaposed bracket groups
 
