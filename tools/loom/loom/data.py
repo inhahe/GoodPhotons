@@ -13,7 +13,7 @@ the *interpolators* that turn them into fields live in :mod:`loom.interp`.
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .signals.core import Signal, Number, as_signal, alloc_id
 from .signals.vector import VecSignal, Vecish
@@ -324,9 +324,12 @@ class Grid(_Transformable):
     """N-D scalar-or-vector values on a **regular, fixed** lattice.
 
     ``values`` holds the samples, as Signals (scalar field) or VecSignals (vector
-    field).  It may be written **nested** — ``[[0 1 2][3 4 5]]`` — in which case the
-    nesting *is* the shape (here ``(2, 3)``); no ``shape=`` is needed because the data
-    already makes the lattice obvious.  A flat list is read as 1-D unless you pass an
+    field).  It may be written **nested** — ``[[0, 1, 2], [3, 4, 5]]`` — in which case
+    the nesting *is* the shape (here ``(2, 3)``); no ``shape=`` is needed because the
+    data already makes the lattice obvious.  Or as **text** in FTSL's array spelling,
+    ``Grid("[[0 1 2] [3 4 5]]")``, whose entries may be expressions over names --
+    ``Grid("[[a  b*2  3] [4  sin(t)  6]]")`` -- built into Signals that animate
+    (:mod:`loom.textvalue`: a name is a key of ``names=``, else the caller's variable).  A flat list is read as 1-D unless you pass an
     explicit ``shape=`` to fold it into N-D (``Grid([0,1,2,3,4,5], shape=(2, 3))``).
     Bare lists always mean *axes*; to store a vector value wrap it in ``vec(...)``.
 
@@ -352,11 +355,17 @@ class Grid(_Transformable):
     :meth:`sample` for an eager numeric read at an explicit point.
     """
 
-    def __init__(self, values: Iterable[Union[Signal, VecSignal, Number]],
+    def __init__(self, values: Union[str, Iterable[Union[Signal, VecSignal, Number]]],
                  *, shape: Optional[Sequence[int]] = None,
                  lo: Optional[Union[float, Sequence[float]]] = None,
                  hi: Optional[Union[float, Sequence[float]]] = None,
-                 channels: Optional[Sequence[str]] = None):
+                 channels: Optional[Sequence[str]] = None,
+                 names: Optional[Mapping[str, object]] = None):
+        if isinstance(values, str):
+            from .textvalue import arr
+            values = arr(values, names, _depth=2)
+        elif names is not None:
+            raise TypeError("names= is for a Grid given as text")
         inferred_shape, flat = _flatten_nested(values)
         self.shape: Tuple[int, ...] = (
             inferred_shape if shape is None else tuple(int(s) for s in shape))

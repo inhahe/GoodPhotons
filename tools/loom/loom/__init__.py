@@ -17,6 +17,7 @@ from .signals import (
     Retime, VecRetime, retime, retimed_clock, freeze, delay, warp,
 )
 from .data import PointPath, TrackedPath, Grid, Scatter
+from .textvalue import expr, arr, TextValueError
 from .color import (
     Color, rgb, hsv, hsl, hsv_to_rgb, rgb_to_hsv, hsl_to_rgb, rgb_to_hsl,
     parse_color, parse_color_list,
@@ -91,6 +92,7 @@ from .xvideo import Clip, spacetime_rotate, spacetime_shear
 from .audio import SampleBuffer
 
 __all__ = [
+    "expr", "arr", "TextValueError",
     "Signal", "Clock", "Cache", "Const", "TimeFn", "Phase",
     "Add", "Sub", "Mul", "Div", "Neg", "Clamp", "Rectify", "Power",
     "MapRange", "Mix", "RefSignal", "Sin", "Cos",

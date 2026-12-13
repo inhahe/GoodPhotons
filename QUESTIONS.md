@@ -184,7 +184,7 @@ My recommendation: **(a)**: the parser exists, it is one spelling across the two
 `.ftsl` file then works in loom as it stands.
 
 Your answer: **(a)** (2026-12-13), and its entries should be able to be variables, DAG nodes and
-expressions: planned as TODO.md 35, parsed without eval().
+expressions: done (loom, 2026-12-13; TODO-completed.md 11), parsed without eval().
 
 ---
 

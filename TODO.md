@@ -345,29 +345,6 @@ Each names the section its line is in.
     (The loom-shot route was worked out first and set aside. It found that `-exposure-anchor <file>`, which a
     flyby rendered one frame an invocation needs, locked to whichever frame rendered first rather than to
     the path's own `exposure_lock` selector; 0.474.16 fixes that for any such shot.)
-35. **LOOM-GRID-STRING** (4.6) — loom takes FTSL's array spelling as a string, its entries live expressions
-    (2026-12-13, at the user's word; QUESTIONS.md 11, answered (a)). `Grid("[[a  b*2  3] [4  sin(t)  6]]",
-    a=amp, b=speed)`, and so too loom's other value inputs that take a number or a table.
-    - **The parse** is `loom.grammar.values`, the reference implementation of FTSL's array syntax that loom
-      already uses to read `.ftsl` back. Its rules hold: the nesting is the shape (rectangular, C order),
-      and a space separates entries except inside parentheses, so `b*2` or `(b * 2)`.
-    - **An entry** is an expression: numbers, names, `+ - * / ^`, parentheses, and the functions loom's
-      signals have (`sin`, `cos`, `clamp`, `mix`, ...). It is built into the Signal DAG nodes that writing
-      it in Python would build (`Add`, `Mul`, `Sin`, ...), so a grid of them animates like one written
-      with Signals.
-    - **A name** is a keyword argument first, then the calling code's variable of that name, as an
-      f-string sees them. An unknown name is an error naming the entry and the name.
-    - **Never `eval()`.** Inside a loom file it would add no risk (the file is Python, and can already do
-      anything). But loom also reads `.ftsl` files, which people treat as data: a string read from one
-      must never run code. The expression is parsed by Python's `ast` and walked by a short evaluator that
-      accepts only numbers, known names, arithmetic and calls to the listed functions. It refuses
-      attribute access, subscripts, imports and lambdas, which also shuts out the `__class__` route
-      around a "safe" eval.
-    - **Tests:** the string and the Python-list spellings build equal grids; names come from keyword
-      arguments and from the caller's scope; an expression entry follows its Signals over the clock; and
-      `x.__class__`, `__import__('os')`, a lambda and an unknown name are each refused with an error
-      naming the entry.
-    - `Grid`'s docstring, which shows the string spelling, is then true.
 36. **FTSL-TIME** (4.6; ANIM-UNIFY step 3) — time as an FTSL value (decided 2026-12-13, QUESTIONS.md 12).
     A scene file describes its whole shot. ftrace evaluates it a frame at a time, and knows from the file
     what depends on time, where today a moving scene reaches it as one file a frame, whose unchanged
@@ -391,6 +368,8 @@ Each names the section its line is in.
        value at the frame (`SliceField`'s rotation, `phase_drift`, `Sine`). What FTSL cannot express (a
        simulation stepped in Python) becomes a per-frame cache the one file reads, as `-bake-elastic`'s
        already does.
+       loom's `t` is the loop's phase in [0, 1), FTSL's is seconds: a Signal emits its phase as `t` over
+       the shot's length.
     e. **Under a shutter** a sample's time is its `t`, so an expression of `t` blurs exactly, as motion
        keys approximate today.
     The frame cache stays for loom's file-a-frame shots until (d) retires them.
@@ -1314,8 +1293,6 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **RAIN-GYROID-4D** (order 34) — `gallery_rain`'s glass gyroid plate (`gyroid_gem`) turning in 4-D or 5-D
   through loom's `SliceField`, a loom shot over the scene, so the scene animates; ANIM-UNIFY's proving shot
   (everything still but one piece of constant bounds). 4.0 has the plan; its motion and camera are decided.
-- [ ] **LOOM-GRID-STRING** (order 35) — `Grid("[[a  b*2  3] [4  sin(t)  6]]", a=amp)`: FTSL's array spelling in
-  loom, its entries expressions building Signal DAG nodes, parsed by an `ast` walker, never `eval()`.
 - [ ] **FTSL-TIME** (order 36) — time as an FTSL value: `t` in field and pattern expressions first, then in
   every number, loom's signals as FTSL functions, and loom writing one file a shot (QUESTIONS.md 12, (c)).
 - [ ] **CURVE-CAUSTIC** — modes M and S miss a point or spot light's caustic on a `type diffuse`

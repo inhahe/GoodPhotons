@@ -68,6 +68,7 @@ tools/loom/
 │   ├── signals/     modulation DAG (Signal graph): leaves, math ops, N-D vector signals, retime/delay/warp
 │   ├── mathnd.py    N-D vectors / matrices, Givens-rotation builder, the 3-D slicer
 │   ├── data.py      datasets: PointPath | TrackedPath | Grid | Scatter (N-D, DAG nodes)
+│   ├── textvalue.py tables and expressions as text (FTSL's array spelling, Signal entries; parsed, never eval'd)
 │   ├── color.py     colour model: RGB + HSV + HSL (animatable, seamless hue loops)
 │   ├── interp.py    interpolators (loop curve | tracked multi-curve | grid field | scatter field)
 │   ├── iso.py       isosurfaces: gyroid / Schwarz-P / Schwarz-D / Neovius, in 3-D and true N-D (`SliceField`)
@@ -245,6 +246,27 @@ holds the text *between* elements, which belongs to neither of them). Kinds that
 an authoring class without loss (`material`, `texture`, `sphere`, `light`, `camera`,
 `spectrum`, records) come back as that class and re-emit in loom's canonical form; the
 rest come back as a generic ordered `Block` that re-emits its source layout exactly.
+
+### Tables and expressions as text
+
+A table may be written in FTSL's array spelling, and its entries may be expressions over names:
+
+```python
+from loom import Grid, Sine, expr, arr
+
+amp = Sine(cycles=1, amp=0.5)
+g = Grid("[[amp  amp*2  3] [4  sin(t*2*pi)  2^3]]")   # 2 x 3; the entries animate
+k = expr("clamp(amp*4, 0, 1)")                         # one value: a Signal (a float for numbers alone)
+rows = arr("[1 2 3][4 5 6]")                            # nested lists, for any input that takes a table
+```
+
+As in FTSL, the nesting is the shape (rectangular), entries are separated by spaces or commas outside
+parentheses (`b*2` or `(b * 2)`), and two groups side by side are one more axis. An entry has numbers,
+names, `+ - * /`, `^`, parentheses and `sin`, `cos`, `clamp(x, lo, hi)`, `mix(a, b, k)`, and builds the
+Signal nodes the same Python would. A name is a key of `names=` (`Grid(text, names={"a": amp})`), else the
+caller's variable of that name, as an f-string sees it, else `t` (the loop's phase) or `pi`. The text is
+parsed, never `eval()`ed: attribute access, subscripts, imports and any other call are refused, so text
+read from a file cannot run code (`loom.textvalue`).
 
 ---
 

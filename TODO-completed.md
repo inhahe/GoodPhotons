@@ -2682,8 +2682,51 @@ Full reasoning in `TODO.md` at each item. Don't pick these up without asking.
 
 ---
 
+## 11. DONE (2026-12-13, loom only): LOOM-GRID-STRING, moved from TODO.md 35
+
+35. **LOOM-GRID-STRING** (4.6) — loom takes FTSL's array spelling as a string, its entries live expressions
+    (2026-12-13, at the user's word; QUESTIONS.md 11, answered (a)). `Grid("[[a  b*2  3] [4  sin(t)  6]]",
+    a=amp, b=speed)`, and so too loom's other value inputs that take a number or a table.
+    - **The parse** is `loom.grammar.values`, the reference implementation of FTSL's array syntax that loom
+      already uses to read `.ftsl` back. Its rules hold: the nesting is the shape (rectangular, C order),
+      and a space separates entries except inside parentheses, so `b*2` or `(b * 2)`.
+    - **An entry** is an expression: numbers, names, `+ - * / ^`, parentheses, and the functions loom's
+      signals have (`sin`, `cos`, `clamp`, `mix`, ...). It is built into the Signal DAG nodes that writing
+      it in Python would build (`Add`, `Mul`, `Sin`, ...), so a grid of them animates like one written
+      with Signals.
+    - **A name** is a keyword argument first, then the calling code's variable of that name, as an
+      f-string sees them. An unknown name is an error naming the entry and the name.
+    - **Never `eval()`.** Inside a loom file it would add no risk (the file is Python, and can already do
+      anything). But loom also reads `.ftsl` files, which people treat as data: a string read from one
+      must never run code. The expression is parsed by Python's `ast` and walked by a short evaluator that
+      accepts only numbers, known names, arithmetic and calls to the listed functions. It refuses
+      attribute access, subscripts, imports and lambdas, which also shuts out the `__class__` route
+      around a "safe" eval.
+    - **Tests:** the string and the Python-list spellings build equal grids; names come from keyword
+      arguments and from the caller's scope; an expression entry follows its Signals over the clock; and
+      `x.__class__`, `__import__('os')`, a lambda and an unknown name are each refused with an error
+      naming the entry.
+    - `Grid`'s docstring, which shows the string spelling, is then true.
+
+**As built (2026-12-13, loom only; ftrace unchanged).** `loom/textvalue.py`: `expr(text)`, `arr(text)` and
+`TextValueError`; `Grid(text, names=...)`. Two things differ from the plan above. Names given explicitly
+come as `names={...}`, not as keyword arguments, which would collide with Grid's own `shape`, `lo`, `hi` and
+`channels`. The caller's variables, as an f-string sees them, are still the usual route. And the array is
+not parsed by `loom.grammar.values`, whose entries are numbers only (`b*2` is a parse error there); a small
+tokenizer follows FTSL's rules instead: nesting is the shape, a space or comma separates entries outside
+parentheses, and groups side by side are one more axis. A whole power of a Signal (`a^2`) is built by
+repeated multiplication, exact for either sign, which loom's sign-keeping `Power` is not for an even
+exponent. `tests/test_textvalue.py` (28 tests): the text and list spellings agree; names resolve from
+`names=` and then the caller; expression entries follow their Signals over the clock; ten refusals,
+among them `().__class__.__bases__`, `__import__("os")`, a lambda and `__builtins__`; the structural
+errors name the entry.
+
+---
+
 ## Recently finished (one line each; measurements in `known-issues.md`, architecture in `design.md`)
 
+- **LOOM-GRID-STRING (loom, 2026-12-13).** `Grid("[[a  b*2  3] [4  sin(t)  6]]")`, `expr`, `arr`: FTSL's array
+  spelling in loom, its entries expressions building Signal nodes, parsed by an `ast` walker, never `eval()`.
 - **A1 — the coat's exit interface (v0.323.0).** A coated body's albedo becomes
   `a(1-F_dr)/(1-a F_dr)`, so a coated colour deepens like varnish instead of being washed out.
   White body 0.9998 vs 1.0000 predicted; grey 0.5 -> 0.3159 vs 0.3159. `tools/furnace_rig.py`.
