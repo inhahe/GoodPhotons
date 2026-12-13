@@ -947,7 +947,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **"mode `W` picks a dielectric's dominant branch, it does not fork"**.
 - [ ] **"the tone map hard-clips with no shoulder"** — decided 2026-12-13 (QUESTIONS 2 (a)): the k = 0.90
   shoulder (the identity below k, a smooth rolloff above) becomes the default at all four tone sites (the PNG
-  writer, the ANSI preview, both rasterizers), and a flag sets another k or none (`-shoulder <k|off>`).
+  writer, the ANSI preview, both rasterizers), and both a scene and the command line can set another k or
+  none: FTSL `film { shoulder <k|off> }` per camera, beside its `exposure`, and `-shoulder <k|off>`, which
+  wins over every camera's (the user's addition, 2026-12-13).
   Measured before: 99.4 % of pixels of 167 renders bit-identical, blown-white pixels 10x fewer.
 - [ ] **EXR-OUTPUT** (asked 2026-12-13) — OpenEXR beside or instead of `-hdr`'s PFM: the HDR format other
   tools read (compositors, viewers, Blender), half or float, compressed, with the AOVs as layers.
