@@ -5,12 +5,11 @@ REM initialization (C++20 P0960) on Pcg32, which is an aggregate with default me
 REM initializers. Under /std:c++17 that is "no overloaded function takes 2 arguments".
 REM The main build (CMakeLists) is C++20, so this just matches it.
 setlocal
-call "%~dp0vsenv.bat"
-if errorlevel 1 (
-    echo meshbench: no C++ compiler ^(cl.exe^) found: run this from a Developer prompt, or install Visual Studio's C++ tools
-    exit /b 1
-)
-cd /d "%~dp0.."
+REM This script's directory, read before any cd: cmd can resolve %~dp0 against the current directory again.
+set "HERE=%~dp0"
+call "%HERE%vsenv.bat" meshbench
+if errorlevel 1 exit /b 1
+cd /d "%HERE%.."
 if not exist scraps\meshbench mkdir scraps\meshbench
 cl /nologo /std:c++20 /O2 /EHsc /I src tools\meshbench.cpp ^
    /Fe:tools\meshbench.exe /Fo:scraps\meshbench\

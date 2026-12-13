@@ -223,6 +223,9 @@ if(CMAKE_CUDA_COMPILER)
         set(FTRACE_OPTIX_LINEINFO_FLAG)
         if(FTRACE_OPTIX_LINEINFO)
             set(FTRACE_OPTIX_LINEINFO_FLAG -lineinfo)
+            # The option is cached: a build directory configured with it keeps it until it is turned off.
+            message(STATUS "OptiX programs with line info (FTRACE_OPTIX_LINEINFO): the RT cores' output moves "
+                           "with any line moved in a header they include, which check_bitid reports")
         endif()
         # The OptiX programs' nvcc runs (22: the modules, the call graphs, the tracer's) share a pool sized to the
         # machine's memory, so a smaller one than this project's (62 GB) does not run out of it with every one at
