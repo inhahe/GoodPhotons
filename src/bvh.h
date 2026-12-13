@@ -898,7 +898,8 @@ inline bool bvhBoxQuerySelfTest() {
             b.expand(c); b.expand(c + d * len);
             b.lo = b.lo - Vec3{r, r, r}; b.hi = b.hi + Vec3{r, r, r};
         } else {
-            const double s = 0.001 + rnd() * rnd() * 1.0;
+            const double a = rnd();
+            const double s = 0.001 + a * rnd();
             b.expand(c - Vec3{s, s, s}); b.expand(c + Vec3{s * rnd(), s, s * rnd()});
         }
         boxes.push_back(b);
