@@ -29,6 +29,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from check_motion import read_pfm  # noqa: E402
+from pfm import AOV_SUFFIXES  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NL = chr(10)
@@ -75,8 +76,7 @@ class Cam:
 
 
 def render(exe, path, png, extra=()):
-    for suf in (".pfm", ".albedo.pfm", ".normal.pfm", ".depth.pfm", ".position.pfm", ".prevposition.pfm",
-                ".motion.pfm", ".motionfwd.pfm"):
+    for suf in (".pfm", ".tone.txt") + AOV_SUFFIXES:
         f = png[:-4] + suf
         if os.path.exists(f):
             os.remove(f)

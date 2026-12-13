@@ -33174,15 +33174,18 @@ static int run(int argc, char** argv) {
             if (!stereoComposite(stereoMode, sp.leftPath, sp.rightPath, sp.finalPath))
                 sharedWriteFail = true;
             if (!stereoKeepEyes) {
+                // Each eye's image, its checkpoint and every sidecar beside it (sidecarStemFor): its -hdr PFM
+                // and tone note, and the guides and AOVs (kAovNames) -- the composite has none of its own, and
+                // no camera to use an eye's with.
                 for (const std::string& eye : {sp.leftPath, sp.rightPath}) {
-                    std::remove(eye.c_str());
-                    std::remove((eye + ".ftbuf").c_str());
-                    // -oidn-write-guides' files for the eye: the composite has no camera of its
-                    // own to use them with.
-                    const std::string pfm = pfmPathFor(eye);
-                    const std::string stem = pfm.substr(0, pfm.size() - 4);
-                    for (const char* sfx : {".albedo.pfm", ".normal.pfm", ".guides-noisy.txt"})
-                        std::remove((stem + sfx).c_str());
+                    const std::string stem = sidecarStemFor(eye);
+                    std::vector<std::string> gone = {eye, checkpointPath(eye), pfmPathFor(eye),
+                                                     toneNotePath(pfmPathFor(eye)), stem + ".guides-noisy.txt"};
+                    for (const char* name : kAovNames) gone.push_back(stem + "." + name + ".pfm");
+                    for (const std::string& f : gone) {
+                        std::error_code ec;
+                        std::filesystem::remove(assetbytes::toPath(f), ec);
+                    }
                 }
             }
         }
@@ -33632,8 +33635,8 @@ static int runBakeElastic(int argc, char** argv, int at) {
 // A guide or AOV beside a frame is used only when the frame's note records it as its render's
 // (AovRecord, 0.476.1): one the note does not name, or whose content is not the one named -- an
 // earlier render's, left beside a later render's frame -- is said and taken as missing, and so is
-// every one beside a frame whose note records none (a render before 0.476.1, or no note at all),
-// said once a shot, unless `-unrecorded-aovs` asks to use those as before.
+// every one beside a frame with no record (no note: a render before 0.477.0; or a note before
+// 0.476.1), unless `-unrecorded-aovs` asks to use those as before. A missing one stops the shot.
 // `-passes`, `-alpha` and `-clamp` override svgf's tuned SvgfOptions; -oidn-quality and
 // -oidn-device set oidn's; any other option is refused.
 
@@ -33741,7 +33744,6 @@ static int runDenoiseShot(int argc, char** argv, int at) {
     if (method == "oidn" && !oidnStartup()) return 2;
     temporal::Svgf svgf(so);
     double anchor = exposure;   // the PNGs' one exposure, once known
-    bool saidUnrecorded = false;
     for (long long k = first; k <= last && !g_stopRequested; ++k) {
         std::string in, out, err;
         if (!shotFramePath(inPat, k, in, err) || !shotFramePath(outPat, k, out, err)) {
@@ -33778,25 +33780,24 @@ static int runDenoiseShot(int argc, char** argv, int at) {
         // are its render's.
         FilmTone tone;
         AovRecord aovs;
-        if (!readToneNote(pfmPathFor(in), tone, err, &aovs) && !err.empty()) {
+        const bool noted = readToneNote(pfmPathFor(in), tone, err, &aovs);
+        if (!noted && !err.empty()) {
             std::fprintf(stderr, "error: -denoise-shot: %s\n", err.c_str());
             return 2;
         }
         // A guide or AOV the method reads, checked against the note's record: one it does not vouch for is
-        // said and taken as missing, which stops the shot as a missing one does.
+        // taken as missing, which stops the shot as a missing one does, `remedy` saying what would not.
+        std::string remedy = "render the frames with -hdr -write-aovs";
         const auto needAov = [&](const char* name, std::vector<Vec3>& img) {
             const std::string path = stem + "." + name + ".pfm";
             if (!need(path, img)) return false;
             if (!aovs.known) {
                 if (unrecorded) return true;
-                if (!saidUnrecorded) {
-                    saidUnrecorded = true;
-                    std::fprintf(stderr, "warning: -denoise-shot: %s records no guides or AOVs (a render before "
-                                         "0.476.1, or none wrote them), so nothing says the ones beside the frames "
-                                         "are their renders': they are not used (-unrecorded-aovs uses them)\n",
-                                 toneNotePath(pfmPathFor(in)).c_str());
-                }
-                err = path + " is not recorded as the frame's own";
+                err = path + " is not known to be the frame's: " +
+                      (noted ? toneNotePath(pfmPathFor(in)) + " records no guides or AOVs (a note before 0.476.1)"
+                             : pfmPathFor(in) + " has no tone note (a render before 0.477.0) to record them");
+                remedy = "-unrecorded-aovs uses them, if they are the frames' renders'; else render the frames with "
+                         "-hdr -write-aovs";
                 return false;
             }
             const auto it = aovs.files.find(name);
@@ -33813,8 +33814,7 @@ static int runDenoiseShot(int argc, char** argv, int at) {
                        (method != "oidn" &&
                         (!needAov("depth", depth3) || !needAov("position", f.position) ||
                          !needAov("prevposition", f.prevPosition) || !needAov("motion", f.motionBack))))) {
-            std::fprintf(stderr, "error: -denoise-shot: %s (render the frames with -hdr -write-aovs)\n",
-                         err.c_str());
+            std::fprintf(stderr, "error: -denoise-shot: %s (%s)\n", err.c_str(), remedy.c_str());
             return 2;
         }
         f.W = w; f.H = h;

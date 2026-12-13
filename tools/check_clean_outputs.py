@@ -120,18 +120,23 @@ def build(t, procs):
     put("gallery/a/shot.jpg.ftbuf.sky", age_days=1); gone.add("gallery/a/shot.jpg.ftbuf.sky")
     put("png/seq/seq004.png.ftbuf.sky", age_days=0.5); gone.add("png/seq/seq004.png.ftbuf.sky")
     put("png/c/cited.png.ftbuf.sky", age_days=30); kept.add("png/c/cited.png.ftbuf.sky")
-    # the guides and AOVs beside an image go, when old, once neither its checkpoint nor its PFM is kept
-    for stem, ck_age, pfm_age, aov_age, go in (("x", 1, None, 10, False),    # its checkpoint stays
-                                               ("y", 10, None, 10, True),    # its checkpoint goes
-                                               ("z", None, 1, 10, False),    # its PFM stays
-                                               ("v", 10, 10, 10, True),      # both go
-                                               ("w", None, None, 1, False)):  # young itself
-        put("png/g/%s.png" % stem, age_days=10); kept.add("png/g/%s.png" % stem)
-        for sfx, age in ((".png.ftbuf", ck_age), (".pfm", pfm_age)):
+    # the guides and AOVs beside an image go, when old, once its PFM is not kept: -denoise-shot reads them with
+    # it, and nothing with a checkpoint (0.477.0)
+    for stem, ext, ck_age, pfm_age, aov_age, go in (
+            ("x", ".png", 1, None, 10, True),       # its checkpoint stays, which reads no guides
+            ("y", ".png", 10, None, 10, True),      # its checkpoint goes
+            ("z", ".png", None, 1, 10, False),      # its PFM stays
+            ("u", ".png", 1, 10, 10, True),         # its PFM goes, its checkpoint stays
+            ("v", ".png", 10, 10, 10, True),        # both go
+            ("w", ".png", None, None, 1, False),    # young itself
+            ("j", ".jpg", None, 1, 10, False),      # a .jpg's PFM stays
+            ("k", ".jpg", 1, None, 10, True)):      # a .jpg's checkpoint stays, which reads no guides
+        put("png/g/%s%s" % (stem, ext), age_days=10); kept.add("png/g/%s%s" % (stem, ext))
+        for sfx, age in ((ext + ".ftbuf", ck_age), (".pfm", pfm_age)):
             if age is not None:
                 put("png/g/%s%s" % (stem, sfx), age_days=age)
                 (gone if age > 7 else kept).add("png/g/%s%s" % (stem, sfx))
-        for sfx in (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".guides-noisy.txt"):
+        for sfx in (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".motionfwd.pfm", ".guides-noisy.txt"):
             put("png/g/%s%s" % (stem, sfx), age_days=aov_age)
             (gone if go else kept).add("png/g/%s%s" % (stem, sfx))
     put("png/g/alone.albedo.pfm", age_days=10); kept.add("png/g/alone.albedo.pfm")   # beside no image: an input

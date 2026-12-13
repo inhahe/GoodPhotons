@@ -77,12 +77,9 @@ import sys
 import zlib
 
 import numpy as np
-from pfm import read_pfm as _read_pfm  # noqa: E402
+from pfm import AOV_SUFFIXES, read_pfm as _read_pfm  # noqa: E402
 
 ABS_EXPOSURE_GAIN = 6.0          # main.cpp: constexpr double ABS_EXPOSURE_GAIN
-# The guide and AOV images a render writes beside a frame (main.cpp GuideScope::writeGuideFiles).
-AOV_SUFFIXES = (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".position.pfm", ".prevposition.pfm",
-                ".motion.pfm", ".motionfwd.pfm")
 
 
 def read_pfm(path):

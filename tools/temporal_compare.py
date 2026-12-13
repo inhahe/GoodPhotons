@@ -16,8 +16,10 @@ shot with each method (`ftrace -denoise-shot`) and scores the result against the
 
 and writes report.txt, and compare.mp4: the noisy shot, then each method, then the reference,
 side by side (in --methods order), all developed at the reference's first-frame exposure.
-Renders that exist are reused (--fresh renders again). A method the binary lacks (optix without
-the OptiX headers) is reported and skipped.
+Renders that exist are reused (--fresh renders again): a reference frame when its PFM is there, a noisy one
+only when its tone note also names its guides and AOVs as its own, which -denoise-shot uses no others than
+(a frame rendered before 0.476.1 records none, and is rendered again). A method the binary lacks (optix
+without the OptiX headers) is reported and skipped.
 """
 import argparse
 import os
@@ -82,6 +84,22 @@ def run(cmd, what):
     return p.stdout + p.stderr
 
 
+def reusable(png, aovs):
+    """Whether frame `png`, rendered by an earlier run, can stand: its PFM is there and, if `aovs`, its tone note
+    names its albedo as its own (main.cpp writeToneNote's `aov.` lines) -- -denoise-shot uses no guide or AOV a note
+    does not name, and a render before 0.476.1 names none."""
+    stem = png[:-4]
+    if not os.path.exists(stem + ".pfm"):
+        return False
+    if not aovs:
+        return True
+    try:
+        with open(stem + ".tone.txt", encoding="utf-8") as f:
+            return any(line.split("#")[0].split()[:1] == ["aov.albedo"] for line in f)
+    except OSError:
+        return False
+
+
 def compare(exe, out, n, spp, ref_spp, W, H, methods, fresh=False, video=True, still=False):
     """Render the shot (noisy and reference), denoise it with each of `methods`, score each, write
     report.txt (and compare.mp4 when `video`). Returns {method: (error, flicker) or None}."""
@@ -95,7 +113,7 @@ def compare(exe, out, n, spp, ref_spp, W, H, methods, fresh=False, video=True, s
             f.write(frame_scene(k, n, W, H, still))
         for kind, kspp, extra in (("noisy", spp, ["-write-aovs"]), ("ref", ref_spp, [])):
             png = os.path.join(out, kind, "f%04d.png" % k)
-            if os.path.exists(png[:-4] + ".pfm") and not fresh:
+            if not fresh and reusable(png, kind == "noisy"):
                 continue
             run([exe, "-in", scene, "-mode", "R", "-spp", str(kspp), "-seed", str(k + 1), "-hdr", "-no-meter",
                  "-o", png] + extra, "render")

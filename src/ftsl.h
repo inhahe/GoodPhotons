@@ -3895,10 +3895,11 @@ private:
     // `[[0 0.5][1 0.2]]`, `[[0 1][2 3], [4 5][6 7]]` is 2 x 2 x 2) -- the reading a
     // record's stop ladder (record_ladder.h) gives the same text.
     // A comma inside parentheses belongs to its entry. `raw` is one level's items as the
-    // front end collected them; `out` gets them with the commas spent (ArrayItem: a pointer to
-    // the raw item where no comma split it -- every item of a level with no comma, nearly every
-    // level -- so nothing is copied but the words a comma did split). False, with `err` saying
-    // why, for a comma with no entry before or after it.
+    // front end collected them, a level that holds a comma (flattenArray walks the others as
+    // they are); `out` gets them with the commas spent (ArrayItem: a pointer to a raw item no
+    // comma split, else a word or a row a comma made, so nothing is copied but the words a
+    // comma did split). False, with `err` saying why, for a comma with no entry before or
+    // after it.
     struct ArrayItem {
         const BrItem*          raw = nullptr;   // an item of the level as the front end gave it
         std::string            word;            // else a word a comma split off one
@@ -3956,12 +3957,17 @@ private:
     }
 
     // Walk the raw bracket tree in C order, proving it RECTANGULAR (every group at a
-    // given depth the same length) while collecting the per-axis extents. Each level goes
-    // through applyArrayCommas, which hands back pointers to its items where no comma split
-    // them, so a big bracketed grid is walked without a copy.
+    // given depth the same length) while collecting the per-axis extents. A level with no
+    // comma -- nearly every one -- is walked as the front end gave it, so a big bracketed
+    // grid is walked without a copy or an object per entry; one with a comma goes through
+    // applyArrayCommas first. Both through the one flattenLevel.
     bool flattenArray(const std::vector<BrItem>& raw, int depth,
                       std::vector<int>& shape, std::vector<std::string>& out,
                       const std::string& who, const char* raggedHint = "") {
+        const bool comma = std::any_of(raw.begin(), raw.end(), [](const BrItem& it) {
+            return !it.isGroup && it.word.find(',') != std::string::npos;
+        });
+        if (!comma) return flattenLevel(raw, depth, shape, out, who, raggedHint);
         std::vector<ArrayItem> items;
         std::string commaErr;
         if (!applyArrayCommas(raw, items, commaErr)) {
@@ -3970,14 +3976,30 @@ private:
         }
         return flattenLevel(items, depth, shape, out, who, raggedHint);
     }
-    // One level, its commas spent.
-    bool flattenLevel(const std::vector<ArrayItem>& items, int depth,
+    // An entry of a level, a raw one or one with its level's commas spent: whether it is a group, its text,
+    // and the next level down.
+    static bool isGroupItem(const BrItem& it) { return it.isGroup; }
+    static bool isGroupItem(const ArrayItem& it) { return it.isGroup(); }
+    static const std::string& itemText(const BrItem& it) { return it.word; }
+    static const std::string& itemText(const ArrayItem& it) { return it.text(); }
+    bool flattenGroup(const BrItem& it, int depth, std::vector<int>& shape, std::vector<std::string>& out,
+                      const std::string& who) {
+        return flattenArray(it.items, depth, shape, out, who);
+    }
+    bool flattenGroup(const ArrayItem& it, int depth, std::vector<int>& shape, std::vector<std::string>& out,
+                      const std::string& who) {
+        return it.isRow ? flattenLevel(it.row, depth, shape, out, who, "")
+                        : flattenArray(it.raw->items, depth, shape, out, who);
+    }
+    // One level, its commas spent (Item: ArrayItem) or none there (Item: BrItem).
+    template <class Item>
+    bool flattenLevel(const std::vector<Item>& items, int depth,
                       std::vector<int>& shape, std::vector<std::string>& out,
                       const std::string& who, const char* raggedHint) {
         if (items.empty()) { fail(who + ": empty `[ ]` group"); return false; }
-        const bool grouped = items[0].isGroup();
-        for (const ArrayItem& it : items) {
-            if (it.isGroup() != grouped) {
+        const bool grouped = isGroupItem(items[0]);
+        for (const Item& it : items) {
+            if (isGroupItem(it) != grouped) {
                 fail(who + ": axis " + std::to_string(depth) +
                      " mixes numbers with nested `[ … ]` groups");
                 return false;
@@ -3992,8 +4014,8 @@ private:
             return false;
         }
         if (!grouped) {
-            for (const ArrayItem& it : items) {
-                const std::string& w = it.text();
+            for (const Item& it : items) {
+                const std::string& w = itemText(it);
                 if (!isNumber(w)) {
                     fail(who + ": non-numeric entry '" + w + "' in an inline array");
                     return false;
@@ -4002,10 +4024,8 @@ private:
             }
             return true;
         }
-        for (const ArrayItem& it : items)
-            if (!(it.isRow ? flattenLevel(it.row, depth + 1, shape, out, who, "")
-                           : flattenArray(it.raw->items, depth + 1, shape, out, who)))
-                return false;
+        for (const Item& it : items)
+            if (!flattenGroup(it, depth + 1, shape, out, who)) return false;
         return true;
     }
 

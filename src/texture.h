@@ -57,9 +57,11 @@ enum class TexWrap     { Repeat, Clamp, Mirror };
 // Parse a PFM: "PF" (colour) or "Pf" (grayscale), then W H, then a scale line whose sign gives
 // the endianness (negative = little-endian). Fills `buf` with W*H*comp floats in the FILE's row
 // order (bottom-to-top) and native byte order; `comp` is 3 or 1. False, with `err` set, on a
-// header that is not a PFM or data shorter than it promises. Shared by Texture::loadPFM (which
-// flips the rows into its top-down storage) and main.cpp's readPfm (which keeps them: the film
-// runs bottom-up too).
+// header that is not a PFM or data shorter than it promises -- the header's size is held to the
+// bytes the stream (a file's: seekable) holds before anything is sized from it, so a damaged one is
+// a short PFM, not an allocation of whatever it claims. Shared by Texture::loadPFM (which flips the
+// rows into its top-down storage) and main.cpp's readPfm (which keeps them: the film runs bottom-up
+// too).
 inline bool parsePfm(std::istream& s, int& w, int& h, int& comp, std::vector<float>& buf,
                      std::string& err) {
     std::string magic;
@@ -73,6 +75,14 @@ inline bool parsePfm(std::istream& s, int& w, int& h, int& comp, std::vector<flo
         return false;
     }
     comp = (magic == "PF") ? 3 : 1;
+    const std::streampos at = s.tellg();
+    s.seekg(0, std::ios::end);
+    const std::streampos end = s.tellg();
+    s.seekg(at);
+    if (at < 0 || end < at || (uint64_t)w * (uint64_t)h > (uint64_t)(end - at) / (sizeof(float) * comp)) {
+        err = "short PFM data";
+        return false;
+    }
     buf.resize((size_t)w * h * comp);
     s.read((char*)buf.data(), (std::streamsize)(buf.size() * sizeof(float)));
     if (s.gcount() != (std::streamsize)(buf.size() * sizeof(float))) { err = "short PFM data"; return false; }

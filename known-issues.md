@@ -85,6 +85,39 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## DONE (2026-12-13, 0.477.0): REVIEW-B17 — what the Opus and Fable (xhigh) reviews of 21ee8be..2b02c41 found, after the user's decision to simplify the develop record
+
+The reviews (`scraps/_review_batch17_opus.txt`, `_fable.txt`) found some thirty issues, most of them in the machinery
+that let `-topng` repeat a render's whole development (the denoisers, the guides, the sky's sums and their sidecar,
+the record rewritten after a re-develop). The user decided on 2026-12-13 to remove it instead: a checkpoint records
+the tone and that its camera saw a sky, `-topng` develops the raw film (denoising only when asked, saying the sky is
+missing), loom re-tones a sequence from its `-hdr` PFMs, and a tone note goes with every PFM (12b9369, 1e4c412).
+What became of each finding:
+
+- **Moot, the machinery gone:** Opus 1 and Fable 3 (the sky sidecar written before its checkpoint), Opus 2 (GUIDEKEY
+  kept on an own-image rewrite), Opus 3 and Fable 2 (the rewrite dropping entries and deleting the sidecar), Opus 5
+  and Fable 1 (develop flags by the binary's version), Opus 9 (the rewrite after the image), Opus 13 and Fable 9 (the
+  rewrite copying the whole checkpoint), Fable 11 (GUIDEKEY and the AOV record vouching twice: GUIDEKEY is gone).
+- **Fixed by the simplification:** Opus 7 (`-topng` overwrote an unrelated `<stem>.pfm`: it writes a PFM and note
+  only with `-hdr`), Opus 14 and Fable 10 (loom added `-oidn-write-guides` unasked: it adds `-hdr`, and re-tones from
+  the PFM with no denoiser), Opus 4 and Fable 4 (a default-tone frame that wrote no AOVs left no note, so
+  `-unrecorded-aovs` fed it stale AOVs: the note is always written, `aovs 0` with it), Opus 15 and Fable 15 (VERSION:
+  0.477.0, a minor bump).
+- **Fixed, surviving:** Opus 6 (grade_hdr.py developed note-less frames at their own levels: it holds them at the
+  first one's, saying so), Opus 8 (`-topng -oidn-guides` on a mode A/C film warned "without guides" and ran guided:
+  the warning says they are used as given), Opus 10 (loom's warning summary counted runs, not frames), Opus 11
+  (`samePath` was true when both paths failed to resolve: false now), Opus 12 (the cleaner's guide rule, re-derived:
+  guides and AOVs stay while their image's PFM does, which `-denoise-shot` reads them with, and a checkpoint keeps
+  none), Fable 5 (the stereo cleanup open-coded the stem and suffixes: `sidecarStemFor`, `checkpointPath`,
+  `kAovNames`, and an eye's PFM, note and AOVs go with it), Fable 6 (temporal_compare.py reused frames from before
+  0.476.1, whose AOVs -denoise-shot refuses: it renders such a noisy frame again), Fable 7 (loom warned of an
+  absolute-exposure sequence: it says it has nothing to stabilize), Fable 8 (texture.h `parsePfm` sized its buffer
+  from the header before checking the bytes: a header claiming more is a short PFM), Fable 12 (the guide/AOV names
+  were spelled five times: `kAovNames` in C++, `tools/pfm.py`'s `AOV_NAMES` / `AOV_SUFFIXES` in Python), Fable 13
+  (`-denoise-shot`'s once-a-shot guard was dead, and its error told the owner of an old shot to re-render: the error
+  names the note it lacks and `-unrecorded-aovs`), Fable 14 (`flattenArray` built an `ArrayItem` per entry: a level
+  with no comma is walked in place again, through one `flattenLevel` template).
+
 ## DONE (2026-12-13, 0.476.1): DSHOT-STALE-AOVS — `-denoise-shot` denoised against guide/AOV PFMs nothing tied to the frame
 
 **What.** `-denoise-shot` reads `<stem>.albedo.pfm`, `.normal.pfm` (and for svgf/optix `.depth`, `.position`,

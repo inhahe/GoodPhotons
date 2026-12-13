@@ -26,8 +26,9 @@ modification time says):
           an input (an environment map, a reference) and stays; a numbered sequence's go with its
           frames, since a sequence is graded from them (tools/grade_hdr.py) until its video is
           made. The guides and AOVs beside an image (`.albedo.pfm`, `.normal.pfm`, `.depth.pfm`,
-          ..., `.guides-noisy.txt`), older than --days themselves, go once neither the image's
-          checkpoint (`-topng` denoises with them) nor its PFM (`-denoise-shot` does) is kept.
+          ..., `.guides-noisy.txt`), older than --days themselves, go once the image's PFM is not
+          kept: `-denoise-shot` reads them with it, and nothing reads them with a checkpoint (-topng
+          takes guides only as -oidn-guides names them).
   frames  The numbered frames under png/ (`<name>000.png` ..., at least 8 of them) of a set
           already assembled into a video beside them, with each frame's .ftbuf, .pfm (and its
           .tone.txt note), guides and AOVs, .ppm and .jpg -- at any age.
@@ -108,11 +109,14 @@ UNREADABLE = []
 DUMP_EXT = {".txt", ".csv", ".json", ".html"}
 SCRAPS_DATA_SIZE = 1 * MB
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".ppm")   # what `-o` writes, beside which `-hdr` puts a .pfm
+CKPT_EXT = tuple(e + ".ftbuf" for e in IMAGE_EXT)   # its checkpoint, `-checkpoint`'s
 VIDEO_EXT = {".gif", ".mp4", ".webm", ".mov", ".avi", ".mkv"}
-# The guide and AOV images a render writes beside an image (-oidn-write-guides, -write-aovs: main.cpp
-# GuideScope::writeGuideFiles), and the marker that says its guides are noisy.
-AOV_SIBLINGS = (".albedo.pfm", ".normal.pfm", ".depth.pfm", ".position.pfm", ".prevposition.pfm",
-                ".motion.pfm", ".motionfwd.pfm", ".guides-noisy.txt")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pfm import AOV_SUFFIXES  # noqa: E402
+
+# The guide and AOV images a render writes beside an image (-oidn-write-guides, -write-aovs: pfm.AOV_NAMES),
+# and the marker that says its guides are noisy.
+AOV_SIBLINGS = AOV_SUFFIXES + (".guides-noisy.txt",)
 SKY_SIDECAR = ".ftbuf.sky"   # the sky a checkpoint's writes drew (0.476.0-0.476.1): a dead format
 FRAME_SIBLINGS = (".png.ftbuf", ".pfm", ".tone.txt", ".ppm", ".jpg") + AOV_SIBLINGS
 MIN_FRAMES = 8
@@ -670,13 +674,13 @@ def find(rules, days):
             # alone is an input (an environment map, a reference), and a sequence's frames go
             # with the sequence, for grading (tools/grade_hdr.py) until its video is made.
             elif "pfm" in rules and low.endswith(".pfm") and not low.endswith(AOV_SIBLINGS) and old(full) \
-                    and any(low[:-4] + e in names for e in IMAGE_EXT + (".png.ftbuf",)) \
+                    and any(low[:-4] + e in names for e in IMAGE_EXT + CKPT_EXT) \
                     and os.path.normcase(full[:-4] + ".png") not in sequence_frames:
                 if take("pfm", full):                       # the note of how its image was developed from
                     take("pfm", full[:-4] + ".tone.txt")   # it, only with it: a kept PFM keeps its note
-        # A render's guides and AOVs beside an image: read by -topng with its checkpoint and by -denoise-shot with
-        # its PFM, so they go with the last of the two (by the pfm rule), when old themselves -- and a sequence's
-        # with its frames.
+        # A render's guides and AOVs beside an image (or its PFM or checkpoint): read by -denoise-shot with the
+        # image's PFM, and by nothing else unasked, so they go once that PFM is not kept (by the pfm rule, or
+        # never written), when old themselves -- and a sequence's with its frames.
         if "pfm" not in rules:
             continue
         for f in files:
@@ -686,12 +690,11 @@ def find(rules, days):
                 continue
             full = os.path.join(d, f)
             stem, lstem = full[:-len(sfx)], low[:-len(sfx)]
-            if not old(full) or not any(lstem + e in names for e in IMAGE_EXT + (".png.ftbuf",)) \
+            if not old(full) or not any(lstem + e in names for e in IMAGE_EXT + CKPT_EXT + (".pfm",)) \
                     or os.path.normcase(stem + ".png") in sequence_frames:
                 continue
-            # A checkpoint or PFM the rules above kept still reads them.
-            if any(lstem + e in names and key(rel(stem + e)) not in taken for e in (".png.ftbuf", ".pfm")):
-                continue
+            if lstem + ".pfm" in names and key(rel(stem + ".pfm")) not in taken:
+                continue                                    # a PFM the pfm rule kept still reads them
             take("pfm", full)
 
     if "pmap" in rules:

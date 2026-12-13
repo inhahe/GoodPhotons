@@ -6491,7 +6491,8 @@ Both eyes share a single auto-exposure anchor, so Left and Right — and, for an
 **exposure-locked** `camera_path`, *every frame* — tone-map identically (no L/R brightness
 mismatch or stereo shimmer). Each eye rides the full render pipeline (checkpoints, budgets,
 GPU, the live `-window`), so nothing else about how you render changes. The intermediate
-per-eye PNGs are deleted after compositing unless you pass **`-stereo-keep-eyes`**.
+per-eye PNGs, and every file beside them (each eye's checkpoint, `-hdr` PFM and tone note, guides
+and AOVs), are deleted after compositing unless you pass **`-stereo-keep-eyes`**.
 Rectilinear cameras only — a fisheye/panoramic camera renders mono with a warning.
 
 ```
@@ -7260,7 +7261,7 @@ alone can't restore, so they are not disk-resumable.
 | `-view-dist <m>` | Viewing distance (eye-to-screen) for `-stereo`, in metres. Default `0.6`. Used to derive the screen width (screen shows the camera's horizontal field at this distance) when `-dpi` isn't given. |
 | `-dpi <n\|auto>` | Screen pixel density for `-stereo`. With a number, screen width `= resX·0.0254/dpi`. `auto` reads the Windows **logical** system DPI (a rough hint — often 96; not the panel's physical pitch). Omit it (the default) to instead derive screen width from `-view-dist` × the camera FOV. |
 | `-convergence <m>` | Convergence-plane distance for `-stereo`, in **scene units** — the depth that lands at the screen (zero parallax); nearer objects pop out, farther recede. Default: the camera's **look-at target** distance. |
-| `-stereo-keep-eyes` | Keep the intermediate per-eye PNGs (`<out>_<cam>__eyeL/​R.png`) that `-stereo` writes before compositing. By default they're deleted once the composite is done. |
+| `-stereo-keep-eyes` | Keep the intermediate per-eye PNGs (`<out>_<cam>__eyeL/​R.png`) that `-stereo` writes before compositing, and the files beside them (checkpoint, `-hdr` PFM and tone note, guides and AOVs). By default they're all deleted once the composite is done (the PFM, note and AOVs since 0.477.0). |
 
 **Diagnostics / self-tests:** `-checkbvh`, `-bvhstats`, `-checkimplicit`,
 `-checkcurve`, `-checkfur`, `-checkfurgrid`, `-checkfurvol`, `-checkcellwalk`, `-checkpmgrid`, `-checkcontainer`, `-checklens`, `-checkfluoro`, `-checkfog`,
@@ -7593,12 +7594,13 @@ A trailing **`-shoulder <k|off>`** develops it with another highlight knee than 
 
 A trailing **`-exposure-anchor <value|file>`** instead replaces the per-image p99
 auto-exposure with a **shared** anchor, which is how a finished *sequence* is repaired
-without re-rendering a single photon: develop every frame's checkpoint at one gain and
-the frame-to-frame brightness flicker of independent metering disappears.
+without re-rendering a single photon: develop every frame's `-hdr` PFM at one gain and
+the frame-to-frame brightness flicker of independent metering disappears (each frame's note then
+records the level).
 
 ```
-ftrace -topng frame000.png.ftbuf frame000.png -exposure-anchor anchor.txt   # meters, saves
-ftrace -topng frame001.png.ftbuf frame001.png -exposure-anchor anchor.txt   # loads, reuses
+ftrace -topng frame000.pfm frame000.png -exposure-anchor anchor.txt   # meters, saves
+ftrace -topng frame001.pfm frame001.png -exposure-anchor anchor.txt   # loads, reuses
 ```
 
 Like the render-side flag, a bare number is used as-is and a path is
@@ -7609,8 +7611,8 @@ repairs a whole sequence this way from its frames' `-hdr` PFMs.
 
 A trailing **`-remeter`** develops a checkpoint or a PFM at the frame's *own* auto-exposure
 instead of the level a lock exposed it at (a locked frame's checkpoint and note record that level,
-and with no flags `-topng` develops at it). Under absolute exposure, which reads no level, it and
-`-exposure-anchor` are said to be unused.
+and with no flags `-topng` develops at it). Under absolute exposure or a note's fixed gain, which
+read no level, it and `-exposure-anchor` are said to be unused.
 
 The **denoiser's flags** (`-denoise [amount]` and its knobs, `-oidn` and its, see
 **Denoising** below) work on this path too, so a finished render can be developed through a
@@ -7654,7 +7656,7 @@ own hash, so a run reads only the sources that changed.
 | a `.ftbuf` checkpoint under `png/` or `gallery/` — not a numbered sequence's | a week after it was written (`--days`) |
 | a sky sidecar (`.ftbuf.sky`, which 0.476.0 and 0.476.1 wrote beside a checkpoint and no build reads now) | at any age |
 | a `-hdr` `.pfm` sidecar under `png/` or `gallery/` (one beside an image of the same name), with its `.tone.txt` note — not a numbered sequence's | a week after it was written |
-| the guides and AOVs beside an image (`.albedo.pfm`, `.normal.pfm`, `.depth.pfm`, …, `.guides-noisy.txt`) — not a numbered sequence's | a week after they were written, once neither the image's checkpoint nor its `.pfm` is kept |
+| the guides and AOVs beside an image (`.albedo.pfm`, `.normal.pfm`, `.depth.pfm`, …, `.guides-noisy.txt`) — not a numbered sequence's | a week after they were written, once the image's `.pfm`, which `-denoise-shot` reads them with, is not kept (a checkpoint keeps none: `-topng` takes guides only as `-oidn-guides` names them) |
 | the numbered frames of a sequence (`name000.png` …), with their `.ftbuf`, `.pfm`, `.tone.txt`, guides and AOVs, `.ppm` and `.jpg` | once a `.gif` or `.mp4` beside them was modified after every frame and either is named for them (`name.mp4`) and holds at least as many frames, or is beside no other sequence and holds exactly as many |
 | a `-savemap` photon map | once its format is older than any the loader still reads |
 | anything in `scraps/` but scripts, scenes and notes (a `.txt`, `.csv`, `.json` or `.html` over 1 MB is a dump, and goes) | a week after it was written |

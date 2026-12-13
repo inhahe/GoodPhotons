@@ -9694,7 +9694,8 @@ as the one at fault.
   run by `flattenArray` at every bracket level a comma is in (so inline literals, composed
   literals and a grid's or scatter's bracketed `data` alike; a level with none, every level
   of a big bracketed grid, is walked as the front end gave it, copying nothing, and a level
-  with one copies only the words it splits: `ArrayItem` points at the rest), spends them by
+  with one copies only the words it splits: `ArrayItem` points at the rest; one `flattenLevel`
+  template walks either kind of level), spends them by
   the value syntax's rule
   that `loom/grammar/values.py` and loom's `Grid` text follow: between lone items
   (entries or groups) a comma only separates, between runs of items side by side it ends

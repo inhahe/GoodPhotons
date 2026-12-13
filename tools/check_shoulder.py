@@ -97,7 +97,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pfm import read_pfm  # noqa: E402
+from pfm import AOV_NAMES, read_pfm  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NL = chr(10)
@@ -420,6 +420,7 @@ def section5_0476(a, d, ck, four, have_oidn, modeR, modeB):
            open(own + ".pfm", "rb").read() == pfm0 and open(own + ".tone.txt", "rb").read() == note0,
            "-topng -ev 3 over a render's own image: the PNG changes, its PFM and note stay the render's (exit %d)" % rc)
     un = od + "/sky"
+    fresh(un + ".png")                               # an earlier run's PNG, PFM and note
     copy_set(d + "/re_plain", un, (".png.ftbuf",))
     with open(un + ".pfm", "wb") as f:
         f.write(b"PF\n2 1\n-1.0\n" + b"\0" * 24)     # an environment map, say
@@ -468,7 +469,7 @@ def section5_0476_1(a, d, ck, four, modeR, before_version):
     moved = d + "/moved.ftsl"
     write(moved, BOX + NL + 'camera "moved" { eye 0.2 0.6 2.0   look_at 0.5 0.4 0.5   up 0 1 0   fov_y 45  '
                             'film { res 128 96 } }')
-    aovs = ("albedo", "normal", "depth", "position", "prevposition", "motion", "motionfwd")
+    aovs = AOV_NAMES
 
     def frame(dirname, scene, cam, extra, exe=None):
         """Render frame 0 of a shot into `d/dirname` (its PNG, PFM, note; its guides with -write-aovs)."""
@@ -511,11 +512,12 @@ def section5_0476_1(a, d, ck, four, modeR, before_version):
            "a default-tone frame rendered without AOVs records `aovs 0`: an earlier render's AOVs beside it are not "
            "used, -unrecorded-aovs or not (exit %d, %d)" % (rc, rc2))
     # A frame with no note (written before 0.477.0, at the default tone): nothing says whose the AOVs beside it
-    # are. Not used, said once a shot, unless -unrecorded-aovs asks.
-    os.remove(tone_note(stale + "/f0000.png"))
+    # are. Not used, unless -unrecorded-aovs asks -- which the error names as the remedy, said once.
+    if os.path.exists(tone_note(stale + "/f0000.png")):
+        os.remove(tone_note(stale + "/f0000.png"))
     rc, log = shot(stale)
-    ck.say(rc == 2 and "records no guides or AOVs" in log and log.count("records no guides") == 1,
-           "the AOVs beside a frame with no note: said once, not used (exit %d)" % rc)
+    ck.say(rc == 2 and "has no tone note" in log and log.count("-unrecorded-aovs uses them") == 1,
+           "the AOVs beside a frame with no note: not used, and the error names -unrecorded-aovs, once (exit %d)" % rc)
     rc, log = shot(stale, "-unrecorded-aovs")
     ck.say(rc == 0, "... and -unrecorded-aovs uses them, as before 0.476.1 (exit %d)" % rc)
     # A frame with its own AOVs, one of which another view's has replaced: its content is not the one named.
@@ -543,7 +545,7 @@ def section5_0476_1(a, d, ck, four, modeR, before_version):
         frame("aov_old", moved, "moved", ["-checkpoint"], exe=bexe)
         rc, log = shot(old)
         rc2, _ = shot(old, "-unrecorded-aovs")
-        ck.say(not os.path.exists(tone_note(old + "/f0000.png")) and rc == 2 and "records no guides or AOVs" in log
+        ck.say(not os.path.exists(tone_note(old + "/f0000.png")) and rc == 2 and "has no tone note" in log
                and rc2 == 0, "a default-tone frame %s rendered (no note): the AOVs beside it are not used, and are "
                "with -unrecorded-aovs (exit %d, %d)" % (bv, rc, rc2))
         run(a.exe, ["-topng", old + "/f0000.png.ftbuf", old + "/f0000.png", "-ev", "2"], out=old + "/topng")
@@ -609,6 +611,21 @@ def section5_0477(a, d, ck, sky, modeR, udir, uframes):
     keys = note_keys(own + ".png")
     ck.say(rc == 0 and keys.get("exposure") == "2" and keys.get("aovs") == "7",
            "-topng -ev 2 of a frame's PFM into its PNG keeps its note's record of its 7 AOVs (exit %d)" % rc)
+    # A PFM whose header claims more pixels than its bytes hold (2^31-1 a side) is short, said so, before anything
+    # is sized from it -- -denoise-shot's guide and -topng's input alike (texture.h parsePfm; batch 17's Fable 8).
+    hd = d + "/aov_huge"
+    if os.path.isdir(hd):
+        shutil.rmtree(hd)
+    shutil.copytree(d + "/aov_own", hd)
+    with open(hd + "/f0000.albedo.pfm", "wb") as f:
+        f.write(b"PF\n2147483647 2147483647\n-1.0\n" + b"\0" * 1200)
+    os.makedirs(hd + "_svgf", exist_ok=True)
+    rc, log = run(a.exe, ["-denoise-shot", "svgf", hd + "/f%04d.pfm", hd + "_svgf/f%04d.png", "0", "0"],
+                  out=hd + "_svgf/f0000")
+    rc2, log2 = topng(hd + "/f0000.albedo.pfm", hd + "/albedo.png")
+    ck.say(rc == 2 and "short PFM data" in log and rc2 == 1 and "short PFM data" in log2,
+           "a guide PFM whose header claims 2^31-1 x 2^31-1 pixels: -denoise-shot and -topng say it is short "
+           "(exit %d, %d)" % (rc, rc2))
 
     # loom's stabilize_exposure from the PFMs: every frame, re-toned at the shared level, is byte for byte the
     # render of that frame at that level (-exposure-anchor), and its note that render's note; its PFM untouched.

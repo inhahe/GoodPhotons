@@ -14,6 +14,8 @@
     that would overwrite the render it denoises (leaving the render as it was), a frame range it
     cannot read, and options before it; makes the output's directory; and names -write-aovs when
     a frame's guides are missing.
+  * temporal_compare reuses a noisy frame an earlier run left only when its tone note names its
+    AOVs as its own (a render before 0.476.1 names none, and -denoise-shot would refuse them).
 Exits 1 on any failure.
 """
 import argparse
@@ -126,6 +128,22 @@ def main():
                        encoding="utf-8", errors="replace")
     verdict("names -write-aovs when a frame's guides are missing",
             p.returncode != 0 and "-write-aovs" in p.stderr, p.stderr.strip()[-200:])
+
+    # temporal_compare reuses a noisy frame an earlier run rendered only when its note names its AOVs as its own:
+    # one rendered before 0.476.1 names none, -denoise-shot would refuse them, and it is rendered again.
+    reuse = os.path.join(out, "reuse")
+    shutil.rmtree(reuse, ignore_errors=True)
+    os.makedirs(reuse)
+    for name, note in (("old", "exposure 0\nshoulder 0.9\nabsolute 0\n"), ("own", None),
+                       ("new", "exposure 0\nshoulder 0.9\nabsolute 0\naovs 1\naov.albedo " + "0" * 32 + "\n")):
+        open(os.path.join(reuse, name + ".pfm"), "wb").close()
+        if note is not None:
+            with open(os.path.join(reuse, name + ".tone.txt"), "w", encoding="utf-8", newline="") as f:
+                f.write(note)
+    got = {n: (tc.reusable(os.path.join(reuse, n + ".png"), True), tc.reusable(os.path.join(reuse, n + ".png"), False))
+           for n in ("old", "own", "new", "none")}
+    verdict("temporal_compare reuses a noisy frame only when its note names its AOVs",
+            got == {"old": (False, True), "own": (False, True), "new": (True, True), "none": (False, False)}, str(got))
 
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
