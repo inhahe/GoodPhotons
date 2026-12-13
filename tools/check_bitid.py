@@ -4,7 +4,7 @@ output byte for byte -- the proof that a change meant to alter nothing alters no
     python tools/check_bitid.py run --before <old ftrace.exe> [--after ftrace.exe] [--tol <rel>]
     python tools/check_bitid.py render <label> [--exe ftrace.exe]
     python tools/check_bitid.py compare <labelA> <labelB> [--tol <rel>]
-    (all take [--out png/check_bitid]; run and render [--rtcores auto|on|off])
+    (all take [--out png/check_bitid] [--devices cpu,gpu]; run and render [--rtcores auto|on|off])
 
 `run` renders every case with both executables and compares them; build.bat replaces
 ftrace.exe, so copy the old binary aside before rebuilding (e.g. to scraps/ftrace_before.exe).
@@ -45,7 +45,9 @@ kernels across a change that moves a mode onto the RT cores, which the old build
 (check_rtcores compares the two routes).
 
 `compare` prints, per case, "identical", or how it differs: the pixels that changed, the
-largest change relative to the pixel, and the change of the image's mean. --tol <rel> passes
+largest change relative to the pixel, and the change of the image's mean -- and whether the PNG
+beside the PFM is byte-identical too, which it must be wherever the PFM is (the tone map's output).
+--devices cpu (or gpu) runs only that device's cases: the halves of a run, when the GPU is lent out. --tol <rel> passes
 a GPU case whose every pixel is within that relative tolerance: a GPU kernel the change only
 re-compiled can differ in the last bits (instruction scheduling, fused multiply-adds) -- 1e-3,
 say. The CPU cases are always held to bit identity. GPU modes M and S are not bit-deterministic
@@ -268,12 +270,20 @@ def with_rtcores(args, rt):
     return out + ["-rtcores", rt]
 
 
+DEVICES = ("cpu", "gpu")   # the cases' devices to run (--devices): a case's tag ends in its device
+
+
+def cases(name):
+    """Scene `name`'s cases (tag, ftrace arguments), those of the devices in DEVICES."""
+    return [(tag, case) for tag, case in SCENE_MODES.get(name, MODES) if tag.rsplit("_", 1)[-1] in DEVICES]
+
+
 def render_all(exe, out, label, paths, log, rtcores=None):
     dest = os.path.join(out, label)
     os.makedirs(dest, exist_ok=True)
     ok = True
     for name, scene in paths.items():
-        for tag, case in SCENE_MODES.get(name, MODES):
+        for tag, case in cases(name):
             args = with_rtcores(case, rtcores)
             png = os.path.join(dest, "%s_%s.png" % (name, tag))
             for stale in (png, png[:-4] + ".pfm"):
@@ -290,7 +300,7 @@ def render_all(exe, out, label, paths, log, rtcores=None):
 
 def expected(paths):
     """The images render_all makes of the scenes `paths` names, in order."""
-    return ["%s_%s.pfm" % (name, tag) for name in sorted(paths) for tag, _ in SCENE_MODES.get(name, MODES)]
+    return ["%s_%s.pfm" % (name, tag) for name in sorted(paths) for tag, _ in cases(name)]
 
 
 def compare(out, a, b, tol, log, paths):
@@ -305,8 +315,16 @@ def compare(out, a, b, tol, log, paths):
             log("  %-22s missing under %s FAIL" % (n[:-4], " and ".join(missing)))
             ok = False
             continue
+        # The PNG beside the PFM: the tone map's output, which an identical PFM must give byte for byte.
+        qa, qb = pa[:-4] + ".png", pb[:-4] + ".png"
+        png_same = (os.path.exists(qa) and os.path.exists(qb) and
+                    open(qa, "rb").read() == open(qb, "rb").read())
         if open(pa, "rb").read() == open(pb, "rb").read():
-            log("  %-22s identical" % n[:-4])
+            if png_same:
+                log("  %-22s identical, the PNG too" % n[:-4])
+            else:
+                log("  %-22s identical, but the PNG differs FAIL" % n[:-4])
+                ok = False
             continue
         x, y = read_pfm(pa, top_down=False), read_pfm(pb, top_down=False)
         if x.shape != y.shape:
@@ -320,8 +338,8 @@ def compare(out, a, b, tol, log, paths):
         allowed = max(tol if tag.endswith("_gpu") else 0.0,
                       NONDET_CASE.get(n[:-4], NONDET_FLOOR.get(tag, 0.0)))
         if rel <= allowed:
-            log("  %-22s within %.0e: %d of %d pixels, largest change %.3g of the pixel"
-                % (n[:-4], allowed, int(px.sum()), px.size, rel))
+            log("  %-22s within %.0e: %d of %d pixels, largest change %.3g of the pixel; the PNG %s"
+                % (n[:-4], allowed, int(px.sum()), px.size, rel, "identical" if png_same else "differs"))
             continue
         ok = False
         log("  %-22s differs: %d of %d pixels, largest change %.3g of the pixel, mean %+.3f%% FAIL"
@@ -340,7 +358,13 @@ def main():
     ap.add_argument("--tol", type=float, default=0.0)
     ap.add_argument("--scenes", default="", help="comma-separated scene names: only these")
     ap.add_argument("--rtcores", choices=["auto", "on", "off"], help="every GPU case's -rtcores")
+    ap.add_argument("--devices", default="cpu,gpu",
+                    help="comma-separated devices whose cases run (cpu, gpu): one half, when the other is busy")
     a = ap.parse_args()
+    global DEVICES
+    DEVICES = tuple(x for x in a.devices.split(",") if x)
+    if not DEVICES or any(x not in ("cpu", "gpu") for x in DEVICES):
+        ap.error("--devices takes cpu, gpu or cpu,gpu")
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
 
