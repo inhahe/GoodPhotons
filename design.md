@@ -1169,7 +1169,12 @@ triangle whose UV box spans more than four maps' worth of texels (a floor with r
 sliver across the map) is sampled on a coarser lattice of its texel centres, every s-th each way,
 so it costs a few maps' worth. Only a binding that asks for the means computes them, for its
 material and for those on the same map whose factors (as the file gives them) are its own -- the
-ones that will find it in the cache -- so materials sharing an atlas each rasterise once. A
+ones that will find it in the cache -- so materials sharing an atlas each rasterise once. "The same
+map" is the same image and sampling (`TexSource`: the image, wrap and filter), whichever glTF texture
+object names it: the cache is keyed by those, the role and the factors, as exporters give each
+material texture objects of its own over shared images -- the Meshy doll's 24 over 6, which keyed by
+object decoded, fitted and held each of its three body images seven times (0.474.12: the doll's load
+2.6 s -> 0.7 s, gallery_rain's peak commit 20.4 -> 16.4 GB, the render byte-identical). A
 material no placed surface uses falls back to equal weights. The UVs are released once the
 materials are built.
 `tools/downscale_glb.py` reports the same weighted means. Every consumer that thresholds `roughness` sees the

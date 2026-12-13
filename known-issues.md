@@ -85,6 +85,27 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## DONE (2026-12-12, 0.474.12): GLTF-TEX-DUP — a glTF image named by several texture objects was bound once an object
+
+**What.** gltf.h's `bindTex` memoised a bound texture by (glTF texture index, role, factors). Exporters give
+each material texture objects of its own over shared images: the Meshy doll (`meshes/alice2_doll.glb`) has 24
+over 6 images, seven materials naming the same base colour, metallicRoughness and normal images through
+objects of their own. So each of those three 2048^2 images was decoded seven times and held seven times as
+a texture: 100 MB of `rgb` doubles each, plus a 100 MB coefficient table for each colour copy, and fitted
+seven times. Found measuring the colour maps' spectral fit for ANIM-UNIFY stage b. Seven of the doll's
+colour fits each reported the same 79,914 distinct colours.
+
+**Fixed.** The memo is keyed by the texture's image and sampling (`TexSource`: image, wrap, filter), the role
+and the factors. A metallicRoughness map's per-material means gather every material whose map resolves to
+the same source. A bound texture is named by its image (`#img<n>`), not by the object.
+- rtbench_meshes: peak commit 5.41 -> 2.93 GB on the CPU and 14.17 -> 10.09 GB on the GPU.
+- gallery_rain: 20.44 -> 16.40 GB, and its load 22.3 -> 19.3-20.2 s warm.
+- The doll: 2.0-2.6 s -> 0.64-1.05 s (decode 1.1-1.5 s -> 0.19-0.29, fit 0.5-0.58 -> 0.09-0.11), with 24
+  textures -> 6 (27 -> 7 under `import_metal mix`).
+- Renders byte-identical: rtbench_meshes mode R on CPU and GPU, gallery_rain mode R on the GPU.
+- `tools/check_gltf_map_means.py` builds two materials naming one atlas and one base colour through
+  objects of their own. Without the fix it fails: 4 textures against the shared objects' 2.
+
 ## DONE (2026-12-12, 0.474.11): OPTIX-LINEINFO — a comment added to a device header changed what the RT cores render
 
 **What.** The OptiX render modules (`optix_render_<family>[_motion].optixir`, CMakeLists.txt) are made by nvcc

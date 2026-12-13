@@ -634,20 +634,49 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
 
     // --- image textures --------------------------------------------------------------
     // Decoded lazily and memoised, because one atlas is routinely referenced by several
-    // materials and an 8192^2 JPEG costs seconds to decode. The key is not the image
-    // alone: the SAME image legitimately wants two different decodes (a colour map is
+    // materials and an 8192^2 JPEG costs seconds to decode. A bound texture is a function of
+    // its image and sampling (TexSource), its role and its factors, and is keyed by those, not by
+    // the glTF texture object naming them: exporters give each material texture objects of its
+    // own over shared images (the Meshy doll: 24 objects over 6 images). The image alone is not
+    // the key: the SAME image legitimately wants two different decodes (a colour map is
     // sRGB, a data map is linear), and the factor that glTF multiplies the map by is
     // baked into the texels here (ftrace's texture bindings replace the constant, they
     // do not scale it), so two materials sharing a map with different factors must get
-    // two textures. Hence (glTF texture index, role, factor) -> Scene::textures id.
+    // two textures. Hence (image, sampling, role, factor) -> Scene::textures id.
     const minijson::Value* texturesArr = doc.root.find("textures");
     const minijson::Value* imagesArr   = doc.root.find("images");
     const minijson::Value* samplersArr = doc.root.find("samplers");
+    // glTF texture `ti`'s image (`src`, -1 for none) and its sampler's GL enums as ftrace reads them, the texture's
+    // defaults where it names no sampler.
+    struct TexSource {
+        int src = -1;
+        TexWrap wrap = Texture{}.wrap;
+        TexFilter filter = Texture{}.filter;
+        bool operator==(const TexSource& o) const { return src == o.src && wrap == o.wrap && filter == o.filter; }
+    };
+    const auto sourceOf = [&](int ti) {
+        TexSource ts;
+        if (!texturesArr || !texturesArr->isArray() || ti < 0 || ti >= (int)texturesArr->arr.size()) return ts;
+        const minijson::Value& tj = texturesArr->arr[(size_t)ti];
+        ts.src = tj.intAt("source", -1);
+        if (const int si = tj.intAt("sampler", -1);
+            si >= 0 && samplersArr && samplersArr->isArray() && si < (int)samplersArr->arr.size()) {
+            const minijson::Value& sm = samplersArr->arr[(size_t)si];
+            const auto wrapOf = [](int e) {
+                return e == 33071 ? TexWrap::Clamp : (e == 33648 ? TexWrap::Mirror : TexWrap::Repeat);
+            };
+            // ftrace has a single wrap mode per texture, so an S/T pair that disagrees
+            // has to collapse; S wins, which is what every real asset agrees on anyway.
+            ts.wrap = wrapOf(sm.intAt("wrapS", 10497));
+            ts.filter = (sm.intAt("magFilter", 9729) == 9728) ? TexFilter::Nearest : TexFilter::Bilinear;
+        }
+        return ts;
+    };
     // A metallicRoughness map's means, for one glTF material (`mat`) or for the map's every texel
     // alike (`mat` -1: a material no placed surface uses, or a map no material weighs).
     struct MapMeans { int mat = -1; double meanMetal = 0.0, meanRough = 0.0, metalFrac = 0.0, murkyFrac = 0.0; };
     struct TexCacheEnt {
-        int gltfTex; int role; double p0, p1, p2; int sceneTex;
+        TexSource source; int role; double p0, p1, p2; int sceneTex;
         MapMeans all;                  // every texel alike
         std::vector<MapMeans> perMat;  // each material that maps it, weighed by its own surface
     };
@@ -783,38 +812,25 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             if (outMetalFrac) *outMetalFrac = mm->metalFrac;
             if (outMurkyFrac) *outMurkyFrac = mm->murkyFrac;
         };
+        const TexSource ts = sourceOf(ti);
+        if (ts.src < 0) return -1;
         for (const TexCacheEnt& e : texCache)
-            if (e.gltfTex == ti && e.role == (int)role &&
+            if (e.source == ts && e.role == (int)role &&
                 e.p0 == p0 && e.p1 == p1 && e.p2 == p2) {
                 give(e);
                 return e.sceneTex;
             }
-        const minijson::Value& tj = texturesArr->arr[ti];
-        const int src = tj.intAt("source", -1);
-        if (src < 0) return -1;
 
         Texture tex;
         const TexEncoding enc = (role == TexRole::Color) ? TexEncoding::sRGB : TexEncoding::Linear;
         std::string terr;
-        if (!decodeGltfImage(doc, imagesArr, src, baseDir, enc, tex, terr, texStore)) {
+        if (!decodeGltfImage(doc, imagesArr, ts.src, baseDir, enc, tex, terr, texStore)) {
             std::fprintf(stderr, "[gltf] %s: %s (texture ignored)\n", authored.c_str(), terr.c_str());
             return -1;
         }
         downscaleTexture(tex, kGltfMaxTexDim);
-
-        // --- sampler: glTF's GL enums -> ftrace's wrap/filter -------------------------
-        if (const int si = tj.intAt("sampler", -1);
-            si >= 0 && samplersArr && samplersArr->isArray() && si < (int)samplersArr->arr.size()) {
-            const minijson::Value& sm = samplersArr->arr[si];
-            auto wrapOf = [](int e) {
-                return e == 33071 ? TexWrap::Clamp : (e == 33648 ? TexWrap::Mirror : TexWrap::Repeat);
-            };
-            // ftrace has a single wrap mode per texture, so an S/T pair that disagrees
-            // has to collapse; S wins, which is what every real asset agrees on anyway.
-            tex.wrap   = wrapOf(sm.intAt("wrapS", 10497));
-            tex.filter = (sm.intAt("magFilter", 9729) == 9728) ? TexFilter::Nearest
-                                                              : TexFilter::Bilinear;
-        }
+        tex.wrap = ts.wrap;
+        tex.filter = ts.filter;
 
         // `murkyFrac`: the share of texels whose metalness is neither clearly metal nor clearly not
         // (strictly between 0.15 and 0.85) -- the -import-metal hint's heuristic, below. Each mean
@@ -854,12 +870,13 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             Acc acc0;
             for (size_t i = 0; i < n; ++i) accAt(acc0, i, 1.0);
             all = meansOf(acc0, -1);
-            // The requester's own means, and those of each other material on this map whose
-            // factors (as the file gives them) are this binding's: the ones that will find it in the
-            // cache. A material with other factors binds, and weighs, on its own.
+            // The requester's own means, and those of each other material whose map is this one (its
+            // image and sampling, whichever texture object names them) and whose factors (as the file
+            // gives them) are this binding's: the ones that will find it in the cache. A material with
+            // other factors binds, and weighs, on its own.
             const bool rough = role == TexRole::Roughness;
             for (size_t m = 0; wantMeans && m < mrOfMat.size() && m < mrArea.size() && n > 0; ++m) {
-                if (mrOfMat[m] != ti || mrArea[m].empty()) continue;
+                if (mrOfMat[m] < 0 || mrArea[m].empty() || !(sourceOf(mrOfMat[m]) == ts)) continue;
                 const bool same = rough ? (mrRoughF[m] == p0 && mrMetalF[m] == p1) : (mrMetalF[m] == p0);
                 if ((int)m != mat && !same) continue;
                 Acc a;
@@ -891,14 +908,14 @@ inline int loadGltf(Scene& s, const char* path, int fallbackMat, const Affine& x
             }
         }
 
-        tex.name = authored + "#tex" + std::to_string(ti) +
+        tex.name = authored + "#img" + std::to_string(ts.src) +
                    (role == TexRole::Color ? ":color"
                     : role == TexRole::Roughness ? ":rough"
                     : role == TexRole::Metalness ? ":metal" : ":normal");
         const int id = (int)s.textures.size();
         s.textures.push_back(std::move(tex));
         if (role != TexRole::Metalness && role != TexRole::Roughness) all.meanRough = p0;
-        texCache.push_back(TexCacheEnt{ti, (int)role, p0, p1, p2, id, all, std::move(perMat)});
+        texCache.push_back(TexCacheEnt{ts, (int)role, p0, p1, p2, id, all, std::move(perMat)});
         give(texCache.back());
         return id;
     };
