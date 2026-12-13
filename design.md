@@ -8241,7 +8241,12 @@ as the one at fault.
   recording it as a `writePath`. So the *same* command line means "meter and save" on the
   first frame and "load and reuse" on every later one, which is what lets a caller loop
   without special-casing frame 0. The flag implies `-exposure-lock`, and must be resolved
-  **before** the camera list is built (the lock changes how cameras are grouped).
+  **before** the camera list is built (the lock changes how cameras are grouped). The run that
+  saves meters by a path's selector when every camera it renders is a frame of one path with
+  an `exposure_lock` (`anchorPathGroup`): the `meterPlan` meters group 0, which the anchor forced
+  every camera into, from that path's frames, so a flyby rendered a frame an invocation
+  (loom.shot, `-camera fly0042`) locks to the anchor the path would give in one process. Any
+  other run (`-exposure-lock` given, cameras of no single locked path) meters its first frame.
   Write-back is RAII (`AnchorWriteback`, destructor reads `expAnchors[0]`) because the
   render dispatch has a dozen early `return`s and a save at any one of them would have
   been missed at the others. `-topng` accepts the same flag — it runs before the main

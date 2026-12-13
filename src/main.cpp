@@ -24838,6 +24838,7 @@ static int run(int argc, char** argv) {
     Vec3   viewEye{0,0,0}, viewLook{0,0,0}, viewUp{0,1,0};
     double viewFov = 40.0;
     bool forceExposureLock = false;  // -exposure-lock: one shared auto-exposure anchor across all rendered cameras
+    bool exposureLockCli = false;    // ...given as -exposure-lock itself, not implied by -exposure-anchor
     std::string expAnchorArg;        // -exposure-anchor <val|file>: share that anchor across separate invocations too
     double timeBudgetSec = 0.0;   // -time <sec>: wall-clock render budget (modes A/B/C forward, R/D spp)
     double noiseTarget = 0.0;     // -noise <pct>: stop when estimated graininess falls to this % (A/B/C, R/D)
@@ -25888,7 +25889,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-flat") || !std::strcmp(argv[i], "-no-color")) rasterColor = false;
         else if (!std::strcmp(argv[i], "-glass-clarity") && i + 1 < argc) { rasterClarity = std::clamp(std::atof(argv[++i]), 0.0, 1.0); rasterSeeThrough = true; }
         else if (!std::strcmp(argv[i], "-glass-haze") && i + 1 < argc) { rasterHaze = std::clamp(std::atof(argv[++i]), 0.0, 1.0); rasterSeeThrough = true; }
-        else if (!std::strcmp(argv[i], "-exposure-lock")) forceExposureLock = true;
+        else if (!std::strcmp(argv[i], "-exposure-lock")) forceExposureLock = exposureLockCli = true;
         else if (!std::strcmp(argv[i], "-exposure-anchor") && i + 1 < argc) expAnchorArg = argv[++i];
         else if (!std::strcmp(argv[i], "-stereo") && i + 1 < argc) {
             std::string m = argv[++i];
@@ -27676,7 +27677,27 @@ static int run(int argc, char** argv) {
                         "instead of metering the exposure-lock group.\n",
                         exploreMode ? " via -explore" : "");
     }
-    if (!noMeter && fromFtsl && !ftslScene.cameras.empty() && !scene.absolute && !forceExposureLock) {
+    // -exposure-anchor <file> whose file holds no anchor yet, over frames of ONE locked path: this invocation
+    // measures the anchor every later one loads, and it must be the anchor the path's own lock would give an
+    // in-process render of the whole path (its selector: the average over its frames, a frame, a camera). So
+    // group 0, into which the anchor forced every camera, is metered by that path's selector. A shot rendered a
+    // frame an invocation (loom.shot over a flyby, `-camera fly0042`) then locks to the flyby's authored
+    // exposure rather than to whichever frame happened to render first. -exposure-lock itself keeps its
+    // first-frame meter; so does an anchor over cameras of no single locked path.
+    int anchorPathGroup = -1;
+    if (!exposureLockCli && !expAnchorArg.empty() && !(expAnchorFile.value > 0.0) && fromFtsl) {
+        bool onePath = true;
+        for (size_t i = 0; i < ftslScene.cameras.size() && i < renderedOf.size() && onePath; ++i) {
+            if (!renderedOf[i]) continue;
+            const ftsl::CamSpec& cs = ftslScene.cameras[i];
+            if (!cs.exposureLock || cs.pathGroup < 0) onePath = false;
+            else if (anchorPathGroup < 0) anchorPathGroup = cs.pathGroup;
+            else if (cs.pathGroup != anchorPathGroup) onePath = false;
+        }
+        if (!onePath) anchorPathGroup = -1;
+    }
+    if (!noMeter && fromFtsl && !ftslScene.cameras.empty() && !scene.absolute &&
+        (!forceExposureLock || anchorPathGroup >= 0)) {
         // Build a camera the same way the render loop does, minus the verbose lens logging.
         auto buildMeterCam = [&](const ftsl::CamSpec& cs) -> MeterCam {
             MeterCam m;
@@ -27707,10 +27728,12 @@ static int run(int argc, char** argv) {
         for (const auto& rc : toRender) if (rc.expGroup >= 0) ++activeGroups[rc.expGroup];
         for (const auto& [g, cnt] : activeGroups) {
             (void)cnt;
-            // Gather this path's frames (pathGroup == g) in file order, and its selector.
+            // Gather this path's frames (pathGroup == g, or the anchor's path for its group 0) in file order, and
+            // its selector.
+            const int pathGroup = anchorPathGroup >= 0 ? anchorPathGroup : g;
             std::vector<const ftsl::CamSpec*> members;
             for (const auto& cs : ftslScene.cameras)
-                if (cs.exposureLock && cs.pathGroup == g) members.push_back(&cs);
+                if (cs.exposureLock && cs.pathGroup == pathGroup) members.push_back(&cs);
             if (members.empty()) continue;               // e.g. a forced/standalone group
             const ftsl::CamSpec& rep = *members.front(); // all frames share the selector
             std::vector<MeterCam>& plan = meterPlan[g];
