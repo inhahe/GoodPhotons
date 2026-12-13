@@ -301,6 +301,12 @@ Each names the section its line is in.
     d. **The light side kept where nothing it depends on moved** (mode M's map, the A/B flight, mode J's
        realizations -- today's flyby sharing, keyed by what moved rather than by being a flyby).
     e. **Step 3's keys** where they serve (transforms over the shot: a key a frame, the instant each frame's).
+       With them, **a camera path's place on the scene's time line**. A scene may already hold several flybys
+       (named `camera_path` / `camera_orbit` / `camera_curve` blocks, `-camera <name>` or `-camera all`),
+       but a path counts frames (`frames N`, a timeline i/N), not seconds. In a still scene that is enough;
+       in one that moves, nothing says at what scene time a path's frame i stands. A path needs a time base,
+       a rate and a start on the shot's time line, so that several flybys can film one animation, the same
+       stretch from different paths or successive stretches (asked 2026-12-13, with RAIN-GYROID-4D).
     Then the flyby's own paths (main.cpp's A/B and M groups, BatchCache) fold into stages c and d. Known
     hazards from the map (2026-12-12): BatchCache::matches keys on the Scene address alone; prepareSunAim on the
     generation without buildCount; several statics keyed by address (vcstate::builtFor, g_medBeamBlur,
@@ -326,9 +332,14 @@ Each names the section its line is in.
     for stages c and d. The gem's caustic moves, so mode M's photon map cannot be kept as it is for a
     still flyby; that is stage d's "keyed by what moved". It is also the case for FTSL fields keyed by
     time (step 3): a `t` in field expressions would let the scene animate the gem without loom.
-    **The user's calls:** 4-D or 5-D, and the planes turned; turns per loop and the loop's length (frames,
-    fps); the camera (still, or §2's `fly` curve, whose 1147 frames would then rebuild the photon map in
-    every frame, beyond §2's two-day estimate).
+    **Decided (2026-12-13):** the motion is the one done before, `gold_gyroids.py`'s cuboid gyroid A: 4-D,
+    the isoclinic double rotation in the (x,z) and (y,w) planes (a visible turn about y while y sweeps
+    through w), one whole turn of each plane every 6 s (150 frames at 25 fps there). Also its lattice's
+    phase drift, one 2*pi a period, and its threshold breathing, a sine of amplitude 0.30 a period, with
+    its hidden-axis offset w = 1.15 and `nd_grad_bound` for `max_gradient`. The camera keeps flying §2's
+    `fly` curve, so the scene's time for its frame i is i over the flyby's playback rate. The photon map
+    is then rebuilt in every one of the 1147 frames, beyond §2's two-day estimate, unless stage d can key
+    it by what moved.
 
 Then the rest of 4.2-4.6 in their order, 4.7's bookkeeping alongside whatever touches its entries.
 
