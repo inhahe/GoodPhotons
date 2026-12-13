@@ -23,7 +23,7 @@ Auto-exposure hides the scale, so what you see is mode A's darker corners.
 
 My recommendation: **(a)**: it is what a camera does, and it makes the thin lens match the physical one.
 
-Your answer:
+Your answer: **(a)** (2026-12-13).
 
 ---
 
@@ -43,7 +43,11 @@ sites (the PNG writer, the ANSI preview, and both rasterizers).
 
 My recommendation: **(a)**.
 
-Your answer:
+Your answer: **(a), with an override** (2026-12-13): the k = 0.90 shoulder by default, and a parameter to set
+another k (or none). Asked first which is truer to life: a raw digital sensor clips hard, but film
+and every camera's JPEG roll the highlights off, so a photograph has a shoulder. HDR output is
+unaffected (`-hdr`'s PFM is scene-linear, unclipped). Also asked for, as TODO entries: OpenEXR
+output and HDR display output (HDR10 video, HDR AVIF stills).
 
 ---
 
@@ -54,7 +58,8 @@ glows but lights nothing). `gallery_rain`'s `gridground` and `wirecage` emissive
 **lit** (they light the scene around them) or **`glow_only`** (they just glow). You wanted to choose from a
 frame rendered each way. I can render that pair whenever you like; say the word.
 
-Your answer (lit / glow_only, for each, or "render the comparison first"):
+Your answer (lit / glow_only, for each, or "render the comparison first"): **lit** (2026-12-13), after the comparison in `png/glow_compare/` (rendered 2026-11-14, not shown
+until then).
 
 ---
 
@@ -73,7 +78,7 @@ merge would also pay a nearest-neighbour search, and small radii are noisier.
 
 My recommendation: **(b)**: only a lamp shining into a slit shows it.
 
-Your answer:
+Your answer: **(b)** (2026-12-13): won't-fix, `-pmradius` the workaround.
 
 ---
 
@@ -87,7 +92,9 @@ Your answer:
   An LOD (camera-side stochastic fade, plus fewer segments and strands) would cut that, but only once the
   strands match the molded base at flyby scale; otherwise the fade is a visible colour step.
 
-Your answer (launch now / later / when I say; LOD yes / no):
+Your answer (launch now / later / when I say; LOD yes / no): **Launch when the user says** (2026-12-13); 44 h is acceptable. No fewer segments or strands.
+**LOD yes, once the molded hair shell is recoloured to match the strands** (the shell's
+luminance 86 / hue 54 deg against the strands' 81 / 71 deg is what made a fade visible).
 
 ---
 
@@ -98,7 +105,9 @@ fringe/part, colour** (calibrated under the hall's light rather than the test su
 **`beta_m` / `beta_n`** roughness values. I need your feedback on a render to adjust these; I can make a
 close-up under the hall's light first.
 
-Your answer (or "render a close-up first"):
+Your answer (or "render a close-up first"): "Render the close-up" (2026-12-13): `scraps/_alice_closeup.ftsl`, gallery_rain's own light, mode R
+on the GPU, into `png/alice_closeup/`. (Asked too whether the hair's definition depends on its
+light: it does not -- pigment and fibre roughness are physical; the look is a matter of taste.)
 
 ---
 
@@ -108,7 +117,7 @@ Your answer (or "render a close-up first"):
 lives only in `TODO.md`'s last section. It belongs in the project's `CLAUDE.md`, which is your file, so I
 haven't touched it.
 
-Your answer (yes / no):
+Your answer (yes / no): **yes** (2026-12-13).
 
 ---
 
@@ -129,7 +138,7 @@ local memory, 3.76 GB with its fallback; mode M 3.70 against 3.98.
 My recommendation: **(a)**: a launch failing on the RT cores is itself the rare case (a driver fault, the
 card out of memory already), and (b) would give up for it the room the smaller stack bought every render.
 
-Your answer:
+Your answer: **(a)** (2026-12-13).
 
 ---
 
@@ -145,6 +154,7 @@ returns. CLAUDE.md forbids `taskkill /F` on any ftrace, so I have left it runnin
 kernels in flight (it is in the host-side compile), which is the case CLAUDE.md's rule guards against.
 
 Your answer (yes, kill it / no, wait): **yes** (2026-12-10). By then it had exited on its own; nothing was killed.
+**yes** again (2026-12-13); moot, the process had exited on its own.
 
 ---
 
@@ -164,7 +174,8 @@ smooth (Catmull-Rom) path.
 My recommendation: **(b)**: a record track's `smooth` and loom cover it, and a second curve system in FTSL
 would be one more thing to keep in step with loom's.
 
-Your answer:
+Your answer: Not a question any more (2026-12-13): with FTSL-TIME (QUESTIONS 12, (c)), smooth curves become
+FTSL functions of `t` for any number, so KEYFRAME-CURVES folds into TODO 36 (c).
 
 ---
 

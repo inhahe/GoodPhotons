@@ -1415,7 +1415,7 @@ reads go to the parameter space through the constant cache. check_bitid identica
 6 paired rounds, wall time with the load: cornell J 6.48 -> 5.94 s (-8.2 %), S -7.1 %, U -6.8 %, fog_cornell
 J -6.5 %, M -5.3 %, R -3.8 %, D -2.4 %, rtbench_meshes R -2.0 %, B -0.4 %, gallery R unchanged.
 
-## OPEN (2026-11-20, needs a decision): THINLENS-VIGNETTING — through a thin lens, mode A's image has natural vignetting and an irradiance scale that the other modes' do not
+## OPEN (2026-11-20; decided 2026-12-13: (a), every mode's thin lens takes the camera equation with natural vignetting): THINLENS-VIGNETTING — through a thin lens, mode A's image has natural vignetting and an irradiance scale that the other modes' do not
 
 Found writing check_passthrough's thin-lens case (REVIEW-0452). Through a physical `lens { }`, mode A
 and mode R record the same thing -- the lens image's irradiance, its falloff included (`genLensRay`'s
@@ -4134,7 +4134,7 @@ the double overload on both sides; the GPU's mean now equals the CPU's (0.000934
 bit-identical to before. The build's other warning in that file (#550, `y2` set but never read in
 cases 50 and 75, which `ROT2D` assigns: a verbatim POV port) is cosmetic.
 
-## OPEN (2026-11-15, split from J-THIN-GAP-LEAK): GAP-MERGE-RADIUS — a merge beside a millimetre gap's mouth counts the gap's trapped light
+## WON'T FIX (2026-12-13, the user's decision; split 2026-11-15 from J-THIN-GAP-LEAK): GAP-MERGE-RADIUS — a merge beside a millimetre gap's mouth counts the gap's trapped light
 
 `scenes/_gap_leak_noceil.ftsl`: a plate 1 mm over a floor, emitting down into the gap, the room lit only
 by the light that escapes through the gap's sides. At the merges' default radius (0.077 m here) the
@@ -8455,6 +8455,10 @@ bias every aimed light seen edge-on to cure noise in the views no other strategy
 model is documented instead.
 
 ## DONE (2026-11-14, 0.442.0): GLOW-LIGHT-MODES — what a glow with no emitter lights differs by mode, and mode P breaks on it
+
+**The user's choice (2026-12-13):** `gallery_rain`'s grid and stands are **lit**, after the frames in
+`png/glow_compare/` (lit adds a faint green cast to the cloud's underside, the orb and the plinths). The scene
+already was: it carries no `glow_only`.
 
 **Fixed in 0.442.0, the user's decision (2026-11-14): register the emitters, and add an option for
 a glow that lights nothing.** design.md, "Every emissive surface is a light; `glow_only`".

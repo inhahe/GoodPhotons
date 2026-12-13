@@ -17,13 +17,15 @@ entries. Checking status costs one `grep`; chasing finished work costs a session
 The groom tools are built (`include`, curves of curves, guided `fur`, the groom GUI's seven phases),
 Alice2 carries her v3 hair in `gallery_rain`, and her hair renders on the GPU in mode M. Open:
 
-- **The look is the user's call**: lock size, fringe/part, colour calibrated under the hall's light
-  rather than the harness suns, `beta_m`/`beta_n`. Pending feedback.
-- **Flyby cost**: ~44 h of GPU time for 1147 frames with hair (5.75 s/spp at 20 M photons). Levers,
-  each to be measured paired: `segments 1 points 5` and fewer strands; an LOD with a CAMERA-SIDE
-  stochastic fade (never a per-frame `count` ramp, which rebuilds the map per frame) — only once
-  the strands match the molded base at flyby scale, or the fade itself is a visible colour step
-  (GPU strands luminance 81 / hue 71 deg against the base's 86 / 54).
+- **The look is the user's call**: lock size, fringe/part, colour, `beta_m`/`beta_n`. A close-up in
+  gallery_rain's own light was rendered for it on 2026-12-13 (`scraps/_alice_closeup.ftsl`, mode R on the
+  GPU, `png/alice_closeup/`). Pending the user's feedback on it.
+- **HAIR-SHELL-MATCH, then the LOD** (decided 2026-12-13, QUESTIONS 5). Not fewer segments or strands:
+  the user wants every one, and accepts the ~44 h. Instead the molded hair shell under the strands is
+  recoloured to match them at flyby scale (GPU strands luminance 81 / hue 71 deg against the shell's 86 /
+  54), and then the strands fade with distance by a CAMERA-SIDE stochastic LOD, never a per-frame
+  `count` ramp, which rebuilds the map per frame. Judge it by a with/without pair at flyby scale: the
+  aggregate must match the shell within the frame noise (mean |diff| ~11/255 is the floor) and to the eye.
 - **A quiet re-measure of the per-lobe fold's cost** (0.336.0's +20-50 % was taken on a busy machine).
 - **Groom tool polish**: a live fur regenerate without a reload (split the parse half of `addFur` out
   so a scratch Builder can run it); named-sphere `bald "name"` zones drawn; the `on` mesh chosen from
@@ -33,12 +35,13 @@ Alice2 carries her v3 hair in `gallery_rain`, and her hair renders on the GPU in
 
 ## 2. The `gallery_rain` 960x540 flyby — the deliverable, waiting on the user
 
-1147 frames, `camera_curve "fly"`, mode M at the final recipe (`-mode M -device gpu -n 20000000
+1208 frames, `camera_curve "fly"`, mode M at the final recipe (`-mode M -device gpu -n 20000000
 -spp 24 -r 960 540 -denoise -fireflies 3 -denoise-levels 2`); four scattered frames render clean
 (`png/flyframes2/sheet.png`). Decided 2026-10-16: the flight path stays as it is, Alice keeps her
 `rotate 0 20 0` turn, and she wears the sparkle dress (`import_metal mix`, 0.382.0).
-**Still the user's decisions:** launching it (it owns the GPU for about two days, and another GPU
-job beside a long mode-M gather is what killed an earlier run), and whether to LOD the hair (§1).
+**Launch when the user says** (2026-12-13, QUESTIONS 5): it owns the GPU for about two days, and another
+GPU job beside a long mode-M gather is what killed an earlier run. The hair LOD is decided (§1,
+HAIR-SHELL-MATCH). It is now 1208 frames at 30 fps, and RAIN-GYROID-4D (34) will animate a piece of it.
 The command must now name the path (`-camera fly`, since 0.383.0 a plain render is the still).
 Before launching, re-read the two run hazards in `known-issues.md`: the
 machine's COMMIT limit (the GPU path now holds one frame of host film, so check `commit available`
@@ -439,8 +442,8 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   three that agree are the modes scenes are rendered with.
 - [x] **GLOW-LIGHT-MODES** — decided 2026-11-14 and done in 0.442.0: every emissive surface has an
   emitter (an isosurface's sampled by the lines through its box), `glow_only on` keeps one a glow
-  that lights nothing, the same way in every mode. Owed: the user's choice of `gallery_rain`'s grid
-  and stands (`gridground`, `wirecage`: lit, or `glow_only`), from a frame rendered each way. A glow with no emitter lights nothing in
+  that lights nothing, the same way in every mode. The user's choice for `gallery_rain`'s grid and
+  stands (`gridground`, `wirecage`), made 2026-12-13 from `png/glow_compare/`: **lit** (QUESTIONS 3). A glow with no emitter lights nothing in
   R/M/S/B, all of itself in D/J/U; mode P runs away on it (x368).
 
 ### 4.2 Wrong, missing or silent output
@@ -544,10 +547,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   faces away from".
 - [x] **COINCIDENT-LAMP-FACES** (0.446.0) — `light area { two_sided on }`, and a load-time warning
   for area lights overlapping on one plane; `tools/check_two_sided.py`.
-- [ ] **GAP-MERGE-RADIUS** — beside a millimetre gap's mouth a merge's disc averages in the gap's
-  trapped light at the default radius (J 2-3.6x mode B): the kernel's blur across a 1000x step, a
-  bias that converges as E^(-1/4). The remedy, an adaptive merge radius, was put to the user with its
-  downsides and recommended against (known-issues GAP-MERGE-RADIUS): left until the user wants it.
+- [x] **GAP-MERGE-RADIUS** — won't-fix, the user's answer (2026-12-13, QUESTIONS 4 (b)). Beside a millimetre
+  gap's mouth a merge's disc averages in the gap's trapped light at the default radius (J 2-3.6x mode B): the
+  kernel's blur across a 1000x step, a bias that converges as E^(-1/4). `-pmradius` is the workaround.
 - [x] **MODEM-GPU-CORNER** (no change) — the corner and `flat`'s red residual were noise: at new
   seeds GPU over CPU mode M reads 1.0001 in red (known-issues).
 - [x] **CURVE-GATHER**, mode U's half (VCM-THIN-CURVES) — 0.439.2: mode U merges at no curve
@@ -783,8 +785,9 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
   and Beer-Lambert read 0.341); known-issues.
 - [x] **M-BEAMS-ABSORBER** (0.451.6) — mode M `-beams` dropped a camera ray's extinction through a medium that
   stores no beams (a pure absorber); check_sky_fog; known-issues.
-- [ ] **THINLENS-VIGNETTING** (needs the user's decision) — through a thin lens mode A records irradiance with
-  natural vignetting, the other modes radiance: one camera equation for all, or none; known-issues.
+- [ ] **THINLENS-VIGNETTING** (decided 2026-12-13, QUESTIONS 1 (a)) — every mode's thin lens takes the camera
+  equation with natural vignetting (cos^4 falloff, `(pi/4)/N^2`), as mode A and the physical lens already do;
+  the other modes' thin-lens renders darken toward the corners. known-issues.
 - [x] **HOST-HALFMIRROR-ANALYTIC** (0.451.2) — a coin far rarer at some cell than at its peak turns mode M's
   and S's walk partial (`kCoinRare`): a half mirror falling to 1e-123 read half bright on the CPU; known-issues.
 - [x] **SPECGATHER-CELL-CENTROID** (0.451.12) — each carrier cell read at the emission's centroid in it, not its
@@ -942,7 +945,15 @@ choices and a recommendation, is collected in `QUESTIONS.md`.
 - [ ] **"GRIN tech debt (Phase-1 semantics carried forward)"** — only primary rays bend, and the
   rest of that entry's list.
 - [ ] **"mode `W` picks a dielectric's dominant branch, it does not fork"**.
-- [ ] **"the tone map hard-clips with no shoulder"** — a real defect the anchor studies assumed away.
+- [ ] **"the tone map hard-clips with no shoulder"** — decided 2026-12-13 (QUESTIONS 2 (a)): the k = 0.90
+  shoulder (the identity below k, a smooth rolloff above) becomes the default at all four tone sites (the PNG
+  writer, the ANSI preview, both rasterizers), and a flag sets another k or none (`-shoulder <k|off>`).
+  Measured before: 99.4 % of pixels of 167 renders bit-identical, blown-white pixels 10x fewer.
+- [ ] **EXR-OUTPUT** (asked 2026-12-13) — OpenEXR beside or instead of `-hdr`'s PFM: the HDR format other
+  tools read (compositors, viewers, Blender), half or float, compressed, with the AOVs as layers.
+- [ ] **HDR-DISPLAY** (asked 2026-12-13) — output an HDR monitor shows without clipping: HDR10 (PQ, Rec.2020)
+  video from a shot's scene-linear frames, and HDR AVIF stills. The tone curve then maps to the display's
+  peak rather than to 1.0.
 - [ ] **"the sigmoid upsampling model itself is ~0.019 off at pure white"**.
 - [ ] **"`fw` is 0 at every secondary bounce"** — `fnoise` does not band-limit in a reflection.
 - [ ] **"a non-uniformly scaled instance's `curv` is approximated by |det|^(1/3)"**.
@@ -1335,9 +1346,8 @@ code that day:
 - [ ] **MEDIUM-STACK-LEVELS** — nested and overlapping dielectrics stop at level 0 (and its warning before the
   render, `priority_audit.h`). Left: levels 1 and 2, deferred at known-issues.md's ROADMAP section 7 entry,
   and a count, per run, of the rays that crossed an ambiguous overlap (10.1 item (7)).
-- [ ] **KEYFRAME-CURVES** — FTSL's `_at` tracks are piecewise-linear: no tangents, interpolation types,
-  extrapolation or Euler filter (10.1 (11) step 2). Whether FTSL still needs them, now that loom drives
-  animation, is the user's call (QUESTIONS.md).
+- [x] **KEYFRAME-CURVES** — folded into FTSL-TIME (36 (c)), the user's answer (2026-12-13, QUESTIONS 10):
+  smooth curves become FTSL functions of `t` for any number, so the `_at` tracks need no curves of their own.
 - [ ] **MOVING-MEDIA** — media and volumes hold still under a shutter, and mode V renders only the frame's
   instant (10.1 (11), what its step 3 left open).
 - [ ] **MESH-VERTEX-KEYS** — `mesh` motion keys naming same-topology vertex sources (a file a key, or a loom
@@ -1395,12 +1405,10 @@ suffice); **J3b item 4**, an N-D input domain for records, not scheduled (2026-0
 axis-labelled arrays, so doing it first would build a competing spelling). And not needed: **F7**, a
 `-serve` streaming path, only if the raymarch ever moves to a process of its own.
 
-## 5. The paired-timing rule into `CLAUDE.md`
+## 5. ~~The paired-timing rule into `CLAUDE.md`~~ — done 2026-12-13 (QUESTIONS 7: yes)
 
-"Time paired within a repetition, warm-up discarded" is a standing measurement rule that lives only
-in session context and in this file's last section. It belongs in `CLAUDE.md`. (The old block —
-the user's uncommitted changes there — no longer applies: `CLAUDE.md` is local-only and git-ignored.
-It is still the user's file; ask first.)
+`CLAUDE.md`'s Performance section now says to time paired, A B A B within one run, with each side's
+warm-up discarded.
 
 ---
 
