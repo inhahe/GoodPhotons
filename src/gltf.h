@@ -411,7 +411,8 @@ inline Affine nodeLocalAffine(const minijson::Value& node) {
 // glTF gives an image either as a bufferView (the GLB case: the JPEG/PNG bytes sit
 // inside the BIN chunk, which is already resolved into doc.buffers) or as a URI, which
 // may itself be a base64 data payload or an external file beside the document. All three
-// end in Texture::loadMemory, so there is one decode path and no temporary files.
+// end in loadMemoryThrough (Texture::loadMemory, through the store where there is one), so
+// there is one decode path and no temporary files.
 // TEXTURE-DECODE ACCOUNTING (FTRACE_LOADSTATS=1). `assets` in the load profile covers both
 // reading/parsing a mesh file and decoding the images its materials reference, and those have
 // very different fixes. thread_local for the same reason ftsl.h's asset/accel timers are:

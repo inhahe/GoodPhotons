@@ -119,16 +119,15 @@ public:
     ContentKey imageKey(const unsigned char* bytes, size_t n) override {
         return ContentHasher("image/1").span(bytes, n).key();
     }
-    bool takeImage(const ContentKey& key, int& pw, int& ph, std::vector<unsigned char>& px) override {
+    const std::vector<unsigned char>* findImage(const ContentKey& key, int& pw, int& ph) override {
         const Image8* im = find(images_, key);
-        if (!im) return false;
+        if (!im) return nullptr;
         pw = im->w;
         ph = im->h;
-        px = im->px;
-        return true;
+        return &im->px;
     }
-    void keepImage(const ContentKey& key, int pw, int ph, const std::vector<unsigned char>& px) override {
-        put(images_, key, Image8{pw, ph, px}, "an image's decode");
+    void keepImage(const ContentKey& key, int pw, int ph, std::vector<unsigned char>&& px) override {
+        put(images_, key, Image8{pw, ph, std::move(px)}, "an image's decode");
     }
 
     // For FTRACE_LOADSTATS: this frame's hits and misses, and what the cache holds.
@@ -441,17 +440,17 @@ inline bool FrameCache::selfTest() {
     expect(!fc.takePrimNear(*fc.nearKey(inputsOf(nearMoved)), nearTook), "near data is taken for other inputs");
     const ContentKey nearK = *fc.nearKey(inputsOf(nearIn));
     const std::vector<unsigned char> imgBytes = {1, 2, 3, 4, 5}, imgPx = {9, 8, 7, 6, 5, 4};
-    fc.keepImage(fc.imageKey(imgBytes.data(), imgBytes.size()), 2, 1, imgPx);
+    const ContentKey imgK = fc.imageKey(imgBytes.data(), imgBytes.size());
+    fc.keepImage(imgK, 2, 1, std::vector<unsigned char>(imgPx));
     int imW = 0, imH = 0;
-    std::vector<unsigned char> imPx;
-    expect(fc.takeImage(fc.imageKey(imgBytes.data(), imgBytes.size()), imW, imH, imPx) && imW == 2 && imH == 1 &&
-               imPx == imgPx, "an image's decode kept is not taken as kept");
-    expect(!fc.takeImage(fc.imageKey(imgBytes.data(), imgBytes.size() - 1), imW, imH, imPx),
-           "an image's decode is taken for other bytes");
+    const std::vector<unsigned char>* imPx = fc.findImage(imgK, imW, imH);
+    expect(imPx && imW == 2 && imH == 1 && *imPx == imgPx, "an image's decode kept is not found as kept");
+    expect(!fc.findImage(fc.imageKey(imgBytes.data(), imgBytes.size() - 1), imW, imH),
+           "an image's decode is found for other bytes");
 
     // Eviction. A rendered frame keeps what it used; a failed one keeps that and its own, and drops what an earlier
     // failed frame left; one that asked nothing keeps everything.
-    fc.endFrame(true);   // frame 1 made and used all three
+    fc.endFrame(true);   // frame 1 made and used all four
     fc.beginFrame();
     expect(fc.takeInclude(inc, other), "a rendered frame dropped a parse it used");
     expect(fc.takeBvh(bk, bvhTook), "a rendered frame dropped a BVH it used");
@@ -472,6 +471,7 @@ inline bool FrameCache::selfTest() {
     fc.endFrame(true);   // frame 5 rendered, using the parse and the near data, not the BVH
     fc.beginFrame();
     expect(!fc.takeBvh(bk, bvhTook), "a rendered frame kept a BVH it did not use");
+    expect(!fc.findImage(imgK, imW, imH), "a rendered frame kept an image's decode it did not use");
     fc.endFrame(true);   // asked for the BVH alone, and missed
     fc.beginFrame();
     expect(!fc.takeInclude(inc, other), "a rendered frame kept a parse it did not use");
@@ -481,6 +481,9 @@ inline bool FrameCache::selfTest() {
     fc.endFrame(false);   // asked for nothing (failed before its load)
     fc.beginFrame();
     expect(fc.takeInclude(inc, other), "a frame that asked for nothing dropped what the cache held");
+    fc.keepImage(imgK, 2, 1, std::vector<unsigned char>(imgPx));
+    fc.clear();
+    expect(!fc.takeInclude(inc, other) && !fc.findImage(imgK, imW, imH), "clear() left something held");
 
     // FTRACE_CACHE_VERIFY: a hit is made afresh, and a product that differs from the one held is reported.
     FrameCache vc(true);

@@ -450,9 +450,10 @@ struct Texture {
     bool loadMemory(const unsigned char* data, size_t n, const std::string& what,
                     std::string& err) {
         int pw = 0, ph = 0;
-        std::vector<unsigned char> px;
-        if (!decode8(data, n, what, pw, ph, px, err)) return false;
-        expand8(pw, ph, px.data());
+        unsigned char* raw = stbDecode(data, n, what, pw, ph, err);
+        if (!raw) return false;
+        expand8(pw, ph, raw);
+        stbi_image_free(raw);
         return true;
     }
 
@@ -461,19 +462,23 @@ struct Texture {
     // `rgb`'s size, and the codec's work, where expand8 is a table lookup.
     static bool decode8(const unsigned char* data, size_t n, const std::string& what, int& pw, int& ph,
                         std::vector<unsigned char>& px, std::string& err) {
-        if (!data || n == 0) { err = "empty image payload (" + what + ")"; return false; }
-        if (n > (size_t)INT32_MAX) { err = "image too large to decode (" + what + ")"; return false; }
-        int nc = 0;
-        unsigned char* raw = stbi_load_from_memory(data, (int)n, &pw, &ph, &nc, 3);
-        if (!raw) {
-            err = "stb_image: " + std::string(stbi_failure_reason() ? stbi_failure_reason()
-                                                                   : "decode failed") +
-                  " (" + what + ")";
-            return false;
-        }
+        unsigned char* raw = stbDecode(data, n, what, pw, ph, err);
+        if (!raw) return false;
         px.assign(raw, raw + (size_t)pw * ph * 3);
         stbi_image_free(raw);
         return true;
+    }
+    // stb's decode of `data` to 3 bytes a texel, which the caller frees (stbi_image_free); null, and `err`, on failure.
+    static unsigned char* stbDecode(const unsigned char* data, size_t n, const std::string& what, int& pw, int& ph,
+                                    std::string& err) {
+        if (!data || n == 0) { err = "empty image payload (" + what + ")"; return nullptr; }
+        if (n > (size_t)INT32_MAX) { err = "image too large to decode (" + what + ")"; return nullptr; }
+        int nc = 0;
+        unsigned char* raw = stbi_load_from_memory(data, (int)n, &pw, &ph, &nc, 3);
+        if (!raw)
+            err = "stb_image: " + std::string(stbi_failure_reason() ? stbi_failure_reason() : "decode failed") +
+                  " (" + what + ")";
+        return raw;
     }
 
     // `rgb` (and the size) from 8-bit pixels (decode8's), read under `encoding`.
@@ -609,9 +614,10 @@ struct Texture {
 struct TextureStore {
     virtual ~TextureStore() = default;
     virtual ContentKey imageKey(const unsigned char* bytes, size_t n) = 0;
-    // Copied into `pw` x `ph` and `px` (Texture::decode8's) where held, else false.
-    virtual bool takeImage(const ContentKey& key, int& pw, int& ph, std::vector<unsigned char>& px) = 0;
-    virtual void keepImage(const ContentKey& key, int pw, int ph, const std::vector<unsigned char>& px) = 0;
+    // The pixels held under `key` (Texture::decode8's), and their size into `pw` x `ph`; null where none are. Read
+    // them before the store is used again.
+    virtual const std::vector<unsigned char>* findImage(const ContentKey& key, int& pw, int& ph) = 0;
+    virtual void keepImage(const ContentKey& key, int pw, int ph, std::vector<unsigned char>&& px) = 0;
 };
 
 // Texture::loadMemory, through `store` where there is one (a decode it holds is taken, one it does not is offered).
@@ -620,11 +626,13 @@ inline bool loadMemoryThrough(Texture& tex, const unsigned char* data, size_t n,
     if (!store) return tex.loadMemory(data, n, what, err);
     const ContentKey key = store->imageKey(data, n);
     int pw = 0, ph = 0;
-    std::vector<unsigned char> px;
-    if (!store->takeImage(key, pw, ph, px)) {
-        if (!Texture::decode8(data, n, what, pw, ph, px, err)) return false;
-        store->keepImage(key, pw, ph, px);
+    if (const std::vector<unsigned char>* held = store->findImage(key, pw, ph)) {
+        tex.expand8(pw, ph, held->data());
+        return true;
     }
+    std::vector<unsigned char> px;
+    if (!Texture::decode8(data, n, what, pw, ph, px, err)) return false;
     tex.expand8(pw, ph, px.data());
+    store->keepImage(key, pw, ph, std::move(px));
     return true;
 }

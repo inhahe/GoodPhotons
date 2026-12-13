@@ -1070,8 +1070,9 @@ public:
     // assetbytes.h for the ~8 ms/file this is dodging. Borrowed, not owned: the caller
     // keeps it alive across `build`.
     const assetbytes::Overlay* assets = nullptr;
-    // A -serve server's frame cache (framecache.h), where the scene's build takes its world BVH and near data from
-    // and offers them to; null for every load but a served frame's own. Borrowed, as `assets` is.
+    // A -serve server's frame cache (framecache.h), where the scene's build takes its world BVH and near data, and
+    // the glTF loader its images' decodes, from and offers them to; null for every load but a served frame's own.
+    // Borrowed, as `assets` is.
     FrameCache* frameCache = nullptr;
 
     // Bytes for `file` if the overlay has them, else null ("open it yourself").
