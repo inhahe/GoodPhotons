@@ -149,21 +149,22 @@ guards, unreachable now, are gone. `-checkboxquery` holds the 135-deep case to 4
 (the build without the bound fails it), its truth written axis by axis rather than through `Aabb::overlaps`,
 which known answers now hold; `-bvhstats` reports the depth.
 
-## OPEN (2026-12-12): PARSE-REST — the .ftsl parser still spends 3.1 s on gallery_rain's 8 MB of hair guides
+## DONE (2026-12-12, 0.474.4-0.474.5): PARSE-REST — the .ftsl parser spent 3.4 s on gallery_rain's 8 MB of hair guides
 
 What PARSE-SLOW (below) left, by the samples of its parse of `meshes/alice2_gallery_guides.ftsl` (tools/ftslbench
-under tools/cdb_sample.py): the lexer's `std::regex`, and the parse nodes the closure builds for rules it
-completes on paths that then die. A `-serve` shot pays it once (the frame cache keeps an included file's parse
-by its bytes, 0.474.0); a lone render pays it every time. **The fix:** a matcher compiled from the grammar's
-lexer table in place of the regexes, and the reduction made lazy (a completed rule's node built when its path
-survives the next token, not when the closure first completes it). Proof as PARSE-SLOW's: every .ftsl under
-scenes/, meshes/, tools/ and scraps/ parses to the same tree (tools/ftslbench --dump, old build against new).
-- **The lexer, done (0.474.4):** every non-literal pattern runs on `detail::Program`, a backtracking machine
-  that prefers what ECMAScript prefers (`-checklexer`: 600,000 random cases against `std::regex`, none
-  differing; with the alternation's priority swapped, 79 differ). The guides tokenize in 256 ms against 532;
-  the 1,536 files dump the same trees. What is left there is each token's two strings (its type name and its
-  text, copied out), which the parser's token type would have to change to drop.
-- **Left:** the parse, 2.83 s of the guides' 3.08.
+under tools/cdb_sample.py): the lexer's `std::regex` (532 ms), and a parse (2.83 s) whose time went to the heap --
+each rule the closure completed copied its children from their persistent list into a vector of its own, on
+paths that mostly died at the next token. A `-serve` shot pays the parse once (the frame cache keeps an included
+file's parse by its bytes, 0.474.0); a lone render pays it every time.
+- **The lexer (0.474.4):** every non-literal pattern runs on `detail::Program`, a backtracking machine that
+  prefers what ECMAScript prefers (`-checklexer`: 600,000 random cases against `std::regex`, none differing;
+  with the alternation's priority swapped, 79 differ). 532 -> 256 ms.
+- **The parse (0.474.5):** a completed rule keeps its children as their list (`ParseNode::pending`), and only the
+  tree the parse returns is given its vectors (`materialize`); every cursor that takes a token shares one node
+  for it; the token stream is filtered in place rather than copied. 2.83 -> 2.39 s.
+Both proved as PARSE-SLOW was: every .ftsl under scenes/, meshes/, tools/ and scraps/ (1,536 files) dumps the same
+parse tree (tools/ftslbench --dump) before and after. What the samples show now is the final tree itself (its
+vectors made, its nodes freed) and the closure's own walk, which is the parser's design rather than waste.
 
 ## DONE (2026-12-12, 0.473.9): PARSE-SLOW — the .ftsl parser read numeric data at about 1.4 MB/s
 

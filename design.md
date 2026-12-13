@@ -3929,9 +3929,11 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   without `std::regex`; a pattern it cannot model, or a match past its step budget, falls
   back to `std::regex`. `-checklexer` holds it to `std::regex` over random strings, on
   FTSL's rules and on patterns that tell leftmost-first from longest-match.
-  `tokenized.{hpp,cpp}` + `pool.hpp` (verbatim vendored copies of the upstream GPDA
-  parser in `D:\visual studio projects\GraphParser`) then walk the graph to a parse
-  tree, which
+  `tokenized.{hpp,cpp}` + `pool.hpp` (vendored from the upstream GPDA parser in
+  `D:\visual studio projects\GraphParser`, since changed here for speed: PARSE-SLOW's
+  in-place dedup, PARSE-REST's lazy children -- a completed rule keeps its children as
+  their persistent list, `ParseNode::pending`, until `materialize` gives the returned
+  tree alone its vectors) then walk the graph to a parse tree, which
   `ftsl_reduce.hpp` reduces to the same `std::vector<ftsl::Block>` the hand-written
   parser produced. `ftsl_frontend.hpp` is the entry point — since 0.79.0 that is just
   `ftsl_gpda::parse`. **`include "file.ftsl"` (0.325.0)** is the one brace-less top-level

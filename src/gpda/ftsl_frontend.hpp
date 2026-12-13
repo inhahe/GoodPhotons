@@ -104,8 +104,7 @@ inline std::string block_comment_hint(const std::string& src, std::uint32_t line
 inline bool parse(const std::string& src, std::vector<ftsl::Block>& out,
                   std::string& err) {
     try {
-        auto tokens = lexer().tokenize(src);
-        auto tree = parser().parse(tokens);
+        auto tree = parser().parse(lexer().tokenize(src));
         if (!tree) { err = "scene grammar produced no parse tree"; return false; }
         out = reduce_scene(tree.get());
         return true;

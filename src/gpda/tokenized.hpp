@@ -327,6 +327,11 @@ struct ParseNode : gpda_pool::Refcounted<ParseNode> {
     std::uint32_t line = 0;
     std::uint32_t col  = 0;
     std::vector<gpda_pool::IntrusivePtr<ParseNode>> children;
+    // A rule node's children as the parse collected them (a persistent list, newest first), until
+    // materialize() makes them `children`: the parse completes rules on paths that die at the next token,
+    // and copying each completion's children into a vector cost more than the rest of the walk. Only the
+    // tree parse() returns is materialized; nothing reads `children` before.
+    gpda_pool::IntrusivePtr<PList<gpda_pool::IntrusivePtr<ParseNode>>> pending;
 
     // Line/col of this subtree's first terminal ({0,0} if it has none).
     // Iterative for the same reason the destructor is: an LR-reconstructed
@@ -354,24 +359,33 @@ struct ParseNode : gpda_pool::Refcounted<ParseNode> {
     // Iterative destructor — prevents stack overflow on deep trees (e.g. the
     // LR-reconstructed spine of a long arithmetic expression, which is O(N)
     // deep).  We move uniquely-owned descendants into a worklist and empty
-    // each one's children before its ref drops to zero, so every implicit
-    // ~ParseNode call runs against an already-empty children vector.
+    // each one's children (and pending list) before its ref drops to zero, so
+    // every implicit ~ParseNode call runs against nothing left to release.
     ~ParseNode() {
-        if (children.empty()) return;
+        if (children.empty() && !pending) return;
         std::vector<gpda_pool::IntrusivePtr<ParseNode>> worklist;
         worklist.reserve(children.size());
-        for (auto& c : children) worklist.push_back(std::move(c));
-        children.clear();
+        give_children(*this, worklist);
         while (!worklist.empty()) {
             auto n = std::move(worklist.back());
             worklist.pop_back();
-            if (n.is_unique()) {
-                for (auto& c : n->children) worklist.push_back(std::move(c));
-                n->children.clear();
-            }
+            if (n.is_unique()) give_children(*n, worklist);
             // n's IntrusivePtr releases here; if it hits zero refcount, the
-            // pool destroys the node and re-enters ~ParseNode with an
-            // already-empty children vector, which short-circuits above.
+            // pool destroys the node and re-enters ~ParseNode with nothing
+            // left in it, which short-circuits above.
+        }
+    }
+    // `n`'s children into `worklist`: its vector's, and the heads of the cells of its pending list that it alone
+    // holds (a cell shared with another list keeps its own, and is merely released).
+    static void give_children(ParseNode& n, std::vector<gpda_pool::IntrusivePtr<ParseNode>>& worklist) {
+        for (auto& c : n.children) worklist.push_back(std::move(c));
+        n.children.clear();
+        auto cell = std::move(n.pending);
+        while (cell && cell.is_unique()) {
+            worklist.push_back(std::move(cell->head));
+            auto next = std::move(cell->tail);
+            cell.reset();
+            cell = std::move(next);
         }
     }
 
@@ -381,6 +395,22 @@ using ParseNodePtr = gpda_pool::IntrusivePtr<ParseNode>;
 
 inline ParseNodePtr make_parse_node() {
     return ParseNodePtr(gpda_pool::Pool<ParseNode>::instance().make());
+}
+
+// Every node of the tree under `root` given its `children` from its pending list (ParseNode::pending), in
+// push order. Iterative, for the same reason the destructor is.
+inline void materialize(const ParseNodePtr& root) {
+    if (!root) return;
+    std::vector<ParseNode*> todo{root.get()};
+    while (!todo.empty()) {
+        ParseNode* n = todo.back();
+        todo.pop_back();
+        if (n->pending) {
+            n->children = plist_to_vector(n->pending);
+            n->pending.reset();
+        }
+        for (const auto& c : n->children) todo.push_back(c.get());
+    }
 }
 
 // ============================================================================
@@ -416,7 +446,8 @@ public:
     // Parse a token list.  Throws ParseError (a std::runtime_error) on failure,
     // carrying the position, the expected-terminal set and the rule context.
     // Any 'EOF'-typed sentinel at the tail is ignored.
-    ParseNodePtr parse(const std::vector<Token>& tokens);
+    // Taken by value: the parse filters the stream in place (move it in when it is not needed after).
+    ParseNodePtr parse(std::vector<Token> tokens);
 
 private:
     const std::vector<Token>* tokens_ = nullptr;

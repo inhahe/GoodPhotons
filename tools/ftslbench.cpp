@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
         double l = ms_since(t0);
 
         auto t1 = std::chrono::steady_clock::now();
-        auto tree = parser.parse(toks);
+        auto tree = parser.parse(std::move(toks));
         double p = ms_since(t1);
         if (!tree) { std::fprintf(stderr, "no parse tree\n"); return 1; }
 

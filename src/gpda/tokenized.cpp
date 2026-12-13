@@ -104,7 +104,7 @@ void Parser::expand(std::uint32_t initial_node,
                 } else {
                     auto rule_node = make_parse_node();
                     rule_node->name = graph.rule_names[top.rule_id];
-                    rule_node->children = plist_to_vector(it.children);
+                    rule_node->pending = it.children;   // materialized if it is in the result
                     new_children = plist_push(top.parent_children,
                                                rule_node);
                 }
@@ -324,7 +324,7 @@ void Parser::find_completion(std::uint32_t initial_node,
                     } else {
                         auto rule_node = make_parse_node();
                         rule_node->name = graph.rule_names[top.rule_id];
-                        rule_node->children = plist_to_vector(it.children);
+                        rule_node->pending = it.children;
                         new_children = plist_push(top.parent_children,
                                                    rule_node);
                     }
@@ -342,7 +342,7 @@ void Parser::find_completion(std::uint32_t initial_node,
                 } else {
                     auto result = make_parse_node();
                     result->name = n.rule_name;
-                    result->children = plist_to_vector(it.children);
+                    result->pending = it.children;
                     out.push_back(result);
                     break;
                 }
@@ -581,7 +581,7 @@ ParseError Parser::make_error(const std::vector<Cursor>& expanded,
 // parse — main entry point
 // ============================================================================
 
-ParseNodePtr Parser::parse(const std::vector<Token>& tokens) {
+ParseNodePtr Parser::parse(std::vector<Token> tokens) {
     graph.finalize();
     if (graph.start_rule_id >= graph.rule_starts.size()) {
         throw std::runtime_error("No start rule: " + graph.start_rule);
@@ -599,13 +599,10 @@ ParseNodePtr Parser::parse(const std::vector<Token>& tokens) {
     // renumber, but every consumer of a position (StackEntry::start_pos, the
     // SubCheckNot span, find_completions) indexes into `real` itself, and error
     // messages carry line/col on the Token — so all of them stay consistent.
-    std::vector<Token> real;
-    real.reserve(tokens.size());
-    for (const auto& t : tokens) {
-        if (t.type == "EOF") continue;
-        if (graph.inert_skip(t)) continue;
-        real.push_back(t);
-    }
+    std::vector<Token>& real = tokens;
+    real.erase(std::remove_if(real.begin(), real.end(),
+                              [this](const Token& t) { return t.type == "EOF" || graph.inert_skip(t); }),
+               real.end());
     tokens_ = &real;
     ScratchGuard scratch_guard{this};
     std::uint32_t start_node = graph.rule_starts[graph.start_rule_id];
@@ -620,13 +617,16 @@ ParseNodePtr Parser::parse(const std::vector<Token>& tokens) {
         expand_all_into(cursors, static_cast<std::uint32_t>(tok_pos), expanded);
 
         next.clear();
+        ParseNodePtr leaf;   // the token's node, made once for every cursor that takes it (it is never changed)
         for (const auto& e : expanded) {
             if (token_matches(graph.nodes[e.node], tok)) {
-                auto leaf = make_parse_node();
-                leaf->name  = tok.type;
-                leaf->value = tok.value;
-                leaf->line  = tok.line;
-                leaf->col   = tok.col;
+                if (!leaf) {
+                    leaf = make_parse_node();
+                    leaf->name  = tok.type;
+                    leaf->value = tok.value;
+                    leaf->line  = tok.line;
+                    leaf->col   = tok.col;
+                }
                 auto new_children = plist_push(e.children, leaf);
                 for (std::uint32_t link : graph.nodes[e.node].links) {
                     next.push_back({link, e.stack, new_children});
@@ -655,6 +655,8 @@ ParseNodePtr Parser::parse(const std::vector<Token>& tokens) {
     }
 
     ParseNodePtr tree = completions[0];
+    completions.clear();   // the others' nodes go now, unmaterialized
+    materialize(tree);
     if (!graph.lr_meta.empty()) tree = reconstruct_lr(tree);
     return tree;
 }
