@@ -14871,7 +14871,8 @@ samples, so the two draw the same random numbers; the photon trace's `kTrace` an
   unit in 77 minutes, exhausting the machine's commit, and rendered no faster (paired against
   0.450.8: mode J 1.2x slower, modes M and S 0.82x).
 - `build.bat` → CMake x64 Release into `build_cuda3/` (Ninja first, in Visual Studio's compiler
-  environment, which it sets with `vcvars64.bat` found by `vswhere` where the shell lacks it; a
+  environment, which `tools/vsenv.bat` sets with `vcvars64.bat` found by `vswhere` where the shell
+  lacks it, as it does for the tools' own build scripts (lexcheck, jsonbench, meshbench); a
   directory configured for another generator it empties first, as CMake cannot switch one, and so one
   whose compilers are not this environment's -- the cached `cl.exe` not the one on PATH, or the cached
   `nvcc` not `CUDA_PATH`'s, after a Visual Studio or CUDA update -- saying both. Then the VS 2026
