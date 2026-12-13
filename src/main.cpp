@@ -3965,6 +3965,14 @@ static bool checkPrimNear() {
 // records themselves sorted under the field-by-field comparison, then trimmed), the two alternated on
 // copies of one shuffled list, each side's first run discarded.
 static int checkBeamOrder(long long n) {
+    // Its control needs trims of hundreds of beams to tell two orders apart (with a handful, two walks
+    // can keep the same beams by chance), and a count past 32 bits has no index.
+    constexpr long long kMinN = 1000, kMaxN = 0xFFFFFFFFLL;
+    if (n < kMinN || n > kMaxN) {
+        std::fprintf(stderr, "error: -checkbeamorder %lld: give between %lld and %lld beams (2000000 without a "
+                             "number)\n", n, kMinN, kMaxN);
+        return 2;
+    }
     Pcg32 rng; rng.seed(0xB3A40ULL, 0x5EEDULL);
     std::vector<PhotonBeam> a((size_t)n);
     for (size_t i = 0; i < a.size(); ++i) {
@@ -4015,6 +4023,17 @@ static int checkBeamOrder(long long n) {
     mb.beams = b; mc.beams = c;
     mb.decimateTo(half, &ob); mc.decimateTo(half, &oc);
     const bool trimmed = same(mb.beams, mc.beams);
+    // An untrimmed map put in the order in place (BeamMap::reorder): each position holds the beam the
+    // order names, and the two shufflings' maps come out alike.
+    bool reordered = true;
+    {
+        BeamMap rb, rc;
+        rb.beams = b; rc.beams = c;
+        rb.reorder(ob); rc.reorder(oc);
+        for (size_t k = 0; reordered && k < b.size(); ++k)
+            reordered = !beamContentLess(rb.beams[k], b[ob[k]]) && !beamContentLess(b[ob[k]], rb.beams[k]);
+        reordered = reordered && same(rb.beams, rc.beams);
+    }
     // The timing, on copies of b: this way (order, then a trim walking it) against 0.479.1's (the records
     // sorted whole, then a trim walking them), alternated, each side's first run discarded.
     const auto secsSince = [](std::chrono::steady_clock::time_point t0) {
@@ -4040,10 +4059,11 @@ static int checkBeamOrder(long long n) {
     std::printf("[checkbeamorder] %lld beams, order and trim to half (s), this way vs 0.479.1's:", n);
     for (size_t r = 1; r < tNew.size(); ++r) std::printf("  %.3f vs %.3f", tNew[r], tOld[r]);
     std::printf("  (first pair discarded: %.3f vs %.3f)\n", tNew[0], tOld[0]);
-    std::printf("[checkbeamorder] two shufflings ordered alike: %s; their trims to half alike: %s; "
-                "the same trims walking the stored orders differ (the control): %s\n",
-                ordered ? "yes" : "NO", trimmed ? "yes" : "NO", controlDiffers ? "yes" : "NO");
-    const bool ok = ordered && trimmed && controlDiffers;
+    std::printf("[checkbeamorder] two shufflings ordered alike: %s; put in it in place alike: %s; their trims "
+                "to half alike: %s; the same trims walking the stored orders differ (the control): %s\n",
+                ordered ? "yes" : "NO", reordered ? "yes" : "NO", trimmed ? "yes" : "NO",
+                controlDiffers ? "yes" : "NO");
+    const bool ok = ordered && reordered && trimmed && controlDiffers;
     std::printf("[checkbeamorder] %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
@@ -25904,7 +25924,8 @@ static int run(int argc, char** argv) {
     bool checkSphereQueryOnly = false;
     bool checkBoxQueryOnly = false;
     bool checkFrameCacheOnly = false;
-    long long checkBeamOrderN = 0;   // -checkbeamorder [n]: canonicalOrder's contract and cost, on n beams
+    bool checkBeamOrderOnly = false;     // -checkbeamorder [n]: canonicalOrder's contract and cost,
+    long long checkBeamOrderN = 2000000; //   on n beams
     bool checkLexerOnly = false;
     bool checkSunLegOnly = false;
     bool checkBvhParallelOnly = false;
@@ -27079,7 +27100,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-checkboxquery")) checkBoxQueryOnly = true;
         else if (!std::strcmp(argv[i], "-checkframecache")) checkFrameCacheOnly = true;
         else if (!std::strcmp(argv[i], "-checkbeamorder")) {
-            checkBeamOrderN = 2000000;
+            checkBeamOrderOnly = true;
             if (i + 1 < argc && std::isdigit((unsigned char)argv[i + 1][0])) checkBeamOrderN = std::atoll(argv[++i]);
         }
         else if (!std::strcmp(argv[i], "-checklexer")) checkLexerOnly = true;
@@ -27428,7 +27449,7 @@ static int run(int argc, char** argv) {
     if (checkSphereQueryOnly) return bvhSphereQuerySelfTest() ? 0 : 1;  // ditto (Bvh::traverseSphere)
     if (checkBoxQueryOnly) return bvhBoxQuerySelfTest() ? 0 : 1;        // ditto (Bvh::traverseBox)
     if (checkFrameCacheOnly) return ftsl::FrameCache::selfTest() ? 0 : 1;   // ditto (-serve's frame cache)
-    if (checkBeamOrderN > 0) return checkBeamOrder(checkBeamOrderN);
+    if (checkBeamOrderOnly) return checkBeamOrder(checkBeamOrderN);
     if (checkLexerOnly) return gpda_lex::lexerSelfTest(ftsl_gen::ftsl_scene_lex_rules()) ? 0 : 1;   // the .ftsl lexer
     if (checkSunLegOnly)   return checkSunLeg();   // ditto (sunLegFactor's inverse, HAZE-BLUR-INVERSE-TR)
     if (checkBvhParallelOnly) return bvhParallelSelfTest() ? 0 : 1;     // parallel build == serial build

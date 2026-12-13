@@ -777,35 +777,37 @@ inline uint64_t beamContentKey(const PhotonBeam& b) {
         ((uint64_t)(uint16_t)b.srcEm << 32) | ((uint64_t)b.surf << 48));
     return h;
 }
-// The beams' indices in that order: by key (an LSD radix sort, 16 bits a pass), and where keys meet --
-// exact duplicates, or a rare collision -- by the contents themselves, so the order is a function of the
-// contents whatever the hash does. The beams stay where they are: decimateTo walks the indices and moves
-// only the beams it keeps. (0.479.1 sorted the ~120-byte records themselves under the field-by-field
-// comparison; -checkbeamorder times the two.)
+// The beams' indices in that order: by the key's upper 32 bits (an LSD radix sort, two passes of 16
+// bits over (key << 32 | index) words), and where those meet -- exact duplicates, or one of the few
+// hundred collisions a few million beams have -- by the contents themselves, so the order is a function
+// of the contents whatever the hash does. The beams stay where they are: decimateTo walks the indices
+// and moves only the beams it keeps, reorder() moves them in place. Its own arrays, 16 bytes a beam at
+// the most, go through ftalloc, so a map too large for them says which flag to lower.
 inline std::vector<uint32_t> canonicalOrder(const std::vector<PhotonBeam>& v) {
     const size_t n = v.size();
     if (n > (size_t)UINT32_MAX) {
         std::fprintf(stderr, "canonicalOrder: %zu beams do not fit 32-bit indices\n", n);
         std::abort();
     }
-    struct KeyIdx { uint64_t key; uint32_t idx; };
-    std::vector<KeyIdx> a(n), b(n);
-    for (size_t i = 0; i < n; ++i) a[i] = {beamContentKey(v[i]), (uint32_t)i};
+    ftalloc::BulkVec<uint64_t> a, b;
+    ftalloc::resize(a, n, "the photon-beam order's keys", "-n or -beamcount");
+    ftalloc::resize(b, n, "the photon-beam order's keys", "-n or -beamcount");
+    for (size_t i = 0; i < n; ++i) a[i] = (beamContentKey(v[i]) & 0xFFFFFFFF00000000ULL) | (uint64_t)i;
     std::vector<size_t> at(65536 + 1);
-    for (int pass = 0; pass < 4; ++pass) {
-        const int sh = 16 * pass;
+    for (const int sh : {32, 48}) {
         std::fill(at.begin(), at.end(), (size_t)0);
-        for (const KeyIdx& e : a) ++at[((e.key >> sh) & 0xFFFF) + 1];
+        for (const uint64_t e : a) ++at[((e >> sh) & 0xFFFF) + 1];
         for (size_t d = 1; d <= 65536; ++d) at[d] += at[d - 1];
-        for (const KeyIdx& e : a) b[at[(e.key >> sh) & 0xFFFF]++] = e;
+        for (const uint64_t e : a) b[at[(e >> sh) & 0xFFFF]++] = e;
         a.swap(b);
     }
-    std::vector<KeyIdx>().swap(b);
-    std::vector<uint32_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = a[i].idx;
+    ftalloc::BulkVec<uint64_t>().swap(b);
+    std::vector<uint32_t> order;
+    ftalloc::resize(order, n, "the photon-beam order", "-n or -beamcount");
+    for (size_t i = 0; i < n; ++i) order[i] = (uint32_t)a[i];
     for (size_t i = 0; i < n;) {
         size_t j = i + 1;
-        while (j < n && a[j].key == a[i].key) ++j;
+        while (j < n && (a[j] >> 32) == (a[i] >> 32)) ++j;
         if (j - i > 1)
             std::sort(order.begin() + (std::ptrdiff_t)i, order.begin() + (std::ptrdiff_t)j,
                       [&](uint32_t x, uint32_t y) { return beamContentLess(v[x], v[y]); });
@@ -935,6 +937,44 @@ struct BeamMap {
         return s;
     }
 
+    // The beams (and their MIS indices) put in `order` (canonicalOrder's), in place: position k takes
+    // the beam that was at order[k], each cycle of the permutation followed once, a bit a beam marking
+    // where it has been. For a map no trim thins whose build still reads its order (probeGatherCount
+    // counts a strided subsample by index); no second copy of the beams is made.
+    void reorder(const std::vector<uint32_t>& order) {
+        const size_t n = beams.size();
+        if (order.size() != n) {
+            std::fprintf(stderr, "reorder: an order of %zu for %zu beams\n", order.size(), n);
+            std::abort();
+        }
+        misEnsureIdx();   // an empty misIdx means "in the original order", which this changes
+        const bool idx = !misIdx.empty();
+        std::vector<uint64_t> done;
+        ftalloc::resize(done, (n + 63) / 64, "the photon-beam reorder's marks", "-n or -beamcount");
+        const auto mark = [&](size_t j) { done[j >> 6] |= 1ULL << (j & 63); };
+        const auto marked = [&](size_t j) { return (done[j >> 6] >> (j & 63)) & 1ULL; };
+        for (size_t s = 0; s < n; ++s) {
+            if (marked(s)) continue;
+            mark(s);
+            if (order[s] == s) continue;
+            const PhotonBeam held = beams[s];
+            const int heldIdx = idx ? misIdx[s] : 0;
+            size_t j = s;
+            for (;;) {
+                const size_t src = order[j];
+                if (src == s) {
+                    beams[j] = held;
+                    if (idx) misIdx[j] = heldIdx;
+                    break;
+                }
+                beams[j] = beams[src];
+                if (idx) misIdx[j] = misIdx[src];
+                mark(src);
+                j = src;
+            }
+        }
+    }
+
     // Second-stage Russian roulette: thin an already-collected set down to at most `target`
     // beams, rescaling survivors by 1/q. Unbiased.
     //
@@ -946,33 +986,11 @@ struct BeamMap {
     // Verified unbiased in practice as well as on paper: on _fog_cornell, thinning 2.25 M
     // deposits to 1 M changed the frame's auto-exposure from 7.43e-13 to 7.42e-13.
     //
-    // Which beams survive is decided by their INDEX, so the map is the photons' only where the order
-    // they were stored in is: the host's banks concatenate in a fixed order, but the device appends
-    // through an atomic cursor, whose order changes from run to run -- its download sorts the beams
-    // first (canonicalOrder), or every GPU mode-M beam render would keep a different map
-    // (GPU-M-BEAMS-NONDET).
-    // The beams (and their MIS indices) put in `order` (canonicalOrder's): a map no trim thins, whose
-    // build still reads its order (probeGatherCount counts a strided subsample by index).
-    void reorder(const std::vector<uint32_t>& order) {
-        if (order.size() != beams.size()) {
-            std::fprintf(stderr, "reorder: an order of %zu for %zu beams\n", order.size(), beams.size());
-            std::abort();
-        }
-        misEnsureIdx();   // an empty misIdx means "in the original order", which this changes
-        std::vector<PhotonBeam> out;
-        out.reserve(beams.size());
-        for (uint32_t i : order) out.push_back(beams[i]);
-        beams.swap(out);
-        if (!misIdx.empty()) {
-            std::vector<int> idxOut;
-            idxOut.reserve(misIdx.size());
-            for (uint32_t i : order) idxOut.push_back(misIdx[i]);
-            misIdx.swap(idxOut);
-        }
-    }
-    // `order` (canonicalOrder's, or null for the stored order): the order the trim walks the beams in,
-    // and the kept ones keep in the map -- so a map stored in an order of its own (a device deposit's)
-    // is trimmed to the same beams, in the same order, whatever that order was.
+    // Which beams survive is decided by their place in the walk, one RNG draw a beam: the walk is
+    // `order` (canonicalOrder's) where one is given, else the stored order. The host's banks
+    // concatenate in a fixed order; a device deposit is stored in its atomic cursor's, which changes
+    // from run to run, so it is walked in an order of its contents (GPU-M-BEAMS-NONDET). The kept beams
+    // keep the walk's order in the map.
     void decimateTo(size_t target, const std::vector<uint32_t>* order = nullptr,
                     uint64_t seed = 0x243F6A8885A308D3ULL) {
         if (target == 0 || beams.size() <= target) return;
@@ -987,7 +1005,7 @@ struct BeamMap {
         misEnsureIdx();
         std::vector<PhotonBeam> out;
         std::vector<int> idxOut;
-        out.reserve(target + target / 8 + 16);
+        ftalloc::reserve(out, target + target / 8 + 16, "the trimmed photon-beam array", "-beamcount");
         if (!misIdx.empty()) idxOut.reserve(out.capacity());
         for (size_t k = 0; k < beams.size(); ++k) {
             if (rng.uniform() >= q) continue;
