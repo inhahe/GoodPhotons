@@ -119,6 +119,18 @@ inline bool isNumber(const std::string& s) {
     return end == s.c_str() + s.size();
 }
 inline double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
+// A word of an array's `[ … ]` group that holds numbers and commas alone (`0,`, `0,0.5`, `,`): the lexer
+// leaves a comma glued to its neighbours, and the array reader (applyArrayCommas) splits it there.
+inline bool isNumberOrCommas(const std::string& s) {
+    size_t a = 0;
+    for (;;) {
+        const size_t b = s.find(',', a);
+        const std::string piece = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        if (!piece.empty() && !isNumber(piece)) return false;
+        if (b == std::string::npos) return true;
+        a = b + 1;
+    }
+}
 // Whether `s` is a number (isNumber), its value in `out` if it is: one parse, for a loop over data.
 inline bool parseNumber(const std::string& s, double& out) {
     if (s.empty()) return false;
@@ -227,7 +239,7 @@ inline void applyBracketGroup(Value& v, std::vector<BrItem> items,
     bool nested = false, allNum = !items.empty();
     for (const auto& it : items) {
         if (it.isGroup) { nested = true; allNum = false; }
-        else if (!isNumber(it.word)) allNum = false;
+        else if (!isNumberOrCommas(it.word)) allNum = false;
     }
     bool dotted = !v.words.empty() &&
                   (overrideForm || v.words.back().find('.') != std::string::npos);
@@ -3873,11 +3885,68 @@ private:
     // read at normalized coordinates (`u`, `v`), whereas a standalone `grid` is a data
     // container whose sample spacing is the meaningful thing.
 
+    // The comma in an array, by the value syntax every reader of it shares (TODO.md's
+    // locked color-vector / array syntax; loom/grammar/values.py and loom.textvalue's
+    // Grid text read it so). The lexer does not split at a comma, so one reaches here
+    // glued to an entry (`0,`), joining two (`0,1`), or as a word of its own. At one
+    // bracket level, between lone entries a comma only separates them (`[0, 0.5, 1]` is
+    // `[0 0.5 1]`); between runs of space-joined entries it ends a row (`[0 0.5, 1 0.2]`
+    // is `[[0 0.5][1 0.2]]`); beside nested groups it only separates (`[[0 1], [2 3]]`).
+    // A comma inside parentheses belongs to its entry. `raw` is one level's items as the
+    // front end collected them; `out` gets them with the commas spent. False, with `err`
+    // saying why, for a comma with no entry before or after it.
+    static bool applyArrayCommas(const std::vector<BrItem>& raw, std::vector<BrItem>& out,
+                                 std::string& err) {
+        std::vector<std::vector<BrItem>> runs(1);
+        bool comma = false, groups = false;
+        auto entry = [&](std::string word) {
+            BrItem w; w.word = std::move(word);
+            runs.back().push_back(std::move(w));
+        };
+        for (const BrItem& it : raw) {
+            if (it.isGroup) { runs.back().push_back(it); groups = true; continue; }
+            std::string buf;
+            int paren = 0;
+            for (const char c : it.word) {
+                if (c == ',' && paren == 0) {
+                    if (!buf.empty()) entry(std::exchange(buf, std::string()));
+                    if (runs.back().empty()) { err = "a comma with no entry before it"; return false; }
+                    runs.emplace_back();
+                    comma = true;
+                    continue;
+                }
+                if (c == '(') ++paren;
+                else if (c == ')' && paren > 0) --paren;
+                buf.push_back(c);
+            }
+            if (!buf.empty()) entry(std::move(buf));
+        }
+        if (comma && runs.back().empty()) { err = "a comma with no entry after it"; return false; }
+        bool lone = true;
+        for (const auto& r : runs) lone = lone && r.size() == 1;
+        out.clear();
+        if (groups || runs.size() == 1 || lone) {
+            for (auto& r : runs) for (auto& it : r) out.push_back(std::move(it));
+        } else {
+            for (auto& r : runs) {
+                BrItem row; row.isGroup = true; row.items = std::move(r);
+                out.push_back(std::move(row));
+            }
+        }
+        return true;
+    }
+
     // Walk the raw bracket tree in C order, proving it RECTANGULAR (every group at a
     // given depth the same length) while collecting the per-axis extents.
-    bool flattenArray(const std::vector<BrItem>& items, int depth,
+    bool flattenArray(const std::vector<BrItem>& raw, int depth,
                       std::vector<int>& shape, std::vector<std::string>& out,
                       const std::string& who, const char* raggedHint = "") {
+        std::vector<BrItem> items;
+        std::string commaErr;
+        if (!applyArrayCommas(raw, items, commaErr)) {
+            fail(who + ": " + commaErr + " at axis " + std::to_string(depth) + " of the array");
+            return false;
+        }
         if (items.empty()) { fail(who + ": empty `[ ]` group"); return false; }
         const bool grouped = items[0].isGroup;
         for (const auto& it : items) {

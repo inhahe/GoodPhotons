@@ -9581,6 +9581,21 @@ as the one at fault.
   genuinely ambiguous (record stop selector vs. array literal) while both existed, and it
   is why the flip needed no loader changes.
 
+  **Commas.** The lexer does not split at a comma, so one reaches the loader glued to an
+  entry (`0,`), joining two (`0,1`) or as a word of its own. `Builder::applyArrayCommas`,
+  run by `flattenArray` at every bracket level (so inline literals, composed literals and
+  a grid's or scatter's bracketed `data` alike), spends them by the value syntax's rule
+  that `loom/grammar/values.py` and loom's `Grid` text follow: between lone entries a
+  comma only separates, between runs of space-joined entries it ends a row (the runs
+  become groups), beside nested groups it only separates; a comma with no entry before
+  or after it is an error, and one inside parentheses stays in its entry.
+  `applyBracketGroup` counts a word of numbers and commas as numeric, so an unsaturated
+  `[0, 1]` is still recognised as an array and asked for its call. (0.475.1,
+  `tools/check_array_commas.py`.) The record ladder (`record_ladder.h`) reads stops by
+  its own precedence rule and differs in one corner: there a comma between juxtaposed
+  bracket groups opens an outer level (`[a][b], [c][d]` is two groups of two), where in
+  an array it only separates (four groups).
+
   **What the sample call's arguments *are*.** `desugarOne` splits the call into top-level
   comma-separated arguments (`splitCallArgs`, the same "a top-level `=` is unambiguous
   because the pattern language has no comparison operators" rule `parseBindArgs` uses) and

@@ -85,6 +85,21 @@ closed entries, where the cost is a broken historical link rather than a blocked
 Three references — `scenes/_gr_fly0.ftsl`, `scenes/silver_sphere_xenon.ftsl`, `scenes/x.ftsl` —
 name files that no longer exist at all, all in closed entries.
 
+## OPEN (2026-12-13): COMMA-RULES — FTSL's two comma rules disagree where a comma meets juxtaposed bracket groups
+
+**What.** FTSL gives a comma in `[ … ]` a role in two places, by two rules that agree everywhere but here:
+- **Values and arrays** (the locked value syntax: `loom/grammar/values.py`; loom's `Grid` text,
+  `loom/textvalue.py`; ftrace's array reader, `Builder::applyArrayCommas`, since 0.475.1): beside bracket groups a
+  comma only separates, so `[[0 1][2 3], [4 5][6 7]]` is four groups of two, 4 x 2. "Only brackets nest."
+- **Record stops** (the precedence ladder: `src/record_ladder.h`, loom's `loom/ladder.py`; FTSL.md "Stop
+  delimiters"): whitespace binds tighter than a comma, so `[a][b], [c][d]` is two products of two groups, a
+  comma opening an outer level: 2 x 2 x 2.
+
+Every other spelling means the same under both (`1 2 3` = `1, 2, 3`; `1 1 1, 2 2 2` = `[1 1 1] [2 2 2]`).
+
+**Proper fix.** A decision which reading FTSL means, then one rule in all four readers. No scene in `scenes/` uses
+the disputed spelling. Found 2026-12-13 while giving ftrace's arrays the value syntax's comma (FTSL-ARRAY-COMMA).
+
 ## OPEN (2026-12-12): LOAD-OUTLIER — now and then a gallery_rain load spends 8-15 s more in its geometry pass
 
 **What.** gallery_rain's load is 19.8-21.5 s warm, with "other" 5.6-6.2 s (`FTRACE_LOADSTATS=1`). Three

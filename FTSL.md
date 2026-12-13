@@ -952,7 +952,9 @@ grid "tile" {                          # exactly the grid above, with nothing re
 ```
 
 A *flat* bracket group (`data [0 1 2 3]`) is just the bracketed spelling of the flat list,
-so an explicit `shape` still folds it; only real nesting infers a shape. A ragged array is
+so an explicit `shape` still folds it; only real nesting infers a shape. Commas take the
+inline literal's rule (below): `data [0.02 0.98 0.02, 0.98 0.02 0.98, 0.02 0.98 0.02]` is
+the same 3 x 3, while `data [0, 1, 2, 3]` is the flat list. A ragged array is
 an error, and a grid's `data` takes no `(…)` sample call — that belongs at a value site
 that *reads* the grid.
 
@@ -991,7 +993,7 @@ pattern "p" { expr "scatter:pts(u, v)" }
 
 | Key | Meaning |
 |---|---|
-| `data { … }` | The samples, each as its **position then its value** — `dim + 1` numbers, repeated. One interleaved list, because a scatter's position and value are not separable the way a lattice's are. Required. May also be written **bracketed**, either flat or with **one group per sample** — `data [[0.15 0.20 0.95][0.80 0.25 0.10]]` — in which case the `dim + 1` stride is checked per group, so a miscount names the offending sample instead of failing on the total. |
+| `data { … }` | The samples, each as its **position then its value** — `dim + 1` numbers, repeated. One interleaved list, because a scatter's position and value are not separable the way a lattice's are. Required. May also be written **bracketed**, either flat or with **one group per sample** — `data [[0.15 0.20 0.95][0.80 0.25 0.10]]`, or with commas ending the groups, `data [0.15 0.20 0.95, 0.80 0.25 0.10]` — in which case the `dim + 1` stride is checked per group, so a miscount names the offending sample instead of failing on the total. |
 | `dim` | Coordinates per sample, i.e. the call's arity. Omitted ⇒ **1** (so `data` is position/value pairs). Max 4. |
 | `power` | The exponent on distance: weight of a sample is `|q − p|^-power`. Omitted ⇒ **2** (also the fastest path). Higher ⇒ each sample dominates its own neighbourhood, approaching nearest-neighbour / Voronoi; lower ⇒ broader, softer, more global. |
 | `eps` | Squared-distance threshold for "the query **is** this sample". Omitted ⇒ `1e-9`. |
@@ -1119,6 +1121,19 @@ the **unit interval on every axis** (0 at the first entry, 1 at the last), which
 makes `(u)` / `(u,v)` the natural things to write, and is deliberately *different* from a
 `grid` element's index-lattice default: an inline literal has no domain of its own, whereas
 a standalone grid is a data container whose sample spacing is the meaningful thing.
+
+**Commas** (since 0.475.1) follow the value syntax's rule, the one a record's stops and
+loom's `Grid` text use: at one bracket level, a comma between *lone* entries only separates
+them, a comma between *runs* of space-separated entries ends a row, and a comma beside
+nested groups only separates. So these are the same 1-D array, and these the same 2 x 2:
+
+```
+roughness [0.05 0.4 0.05](u)      roughness [0.05, 0.4, 0.05](u)
+weight_map [[0 0.5][0.5 1]](u,v)   weight_map [0 0.5, 0.5 1](u,v)   weight_map [[0 0.5], [0.5 1]](u,v)
+```
+
+Rows of unequal length are ragged, and a comma with no entry before or after it is an
+error. A comma inside parentheses belongs to its entry.
 
 The call **may contain spaces** — `[0 1](0.5*u + 0.5*v)`, `[[0 1][1 0]](u, v)` — because
 the tokenizer treats a *balanced paren group* as part of one token: a space only ends a
