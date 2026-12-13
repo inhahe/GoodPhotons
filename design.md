@@ -4195,7 +4195,10 @@ was lit differently by every mode (known-issues GLOW-LIGHT-MODES). Now:
   stack (the device's BLAS walks 48, the rest 64) and needs depth + 1 entries; a SAH split
   whose larger side could not finish within the budget even balanced gives way to the median
   split (`levelsNeeded`), so a tree SAH keeps within it builds as it would without one, and
-  `-bvhstats` reports the depth. Triangles use the **Woop watertight** test (JCGT 2013):
+  `-bvhstats` reports the depth. The build forks a thread for a subtree while a budget allows (a
+  thread gives its share back when its half is built), and a node of 2^18 primitives or more
+  reduces its bounds and bins on several threads (`rangeBounds`, `rangeBins`: exact, so the tree is
+  the serial build's), as SAH's lopsided splits put a chain of large nodes on the critical path. Triangles use the **Woop watertight** test (JCGT 2013):
   per-ray axis permutation + shear, then three scaled barycentric edge functions
   `U`/`V`/`W`. The watertight guarantee is that two triangles sharing an edge evaluate it
   from *bitwise identical operands in opposite order*, so their edge functions are exact

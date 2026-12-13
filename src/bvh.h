@@ -4,6 +4,7 @@
 // keeps the acceleration structure decoupled from primitive types (tris/spheres
 // today, meshes tomorrow). It must not change the image vs the linear scan.
 #pragma once
+#include <array>
 #include <vector>
 #include <algorithm>
 #include <cfloat>
@@ -320,6 +321,63 @@ struct Bvh {
     };
     static constexpr int PAR_SCAN_MIN = 100000;   // "large" for the measurement above
 
+    // A node of PAR_BIN_MIN primitives or more reduces its bounds and its bins on several threads, a run of
+    // PAR_BIN_RUN primitives each (so a node takes as many threads as it has runs, up to the hardware's). Both are
+    // min/max and counts, merged in order and exact, so the tree is the one the serial loops would build. The
+    // reason: SAH's lopsided splits (a few far primitives peeled off the many) leave a chain of large nodes,
+    // each scanned only once the one above it is split -- the build's critical path -- where the median's
+    // halving shrank the range at once. (The partition after them stays serial: done in parallel it would
+    // have to be made stable, and the trees with it.)
+    static constexpr int PAR_BIN_MIN = 1 << 18;
+    static constexpr int PAR_BIN_RUN = 1 << 16;
+    struct Bin { Aabb box; int count = 0; };
+
+    // `bp[start, end)`'s primitive bounds and centroid bounds.
+    static void rangeBounds(const std::vector<BuildPrim>& bp, int start, int end, Aabb& bounds, Aabb& cbounds) {
+        const int count = end - start;
+        if (count < PAR_BIN_MIN) {
+            for (int i = start; i < end; ++i) { bounds.expand(bp[i].box); cbounds.expand(bp[i].centroid); }
+            return;
+        }
+        const size_t runs = (size_t)(count + PAR_BIN_RUN - 1) / PAR_BIN_RUN;
+        std::vector<Aabb> rb(runs), rc(runs);
+        ft::parallelForAll(runs, 1, [&](size_t r) {
+            const int i0 = start + (int)r * PAR_BIN_RUN, i1 = std::min(end, i0 + PAR_BIN_RUN);
+            for (int i = i0; i < i1; ++i) { rb[r].expand(bp[i].box); rc[r].expand(bp[i].centroid); }
+        });
+        for (size_t r = 0; r < runs; ++r) { bounds.expand(rb[r]); cbounds.expand(rc[r]); }
+    }
+    // `bp[start, end)` binned by centroid along `axis`: bin (c - cLo) * scale, clamped.
+    static void rangeBins(const std::vector<BuildPrim>& bp, int start, int end, int axis, double cLo, double scale,
+                          Bin (&bins)[NUM_BINS]) {
+        const auto binOf = [&](const BuildPrim& p) {
+            int b = (int)((vget(p.centroid, axis) - cLo) * scale);
+            return b < 0 ? 0 : (b >= NUM_BINS ? NUM_BINS - 1 : b);
+        };
+        const int count = end - start;
+        if (count < PAR_BIN_MIN) {
+            for (int i = start; i < end; ++i) {
+                Bin& bin = bins[binOf(bp[i])];
+                bin.count++; bin.box.expand(bp[i].box);
+            }
+            return;
+        }
+        const size_t runs = (size_t)(count + PAR_BIN_RUN - 1) / PAR_BIN_RUN;
+        std::vector<std::array<Bin, NUM_BINS>> rbins(runs);
+        ft::parallelForAll(runs, 1, [&](size_t r) {
+            const int i0 = start + (int)r * PAR_BIN_RUN, i1 = std::min(end, i0 + PAR_BIN_RUN);
+            for (int i = i0; i < i1; ++i) {
+                Bin& bin = rbins[r][(size_t)binOf(bp[i])];
+                bin.count++; bin.box.expand(bp[i].box);
+            }
+        });
+        for (size_t r = 0; r < runs; ++r)
+            for (int b = 0; b < NUM_BINS; ++b) {
+                bins[b].count += rbins[r][(size_t)b].count;
+                bins[b].box.expand(rbins[r][(size_t)b].box);
+            }
+    }
+
     static void appendRemap(std::vector<BvhNode>& out, const std::vector<BvhNode>& buf) {
         const int base = (int)out.size();
         for (const BvhNode& src : buf) {
@@ -341,7 +399,7 @@ struct Bvh {
         int nodeIdx = (int)outNodes.size();
         outNodes.push_back(BvhNode{});
         Aabb bounds, cbounds;
-        for (int i = start; i < end; ++i) { bounds.expand(bp[i].box); cbounds.expand(bp[i].centroid); }
+        rangeBounds(bp, start, end, bounds, cbounds);
         int count = end - start;
 
         auto makeLeaf = [&]() {
@@ -379,14 +437,9 @@ struct Bvh {
         if (cHi - cLo < 1e-12) { makeLeaf(); return nodeIdx; } // degenerate centroids
 
         // Bin primitives by centroid along the chosen axis.
-        struct Bin { Aabb box; int count = 0; };
         Bin bins[NUM_BINS];
         double scale = NUM_BINS / (cHi - cLo);
-        for (int i = start; i < end; ++i) {
-            int b = (int)((vget(bp[i].centroid, axis) - cLo) * scale);
-            if (b < 0) b = 0; if (b >= NUM_BINS) b = NUM_BINS - 1;
-            bins[b].count++; bins[b].box.expand(bp[i].box);
-        }
+        rangeBins(bp, start, end, axis, cLo, scale, bins);
         // Suffix (right side) area/count for each split plane.
         double rightArea[NUM_BINS]; int rightCount[NUM_BINS];
         Aabb rAcc; int rC = 0;

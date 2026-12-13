@@ -96,20 +96,20 @@ a rest mesh FNV reads in milliseconds, and 64 bits is ample for a fingerprint co
 value; the frame cache's 128 bits and its threaded runs are for keys over hundreds of megabytes looked up among
 many. The three serve different jobs after all: a store's key over bulk data, and two on-disk guards.
 
-## OPEN (2026-12-12): BVH-BUILD-SAH — gallery_rain's world BVH builds in 3.5-3.9 s since SAH works, against 2.6-2.8 s
+## DONE (2026-12-12, 0.474.2): BVH-BUILD-SAH — gallery_rain's world BVH built in 3.5-3.9 s once SAH worked, against 2.6-2.8 s
 
 Since BVH-SAH-EMPTY (below) SAH chooses gallery_rain's splits, and they are lopsided: a few far primitives
-peeled off the many. Its rays visit 8.1 nodes rather than 34.2 and its renders are faster (mode R on the GPU's
-CUDA walk 28.0 s against 32.4), but the world BVH over its 17.6 M primitives builds in 3.5-3.9 s against
-2.6-2.8 s (`FTRACE_BVH_TIME=1`; 32 threads). The scans of the nodes of 100,000 primitives and more cost less
-than before summed (4.28 s of thread time against 5.62), so the time is in the critical path: each node's
-bounds, binning and partition run on one thread, and a chain of large nodes each peeling a few primitives
-off is scanned level after level where the median's halving shrank it at once. A forked thread giving its
-share back as soon as its half is built (0.474.1) did not change it. **The fix:** bin and partition the nodes
-of more than some 10^5 primitives on several threads -- the bounds and bins are min/max and count reductions
-over chunks, and a partition made stable (each chunk's counts, their prefix sums, a scatter) is as
-deterministic as the serial one, which must then be the same stable partition for -checkbvhparallel's
-serial-against-parallel comparison. A still scene's frames take the BVH from the frame cache meanwhile.
+peeled off the many. Its rays visit 8.1 nodes rather than 34.2 and its renders are faster, but the world BVH
+over its 17.6 M primitives built in 3.5-3.9 s against 2.6-2.8 s (`FTRACE_BVH_TIME=1`; 32 threads). The scans
+of the large nodes cost less than before summed, so the time was the critical path: each node's bounds,
+binning and partition ran on one thread, and the chain of large nodes each peeling a few primitives off was
+scanned level after level, where the median's halving had shrunk it at once. A forked thread giving its share
+back as soon as its half is built (0.474.1) did not change it. **Fix:** a node of 2^18 primitives or more
+reduces its bounds and bins on as many threads as it has runs of 2^16 (`Bvh::rangeBounds`, `rangeBins`);
+min/max and counts merged in order are exact, so the tree is the serial loops' (-checkbvhparallel; the same
+nodes and rays' statistics; check_bitid against 0.474.1). The root's scan 0.17-0.19 s -> 0.06 s, the build
+3.81-3.87 s -> 2.80-2.87 s. The partition stays serial: in parallel it would have to be made stable, and every
+tree with it, for what is left.
 
 ## DONE (2026-12-12, 0.474.1): BVH-SAH-EMPTY — SAH chose no split at any node with an empty bin, so most of a tree was median splits
 
