@@ -1,9 +1,11 @@
 scene { units meters }
 
 # Stage-5b validation (record-driven camera track). A record whose scalar `fov`
-# channel ramps 60 -> 30 over the domain 0-1 (linear interp), sampled by the flyby
-# timeline t. This must reproduce, frame-for-frame, the `fov_at 0 60 / fov_at 1 30`
-# keyframe track in the companion scene `_cam5b_trk.ftsl` (linear record == linear track).
+# channel ramps 60 -> 30 over the domain 0-1 (linear interp), sampled at the path's
+# position `progress` (0 at the first frame, 1 at the last; spelled `t` before 0.479.0,
+# which now means the frame's time in seconds). This must reproduce, frame-for-frame, the
+# `fov_at 0 60 / fov_at 1 30` keyframe track in the companion scene `_cam5b_trk.ftsl`
+# (linear record == linear track); `fov_from zoom.fov(progress*progress)` would ease in.
 zoom = range 0-1 [
     fov  60  30
     interp linear
@@ -31,6 +33,6 @@ camera_curve "flyrec" {
     point 0.5 0.4 1.7
     up 0 1 0   mode R   frames 5
     look_at 0.5 0.30 0.5
-    fov_from zoom.fov          # driver defaults to the raw timeline t
+    fov_from zoom.fov          # driver defaults to the path's position, `progress`
     film { res 160 120 }
 }

@@ -3658,6 +3658,11 @@ __global__ static void kPatOpProbe(const PatNode* prog, const PatNodeF* progF,
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nProg) return;
     DPatEnv env = dPatEnvNoneT<DTexture>();
+    // The frame's time and its time programs' values, real for the same reason as `dext`
+    // below: a VM that dropped VarT or TimeVal would read 0 here and on the host alike.
+    float tvF[4];
+    for (int k = 0; k < 4; ++k) tvF[k] = (float)in->tv[k];
+    env.time = in->t; env.tv = in->tv; env.tvF = tvF; env.nTv = 4;
     // `dext` must be REAL here, not null. It is the extra-dimension bank d4..d12, and it is
     // the whole reason this check exists: leaving it null would make d4..d12 read 0 on the
     // device AND 0 on the host, so the family that shipped broken in 0.230.0 would agree
@@ -3672,6 +3677,21 @@ __global__ static void kPatOpProbe(const PatNode* prog, const PatNodeF* progF,
                                       (float)in->x, (float)in->y, (float)in->z, (float)in->f,
                                       (float)in->nx, (float)in->ny, (float)in->nz,
                                       (float)in->r, (float)in->u, (float)in->v, env, dF);
+}
+
+// The frame's time programs (FTSL-TIME 36a, Scene::timePool), a thread each, through both device
+// VMs: what a TimeVal node reads at every evaluation in the frame, `outD` the fp64 VM's
+// (DPatEnvT::tv) and `outF` the fp32 one's (tvF). `env` is the scene's own, its tables bound and
+// its `time` the frame's, so each value is exactly what that VM computes for the sub-expression
+// with the time written in as a literal -- the same function on the same operands.
+__global__ static void kTimeFold(const PatNode* prog, const PatNodeF* progF, const int* off,
+                                 const int* len, int n, DPatEnv env, double* outD, float* outF) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    outD[i] = dPatternEval(prog + off[i], len[i], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                           0.0, 0.0, 0.0, 0.0, 0.0, env, nullptr);
+    outF[i] = dPatternEvalF(progF + off[i], len[i], 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                            0.0f, 0.0f, 0.0f, env, nullptr);
 }
 #endif
 

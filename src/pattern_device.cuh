@@ -46,6 +46,16 @@ struct DPatEnvT {
     // dimensions or fewer). By pointer, as on the host, so the env stays small: an env a site
     // builds for itself lives in local memory.
     const PatSlice*   slice;
+    // The frame's time (FTSL-TIME 36a): `time`, in seconds, which only a time program reads
+    // (VarT), and each time program's value for the frame (PatOp::TimeVal), in device memory,
+    // as each VM computed it -- `tv` by the fp64 VM, `tvF` by the fp32 one (render_cuda.cu's
+    // time fold), so a program reads exactly what the same sub-expression with the time
+    // written in would have computed in its own precision. A launch constant: one frame, one
+    // fold, every launch of that frame reading it.
+    double            time;
+    const double*     tv;
+    const float*      tvF;
+    int               nTv;
 };
 
 template <class TexT>
@@ -56,6 +66,7 @@ __host__ __device__ inline DPatEnvT<TexT> dPatEnvNoneT() {
     e.scatters = nullptr; e.nScatters = 0;
     e.slice = nullptr;
     e.dataPool = nullptr; e.dataPoolN = 0;
+    e.time = 0.0; e.tv = nullptr; e.tvF = nullptr; e.nTv = 0;
     return e;
 }
 
@@ -111,7 +122,13 @@ __device__ static inline double dPatternEval(const PatNode* nodes, int n,
             case PatOp::VarCurv:  st[sp++] = curv; break; // mean curvature at the hit (O3); 0 wherever there is no surface (field/medium sites)
             case PatOp::VarCavity: st[sp++] = cavity; break; // hemispherical enclosure at the hit (O3 s2); 0 at field/medium sites, which have no surface
             case PatOp::VarFootprint: st[sp++] = fw; break;  // shading footprint diameter (O8 s2); 0 = unknown = unfiltered, which is every site but a mode-W/raster primary hit
-            case PatOp::VarT:     st[sp++] = 0.0; break;  // flyby timeline: never in scope on-device (camera_curve exprs are consumed at load)
+            case PatOp::VarT:     st[sp++] = env.time; break;  // the frame's time: only a time program reads it (the fold)
+            case PatOp::VarProgress: st[sp++] = 0.0; break;    // a path's 0-1 position: camera_curve drivers, consumed at load
+            case PatOp::TimeVal: {                             // a sub-expression of `t`, folded once a frame
+                const int k = (int)nd.a;
+                st[sp++] = (env.tv && k >= 0 && k < env.nTv) ? env.tv[k] : 0.0;
+                break;
+            }
             case PatOp::Neg:      st[sp-1] = -st[sp-1]; break;
             case PatOp::Abs:      st[sp-1] = fabs(st[sp-1]); break;
             case PatOp::Sqrt:     st[sp-1] = sqrt(fmax(0.0, st[sp-1])); break;

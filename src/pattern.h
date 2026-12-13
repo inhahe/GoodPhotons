@@ -63,10 +63,13 @@ enum class PatOp : int {
     VarNx, VarNy, VarNz,             // surface normal (oriented against the ray)
     VarR,                            // radius = sqrt(x*x+y*y+z*z)
     VarU, VarV,                      // surface UV coordinates (mesh or native-primitive wrap)
-    VarT,                            // flyby timeline t in [0,1] — ONLY in scope inside a
-                                     // camera_curve record track (fov_from/roll_from/...);
-                                     // deliberately placed AFTER VarV so patternHasFreeVars'
-                                     // "surface intrinsic" range (VarX..VarV) excludes it.
+    VarT,                            // `t`, the frame's time in seconds (FTSL-TIME 36a). It
+                                     // appears only inside a TIME PROGRAM: compilePatternExpr
+                                     // hoists every sub-expression of `t` alone into one (see
+                                     // PatTimeScope) and leaves TimeVal in its place, so no
+                                     // program a renderer runs per hit or per step reads it.
+                                     // After VarV, so patternHasFreeVars' "surface intrinsic"
+                                     // range (VarX..VarV) excludes it.
     // unary: pop 1, push 1
     Neg, Abs, Sqrt, Sin, Cos, Tan, Exp, Log, Floor, Fract, Sign, Saturate,
     // binary: pop 2 (a below b), push 1
@@ -301,6 +304,16 @@ enum class PatOp : int {
     // patOpStackEffect, exactly like VarCurv and VarCavity, because it is a per-hit
     // quantity living outside the contiguous VarX..VarV range.
     VarFootprint,
+    // `progress`, a camera path's position from 0 at its first frame to 1 at its last. In
+    // scope only in a camera_curve record-track driver (`fov_from zoom.fov(progress*progress)`),
+    // which the loader evaluates at load, a frame at a time; it never reaches a renderer or the
+    // device. (Until 0.479.0 this was spelled `t`, which now means the frame's time in seconds.)
+    VarProgress,
+    // A hoisted sub-expression of `t` alone, evaluated once a frame: pushes the frame's value of
+    // time program `a` (PatCtx::tv / DPatEnvT::tv, the owner's table, Scene::timeVals). What
+    // makes `sin(2*pi*t/6)` cost a march step one load, and what keeps the frame's program
+    // otherwise exactly the program its time written as a literal compiles to.
+    TimeVal,
 };
 
 // Register-file size available to a CSE-optimized program (per evaluator invocation).
@@ -523,7 +536,14 @@ struct PatCtx {
     double curv = 0;              // mean curvature, 1/length, signed toward the side nx ny nz face (O3)
     double cavity = 0;            // blocked fraction of a short hemispherical probe, [0,1] (O3 s2)
     double fw = 0;                // shading footprint: world-space patch diameter, 0 = unknown (O8 s2)
-    double t = 0;                 // flyby timeline in [0,1] (camera_curve record tracks only)
+    double t = 0;                 // the frame's time in seconds (VarT): read only by a time program,
+                                  // whose evaluator sets it (Scene::evalTimeVals)
+    double progress = 0;          // a camera path's 0-to-1 position (VarProgress: record-track drivers)
+    // The frame's values of the owner's time programs (PatOp::TimeVal), bound with the tables
+    // (patBindTables). Null => a TimeVal reads 0, which only a site that never bound its scene's
+    // tables can see: the compiler emits TimeVal only where a PatTimeScope was in scope.
+    const double* tv = nullptr;
+    int nTv = 0;
     // PatOp::Tex sampler hook. pattern.h deliberately knows nothing about Texture
     // (texture.h drags in the spectral/upsampling machinery and is not something we
     // want every TU — least of all nvcc — to parse), so a sample goes through an
@@ -586,6 +606,9 @@ struct PatTables {
     const PatScatter* scatters = nullptr; int nScatters = 0;
     const float*      dataPool = nullptr; int dataPoolN = 0;
     const PatSlice*   slice    = nullptr;   // N-D slice, or null for the ordinary 3-D case
+    // The frame's values of the scene's time programs (PatOp::TimeVal; Scene::timeVals), so
+    // every site that already binds the tables reads the frame's `t` with no argument of its own.
+    const double*     timeVals = nullptr; int nTimeVals = 0;
 };
 // Splice the tables into a freshly built PatCtx. Null is a no-op, which keeps every
 // evaluator's `const PatTables* = nullptr` default meaning "no tables in scope".
@@ -594,6 +617,7 @@ inline void patBindTables(PatCtx& c, const PatTables* t) {
     c.grids     = t->grids;    c.nGrids    = t->nGrids;
     c.scatters  = t->scatters; c.nScatters = t->nScatters;
     c.dataPool  = t->dataPool; c.dataPoolN = t->dataPoolN;
+    c.tv        = t->timeVals; c.nTv       = t->nTimeVals;
 }
 
 // Rewrite a context's spatial inputs onto the N-D slice: x/y/z become the first three
@@ -633,6 +657,23 @@ struct PatSpecScope {
     const void* self = nullptr;
     int (*lookup)(const void* self, const char* name) = nullptr;   // -> index, or -1
     int resolve(const char* n) const { return lookup ? lookup(self, n) : -1; }
+};
+
+// Compile-time home of the frame's time `t` (FTSL-TIME 36a). A site passes one exactly where
+// `t` is in scope: an expression the render evaluates -- an isosurface's `function`, a pattern
+// and the material slots that take one, a medium's density and ior -- never a value the load
+// evaluates once. Null (the default) makes `t` a scope error.
+//
+// The compiler hoists every MAXIMAL sub-expression of `t` alone (its leaves `t` and literals)
+// into a TIME PROGRAM, hands it to `add`, and emits `TimeVal k` in its place, k being what `add`
+// returns (-1: refused, a compile error). The owner evaluates each time program once a frame,
+// so a march step pays one load for `sin(2*pi*t/6)`, however long it is. Each time program runs
+// the very ops, in the very order and precision, that the program with the frame's time written
+// in as a literal would run at every evaluation -- the host VM, and the device's two VMs
+// (render_cuda.cu's time fold) -- so a frame renders exactly as that literal scene does.
+struct PatTimeScope {
+    void* self = nullptr;
+    int (*add)(void* self, const PatNode* prog, int n) = nullptr;
 };
 
 // Which N-D table a `<kind>:<name>(…)` call names. Passed to the lookup below so ONE
@@ -913,6 +954,12 @@ inline double patternEval(const PatNode* nodes, int n, const PatCtx& c) {
             case PatOp::VarCavity: st[sp++] = c.cavity; break;
             case PatOp::VarFootprint: st[sp++] = c.fw; break;
             case PatOp::VarT:     st[sp++] = c.t;  break;
+            case PatOp::VarProgress: st[sp++] = c.progress; break;
+            case PatOp::TimeVal: {
+                const int k = (int)nd.a;
+                st[sp++] = (c.tv && k >= 0 && k < c.nTv) ? c.tv[k] : 0.0;
+                break;
+            }
             // `a` is resolved at load time (bound at the use site, or to the material's
             // albedo_default) and so is unreachable here; 0 keeps the switch total.
             case PatOp::VarA:     st[sp++] = 0.0;  break;
@@ -1207,10 +1254,11 @@ inline bool upsampleVarOp(const std::string& s, PatOp& out) {
 }
 
 inline bool tokenize(const std::string& s, std::vector<Tok>& out, std::string& err,
-                     bool allowT = false, const PatTexScope* tex = nullptr,
+                     bool allowProgress = false, const PatTexScope* tex = nullptr,
                      const PatTableScope* tables = nullptr, bool allowA = false,
                      PatVarMode vars = PatVarMode::Surface,
-                     const PatSpecScope* specs = nullptr) {
+                     const PatSpecScope* specs = nullptr,
+                     const PatTimeScope* time = nullptr) {
     size_t i = 0, n = s.size();
     bool prevValue = false;   // was the previous token a value/RParen (for unary minus)
     while (i < n) {
@@ -1325,7 +1373,7 @@ inline bool tokenize(const std::string& s, std::vector<Tok>& out, std::string& e
                 // here, so an author porting a formula between the two needs to be told the
                 // spelling changed meaning, not just that something is unknown.
                 PatOp dummy;
-                if (varOp(id, dummy) || id == "t") {
+                if (varOp(id, dummy) || id == "t" || id == "progress") {
                     err = "variable '" + id + "' is a surface/shading variable and has no meaning "
                           "in an `upsample` expression — there is no hit point here. An upsampler "
                           "sees only r, g, b (the colour, linear sRGB) and w (wavelength, nm)"
@@ -1337,12 +1385,30 @@ inline bool tokenize(const std::string& s, std::vector<Tok>& out, std::string& e
                       "and spec:<spectrum>(w)"; return false;
             }
             if (id == "t") {
-                // The flyby timeline is in scope ONLY inside a camera_curve record track.
-                // Everywhere else `t` is out of scope; report that specifically rather than
-                // as a bare "unknown identifier" so the scope rule is legible.
-                if (allowT) { Tok t; t.kind = Tok::Var; t.var = PatOp::VarT; out.push_back(t); prevValue = true; continue; }
-                err = "variable 't' (flyby timeline) is only in scope inside a camera_curve "
-                      "record track (fov_from/roll_from/zoom_from/fstop_from/focus_from)"; return false;
+                // The frame's time, in seconds, wherever the render evaluates the expression
+                // (a PatTimeScope is in scope). Out of scope it is an error that says why,
+                // not a bare "unknown identifier": and in a camera_curve record-track driver,
+                // where `t` meant the path's 0-to-1 position until 0.479.0, it says what the
+                // driver now spells that, so no old scene renders differently in silence.
+                if (time) { Tok t; t.kind = Tok::Var; t.var = PatOp::VarT; out.push_back(t); prevValue = true; continue; }
+                if (allowProgress)
+                    err = "`t` in a record-track driver: since 0.479.0 `t` is the frame's time in "
+                          "seconds, which a camera scalar does not read yet; the path's 0-to-1 "
+                          "position, which `t` meant here before, is now `progress` -- write "
+                          "`progress` for `t` (e.g. `zoom.fov(progress*progress)`)";
+                else
+                    err = "variable 't' (the frame's time in seconds) is not in scope here: it is "
+                          "read by the expressions the render evaluates -- an isosurface's "
+                          "`function`, a pattern or material slot, a medium's density or ior -- "
+                          "and this one is evaluated once, while the scene loads";
+                return false;
+            }
+            if (id == "progress") {
+                // A camera path's 0-to-1 position: only a camera_curve record-track driver has one.
+                if (allowProgress) { Tok t; t.kind = Tok::Var; t.var = PatOp::VarProgress; out.push_back(t); prevValue = true; continue; }
+                err = "variable 'progress' (a camera path's 0-to-1 position) is only in scope "
+                      "inside a camera_curve record-track driver (fov_from/roll_from/zoom_from/"
+                      "fstop_from/focus_from)"; return false;
             }
             if (id == "a") {
                 // The albedo input has no per-hit source, so unlike every other variable it
@@ -1461,37 +1527,96 @@ inline std::vector<PatNode> patternSubstitute(const std::vector<PatNode>& prog,
     return out;
 }
 
+namespace pattern_detail {
+// Hoist every maximal sub-expression of `t` alone out of a freshly compiled program (see
+// PatTimeScope): a node is TIME-ONLY when it is `t`, a literal, or an op all of whose operands
+// are time-only, and such a subtree that reads `t` is replaced by one `TimeVal k` node, its
+// program handed to `time->add`. `arity[i]` is node i's operand count, as the compiler emitted
+// it (an N-D table's is its own dimensionality, which no opcode carries). False, with `err`
+// set, when the scope refuses a program.
+inline bool hoistTime(std::vector<PatNode>& prog, const std::vector<int>& arity,
+                      const PatTimeScope& time, std::string& err) {
+    const int n = (int)prog.size();
+    std::vector<int> start(n), parent(n, -1);
+    std::vector<char> timeOnly(n, 0), readsT(n, 0);
+    std::vector<int> stk;
+    for (int i = 0; i < n; ++i) {
+        const int a = arity[i];
+        if (a > (int)stk.size()) return true;   // not well formed: leave it to whoever reports that
+        start[i] = i;
+        const PatOp op = prog[i].op;
+        bool only = (a == 0) ? (op == PatOp::Const || op == PatOp::VarT) : true;
+        bool reads = (op == PatOp::VarT);
+        for (int k = (int)stk.size() - a; k < (int)stk.size(); ++k) {
+            const int c = stk[(size_t)k];
+            parent[c] = i;
+            only = only && timeOnly[c];
+            reads = reads || readsT[c];
+        }
+        if (a > 0) start[i] = start[stk[stk.size() - (size_t)a]];
+        stk.resize(stk.size() - (size_t)a);
+        stk.push_back(i);
+        timeOnly[i] = only; readsT[i] = reads;
+    }
+    std::vector<int> cover(n, -1);   // the hoisted subtree's root each node belongs to
+    bool any = false;
+    for (int i = 0; i < n; ++i) {
+        const bool hoist = timeOnly[i] && readsT[i];
+        const bool parentHoists = parent[i] >= 0 && timeOnly[parent[i]] && readsT[parent[i]];
+        if (!hoist || parentHoists) continue;
+        for (int j = start[i]; j <= i; ++j) cover[j] = i;
+        any = true;
+    }
+    if (!any) return true;
+    std::vector<PatNode> outp;
+    outp.reserve(prog.size());
+    for (int i = 0; i < n; ++i) {
+        if (cover[i] < 0) { outp.push_back(prog[i]); continue; }
+        if (cover[i] != i) continue;   // inside a hoisted subtree; its root emits it
+        const int k = time.add ? time.add(time.self, prog.data() + start[i], i - start[i] + 1) : -1;
+        if (k < 0) { err = "the scene's table of sub-expressions of `t` is full"; return false; }
+        PatNode tv; tv.op = PatOp::TimeVal; tv.a = (double)k;
+        outp.push_back(tv);
+    }
+    prog = std::move(outp);
+    return true;
+}
+}  // namespace pattern_detail
+
 // Compile an infix expression string into a postfix pattern program.
-// `allowT` publishes the flyby-timeline variable `t` as in-scope (camera_curve record
-// tracks only). Default false: every other call site keeps `t` an out-of-scope error,
-// so a surface/constant driver can never silently read the timeline.
+// `allowProgress` publishes a camera path's 0-to-1 position, `progress` (camera_curve record-track
+// drivers only). Default false: everywhere else it is an out-of-scope error.
 // `tex` publishes the scene's named image textures for `tex:<name>(u, v)` samples;
 // null (the default) makes any such sample a scope error — see PatTexScope.
 // `tables` does the same for the N-D datatypes `grid:<name>(…)` / `scatter:<name>(…)`.
 // `allowA` publishes the albedo input `a` (TODO-completed.md 10.3 §3.2) — the one named input
 // with no per-hit source, so it is only in scope where a material will resolve it at load
-// time. It is LAST in the list on purpose: defaulting to false keeps every existing call
-// site's scope exactly as it was, so only the handful of material-reachable sites opt in.
+// time. Defaulting to false keeps every existing call site's scope exactly as it was, so only
+// the handful of material-reachable sites opt in.
+// `time` publishes the frame's time `t` and receives the program's sub-expressions of `t`
+// alone (PatTimeScope); null makes `t` a scope error. Last, for the same reason as `allowA`.
 inline bool compilePatternExpr(const std::string& expr, std::vector<PatNode>& out,
-                               std::string& err, bool allowT = false,
+                               std::string& err, bool allowProgress = false,
                                const PatTexScope* tex = nullptr,
                                const PatTableScope* tables = nullptr,
                                bool allowA = false,
                                PatVarMode vars = PatVarMode::Surface,
-                               const PatSpecScope* specs = nullptr) {
+                               const PatSpecScope* specs = nullptr,
+                               const PatTimeScope* time = nullptr) {
     using namespace pattern_detail;
     std::vector<Tok> toks;
-    if (!tokenize(expr, toks, err, allowT, tex, tables, allowA, vars, specs)) return false;
+    if (!tokenize(expr, toks, err, allowProgress, tex, tables, allowA, vars, specs, time)) return false;
 
     std::vector<PatNode> queue;             // output (postfix)
+    std::vector<int>     arity;             // parallel to queue: each node's operand count
     std::vector<Tok>     ops;               // operator stack (Op / Func / LParen)
     std::vector<int>     argCount;          // arg counter per open function
     std::vector<bool>    wasFunc;           // parallel to LParen: did a func precede it
 
     auto emitOp = [&](const Tok& t) {
         if (t.kind == Tok::Op) {
-            if (t.op == 'u') { PatNode nd; nd.op = PatOp::Neg; queue.push_back(nd); }
-            else             { PatNode nd; nd.op = binOp(t.op); queue.push_back(nd); }
+            if (t.op == 'u') { PatNode nd; nd.op = PatOp::Neg; queue.push_back(nd); arity.push_back(1); }
+            else             { PatNode nd; nd.op = binOp(t.op); queue.push_back(nd); arity.push_back(2); }
         } else if (t.kind == Tok::Func) {
             PatOp op; int ar; int povId; funcOp(t.name, op, ar, povId);
             PatNode nd; nd.op = op;
@@ -1503,15 +1628,17 @@ inline bool compilePatternExpr(const std::string& expr, std::vector<PatNode>& ou
             else if (op == PatOp::Spec)  nd.a = (double)t.texId;    // shares the resolved-index slot
             else if (op == PatOp::Grid || op == PatOp::Scatter)
                                          nd.a = (double)t.tableId;  // resolved at tokenize
+            if (op == PatOp::Grid || op == PatOp::Scatter) ar = t.tableDim;
             queue.push_back(nd);
+            arity.push_back(ar);
         }
     };
 
     for (size_t ti = 0; ti < toks.size(); ++ti) {
         const Tok& t = toks[ti];
         switch (t.kind) {
-            case Tok::Num:  { PatNode nd; nd.op = PatOp::Const; nd.a = t.num; queue.push_back(nd); break; }
-            case Tok::Var:  { PatNode nd; nd.op = t.var; queue.push_back(nd); break; }
+            case Tok::Num:  { PatNode nd; nd.op = PatOp::Const; nd.a = t.num; queue.push_back(nd); arity.push_back(0); break; }
+            case Tok::Var:  { PatNode nd; nd.op = t.var; queue.push_back(nd); arity.push_back(0); break; }
             case Tok::Func: ops.push_back(t); break;
             case Tok::Comma: {
                 while (!ops.empty() && ops.back().kind != Tok::LParen) { emitOp(ops.back()); ops.pop_back(); }
@@ -1565,16 +1692,18 @@ inline bool compilePatternExpr(const std::string& expr, std::vector<PatNode>& ou
         emitOp(ops.back()); ops.pop_back();
     }
     if (queue.empty()) { err = "empty expression"; return false; }
+    if (time && !hoistTime(queue, arity, *time, err)) return false;
     out = std::move(queue);
     return true;
 }
 
 // True if a compiled pattern program needs a per-hit shading context — either a
 // surface intrinsic (x y z f nx ny nz r u v) or a texture sample (which needs the
-// scene's texture table, present only while shading). Used by value sites that must
-// be load-time constant (records stage 5a scope check): a constant site has no such
-// context, so it admits only var-free drivers — `R.chan(u)` or a `tex:` sample there
-// is a scope error rather than a silent zero.
+// scene's texture table, present only while shading) — or the frame's time `t` (a
+// TimeVal, which only the render's frame has). Used by value sites that must be
+// load-time constant (records stage 5a scope check): a constant site has no such
+// context, so it admits only var-free drivers — `R.chan(u)`, a `tex:` sample or a
+// record whose stops read `t` there is a scope error rather than a silent zero.
 inline bool patternHasFreeVars(const std::vector<PatNode>& prog) {
     for (const PatNode& nd : prog)
         if ((nd.op >= PatOp::VarX && nd.op <= PatOp::VarV) ||
@@ -1582,7 +1711,16 @@ inline bool patternHasFreeVars(const std::vector<PatNode>& prog) {
             nd.op == PatOp::VarCavity || // ditto (O3 stage 2)
             nd.op == PatOp::VarFootprint || // ditto (O8 stage 2)
             nd.op == PatOp::Tex || nd.op == PatOp::Grid ||
-            nd.op == PatOp::Scatter) return true;
+            nd.op == PatOp::Scatter ||
+            nd.op == PatOp::TimeVal || nd.op == PatOp::VarT) return true;
+    return false;
+}
+
+// True if a compiled program reads the frame's time: a hoisted sub-expression of `t`
+// (TimeVal), or `t` itself (only a time program holds that).
+inline bool patternReadsTime(const std::vector<PatNode>& prog) {
+    for (const PatNode& nd : prog)
+        if (nd.op == PatOp::TimeVal || nd.op == PatOp::VarT) return true;
     return false;
 }
 
@@ -1646,6 +1784,8 @@ inline bool patOpStackEffect(PatOp op, double a, int& pops, int& pushes,
     if (op == PatOp::VarCurv)                     { pops = 0; return true; }
     if (op == PatOp::VarCavity)                   { pops = 0; return true; }
     if (op == PatOp::VarFootprint)                { pops = 0; return true; }
+    if (op == PatOp::VarProgress)                 { pops = 0; return true; }
+    if (op == PatOp::TimeVal)                     { pops = 0; return true; }
     if (op >= PatOp::Neg && op <= PatOp::Saturate){ pops = 1; return true; }
     if (op >= PatOp::Add && op <= PatOp::Step)    { pops = 2; return true; }
     if (op >= PatOp::Clamp && op <= PatOp::Noise) { pops = 3; return true; }
@@ -1805,11 +1945,16 @@ inline void patternOptimizeCSE(std::vector<PatNode>& prog, const PatTables* tabs
         { 12.7, -8.31,  0.66, -3.1, 0.80,  0.00, -0.60, 15.2,  0.66,  0.25, 1.00, -0.31, 1.00},
         {-0.99,  0.98, -0.97, 0.42, -0.5,  0.50, -0.70, 1.70,  0.01,  0.02, 0.55,  7.62, 0.00},
     };
+    // A hoisted sub-expression of `t` (TimeVal k) reads slot k of the owner's table: here a
+    // distinct value a slot, so a program reading several reads several.
+    double tvProbe[64];
+    for (int k = 0; k < 64; ++k) tvProbe[k] = 0.37 + 0.113 * k;
     for (int p = 0; p < 6; ++p) {
         PatCtx c;
         c.x = probe[p][0]; c.y = probe[p][1]; c.z  = probe[p][2]; c.f = probe[p][3];
         c.nx = probe[p][4]; c.ny = probe[p][5]; c.nz = probe[p][6]; c.r = probe[p][7];
         c.u = probe[p][8]; c.v = probe[p][9]; c.t  = probe[p][10];
+        c.progress = probe[p][10] * 0.5;
         c.curv = probe[p][11]; c.cavity = probe[p][12];
         // The tables have to be bound or this check quietly stops checking anything: an
         // unbound Grid/Scatter makes patternEval abandon the WHOLE program and return
@@ -1817,6 +1962,7 @@ inline void patternOptimizeCSE(std::vector<PatNode>& prog, const PatTables* tabs
         // the re-emission was. Bound, the probe really does sample the lattice and the
         // comparison covers the table ops like every other op.
         patBindTables(c, tabs);
+        c.tv = tvProbe; c.nTv = 64;
         double v0 = patternEval(prog.data(), n, c);
         double v1 = patternEval(out.data(), (int)out.size(), c);
         if (std::memcmp(&v0, &v1, 8) != 0) return;   // should be unreachable

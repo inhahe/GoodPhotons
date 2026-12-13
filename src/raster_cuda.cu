@@ -1736,6 +1736,11 @@ struct Scene {
     int          nScatters = 0;
     float*       ddataPool = nullptr;
     int          nDataPool = 0;
+    // The frame's time programs' values (FTSL-TIME 36a, PatOp::TimeVal), as the host computed them
+    // at upload: the preview's VM is the fp64 one, and it previews the scene at one time.
+    double*      dtimeVals = nullptr;
+    int          nTimeVals = 0;
+    double       time      = 0.0;
     // Per-hit `mix` side table (one entry per weight-mapped mix MATERIAL, not per triangle).
     DMix*        dmixes    = nullptr;
     int          nMixes    = 0;
@@ -1786,6 +1791,8 @@ static DPatEnv patEnvOf(const Scene& sc) {
     e.scatters = sc.dscatters; e.nScatters = sc.nScatters;
     e.dataPool = sc.ddataPool; e.dataPoolN = sc.nDataPool;
     e.slice    = sc.dslice;
+    e.time     = sc.time;
+    e.tv       = sc.dtimeVals; e.tvF = nullptr; e.nTv = sc.nTimeVals;
     return e;
 }
 
@@ -1829,6 +1836,7 @@ void destroy(Scene* sc) {
     if (sc->dscatters) cudaFree(sc->dscatters);
     if (sc->ddataPool) cudaFree(sc->ddataPool);
     if (sc->dslice)    cudaFree(sc->dslice);
+    if (sc->dtimeVals) cudaFree(sc->dtimeVals);
     if (sc->dmixes)    cudaFree(sc->dmixes);
     if (sc->vis)      cudaFree(sc->vis);
     if (sc->accum)    cudaFree(sc->accum);
@@ -2050,6 +2058,8 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
         ok = tryMalloc((void**)&sc->ddataPool, sizeof(float) * scene->dataPool.size());
     if (ok && scene && scene->ndSlice.dims > 3)
         ok = tryMalloc((void**)&sc->dslice, sizeof(PatSlice));
+    if (ok && scene && !scene->timeVals.empty())
+        ok = tryMalloc((void**)&sc->dtimeVals, sizeof(double) * scene->timeVals.size());
     if (ok && !hmix.empty())
         ok = tryMalloc((void**)&sc->dmixes, sizeof(DMix) * hmix.size());
     if (!ok) { destroy(sc); return nullptr; }
@@ -2107,6 +2117,12 @@ Scene* upload(const raster::PreviewGeom& geom, const raster::PreviewLight& light
         sc->nDataPool = (int)scene->dataPool.size();
         if (cudaMemcpy(sc->ddataPool, scene->dataPool.data(),
                        sizeof(float) * scene->dataPool.size(),
+                       cudaMemcpyHostToDevice) != cudaSuccess) { destroy(sc); return nullptr; }
+    }
+    if (scene) sc->time = scene->time;
+    if (scene && !scene->timeVals.empty()) {
+        sc->nTimeVals = (int)scene->timeVals.size();
+        if (cudaMemcpy(sc->dtimeVals, scene->timeVals.data(), sizeof(double) * scene->timeVals.size(),
                        cudaMemcpyHostToDevice) != cudaSuccess) { destroy(sc); return nullptr; }
     }
     if (!hmix.empty() &&

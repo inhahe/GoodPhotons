@@ -839,6 +839,11 @@ struct Medium {
     // is 1 everywhere (the classic homogeneous medium; unchanged behaviour).
     std::vector<PatNode> density;
     double densityMax = 1.0;   // majorant: sup of density over `bmin..bmax` (delta/ratio tracking)
+    // FTSL-TIME (36a): densityMax was estimated from the field (no `density_max` authored), and
+    // the implicit bound's inside sign was read off its field (boundInsideNeg): what a frame
+    // whose `t` the medium reads makes again (Scene::refreshTimeProducts, estimateDensityMax).
+    bool densityMaxEstimated = false;
+    bool boundSignFromField = false;
 
     // Per-cell control + residual majorant over the bound AABB (majorant.h). Present for
     // any BOUNDED heterogeneous medium; null falls back to the single global `densityMax`,
@@ -1038,6 +1043,64 @@ struct Medium {
         patBindTables(c, tabs);
         double d = patternEval(density.data(), (int)density.size(), c);
         return d > 0.0 ? d : 0.0;
+    }
+
+    // The global majorant a density field with no authored `density_max` gets: 1.3 times the
+    // uncarved field's peak (densityFieldAt: a carve only lowers it) over a 25^3 lattice of the
+    // bound, or 1 where that peak is 0. The loader's estimate, and a frame's where the field
+    // reads `t` (Scene::refreshTimeProducts).
+    double estimateDensityMax(const PatTables* tabs) const {
+        const Vec3& lo = bmin;
+        const Vec3& hi = bmax;
+        const int NS = 24;
+        double peak = 0.0;
+        for (int iz = 0; iz <= NS; ++iz)
+        for (int iy = 0; iy <= NS; ++iy)
+        for (int ix = 0; ix <= NS; ++ix) {
+            Vec3 p{ lo.x + (hi.x - lo.x) * ix / NS,
+                    lo.y + (hi.y - lo.y) * iy / NS,
+                    lo.z + (hi.z - lo.z) * iz / NS };
+            peak = std::max(peak, densityFieldAt(p, tabs));
+        }
+        const double dmax = 1.3 * peak;
+        return (dmax > 0.0) ? dmax : 1.0;
+    }
+    // An implicit bound's inside sign read off its field: inside is f <= 0 where the field is not
+    // positive at the bound's centre (an SDF or CSG of them), else f > 0.
+    bool fieldInsideNegAtCentre(const PatTables* tabs) const {
+        const Vec3 ctr = (bmin + bmax) * 0.5;
+        return fieldEval(boundField.data(), (int)boundField.size(), ctr, boundFieldExpr.data(), tabs) <= 0.0;
+    }
+    // The local majorant grid (majorant.h) over the bound, from densityAt (the carved field: a
+    // cell outside the bound really is vacuum), into `majorant` -- a new grid, as a copy of the
+    // medium may hold the old -- or none where it would not be valid. False when a stop cut it
+    // short. `log`: say its shape on stderr, as the loader does.
+    bool buildMajorant(const PatTables* tabs, bool log) {
+        auto grid = std::make_shared<MajorantGrid>();
+        if (!buildMajorantGrid(*grid, bmin, bmax, [&](const Vec3& p) { return densityAt(p, tabs); }))
+            return false;
+        majorant.reset();
+        if (!grid->valid()) return true;
+        if (log) {
+            double sumC = 0.0, sumR = 0.0, maxR = 0.0; size_t empty = 0;
+            for (size_t k = 0; k < grid->cells(); ++k) {
+                sumC += grid->ctrl[k]; sumR += grid->res[k];
+                maxR = std::max(maxR, (double)grid->res[k]);
+                if (grid->ctrl[k] + grid->res[k] <= 0.0f) ++empty;
+            }
+            const double inv = 1.0 / (double)grid->cells();
+            std::fprintf(stderr,
+                "[medium] majorant grid: %dx%dx%d cells (%.3g m), %.1f%% vacuum, "
+                "mean control %.3f, mean residual %.4f (peak %.3f) vs global majorant %.3f\n",
+                grid->nx, grid->ny, grid->nz, grid->cell.x,
+                100.0 * (double)empty * inv, sumC * inv, sumR * inv, maxR, densityMax);
+        }
+        majorant = grid;
+        return true;
+    }
+    // Whether the medium reads the frame's time: its density, its index or its bound's field.
+    bool readsTime() const {
+        return patternReadsTime(density) || patternReadsTime(ior) || patternReadsTime(boundFieldExpr);
     }
 
     // --- Gradient-index (GRIN) helpers ---------------------------------------
@@ -1948,7 +2011,13 @@ struct Scene {
     // Distinct for every Scene constructed in the process (copies share it, being the same
     // content): a key for per-scene caches that must not mistake one load for another just
     // because -serve built the next scene at the same address.
-    uint64_t generation = [] { static std::atomic<uint64_t> next{1}; return next.fetch_add(1); }();
+    // A time change gives a scene that reads `t` a new one (setTime): its content at the new time is
+    // not its content at the old.
+    static uint64_t newGeneration() { static std::atomic<uint64_t> next{1}; return next.fetch_add(1); }
+    uint64_t generation = newGeneration();
+    // The generation the scene was made with, which a time change keeps: the key for a note said once
+    // per scene rather than once per frame.
+    uint64_t loadGeneration = generation;
     // How many times build() has run on this object. A device copy of the scene (render_cuda.h
     // cudaHoldScene) is keyed on it as well as on `generation`, so geometry rebuilt in place is
     // not rendered from a copy of the old.
@@ -2472,6 +2541,37 @@ struct Scene {
     // is enough to make its cross-section genuinely change.
     PatSlice ndSlice;
 
+    // ---- The frame's time, `t` (FTSL-TIME 36a) ------------------------------------------
+    // A field or pattern expression may read `t`, the frame's time in seconds. The compiler
+    // hoists each sub-expression of `t` alone into a TIME PROGRAM (pattern.h PatTimeScope),
+    // kept here, and the programs the renderers run read its frame's value (PatOp::TimeVal)
+    // out of `timeVals`, which setTime remakes once a frame along with whatever was made from
+    // a field or pattern that reads `t` (refreshTimeProducts). A scene with no time program
+    // reads no `t`, and none of this costs it anything.
+    double time = 0.0;                 // the frame's time, seconds
+    std::vector<PatNode> timePool;     // the time programs, back to back
+    std::vector<int> timeOff, timeLen; // each one's run in timePool
+    std::vector<double> timeVals;      // each one's value at `time`
+    bool readsTime() const { return !timeOff.empty(); }
+    // Register a time program -- the same one twice is one -- and take its value at `time`; its
+    // index, which the TimeVal nodes that stand for it name. Defined after bindPatScene.
+    int addTimeProgram(const PatNode* p, int n);
+    // Time program k's value at `time`: the host VM run over it, the scene's tables bound.
+    double evalTimeProgram(size_t k) const;
+    // Put the scene at time `t`: every time program's value, then every product made from a field
+    // or pattern that reads `t`. True when that changed anything, and then the scene has a new
+    // `generation`, so no cache keyed on it serves one frame's products to another. A scene that
+    // reads no `t` only records the time.
+    bool setTime(double t);
+    // Remake, at `time`, what was made from a field or pattern reading a time program whose value
+    // `changed` (a flag per time program): an isosurface's estimated Lipschitz bound, a medium's
+    // estimated majorant, inside sign and majorant grid, the emitters' selection weights where an
+    // emitter's pattern or glowing field reads one, and the lights' enclosing solids where a
+    // field does. Everything else is kept.
+    void refreshTimeProducts(const std::vector<char>& changed);
+    // What reads `t` and what refreshTimeProducts remakes, for the log: "" when nothing does.
+    std::string timeReport() const;
+
     PatTables patTables() const {
         PatTables t;
         t.slice = (ndSlice.dims > 3) ? &ndSlice : nullptr;
@@ -2481,6 +2581,8 @@ struct Scene {
         t.nScatters = (int)scatters.size();
         t.dataPool  = dataPool.empty() ? nullptr : dataPool.data();
         t.dataPoolN = (int)dataPool.size();
+        t.timeVals  = timeVals.empty() ? nullptr : timeVals.data();
+        t.nTimeVals = (int)timeVals.size();
         return t;
     }
     // ---- `cavity` probe settings (O3 stage 2) --------------------------------------
@@ -6908,6 +7010,125 @@ inline void bindPatData(PatCtx& c, const Scene& s) {
 inline void bindPatScene(PatCtx& c, const Scene& s) {
     bindPatTex(c, s);
     bindPatData(c, s);
+}
+
+// ---- The frame's time (FTSL-TIME 36a): Scene's time members, declared with `time` ----------
+inline int Scene::addTimeProgram(const PatNode* p, int n) {
+    if (!p || n <= 0) return -1;
+    for (size_t k = 0; k < timeOff.size(); ++k) {
+        if (timeLen[k] != n) continue;
+        bool same = true;
+        for (int i = 0; i < n && same; ++i) {
+            const PatNode& a = timePool[(size_t)timeOff[k] + (size_t)i];
+            same = a.op == p[i].op && std::memcmp(&a.a, &p[i].a, sizeof(double)) == 0;
+        }
+        if (same) return (int)k;
+    }
+    timeOff.push_back((int)timePool.size());
+    timeLen.push_back(n);
+    timePool.insert(timePool.end(), p, p + n);
+    timeVals.push_back(0.0);
+    const size_t k = timeOff.size() - 1;
+    timeVals[k] = evalTimeProgram(k);
+    return (int)k;
+}
+
+inline double Scene::evalTimeProgram(size_t k) const {
+    PatCtx c;
+    bindPatScene(c, *this);   // a time program may sample a table at a time (`grid:zoom(t)`)
+    c.t = time;
+    return patternEval(timePool.data() + timeOff[k], timeLen[k], c);
+}
+
+inline bool Scene::setTime(double t) {
+    if (!readsTime() || t == time) { time = t; return false; }
+    time = t;
+    // A time program whose value is the last frame's bit for bit changed nothing: what reads only
+    // such programs is kept, and a frame on which none changed is the last frame's scene.
+    std::vector<char> changed(timeVals.size(), 0);
+    bool any = false;
+    for (size_t k = 0; k < timeOff.size(); ++k) {
+        const double v = evalTimeProgram(k);
+        if (std::memcmp(&v, &timeVals[k], sizeof v) != 0) { changed[k] = 1; any = true; }
+        timeVals[k] = v;
+    }
+    if (!any) return false;
+    refreshTimeProducts(changed);
+    generation = newGeneration();
+    return true;
+}
+
+inline void Scene::refreshTimeProducts(const std::vector<char>& changed) {
+    const auto readsChanged = [&](const std::vector<PatNode>& prog) {
+        for (const PatNode& nd : prog)
+            if (nd.op == PatOp::TimeVal) {
+                const size_t k = (size_t)nd.a;
+                if (k < changed.size() && changed[k]) return true;
+            }
+        return false;
+    };
+    const PatTables tabs = patTables();
+    bool fieldChanged = false;
+    for (Implicit& im : implicits) {
+        if (!readsChanged(im.exprNodes)) continue;
+        fieldChanged = true;
+        if (im.lipEstimated) im.lipschitz = im.estimateLipschitz(&tabs);
+    }
+    for (Medium& m : media) {
+        const bool bound = readsChanged(m.boundFieldExpr);
+        if (!bound && !readsChanged(m.density) && !readsChanged(m.ior)) continue;
+        if (bound && m.boundSignFromField) m.boundInsideNeg = m.fieldInsideNegAtCentre(&tabs);
+        if (m.densityMaxEstimated) m.densityMax = m.estimateDensityMax(&tabs);
+        if (m.heterogeneous() && m.bounded && m.densityMax > 0.0 && !m.buildMajorant(&tabs, /*log=*/false))
+            return;   // stopped: the render it was for is stopping too
+    }
+    // A light chosen by the light it emits (Emitter::selW) where its emission pattern, or the field
+    // a Glow glows on, reads `t`: finalizeEmitters measures them again, and remakes what follows
+    // from their weights (the selection CDF, the wavelength samplers, the light tree).
+    bool lights = false;
+    for (const Emitter& e : emitters) {
+        if (e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && readsChanged(patterns[(size_t)e.emitPat].nodes))
+            lights = true;
+        if (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
+            (size_t)e.glowPrim < implicits.size() && readsChanged(implicits[(size_t)e.glowPrim].exprNodes))
+            lights = true;
+    }
+    if (lights) finalizeEmitters();
+    // The solids around each light's births, where a solid's field moved (buildEnclosures).
+    if (fieldChanged && anyEnterable) buildEnclosures();
+}
+
+inline std::string Scene::timeReport() const {
+    if (!readsTime()) return "";
+    std::string s;
+    const auto add = [&](const std::string& part) { s += (s.empty() ? "" : "; ") + part; };
+    for (size_t i = 0; i < implicits.size(); ++i) {
+        const Implicit& im = implicits[i];
+        if (!im.readsTime()) continue;
+        const std::string nm = im.name.empty() ? "isosurface #" + std::to_string(i) : "isosurface '" + im.name + "'";
+        add(nm + (im.lipEstimated ? " (its field, and the Lipschitz bound estimated from it)" : " (its field)"));
+    }
+    for (size_t i = 0; i < media.size(); ++i) {
+        const Medium& m = media[i];
+        if (!m.readsTime()) continue;
+        std::string what;
+        if (m.densityMaxEstimated) what += "its estimated majorant, ";
+        if (m.majorant) what += "its majorant grid, ";
+        if (m.boundSignFromField && patternReadsTime(m.boundFieldExpr)) what += "its bound's inside sign, ";
+        add("medium #" + std::to_string(i) + (what.empty() ? "" : " (" + what.substr(0, what.size() - 2) + ")"));
+    }
+    size_t pats = 0;
+    for (const Pattern& p : patterns) pats += patternReadsTime(p.nodes) ? 1 : 0;
+    if (pats) add(std::to_string(pats) + " pattern" + (pats == 1 ? "" : "s"));
+    size_t lights = 0;
+    for (const Emitter& e : emitters)
+        if ((e.emitPat >= 0 && (size_t)e.emitPat < patterns.size() && patternReadsTime(patterns[(size_t)e.emitPat].nodes)) ||
+            (e.shape == EmitterShape::Glow && !e.glowSphere && e.glowPrim >= 0 &&
+             (size_t)e.glowPrim < implicits.size() && implicits[(size_t)e.glowPrim].readsTime()))
+            ++lights;
+    if (lights) add(std::to_string(lights) + " light" + (lights == 1 ? "'s" : "s'") + " selection weight" +
+                    (lights == 1 ? "" : "s"));
+    return s;
 }
 
 // ---------------------------------------------------------------------------

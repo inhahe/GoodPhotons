@@ -856,6 +856,8 @@ struct PatOpProbeIn {
     double nx, ny, nz, r;
     double u, v, curv, cavity, fw;
     double d[9];              // d4..d12, the N-D slice coordinates
+    double t;                 // the frame's time (VarT)
+    double tv[4];             // time programs' values (TimeVal 0..3)
 };
 
 bool cudaPatOpProbe(const PatNode* prog, const int* off, const int* len, int nProg,

@@ -296,6 +296,14 @@ struct Implicit {
     // metaball densities) set this > 1 so the step is scaled down to |f|/lipschitz,
     // trading speed for correctness. Set by the builder. (Adaptive method only.)
     double lipschitz = 1.0;
+    // Where no `max_gradient` was authored the builder ESTIMATES the bound (estimateLipschitz):
+    // 1.3 times the steepest gradient a 25^3 lattice over `lipProbe` finds -- the container box, in
+    // the frame `lipProbeXf` maps to world when `lipProbeOriented`. Kept so a frame whose `t` the
+    // field reads (FTSL-TIME) estimates it again, exactly as a load at that time would.
+    bool   lipEstimated = false;
+    Aabb   lipProbe;
+    bool   lipProbeOriented = false;
+    Affine lipProbeXf;
     // Minimum march step (world units): the floor on the sign-change ray march and
     // the thinnest resolvable feature. Sized from the bounds by the builder.
     double minStep = 1e-4;
@@ -323,6 +331,10 @@ struct Implicit {
     Vec3   gradient(const Vec3& pw, double eps, const PatTables* tabs = nullptr) const {
         return fieldGradient(nodes.data(), (int)nodes.size(), pw, eps, exprNodes.data(), tabs);
     }
+    // The estimated Lipschitz bound (see lipEstimated). Defined after estimateFieldLipschitz.
+    double estimateLipschitz(const PatTables* tabs) const;
+    // Whether its field reads the frame's time `t` (an expression leaf's TimeVal).
+    bool readsTime() const { return patternReadsTime(exprNodes); }
 };
 
 // Sphere-trace a ray against one Implicit. `r.d` need not be unit length: the SDF
@@ -702,6 +714,11 @@ inline double estimateFieldLipschitz(const std::vector<FieldNode>& nodes,
         if (g > maxg) maxg = g;
     }
     return maxg;
+}
+
+inline double Implicit::estimateLipschitz(const PatTables* tabs) const {
+    return 1.3 * estimateFieldLipschitz(nodes, exprNodes, lipProbe, /*grid=*/24, tabs,
+                                        lipProbeOriented ? &lipProbeXf : nullptr);
 }
 
 // Build a single-sphere implicit at world center `c`, world radius `r`. The leaf

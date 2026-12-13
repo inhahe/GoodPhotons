@@ -13715,7 +13715,13 @@ __device__ static float dPatternEvalF(const PatNodeF* nodes, int n,
             // round off the very detail the march is trying to find, and would make the
             // distance bound non-conservative at grazing angles).
             case PatOp::VarFootprint: st[sp++] = 0.0f; break;
-            case PatOp::VarT:     st[sp++] = 0.0f; break;
+            case PatOp::VarT:     st[sp++] = (float)env.time; break;   // read only by a time program (the fold)
+            case PatOp::VarProgress: st[sp++] = 0.0f; break;           // camera_curve drivers: consumed at load
+            case PatOp::TimeVal: {                                     // a sub-expression of `t`, folded in fp32
+                const int k = (int)nd.a;
+                st[sp++] = (env.tvF && k >= 0 && k < env.nTv) ? env.tvF[k] : 0.0f;
+                break;
+            }
             case PatOp::Neg:      st[sp-1] = -st[sp-1]; break;
             case PatOp::Abs:      st[sp-1] = fabsf(st[sp-1]); break;
             case PatOp::Sqrt:     st[sp-1] = sqrtf(fmaxf(0.0f, st[sp-1])); break;

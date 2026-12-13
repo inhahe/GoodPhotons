@@ -1842,6 +1842,32 @@ static void buildUploadScene(const Scene& scene, DUpload& up) {
     // The -nd slice in device memory where it is active, as the host's PatTables points at it.
     sc.patEnv.slice = scene.ndSlice.dims > 3
                           ? (const PatSlice*)keep(uploadVec(std::vector<PatSlice>{scene.ndSlice})) : nullptr;
+    // The frame's time (FTSL-TIME 36a): its time programs folded here, on the device, by each VM
+    // (kTimeFold), so a TimeVal reads in each precision exactly what the program with the frame's
+    // time written in would compute -- the host's double values would differ from either VM's in
+    // the last bits wherever a sub-expression is not exact. The values are this upload's frame's;
+    // a frame at another time is another upload (Scene::setTime gives the scene a new generation).
+    sc.patEnv.time = scene.time;
+    sc.patEnv.tv = nullptr; sc.patEnv.tvF = nullptr; sc.patEnv.nTv = 0;
+    if (scene.readsTime()) {
+        const int n = (int)scene.timeOff.size();
+        std::vector<PatNodeF> progF(scene.timePool.size());
+        for (size_t i = 0; i < progF.size(); ++i) {
+            progF[i].op = (int)scene.timePool[i].op;
+            progF[i].a  = (float)scene.timePool[i].a;
+        }
+        const PatNode*  dProg  = (const PatNode*)keep(uploadVec(scene.timePool));
+        const PatNodeF* dProgF = (const PatNodeF*)keep(uploadVec(progF));
+        const int* dOff = (const int*)keep(uploadVec(scene.timeOff));
+        const int* dLen = (const int*)keep(uploadVec(scene.timeLen));
+        double* dTv = nullptr; float* dTvF = nullptr;
+        CUDA_CHECK(cudaMalloc(&dTv, sizeof(double) * (size_t)n)); keep(dTv);
+        CUDA_CHECK(cudaMalloc(&dTvF, sizeof(float) * (size_t)n)); keep(dTvF);
+        kTimeFold<<<(n + 127) / 128, 128>>>(dProg, dProgF, dOff, dLen, n, sc.patEnv, dTv, dTvF);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        sc.patEnv.tv = dTv; sc.patEnv.tvF = dTvF; sc.patEnv.nTv = n;
+    }
     sc.fluoCdfAll = d_fluoCdf;
     sc.emitSamplerCdf = d_emitSamp;
     sc.emitSamplerN = (int)(emitSampCdf.empty() ? 0 : emitSampCdf.size() - 1);

@@ -3557,6 +3557,9 @@ static const char* patOpLabel(PatOp op) {
     // else is identified by its enum index, which is all a failure report needs.
     if (const char* v = varName(op)) if (v[0]) return v;
     if (op == PatOp::Spec) return "spec:";
+    if (op == PatOp::VarT) return "t";
+    if (op == PatOp::VarProgress) return "progress";
+    if (op == PatOp::TimeVal) return "TimeVal";
     static char buf[24];
     std::snprintf(buf, sizeof buf, "op#%d", (int)op);
     return buf;
@@ -3588,6 +3591,11 @@ static PatOpWhere patOpWhere(PatOp op, const char*& why) {
             // implement them (it also serves surface sites) and is checked normally.
             why = "not in the FP32 VM: a field march has no surface to measure";
             return PW_NO_FP32;
+        case PatOp::VarProgress:
+            // `progress` is in scope only in a camera_curve record-track driver, which the
+            // loader evaluates on the host, a frame at a time, to bake each frame's camera.
+            why = "host-only: a camera_curve record-track driver, evaluated at load time";
+            return PW_HOST_ONLY;
         default:
             why = nullptr;
             return PW_ALL;
@@ -3959,13 +3967,14 @@ static int checkPatOps() {
     // accident, which is exactly what a coverage check must not do.
     static const double kArgs[8] = {0.53, 0.31, 0.79, 0.17, 0.61, 0.43, 0.23, 0.71};
 
-    for (int i = 0; i <= (int)PatOp::VarFootprint; ++i) {
+    for (int i = 0; i <= (int)PatOp::TimeVal; ++i) {
         const PatOp op = (PatOp)i;
         // `a` matters for the ops that read it. PovFn's id selects the function (and its
         // arity); Tex/Grid/Scatter index tables that are deliberately absent here, so they
         // return 0 on every backend -- equal, hence passing, which is honest: this check is
-        // about opcode COVERAGE, and the table samplers have their own tests.
-        double a = 0.0;
+        // about opcode COVERAGE, and the table samplers have their own tests. TimeVal reads
+        // slot `a` of the time programs' values, which the probe does supply.
+        double a = (op == PatOp::TimeVal) ? 2.0 : 0.0;
         int pops = 0, pushes = 0;
         if (!patOpStackEffect(op, a, pops, pushes)) { ++unknownArity; continue; }
         if (pops > 8) { ++unknownArity; continue; }
@@ -3989,6 +3998,8 @@ static int checkPatOps() {
     in.nx = 0.21; in.ny = 0.47; in.nz = 0.86; in.r = 1.11;
     in.u = 0.63; in.v = 0.19; in.curv = 0.41; in.cavity = 0.55; in.fw = 0.13;
     for (int k = 0; k < 9; ++k) in.d[k] = 0.29 + 0.13 * k;   // d4..d12, all distinct
+    in.t = 1.37;                                             // the frame's time
+    for (int k = 0; k < 4; ++k) in.tv[k] = 0.17 + 0.29 * k;  // time programs' values, distinct
 
     // Host reference, from the same inputs the device probe uses.
     std::vector<double> host(progs.size(), 0.0);
@@ -3998,6 +4009,8 @@ static int checkPatOps() {
         c.nx = in.nx; c.ny = in.ny; c.nz = in.nz; c.r = in.r;
         c.u = in.u; c.v = in.v; c.curv = in.curv; c.cavity = in.cavity; c.fw = in.fw;
         for (int k = 0; k < 9; ++k) c.d[k] = in.d[k];
+        c.t = in.t; c.tv = in.tv; c.nTv = 4;
+        c.progress = 0.47;
         for (size_t i = 0; i < progs.size(); ++i)
             host[i] = patternEval(pool.data() + progs[i].off, progs[i].len, c);
     }
@@ -25082,6 +25095,9 @@ static void printHelp(const char* prog) {
 "  -groom-rewrite <in> <out>  rewrite a scene file through the groom tool's curve model (its round-trip check) and exit\n"
 "  -groom-check          after the scene loads, compare the groom tool's preview of every named curve with the loader's strands and exit\n"
 "  -time <sec>           wall-clock budget (progressive)\n"
+"  -at <seconds>         the scene time `t` a still camera renders at (default 0): what a field\n"
+"                        or pattern expression reading `t` sees. A camera path's frame i is at\n"
+"                        i / its fps whatever this says\n"
 "  -noise <pct>          stop at target graininess (progressive)\n"
 "  -forever              trace until Ctrl-C (progressive)\n"
 "  -spp <n>              samples/pixel for backward modes R/V\n"
@@ -25916,8 +25932,23 @@ static int run(int argc, char** argv) {
     // below (a script that passes one keeps working) but announced as a no-op rather
     // than silently ignored.
     char cliModePrescan = 0;
+    // -at <seconds> (FTSL-TIME 36a): the still cameras' scene time, taken before the load because
+    // the load evaluates every sub-expression of `t` -- and makes what it makes from the fields that
+    // read it (a Lipschitz estimate, a majorant) -- at the scene's time. Not `-time`, the budget.
+    double atTime = 0.0;
+    bool atGiven = false;
     for (int i = 1; i + 1 < argc; ++i) {
-        if (!std::strcmp(argv[i], "-mode")) {
+        if (!std::strcmp(argv[i], "-at")) {
+            const char* s = argv[i + 1];
+            char* end = nullptr;
+            const double v = std::strtod(s, &end);
+            if (end == s || *end || !std::isfinite(v)) {
+                std::fprintf(stderr, "error: -at takes a time in seconds, not `%s`\n", s);
+                return 2;
+            }
+            atTime = v; atGiven = true;
+        }
+        else if (!std::strcmp(argv[i], "-mode")) {
             cliModePrescan = argv[i + 1][0];
             // -mode W is the deterministic Whitted preview. It is not a separate
             // transport: it reuses the backward tracer's traversal wholesale and only
@@ -26145,6 +26176,7 @@ static int run(int argc, char** argv) {
         }();
         ftsl::LoadTiming ltim;
         ftslScene.studioIfUnlit = previewPrescan;   // a preview lights a lightless scene (see above)
+        ftslScene.scene.time = atTime;              // the load values every sub-expression of `t` at it
         if (!ftsl::load(inFile, ftslScene, ferr, supportFn, loadStats ? &ltim : nullptr, nullptr,
                         ftsl::activeFrameCache())) {
             // A clean stop that landed mid-load is not a scene error. Say so plainly
@@ -26912,6 +26944,9 @@ static int run(int argc, char** argv) {
             if (!parseShoulderArg("-shoulder", argv[++i], shoulderCli)) return 1;
         }
         else if (!std::strcmp(argv[i], "-no-modes") || !std::strcmp(argv[i], "-nomodes")) g_noObjectModes = true;
+        // -at <seconds>: taken before the load (the pre-scan sets the scene's time, at which the load
+        // evaluates every sub-expression of `t`); here it is only recognised. Segment 2 is full.
+        else if (!std::strcmp(argv[i], "-at") && i + 1 < argc) ++i;
         // Mode J's beam map (JBeams); here because segment 2 is full.
         else if (!std::strcmp(argv[i], "-jbeams") && i + 1 < argc) {
             const char* v = argv[++i];
@@ -27852,6 +27887,8 @@ static int run(int argc, char** argv) {
         mo.decimate = std::clamp(exportMeshDecimate, 0.01, 1.0);
         auto logfn = [](const std::string& s) { std::printf("%s\n", s.c_str()); };
         std::vector<std::pair<std::string, isomesh::Mesh>> groups;
+        if (scene.readsTime())
+            std::printf("[export-mesh] the scene reads `t`: polygonised at t = %.6g s (-at)\n", scene.time);
         for (size_t k = 0; k < scene.implicits.size(); ++k) {
             std::printf("[export-mesh] marching isosurface %zu/%zu at res %d ...\n",
                         k + 1, scene.implicits.size(), mo.res);
@@ -27922,8 +27959,12 @@ static int run(int argc, char** argv) {
                        double shoulder = kToneShoulderDefault;
                        // The camera equation's aperture factor its images take on top of `exposure`
                        // (FilmTone::camEq: absolute exposure, mode B, an f-number); 1 is none.
-                       double camEq = 1.0; };
+                       double camEq = 1.0;
+                       // The scene time it renders at, seconds (camTimeOf; FTSL-TIME 36a).
+                       double time = 0.0; };
     std::vector<RenderCam> toRender;
+    // A scene camera's time (defined with the camera list, below; FTSL-TIME 36a).
+    std::function<bool(const ftsl::CamSpec&, double&)> camTimeOf;
     // A camera's tone-map knee: -shoulder for every camera, else its film's `shoulder`, else the
     // default. `cs` is null for the built-in scene's camera, which has no film block.
     auto shoulderFor = [&](const ftsl::CamSpec* cs) {
@@ -28159,6 +28200,24 @@ static int run(int argc, char** argv) {
         // the command line gives one, else the block's own film, then the raster preview's
         // upscale (a no-op for real renders); its eye, aim, field and projection (rectilinear by
         // default, or a fisheye/panoramic lens). Mode J's knee probe takes the same.
+        // The scene time a camera renders at (FTSL-TIME 36a): a camera path's frame i at i over the
+        // path's `fps` (else the scene's), whichever of its frames a run selects, so `-camera fly007`
+        // renders that frame at the time `-camera fly` gives it; a still camera at -at (0 without
+        // it). False, said, for a frame of a path with no fps at all in a scene that reads `t`:
+        // nothing says when its frames are. A scene that reads no `t` never asks.
+        camTimeOf = [&](const ftsl::CamSpec& cs, double& out) -> bool {
+            out = atTime;
+            if (cs.pathGroup < 0) return true;
+            const double fps = cs.fps > 0.0 ? cs.fps : ftslScene.defaultFps;
+            const int idx = (int)(&cs - ftslScene.cameras.data()) - cs.pathGroup;
+            if (fps > 0.0) { out = (double)idx / fps; return true; }
+            out = 0.0;
+            if (!scene.readsTime()) return true;
+            std::fprintf(stderr, "error: the scene reads `t` (the frame's time), and camera path '%s' has no "
+                                 "fps to time its frames by: give the path `fps <n>`, or the scene `scene { "
+                                 "fps <n> }` (frame i is then at i / fps seconds)\n", cs.pathBase.c_str());
+            return false;
+        };
         auto camSpecFramed = [&](const ftsl::CamSpec& spec) {
             int rx = resFromCli ? res : (spec.res > 0 ? spec.res : res);
             int ry = resFromCli ? (resYCli > 0 ? resYCli : res) : (spec.resY > 0 ? spec.resY : rx);
@@ -28300,6 +28359,7 @@ static int run(int argc, char** argv) {
                 toRender.back().flightIdx = (int)(cs - ftslScene.cameras.data()) - cs->pathGroup;
                 toRender.back().flightN   = flightLen[(size_t)cs->pathGroup];
             }
+            if (!camTimeOf(*cs, toRender.back().time)) return 1;
         }
     } else {
         // Built-in scene: one camera. Every image-forming mode (A/B/C/P/D/M/S/U/ref)
@@ -28323,6 +28383,7 @@ static int run(int argc, char** argv) {
         }
         toRender.push_back({"", c, mode, fresX, fresY, (exposureCli > 0.0 ? exposureCli : 0.0), forceExposureLock ? 0 : -1, cLook, cUp, cFov});
         toRender.back().shoulder = shoulderFor(nullptr);
+        toRender.back().time = atTime;
     }
 
     // Mode W's default spp (kWhittedSpp, above) is one run-wide value: a camera in another mode
@@ -30548,6 +30609,7 @@ static int run(int argc, char** argv) {
 
             auto animAdoptScene = [&](const std::string& path, std::string& aerr) -> bool {
                 ftsl::Loaded nl;
+                nl.scene.time = atTime;   // the scene time the preview shows (FTSL-TIME 36a)
                 if (!ftsl::load(path, nl, aerr, supportFn)) return false;
                 scene = std::move(nl.scene);
                 plight = derivePreviewLight();

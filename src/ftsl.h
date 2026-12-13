@@ -1972,7 +1972,7 @@ private:
             // `grid:`/`scatter:` sample, while conceivable, would be a second spelling for
             // what `spec:` already does better (a spectrum knows its own wavelength
             // domain; a grid would make the author restate it).
-            if (!compilePatternExpr(expr, prog, perr, /*allowT=*/false, nullptr, nullptr,
+            if (!compilePatternExpr(expr, prog, perr, /*allowProgress=*/false, nullptr, nullptr,
                                     /*allowA=*/false, PatVarMode::Upsample, &specScope_)) {
                 fail("upsample '" + name + "': " + perr); return constantSpectrum(0.0);
             }
@@ -2074,6 +2074,18 @@ private:
         return it->second;
     }
     PatTableScope tableScope_{ this, &Builder::tableScopeThunk_ };
+    // The frame's time `t` (FTSL-TIME 36a): in scope in every expression the render evaluates --
+    // an isosurface's `function`, a `pattern` and the material slots and record bindings that
+    // take an expression, a medium's density and ior. Each sub-expression of `t` alone is
+    // registered with the scene as a time program (Scene::addTimeProgram), valued at once at the
+    // scene's time, so what the load makes from the field (a Lipschitz estimate, a majorant)
+    // is made at that time. Out of scope: a value the load evaluates once (a camera scalar, a
+    // light's power, a procedural texture's bake, an upsampler), which is FTSL-TIME 36b's.
+    static int timeScopeThunk_(void* self, const PatNode* prog, int n) {
+        Builder* bl = static_cast<Builder*>(self);
+        return bl->loadedRef_ ? bl->loadedRef_->scene.addTimeProgram(prog, n) : -1;
+    }
+    PatTimeScope timeScope_{ this, &Builder::timeScopeThunk_ };
     std::unordered_map<std::string, int> recordIndex_;    // record name  -> Scene::records index
     const std::vector<Record>* records_ = nullptr;        // -> L.scene.records (set in build; for record refs at value sites)
     // -> the Loaded being built. Needed by materialPropRef, which reaches value sites
@@ -2189,8 +2201,8 @@ private:
         m.reflect = constantSpectrum(0.75);
         std::vector<PatNode> drv;
         std::string cerr;
-        if (!compilePatternExpr(driverExpr, drv, cerr, /*allowT=*/false, &texScope_,
-                                &tableScope_, /*allowA=*/true)) {
+        if (!compilePatternExpr(driverExpr, drv, cerr, /*allowProgress=*/false, &texScope_,
+                                &tableScope_, /*allowA=*/true, PatVarMode::Surface, nullptr, &timeScope_)) {
             fail("record material driver '" + driverExpr + "': " + cerr);
             return -1;
         }
@@ -2405,8 +2417,8 @@ private:
             // (the consumer is geometry, which has no albedo to offer).
             PatBind pb; pb.var = var;
             std::string cerr;
-            if (!compilePatternExpr(a.second, pb.repl, cerr, /*allowT=*/false,
-                                    &texScope_, &tableScope_)) {
+            if (!compilePatternExpr(a.second, pb.repl, cerr, /*allowProgress=*/false,
+                                    &texScope_, &tableScope_, /*allowA=*/false, PatVarMode::Surface, nullptr, &timeScope_)) {
                 fail("material application '" + argText + "': binding '" +
                      std::string(varName(var)) + "=" + a.second + "': " + cerr);
                 return -1;
@@ -2571,7 +2583,7 @@ private:
         // be left free here and rebound where the material is USED (`mat(a=u)`), which is
         // exactly the deferral route an inline literal spells `[0 1](a)`.
         if (!compilePatternExpr(tok, p.nodes, perr, false, &texScope_,
-                                &tableScope_, /*allowA=*/true)) {
+                                &tableScope_, /*allowA=*/true, PatVarMode::Surface, nullptr, &timeScope_)) {
             fail(who + " `" + tok + "`: " + perr);
             return -1;
         }
@@ -2816,7 +2828,7 @@ private:
             }
             if (!stopIsConst(ch.stops[i])) {
                 fail("record ref '" + tok + "': stop " + idxs + " is an expression with per-hit "
-                     "variables — not a constant at this value site"); return true;
+                     "variables or the frame time `t` — not a constant at this value site"); return true;
             }
             PatCtx zero{};
             const std::vector<PatNode>& e = ch.stops[i].expr;
@@ -2840,7 +2852,7 @@ private:
             for (const RecStop& st : ch.stops) {
                 if (!stopIsConst(st)) {
                     fail("record ref '" + tok + "': channel '" + ch.name + "' has expression stops with "
-                         "per-hit variables — not a constant curve at this value site"); return true;
+                         "per-hit variables or the frame time `t` — not a constant curve at this value site"); return true;
                 }
             }
             PatCtx zero{};
@@ -3839,7 +3851,7 @@ private:
             // `a` is legal here: a named pattern stays unresolved until a material uses
             // it, and applyMaterial then resolves `a` against THAT material.
             if (!compilePatternExpr(expr, pat.nodes, perr, false, &texScope_,
-                                    &tableScope_, /*allowA=*/true)) {
+                                    &tableScope_, /*allowA=*/true, PatVarMode::Surface, nullptr, &timeScope_)) {
                 fail(genWho("pattern", b.name) + ": " + perr); return false;
             }
         } else {
@@ -5077,7 +5089,8 @@ private:
             for (auto& st : ch.stops) {
                 if (ch.kind == ChanKind::Scalar) {
                     std::string cerr;
-                    if (!compilePatternExpr(st.token, st.expr, cerr, false, &texScope_, &tableScope_)) {
+                    if (!compilePatternExpr(st.token, st.expr, cerr, false, &texScope_, &tableScope_,
+                                            /*allowA=*/false, PatVarMode::Surface, nullptr, &timeScope_)) {
                         fail("record '" + rec.name + "' channel '" + ch.name +
                              "': bad stop expression '" + st.token + "': " + cerr);
                         return false;
@@ -5159,7 +5172,7 @@ private:
                 if (rit == recordIndex_.end()) { fail("`from`: unknown record '" + rname + "'"); return m; }
                 std::vector<PatNode> drv; std::string cerr;
                 if (!compilePatternExpr(dexpr, drv, cerr, false, &texScope_,
-                                        &tableScope_, /*allowA=*/true)) {
+                                        &tableScope_, /*allowA=*/true, PatVarMode::Surface, nullptr, &timeScope_)) {
                     fail("`from " + rname + "` driver '" + dexpr + "': " + cerr); return m;
                 }
                 const Record& rec = L.scene.records[rit->second];
@@ -5270,7 +5283,7 @@ private:
                     "`: a stop selector needs a record channel"); return m; }
                 std::string cerr;
                 if (!compilePatternExpr(rhs, rb.driver, cerr, false, &texScope_,
-                                        &tableScope_, /*allowA=*/true)) {
+                                        &tableScope_, /*allowA=*/true, PatVarMode::Surface, nullptr, &timeScope_)) {
                     fail("record-override `" + slot + " = " + rhs + "`: " + cerr); return m;
                 }
                 rb.recordIndex = -1;
@@ -8209,7 +8222,8 @@ private:
         // grid:/scatter: tables, so a `function` leaf can BE a measured volume or height
         // field — `expr "grid:terrain(x, z) - y"`. There is no shading context here, so
         // `tex:` (which needs u,v from a hit) stays unavailable and fails to compile.
-        if (!compilePatternExpr(expr, prog, perr, /*allowT=*/false, nullptr, &tableScope_)) {
+        if (!compilePatternExpr(expr, prog, perr, /*allowProgress=*/false, nullptr, &tableScope_,
+                                /*allowA=*/false, PatVarMode::Surface, nullptr, &timeScope_)) {
             fail("function expr: " + perr); return false;
         }
         // CSE the compiled program: field formulas are the sphere-trace's inner loop
@@ -8403,12 +8417,13 @@ private:
             Affine boxL2W;
             for (int k = 0; k < 9; ++k) boxL2W.m[k] = L_ * rootXf.m[k];
             boxL2W.t = rootXf.t * L_;
-            Aabb  probe = box;
-            const Affine* probeXf = nullptr;
-            if (im.boxOriented) { probe.lo = im.boxLo; probe.hi = im.boxHi; probeXf = &boxL2W; }
-            im.lipschitz = (mg > 0.0) ? mg
-                                      : 1.3 * estimateFieldLipschitz(im.nodes, im.exprNodes, probe,
-                                                                     /*grid=*/24, &tabs, probeXf);
+            im.lipProbe = box;
+            im.lipProbeOriented = im.boxOriented;
+            if (im.boxOriented) { im.lipProbe.lo = im.boxLo; im.lipProbe.hi = im.boxHi; im.lipProbeXf = boxL2W; }
+            // Kept with the primitive, so a frame whose `t` the field reads estimates it again
+            // (Scene::refreshTimeProducts) exactly as here.
+            im.lipEstimated = !(mg > 0.0);
+            im.lipschitz = (mg > 0.0) ? mg : im.estimateLipschitz(&tabs);
             double acc = dblOf(b, "accuracy", 0.0);
             // Step floor also sizes off the true container — the OBB's own world
             // diagonal, not its AABB's — so a rotated piece keeps exactly the march
@@ -9448,9 +9463,10 @@ private:
                     med.bmax = im.bounds.hi;
                     // Inside-sign auto-detect: SDF/CSG fields are negative inside, so a
                     // point deep in the AABB (its center) reads f<0 => inside == (f<0).
-                    Vec3 ctr = (im.bounds.lo + im.bounds.hi) * 0.5;
+                    // Kept as read off the field, so a frame whose `t` it reads reads it again.
                     const PatTables btabs = L.scene.patTables();   // field may sample grid:/scatter:
-                    med.boundInsideNeg = (im.eval(ctr, &btabs) <= 0.0);
+                    med.boundInsideNeg = med.fieldInsideNegAtCentre(&btabs);
+                    med.boundSignFromField = true;
                 } else if (auto mit = meshAabbByName_.find(onm); mit != meshAabbByName_.end()) {
                     // TRUE mesh containment. Find the triangle range this named block
                     // appended and bake it to an occupancy lattice; the AABB is kept only
@@ -9635,7 +9651,8 @@ private:
                     // (see Medium::densityAt), so `density "grid:rho(x, y, z)"` samples a
                     // measured volume without going through `vdb:`; there is no hit here,
                     // so `tex:` remains a compile error.
-                    if (!compilePatternExpr(expr, prog, perr, /*allowT=*/false, nullptr, &tableScope_)) {
+                    if (!compilePatternExpr(expr, prog, perr, /*allowProgress=*/false, nullptr, &tableScope_,
+                                            /*allowA=*/false, PatVarMode::Surface, nullptr, &timeScope_)) {
                         fail("medium density: " + perr); return false;
                     }
                 }
@@ -9652,30 +9669,17 @@ private:
                              "or an explicit `density_max <v>` (the delta-tracking majorant)");
                         return false;
                     }
-                    const Vec3& lo = med.bmin;
-                    const Vec3& hi = med.bmax;
-                    const int NS = 24;
-                    double peak = 0.0;
+                    // Real tables: the majorant must be estimated from the SAME field the
+                    // renderer samples, or a `grid:`-driven density would majorise to 0 and the
+                    // medium would vanish. The data pass runs before this one, so
+                    // L.scene.grids/scatters/dataPool are already populated. Kept as estimated,
+                    // so a frame whose `t` the field reads estimates it again.
                     const PatTables tabs = L.scene.patTables();
-                    for (int iz = 0; iz <= NS; ++iz)
-                    for (int iy = 0; iy <= NS; ++iy)
-                    for (int ix = 0; ix <= NS; ++ix) {
-                        Vec3 p{ lo.x + (hi.x - lo.x) * ix / NS,
-                                lo.y + (hi.y - lo.y) * iy / NS,
-                                lo.z + (hi.z - lo.z) * iz / NS };
-                        // Real tables: the majorant must be estimated from the SAME field
-                        // the renderer samples, or a `grid:`-driven density would majorise
-                        // to 0 and the medium would vanish. The data pass runs before this
-                        // one, so L.scene.grids/scatters/dataPool are already populated.
-                        // densityFieldAt, not densityAt: the membership carve of an
-                        // implicit/mesh bound only multiplies by a weight in [0, 1], so the uncarved
-                        // field peak is the conservative majorant, and probing the carved
-                        // one on a 25^3 grid can miss a thin shape and majorise to 0.
-                        peak = std::max(peak, med.densityFieldAt(p, &tabs));
-                    }
-                    dmax = 1.3 * peak;
+                    med.densityMax = med.estimateDensityMax(&tabs);
+                    med.densityMaxEstimated = true;
+                } else {
+                    med.densityMax = dmax;
                 }
-                med.densityMax = (dmax > 0.0) ? dmax : 1.0;
                 }   // end else (formula density)
             }
         }
@@ -9773,7 +9777,8 @@ private:
                 // `&tableScope_`, no texScope_: the Eikonal marcher hands nAt/gradNAt the
                 // scene's tables, so a MEASURED index volume can bend rays —
                 // `ior "1 + grid:n(x, y, z)"` (an atmospheric profile, a GRIN lens blank).
-                if (!compilePatternExpr(expr, prog, perr, /*allowT=*/false, nullptr, &tableScope_)) {
+                if (!compilePatternExpr(expr, prog, perr, /*allowProgress=*/false, nullptr, &tableScope_,
+                                        /*allowA=*/false, PatVarMode::Surface, nullptr, &timeScope_)) {
                     fail("medium ior: " + perr); return false;
                 }
             }
@@ -9923,30 +9928,9 @@ private:
         // density field has no finite region to grid, and keeps the global majorant.
         if (med.heterogeneous() && med.bounded && med.densityMax > 0.0) {
             const PatTables tabs = L.scene.patTables();
-            auto grid = std::make_shared<MajorantGrid>();
-            // densityAt (not densityFieldAt): unlike the global peak estimate, this grid
-            // WANTS the membership carve — a cell outside an implicit/mesh bound really is
-            // vacuum, and the dilation in buildMajorantGrid is what makes reading it as
-            // vacuum safe.
-            if (!buildMajorantGrid(*grid, med.bmin, med.bmax,
-                                   [&](const Vec3& p) { return med.densityAt(p, &tabs); })) {
+            if (!med.buildMajorant(&tabs, /*log=*/true)) {
                 fail("stopped while building the medium majorant grid");
                 return false;
-            }
-            if (grid->valid()) {
-                double sumC = 0.0, sumR = 0.0, maxR = 0.0; size_t empty = 0;
-                for (size_t k = 0; k < grid->cells(); ++k) {
-                    sumC += grid->ctrl[k]; sumR += grid->res[k];
-                    maxR = std::max(maxR, (double)grid->res[k]);
-                    if (grid->ctrl[k] + grid->res[k] <= 0.0f) ++empty;
-                }
-                const double inv = 1.0 / (double)grid->cells();
-                std::fprintf(stderr,
-                    "[medium] majorant grid: %dx%dx%d cells (%.3g m), %.1f%% vacuum, "
-                    "mean control %.3f, mean residual %.4f (peak %.3f) vs global majorant %.3f\n",
-                    grid->nx, grid->ny, grid->nz, grid->cell.x,
-                    100.0 * (double)empty * inv, sumC * inv, sumR * inv, maxR, med.densityMax);
-                med.majorant = grid;
             }
         }
 
@@ -11144,15 +11128,17 @@ private:
         if (!trkOk) return false;
 
         // ---- Record-driven tracks (stage 5b) ---------------------------------------
-        // `<scalar>_from RECORD.channel[(<driver in t>)]` drives an animatable camera
-        // scalar from a parametric-record channel sampled over the flyby timeline t in
-        // [0,1] — the "records-as-keyframe-tracks" form: a named, reusable curve bank in
+        // `<scalar>_from RECORD.channel[(<driver in progress>)]` drives an animatable camera
+        // scalar from a parametric-record channel sampled over the path's position `progress`
+        // in [0,1] — the "records-as-keyframe-tracks" form: a named, reusable curve bank in
         // place of hand-placed `<scalar>_at` keyframes. The driver defaults to the bare
-        // timeline `t` (so `fov_from zoom.fov` walks the channel start->end across the
-        // flight) but may be any expression in `t` (`fov_from zoom.fov(1-t)` reverses it,
-        // `(t*t)` eases in, …). `t` is the ONLY variable in scope here: a surface intrinsic
-        // (x/y/z/u/v/…) in the driver — or in the channel's stops — is an out-of-scope
-        // error. Record and `_at` track are mutually exclusive per scalar; a record wins.
+        // `progress` (so `fov_from zoom.fov` walks the channel start->end across the flight)
+        // but may be any expression in it (`fov_from zoom.fov(1-progress)` reverses it,
+        // `(progress*progress)` eases in, …). `progress` is the ONLY variable in scope here: a
+        // surface intrinsic (x/y/z/u/v/…) in the driver — or in the channel's stops — is an
+        // out-of-scope error, and so is `t`, which until 0.479.0 was this position's name and
+        // is now the frame's time in seconds (the compiler says so; FTSL-TIME 36a). Record and
+        // `_at` track are mutually exclusive per scalar; a record wins.
         struct RecTrack {
             int recIdx = -1, chanIdx = -1;
             std::vector<PatNode> driver;
@@ -11162,13 +11148,13 @@ private:
         auto readRecTrack = [&](const char* key, RecTrack& rt) {
             const Stmt* s = find(b, key);
             if (!s || s->val.words.empty()) return;
-            // Rejoin the value tokens (a driver written with spaces, `zoom.fov(1 - t)`,
+            // Rejoin the value tokens (a driver written with spaces, `zoom.fov(1 - progress)`,
             // splits across words); strip whitespace — the RECORD.channel head has none and
             // the pattern compiler ignores it inside the driver.
             std::string joined = s->val.words[0];
             for (size_t k = 1; k < s->val.words.size(); ++k) joined += s->val.words[k];
             std::string tok; for (char c : joined) if (!std::isspace((unsigned char)c)) tok += c;
-            std::string headChan = tok, dexpr = "t";       // default driver = the raw timeline
+            std::string headChan = tok, dexpr = "progress";   // default driver = the bare position
             size_t lp = tok.find('(');
             if (lp != std::string::npos) {
                 size_t rp = tok.rfind(')');
@@ -11203,19 +11189,20 @@ private:
             for (const RecStop& st : rec.channels[(size_t)ci].stops)
                 if (patternHasFreeVars(st.expr)) {
                     fail("camera_curve '" + base + "' " + key + ": channel '" + chan + "' has stop expressions with "
-                         "per-hit surface variables — only the flyby timeline `t` is in scope here");
+                         "per-hit surface variables or the frame time `t` — only the path's position "
+                         "`progress` is in scope here");
                     recOk = false; return;
                 }
             std::vector<PatNode> drv; std::string cerr;
             // `&tableScope_`: recSample below binds the scene's tables, so a flyby track
-            // can be driven by MEASURED data over the timeline — `fov_from lens.fov(grid:zoom(t))`.
-            if (!compilePatternExpr(dexpr, drv, cerr, /*allowT=*/true, nullptr, &tableScope_)) {
+            // can be driven by MEASURED data over the path — `fov_from lens.fov(grid:zoom(progress))`.
+            if (!compilePatternExpr(dexpr, drv, cerr, /*allowProgress=*/true, nullptr, &tableScope_)) {
                 fail("camera_curve '" + base + "' " + key + " driver '" + dexpr + "': " + cerr);
                 recOk = false; return;
             }
             if (patternHasFreeVars(drv)) {
                 fail("camera_curve '" + base + "' " + key + " driver '" + dexpr +
-                     "': references a surface variable — only the flyby timeline `t` is in scope here");
+                     "': references a surface variable — only the path's position `progress` is in scope here");
                 recOk = false; return;
             }
             // Flyby tracks are resolved to per-frame numbers during the LOAD, so an `sdf`
@@ -11231,11 +11218,11 @@ private:
         readRecTrack("fstop_from", fstopRec);
         readRecTrack("focus_from", focusRec);
         if (!recOk) return false;
-        // Sample a record track at timeline position `fr`: evaluate its driver (in t), then
-        // the record channel at that driven value. Stops are constant (checked above), so
-        // the PatCtx only needs `t`.
+        // Sample a record track at path position `fr`: evaluate its driver (in `progress`),
+        // then the record channel at that driven value. Stops are constant (checked above), so
+        // the PatCtx only needs `progress`.
         auto recSample = [&](const RecTrack& rt, double fr) -> double {
-            PatCtx c{}; c.t = fr;
+            PatCtx c{}; c.progress = fr;
             bindPatData(c, L.scene);   // grid:/scatter: in the driver (see the compile site)
             double d = rt.driver.empty() ? fr : patternEval(rt.driver.data(), (int)rt.driver.size(), c);
             const Record& rec = L.scene.records[(size_t)rt.recIdx];
@@ -11982,6 +11969,7 @@ inline bool loadSource(const std::string& src, const std::string& nameForMsgs,
                 choice[j] = c;
                 Loaded trial;
                 trial.studioIfUnlit = L.studioIfUnlit;   // a candidate is judged as the caller's run would load it
+                trial.scene.time = L.scene.time;         // ... and at the caller's scene time (FTSL-TIME)
                 Trial t = tryBuild(choice, trial);
                 // A clean stop is NOT a branch failure. Without this, an interrupted branch
                 // looks "rejected", `prefer` moves on to the next one, and the stop gets
