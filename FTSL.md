@@ -1290,7 +1290,11 @@ above — is evaluated **once a frame** and stands in the program as that frame'
 a launch constant), so a march step pays one load for it however long it is. A scene that reads
 no `t` compiles to exactly what it did before and renders bit for bit as before on the CPU; on the
 GPU, whose kernels the feature recompiled, to their last bits (`tools/check_bitid.py` against
-0.478.0: one pixel of 6912, at a curve's silhouette, in modes D and J).
+0.478.0: one pixel of 6912, at a curve's silhouette, in modes D and J). One exception, from 0.480.0:
+a medium whose `ior` is an expression of literals (`ior "4/3"`), not one number, bends nothing --
+it is one index everywhere, as a lone number always was -- so its light connections go straight
+through the region instead of avoiding it. The image is the same to noise (the same mean,
+`tools/check_ftsl_time.py` 22), not bit for bit.
 
 **A frame renders exactly as its time written in.** Frame *i* of the gyroid above renders the same
 image, byte for byte in its HDR output, as the scene with `t` replaced by the literal *i/fps* — on

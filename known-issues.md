@@ -134,9 +134,48 @@ moving only the chords it keeps. The review asked for the order only where the t
 tried and is wrong -- untrimmed, the map's build reads the order as well (`probeGatherCount` counts a
 strided subsample by index, which sizes the kernels and the split), and check_ftsl_time 4's GPU `-beams`
 flight differed from its literal twin by up to 3.1 of a pixel -- so an untrimmed deposit is put in the
-order whole (`BeamMap::reorder`). `-checkbeamorder [n]` checks that two shufflings of one list come out
-alike and trim alike (and, as its control, that the trims walking the stored orders differ) and times
-order-and-trim against 0.479.1's sort of the records.
+order whole (`BeamMap::reorder`). Since 0.480.3 (review of 0.480.0) it is put in it in place, following
+the permutation's cycles (0.480.0 copied the whole beam array), and the order's own arrays -- 8-byte
+words of the key's upper half over the index, 16 bytes a chord at the most -- go through ftalloc, as the
+trimmed array does, so a map too large for them says which flag to lower. `-checkbeamorder [n]` checks
+that two shufflings of one list come out alike, are put in it in place alike and trim alike (and, as
+its control, that the trims walking the stored orders differ), and times order-and-trim against
+0.479.1's sort of the records.
+
+## DONE (2026-12-13, 0.480.1-0.480.4): REVIEW-B20 — what the Opus (xhigh) review of 095063f..2779d89 found
+
+`scraps/_review_batch20_opus.txt`, 14 findings, all fixed; each fix's check of `tools/check_ftsl_time.py`
+(22-27) fails on 0.480.0, or (22) on a build with 0.479.1's test of a uniform index:
+
+- **`Medium::bends()`** scanned the index program on every shadow query and march step: a flag
+  (`iorUniform`) set at each build and after a strip (`Scene::refreshMediaFlags`). Its 0.480.0 change
+  reaches scenes with no `t`: an index written as an expression of literals (`"4/3"`) bends nothing now
+  -- the same image to noise, not bit for bit, which FTSL.md and REFERENCE.md now say (check 22: equal
+  to the lone literal, the bending index's mean).
+- **A stripped index still read `t`** (`-on-unsupported strip`): the strip marks what reads `t` again
+  (check 23).
+- **The raster preview** polygonised every isosurface whenever a pattern read `t`: only where a field
+  moved (`Scene::lastTimeMovedGeometry`); else the GPU rasterizer's lights and time values are refreshed
+  in place (`raster_cuda::refresh`; check 24).
+- **The untrimmed GPU beam deposit** was copied whole to be ordered, and the order's arrays were plain
+  vectors: in place, through ftalloc (GPU-M-BEAMS-NONDET). On gallery_rain's GPU mode-M beam pass
+  (`-n 200000000 -r 320 180 -no-modes`) the ordering's own arrays, by their sizes, went from 332 MiB to 43 MiB untrimmed
+  (`-beamcount 0`, 2 233 025 chords: the 256 MiB copy and 16-byte keys against in-place cycles and
+  8-byte keys) and from 65 MiB to 36 MiB trimmed (1 899 618 chords); the process's peak commit, set by
+  its 27 GB photon map, did not move (28 173 / 28 181 MiB untrimmed, 27 759-27 767 MiB trimmed, 0.480.0
+  / 0.480.4).
+- **`apartByTime`** blamed the time where another camera shared it (check 25); **`-checkbeamorder 0`**
+  ran an ordinary render and a small n failed spuriously: 1000 to 2^32-1, else refused (check 26).
+- **One light key** (main.cpp `lightKey`) replaces the `readsTime()` branches of the meter's runs,
+  `joinFlight`, `groupsM`, the `-savemap` refusal and mode J's sharing and pricing; it also mended the
+  last camera of a run of cameras at one time, which did not take the realizations the others kept
+  (check 27).
+- **Code:** the slot names sit beside `Material::patSlots()`, both counted against `kPatSlots`; the dead
+  `Medium::readsTime` and `Implicit::readsTime` are gone; `decimateTo`'s doc is on it, without history;
+  `implicitLabel` and `emitterReads` are shared; `forEachTimeReader` names a reader only when asked, so
+  the build's walk makes no strings.
+- **VERSION** was bumped once for the four behaviour changes of 0.480.0's batch: this round bumps a
+  patch a commit that changes the binary's behaviour.
 
 ## DONE (2026-12-13, 0.480.0): REVIEW-B19 — what the Opus and Fable (xhigh) reviews of 1ed27f2..095063f (FTSL-TIME 36a) found
 

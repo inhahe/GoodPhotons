@@ -50,6 +50,21 @@ The review of 0.479.x (1ed27f2..095063f) added, each failing on the build before
      flight at several times than for one sharing its light side.
  21. (GPU) OptiX's acceleration structures are built once for a flight at several times, not a frame.
 
+The review of 0.480.0 (095063f..2779d89) added, each failing on 0.480.0 (22 on a build whose uniform-index
+test is 0.479.1's, a lone literal):
+
+ 22. a medium whose index is an expression of literals (`ior "4/3"`) bends nothing: it renders exactly as
+     the lone literal of its value, and to noise as the same index written to read the point (`4/3 + 0*x`,
+     which bends, as `4/3` did until 0.480.0) -- the same mean, a straight path.
+ 23. an index stripped for a mode that cannot render it (`-on-unsupported strip`) reads `t` no longer: a
+     scene whose only reader it was renders a path with no fps, reading no `t`.
+ 24. a raster preview whose scene reads `t` only in a pattern polygonises once, and each frame still
+     equals the literal scene's flight's.
+ 25. -beams over flights apart by their shutters, where another camera shares each one's time, warns about
+     shutters, not times.
+ 26. -checkbeamorder refuses a count too small to test, and passes at the smallest it takes.
+ 27. mode J: the last of two cameras at one time renders the realizations the first kept.
+
 GPU modes M and J sum through atomics, so two renders of one scene differ in the last bits: those cases are
 held to check_bitid's floors (NONDET_FLOOR), and everything else to identity. (GPU mode M with -beams kept a
 different beam map each run until 0.479.1 -- known-issues GPU-M-BEAMS-NONDET, which this check found.)
@@ -178,6 +193,29 @@ NOTIME = (
     FIELD_BODY.replace(ROOM, ROOM_REL) +
     'camera_curve "other" {\n    point -0.4 0.8 2.0\n    point 0.4 0.8 2.0\n    up 0 1 0  frames 2\n'
     '    look_at 0 0.35 0\n    film { res 64 48 }\n}\n' + cams(lock='camera "other1"'))
+# A homogeneous haze with an index {IOR}, seen by the still camera.
+HAZE = (
+    'scene { units meters }\n' + ROOM +
+    'sphere { center 0.45 0.25 -0.2  radius 0.25  material red }\n'
+    'medium { bounds { center -0.1 0.45 0  radius 0.35 }  sigma_t 2.0  albedo 0.9  g 0.0  ior "{IOR}" }\n'
+    + CAMS)
+# The scene's only reader of `t` an index a mode that renders no GRIN strips; its path has no fps.
+STRIPPED = (
+    'scene { units meters }\n' + ROOM +
+    'medium { bounds { center 0 0.45 0  radius 0.3 }  sigma_t 2.0  albedo 0.9  g 0.0\n'
+    '  ior "1.3 + 0.1*sin(4*x + t)" }\n' + cams(fps=False))
+# Two flights at the same two times, with shutters of their own over a moving path.
+SHUTTERS = (
+    PATTERN.replace(CAMS, "") +
+    'camera_curve "fly" {\n    point -0.5 0.7 2.4\n    point 0.5 0.7 2.4\n    up 0 1 0  frames 2  fps %d\n'
+    '    look_at 0 0.35 0\n    film { res 64 48 }\n    shutter_open -0.25  shutter_close 0.25\n}\n'
+    'camera_curve "other" {\n    point -0.4 0.8 2.2\n    point 0.4 0.8 2.2\n    up 0 1 0  frames 2  fps %d\n'
+    '    look_at 0 0.35 0\n    film { res 64 48 }\n    shutter_open 0  shutter_close 0.5\n}\n' % (FPS, FPS))
+# Two still cameras, so at one time.
+TWO_STILLS = (
+    PATTERN.replace(CAMS, "") +
+    'camera "still" { eye 0.2 0.6 2.3  look_at 0 0.35 0  up 0 1 0  fov_y 40  film { res 64 48 } }\n'
+    'camera "still2" { eye -0.3 0.7 2.2  look_at 0 0.35 0  up 0 1 0  fov_y 40  film { res 64 48 } }\n')
 
 
 def literal(v):
@@ -779,7 +817,130 @@ def check_accel(ck, d):
     ck.check(rc == 0 and n == 1, "accel: built once for %d frames at %d times (%d builds; exit %d)" % (NFRAMES, NFRAMES, n, rc))
 
 
-ALL = "1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21"
+def image_mean(pfm):
+    return float(read_pfm(pfm, top_down=False).mean())
+
+
+def check_uniform_ior(ck, d, devices):
+    """Check 22: an index written as an expression of literals bends nothing. It renders exactly as the lone
+    literal of its value; and the same index written to read the point (`+ 0*x`), which bends -- the path
+    `4/3` took until 0.480.0 -- renders the same mean to noise (the two seeds of the bending one bound
+    what noise is)."""
+    lone = literal(4.0 / 3.0)
+    variants = {"expr": "4/3", "lone": lone, "bends": "4/3 + 0*x"}
+    paths = {}
+    for k, ior in variants.items():
+        paths[k] = os.path.join(d, "haze_%s.ftsl" % k)
+        write(paths[k], HAZE.replace("{IOR}", ior).replace("{T}", "0"))
+    for dev in devices:
+        args = ["-mode", "R", "-spp", "64" if dev == "cpu" else "256", "-device", dev]
+        out = {}
+        for k in variants:
+            p = os.path.join(d, "haze_%s_%s.png" % (k, dev))
+            rc, log = ck.render(paths[k], p, args, "still")
+            if rc != 0:
+                ck.check(False, "uniform ior %s: `ior \"%s\"` renders (exit %d)%s" % (dev, variants[k], rc, tail(log)))
+                return
+            out[k] = p[:-4] + ".pfm"
+        p2 = os.path.join(d, "haze_bends2_%s.png" % dev)
+        rc, log = ck.render(paths["bends"], p2, args, "still", ["-seed", "8"])
+        good, how = same(out["expr"], out["lone"], floor_of("R", dev))
+        ck.check(good, "uniform ior %s: `ior \"4/3\"` renders exactly as `ior \"%s\"`: %s" % (dev, lone, how))
+        m_expr, m_b1 = image_mean(out["expr"]), image_mean(out["bends"])
+        m_b2 = image_mean(p2[:-4] + ".pfm") if rc == 0 else float("nan")
+        noise = abs(m_b1 - m_b2)
+        diff = abs(m_expr - 0.5 * (m_b1 + m_b2))
+        ck.check(rc == 0 and diff <= max(3.0 * noise, 0.01 * abs(m_b1)),
+                 "uniform ior %s: its mean %.5g is the bending index's, %.5g and %.5g at two seeds (apart %.2g, "
+                 "the noise %.2g)" % (dev, m_expr, m_b1, m_b2, diff, noise))
+
+
+def check_stripped(ck, d):
+    """Check 23: a stripped index reads `t` no longer."""
+    p = os.path.join(d, "stripped.ftsl")
+    write(p, STRIPPED)
+    a = os.path.join(d, "stripped.png")
+    rc, out = ck.render(p, a, ["-mode", "D", "-spp", "1", "-device", "cpu", "-on-unsupported", "strip"], "fly")
+    ck.check(rc == 0 and len(flight_frames(a)) == NFRAMES and "[time] the scene reads no `t`" in out,
+             "stripped: mode D strips the index that was the scene's only reader of `t`, and its path with no "
+             "fps renders, reading no `t` (exit %d)%s" % (rc, "" if rc == 0 else tail(out)))
+
+
+def check_raster_pattern(ck, d, devices):
+    """Check 24: a preview whose scene reads `t` only in a pattern polygonises once; its frames still equal
+    the literal scene's flight's."""
+    tscene, lits = write_scenes(d, "rpat", PATTERN_SURF + CAMS)
+
+    def preview(scene, out_png, dev):
+        for f in flight_frames(out_png, ".png"):
+            os.remove(f)
+        rc, out = ck.run(["-in", scene, "-raster", "-device", dev, "-o", out_png, "-camera", "fly"])
+        return rc, out, flight_frames(out_png, ".png")
+
+    for dev in devices:
+        rc, out, frames = preview(tscene, os.path.join(d, "rpat_%s_flight.png" % dev), dev)
+        n = len(re.findall(r"\[raster\] \d+ triangles in", out))
+        if not ck.check(rc == 0 and len(frames) == NFRAMES and n == 1,
+                        "raster pattern %s: the flight polygonises once for %d frames (%d times; exit %d)%s"
+                        % (dev, NFRAMES, n, rc, "" if rc == 0 else tail(out))):
+            continue
+        for i in (1, NFRAMES - 1):
+            rc2, out2, lframes = preview(lits[i], os.path.join(d, "rpat_%s_lit%d.png" % (dev, i)), dev)
+            if rc2 != 0 or len(lframes) != NFRAMES:
+                ck.check(False, "raster pattern %s: the literal flight %d previews (exit %d)%s" % (dev, i, rc2, tail(out2)))
+                continue
+            good, how = same_png(frames[i], lframes[i])
+            ck.check(good, "raster pattern %s: frame %d == the literal scene's frame %d: %s" % (dev, i, i, how))
+
+
+def check_shutters(ck, d):
+    """Check 25: -beams over lone flights apart by their shutters -- each time has two cameras -- warns about
+    shutters, not times."""
+    p = os.path.join(d, "shutters_t.ftsl")
+    write(p, SHUTTERS.replace("{T}", "t"))
+    a = os.path.join(d, "shutters.png")
+    # No -camera: a scene with no still camera renders every path.
+    rc, out = ck.run(["-in", p, "-hdr", "-no-meter", "-seed", "7", "-o", a,
+                      "-mode", "B", "-n", "100000", "-device", "cpu", "-beams"])
+    lines = [ln for ln in out.splitlines() if "-beams needs cameras" in ln]
+    shutter = "only with the same shutter: 4 camera(s)" in out
+    ck.check(rc == 0 and shutter and not any("reads `t`" in ln for ln in lines),
+             "shutters: the warning names the four cameras' shutters, not times (%s%s; exit %d)%s"
+             % (" | ".join(lines) or "no warning", "" if shutter else ", no shutter warning for 4", rc,
+                "" if rc == 0 else tail(out)))
+
+
+def check_beamorder_args(ck, d):
+    """Check 26: -checkbeamorder refuses a count too small to test, and passes at the smallest it takes."""
+    # With a scene and a cheap render after it: a build that takes the 0 for "no test" renders it.
+    p = os.path.join(d, "field_t.ftsl")
+    rc, out = ck.run(["-checkbeamorder", "0", "-in", p, "-camera", "still", "-mode", "R", "-spp", "1",
+                      "-device", "cpu", "-no-meter", "-o", os.path.join(d, "beamorder0.png")])
+    ck.check(rc != 0 and "-checkbeamorder 0" in out, "beamorder: `-checkbeamorder 0` is refused (exit %d)" % rc)
+    rc, out = ck.run(["-checkbeamorder", "999"])
+    ck.check(rc != 0 and "-checkbeamorder 999" in out, "beamorder: `-checkbeamorder 999` is refused (exit %d)" % rc)
+    rc, out = ck.run(["-checkbeamorder", "1000"])
+    ck.check(rc == 0 and "PASS" in out, "beamorder: `-checkbeamorder 1000` passes (exit %d)%s"
+             % (rc, "" if rc == 0 else tail(out)))
+
+
+JSTATS_RE = re.compile(r"\[jstats\] (\d+) epochs \((\d+) kept from earlier in the batch\)")
+
+
+def check_j_share(ck, d):
+    """Check 27: mode J -- the last of two cameras at one time renders the realizations the first kept."""
+    p = os.path.join(d, "twostills_t.ftsl")
+    write(p, TWO_STILLS.replace("{T}", "t"))
+    a = os.path.join(d, "twostills.png")
+    rc, out = ck.run(["-in", p, "-hdr", "-no-meter", "-seed", "7", "-o", a, "-mode", "J", "-spp", "4",
+                      "-beamepochs", "4", "-device", "cpu"])
+    stats = [(int(x), int(y)) for x, y in JSTATS_RE.findall(out)]
+    ck.check(rc == 0 and len(stats) == 2 and stats[1][1] > 0,
+             "j share: the second camera at the first's time takes the realizations it kept (%s; exit %d)%s"
+             % (stats, rc, "" if rc == 0 else tail(out)))
+
+
+ALL = "1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27"
 
 
 def main():
@@ -831,6 +992,13 @@ def main():
         ("19", "[19] -beams apart by time says so", lambda: cpu and check_beams_warning(ck, d)),
         ("20", "[20] mode J prices a light side by the frames that keep it", lambda: cpu and check_jepochs(ck, d)),
         ("21", "[21] OptiX's structures once a flight", lambda: "gpu" in devices and check_accel(ck, d)),
+        ("22", "[22] an index of literals bends nothing", lambda: check_uniform_ior(ck, d, devices)),
+        ("23", "[23] a stripped index reads `t` no longer", lambda: cpu and check_stripped(ck, d)),
+        ("24", "[24] a preview whose patterns alone read t polygonises once",
+         lambda: check_raster_pattern(ck, d, devices)),
+        ("25", "[25] -beams apart by shutters says so", lambda: cpu and check_shutters(ck, d)),
+        ("26", "[26] -checkbeamorder's count", lambda: check_beamorder_args(ck, d)),
+        ("27", "[27] mode J shares a light side at one time", lambda: cpu and check_j_share(ck, d)),
     ]
     for key, title, fn in steps:
         if key in which:
